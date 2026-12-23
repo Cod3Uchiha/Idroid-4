@@ -83,7 +83,11 @@ ExecSource g_exec_sources[kMaxExecMaps];
 int g_nexec_maps;
 pacga::Region g_pacga_regions[kMaxPacgaRegions];
 int g_npacga_regions;
-vm::Range g_corecrypto;  // code that checks its own bytes: never rewritten
+vm::Range g_corecrypto;  // code that checks its own bytes: rewritten only after its check
+// The RETAB that ends fipspost_post_integrity (0: not looked for, ~0: none found), and whether
+// this process has come to it (corecrypto_trap).
+uint64_t g_cc_check_end;
+std::atomic<bool> g_cc_checked{false};
 uint64_t g_pacga_sites;
 std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
 
@@ -1302,6 +1306,73 @@ void map_shared_cache(const char* guest_dir) {
        g_nro_ranges, g_nwr_maps, g_nwr_files);
 }
 
+namespace {
+
+// Calls each(lo, hi) for the instruction sections of the cache's image whose __TEXT is `text`
+// (the cache's images are mapped at their own addresses).
+template <class F>
+void each_cache_code_section(vm::Range text, F each) {
+  const auto* p = reinterpret_cast<const uint8_t*>(text.lo);
+  if (!p || text.hi - text.lo < 32 || rd<uint32_t>(p) != 0xFEEDFACF) return;
+  const uint32_t ncmds = rd<uint32_t>(p + 16), end = 32 + rd<uint32_t>(p + 20);
+  if (end > text.hi - text.lo) return;
+  for (uint32_t k = 0, at = 32; k < ncmds && at + 8 <= end; ++k) {
+    const uint32_t cmd = rd<uint32_t>(p + at), size = rd<uint32_t>(p + at + 4);
+    if (size < 8 || at + size > end) return;
+    if (cmd == 0x19 && size >= 72) {  // LC_SEGMENT_64
+      const uint32_t nsects = rd<uint32_t>(p + at + 64);
+      for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= size; ++s) {
+        const uint8_t* sec = p + at + 72 + s * 80;
+        const uint64_t addr = rd<uint64_t>(sec + 32), lo = (addr + 3) & ~3ull, hi = addr + rd<uint64_t>(sec + 40);
+        // S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS
+        if ((rd<uint32_t>(sec + 64) & 0x80000400u) && lo >= text.lo && hi <= text.hi && lo < hi) each(lo, hi);
+      }
+    }
+    at += size;
+  }
+}
+
+// The RETAB that ends fipspost_post_integrity: the function that names itself in its messages
+// (an ADRP and ADD of "fipspost_post_integrity") returns there, once it has compared the HMAC of
+// corecrypto's code with the one it was built with. ~0 where there is none.
+uint64_t corecrypto_check_end() {
+  static constexpr char kName[] = "\0fipspost_post_integrity";  // with the NULs on both sides
+  const void* s = memmem(reinterpret_cast<const void*>(g_corecrypto.lo), g_corecrypto.hi - g_corecrypto.lo,
+                         kName, sizeof kName);
+  if (!s) return ~0ull;
+  const uint64_t str = reinterpret_cast<uint64_t>(s) + 1;
+  uint64_t end = ~0ull;
+  each_cache_code_section(g_corecrypto, [&](uint64_t a, uint64_t b) {
+    for (uint64_t pc = a; end == ~0ull && pc + 8 <= b; pc += 4) {
+      const uint32_t w = rd<uint32_t>(reinterpret_cast<const uint8_t*>(pc));
+      const uint32_t add = rd<uint32_t>(reinterpret_cast<const uint8_t*>(pc + 4));
+      if ((w & 0x9f000000u) != 0x90000000u || (add & 0xffc00000u) != 0x91000000u || ((add >> 5) & 31) != (w & 31))
+        continue;  // ADRP Xd; ADD Xd, Xd, #imm
+      const uint64_t imm21 = ((w >> 5) & 0x7ffffu) << 2 | ((w >> 29) & 3u);
+      const int64_t page = static_cast<int64_t>(imm21 << 43) >> 31;  // sign-extended, times 4096
+      if ((pc & ~0xfffull) + page + ((add >> 10) & 0xfff) != str) continue;
+      for (uint64_t q = pc + 8; q + 4 <= b; q += 4) {
+        const uint32_t r = rd<uint32_t>(reinterpret_cast<const uint8_t*>(q));
+        if (r == 0xd65f0fffu || r == 0xd65f0bffu) {  // RETAB, RETAA
+          end = q;
+          break;
+        }
+      }
+    }
+  });
+  return end;
+}
+
+}  // namespace
+
+void corecrypto_trap(uint64_t pc) {
+  if (pc < g_corecrypto.lo || pc >= g_corecrypto.hi || g_cc_checked.load(std::memory_order_relaxed)) return;
+  if (!g_cc_check_end) g_cc_check_end = corecrypto_check_end();
+  if (pc != g_cc_check_end || g_cc_checked.exchange(true)) return;
+  ILOG(kLoad, "corecrypto: its code is checked; its PAuth instructions take their plain forms from now on");
+  each_cache_code_section(g_corecrypto, [](uint64_t lo, uint64_t hi) { isa_compat::note_code(lo, hi); });
+}
+
 void patch_pacga(uint64_t site, uint32_t insn) {
   if (!g_npacga_regions || (site >= g_corecrypto.lo && site < g_corecrypto.hi)) return;
   // A thread that finds another patching goes on trapping here until a later run.
@@ -1344,6 +1415,8 @@ bool is_pacga_branch(uint64_t site, uint32_t insn) {
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {
+  g_cc_check_end = 0;
+  g_cc_checked.store(false, std::memory_order_relaxed);
   // One thread now: a lock another thread held at fork is no one's.
   g_pacga_lock.clear();
   if (g_cache_ready && g_cache_metal == needs_metal() && g_cache_cpu_apps == needs_cpu_apps() &&

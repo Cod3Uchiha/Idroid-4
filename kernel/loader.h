@@ -47,6 +47,13 @@ void patch_pacga(uint64_t site, uint32_t insn);
 // stub (another thread rewrote the PACGA after this thread trapped on it).
 bool is_pacga_branch(uint64_t site, uint32_t insn);
 
+// A trap in corecrypto's code (a host without FEAT_PAuth), which the cache keeps with its PAuth
+// instructions because its FIPS self-test hashes it. Once the trap is the return that ends that
+// test's check of the code (fipspost_post_integrity), this process's corecrypto code is noted for
+// isa_compat to rewrite page by page like a program's. Until the next exec (which maps the
+// cache's pages anew, written ones being marked).
+void corecrypto_trap(uint64_t pc);
+
 struct Image {
   uint64_t mh = 0;  // address of the image's mach_header_64
   uint64_t entry = 0;  // LC_UNIXTHREAD pc (dyld), slid

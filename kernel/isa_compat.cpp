@@ -439,6 +439,11 @@ void note_image(uint64_t header, uint64_t len) {
   plain_forms::each_code_section(header, len, [](uint64_t lo, uint64_t hi) { g_ranges.add(lo, hi); });
 }
 
+void note_code(uint64_t lo, uint64_t hi) {
+  Hold hold(g_ranges_lock);
+  g_ranges.add(lo, hi);
+}
+
 void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
   Hold hold(g_ranges_lock);
   g_ranges.copy(src, dst, len);
@@ -503,6 +508,7 @@ bool emulate(ucontext_t* uc) {
   if (g_frintts && (insn & 0xffbe7c00u) == 0x1e284000u)  // FRINT{32,64}{Z,X} Sd/Dd
     return frintts(m, insn);
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512) return false;
+  if (g_address_pac) loader::corecrypto_trap(m.pc);
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
