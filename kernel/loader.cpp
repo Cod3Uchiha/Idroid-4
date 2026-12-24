@@ -83,11 +83,14 @@ ExecSource g_exec_sources[kMaxExecMaps];
 int g_nexec_maps;
 pacga::Region g_pacga_regions[kMaxPacgaRegions];
 int g_npacga_regions;
-vm::Range g_corecrypto;  // code that checks its own bytes: rewritten only after its check
+vm::Range g_corecrypto;  // code that checks its own bytes: rewritten after its check (g_cc_self_test)
 // The RETAB that ends fipspost_post_integrity (0: not looked for, ~0: none found), and whether
 // this process has come to it (corecrypto_trap).
 uint64_t g_cc_check_end;
 std::atomic<bool> g_cc_checked{false};
+// Whether this process's executable imports fipspost_post, the self-test whose integrity check
+// hashes corecrypto's code (cc_fips_test): only there does corecrypto wait for its check.
+bool g_cc_self_test;
 uint64_t g_pacga_sites;
 std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
 
@@ -1367,9 +1370,13 @@ uint64_t corecrypto_check_end() {
 
 void corecrypto_trap(uint64_t pc) {
   if (pc < g_corecrypto.lo || pc >= g_corecrypto.hi || g_cc_checked.load(std::memory_order_relaxed)) return;
-  if (!g_cc_check_end) g_cc_check_end = corecrypto_check_end();
-  if (pc != g_cc_check_end || g_cc_checked.exchange(true)) return;
-  ILOG(kLoad, "corecrypto: its code is checked; its PAuth instructions take their plain forms from now on");
+  if (g_cc_self_test) {
+    if (!g_cc_check_end) g_cc_check_end = corecrypto_check_end();
+    if (pc != g_cc_check_end) return;
+  }
+  if (g_cc_checked.exchange(true)) return;
+  ILOG(kLoad, "corecrypto: %s; its PAuth instructions take their plain forms from now on",
+       g_cc_self_test ? "its code is checked" : "this program does not check its code");
   each_cache_code_section(g_corecrypto, [](uint64_t lo, uint64_t hi) { isa_compat::note_code(lo, hi); });
 }
 
@@ -1572,6 +1579,7 @@ static void flush_word(uint32_t* word) {
 
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   *out = Image{};
+  if (filetype == 2) g_cc_self_test = false;
   char host[path::kMax], canonical[path::kMax];
   if (int e = path::resolve(guest_path, true, host, canonical)) return e;
   trap::VolumeAccess opening(host);
@@ -1773,6 +1781,11 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                 dyld_tramp = 0;  // consumed
               }
             }
+          }
+          // An executable's imports are named in its __LINKEDIT (with their NULs either side).
+          if (filetype == 2 && !strcmp(name, "__LINKEDIT")) {
+            static constexpr char kImport[] = "\0_fipspost_post";  // and the NUL that ends it
+            g_cc_self_test = memmem(reinterpret_cast<const void*>(vmaddr), filesize, kImport, sizeof kImport);
           }
           mprotect(r, mapped, prot);
           if (seq_scan) (void)madvise(r, mapped, MADV_NORMAL);
