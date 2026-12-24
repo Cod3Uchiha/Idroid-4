@@ -94,6 +94,21 @@ const char* boot_session_uuid() {
   return g_boot_session_uuid;
 }
 
+struct CameraClock {
+  uint64_t monotonic_ns;
+  uint64_t guest_host_ns;
+};
+
+CameraClock read_camera_clock() {
+  timespec ts_mono{};
+  clock_gettime(CLOCK_MONOTONIC, &ts_mono);
+  const uint64_t guest_host_ns = commpage::ticks_to_ns_saturating(commpage::absolute_time());
+  return {
+      static_cast<uint64_t>(ts_mono.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts_mono.tv_nsec),
+      guest_host_ns,
+  };
+}
+
 const Entry kHwOptionalEntries[] = {
     {"hw.optional.arm64", {0}, [] { return i32(1); }},
     {"hw.optional.neon", {0}, [] { return i32(1); }},
@@ -312,6 +327,11 @@ const Entry kEntries[] = {
     {"kern.idroid.packages", {0}, [] { return i32(proc::g_packages_enabled); }},
     {"kern.idroid.tweaks", {0}, [] { return i32(proc::g_tweaks_enabled && !proc::safe_mode_active()); }},
     {"kern.idroid.bluetooth", {0}, [] { return i32(bluetooth::socket_path != nullptr); }},
+    {"kern.idroid.camera_clock", {0}, [] {
+      static thread_local CameraClock clk;
+      clk = read_camera_clock();
+      return Value{T::kOpaque, nullptr, 0, &clk, sizeof clk};
+    }},
     {"security.mac.sandbox.sentinel", {0}, [] { return str(".sb-00000000"); }},
 };
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
