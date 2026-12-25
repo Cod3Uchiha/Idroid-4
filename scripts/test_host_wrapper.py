@@ -32,6 +32,7 @@ EXPECTED_HOST_ORDER = [
     "socktest",
     "netiftest",
     "bsdifmibtest",
+    "netnotifytest",
     "stattest",
     "bsdproctest",
     "procstatparsetest",
