@@ -726,8 +726,16 @@ inline bool parse_descriptor(std::string_view descriptor, TouchLayout* out) {
 // every report so queue overflow can safely replace the tail frame.
 struct TouchTracker {
   static constexpr uint32_t kFreeId = 0xffffffffu;
+  struct StaleSlot {
+    bool valid = false;
+    uint32_t cid = 0;
+    uint32_t raw_x = 0;
+    uint32_t raw_y = 0;
+  };
   Contact finger[kMaxTouchSlots]{};
   uint32_t slot_id[kMaxTouchSlots]{kFreeId, kFreeId, kFreeId, kFreeId, kFreeId};
+  int8_t owner_phys_slot[kMaxTouchSlots]{-1, -1, -1, -1, -1};
+  StaleSlot stale_trailing[kMaxTouchSlots]{};
   uint32_t pending_contacts = 0;
   uint8_t frame_seen_mask = 0;
   bool in_split_frame = false;
@@ -737,6 +745,8 @@ struct TouchTracker {
     for (size_t i = 0; i < kMaxTouchSlots; ++i) {
       finger[i] = {};
       slot_id[i] = kFreeId;
+      owner_phys_slot[i] = -1;
+      stale_trailing[i] = {};
     }
     pending_contacts = 0;
     frame_seen_mask = 0;
@@ -855,6 +865,8 @@ struct TouchTracker {
           for (size_t i = 0; i < kMaxTouchSlots; ++i) {
             finger[i].down = false;
             slot_id[i] = kFreeId;
+            owner_phys_slot[i] = -1;
+            stale_trailing[i] = {};
             out[i] = finger[i];
           }
           pending_contacts = 0;
@@ -888,9 +900,26 @@ struct TouchTracker {
              read_ubits(payload, payload_len, sl.y.bit_offset, sl.y.bit_size) == 0u;
     };
 
+    auto snap_slot = [&](const TouchSlotLayout& sl) -> StaleSlot {
+      return {true,
+              sl.slot.present ? read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size) : 0u,
+              read_ubits(payload, payload_len, sl.x.bit_offset, sl.x.bit_size),
+              read_ubits(payload, payload_len, sl.y.bit_offset, sl.y.bit_size)};
+    };
+    auto matches_stale = [&](uint32_t idx, const TouchSlotLayout& sl) -> bool {
+      if (idx >= kMaxTouchSlots || !sl.slot.present || !stale_trailing[idx].valid) return false;
+      const StaleSlot cur = snap_slot(sl);
+      const StaleSlot& prev = stale_trailing[idx];
+      return cur.cid == prev.cid && cur.raw_x == prev.raw_x && cur.raw_y == prev.raw_y;
+    };
+
     // When scanning past Contact Count for sparse parallel slots, an explicit
-    // non-padding lift of an active contact in the counted prefix takes
+    // non-padding lift of the active contact owned by that prefix slot takes
     // precedence over a stale trailing tip-down record with the same ID.
+    // Tracking owner_phys_slot prevents a stale inactive prefix entry from
+    // cancelling motion of a fresh contact that later reuses the same ID in a
+    // higher slot, and tracking stale_trailing prevents repeated release
+    // packets from resurrecting an unchanged trailing record.
     uint32_t prefix_released_ids[kMaxTouchSlots]{};
     size_t prefix_released_count = 0;
     if (cc_frame_active && nslots > cc_consume) {
@@ -908,11 +937,18 @@ struct TouchTracker {
         if (!sl.slot.present || read_tip(sl) || is_zero_padding(sl)) continue;
         uint32_t cid = read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size);
         int s = find_slot(cid);
-        if (s >= 0 && finger[s].down && !contains_id(prefix_down_ids, prefix_down_count, cid)) {
+        if (s >= 0 && finger[s].down && owner_phys_slot[s] == static_cast<int8_t>(i) &&
+            !contains_id(prefix_down_ids, prefix_down_count, cid)) {
           push_unique_id(prefix_released_ids, prefix_released_count, cid);
         }
       }
     }
+
+    auto skip_stale_trailing = [&](uint32_t idx, const TouchSlotLayout& sl) -> bool {
+      if (idx < cc_consume || !sl.slot.present) return false;
+      uint32_t cid = read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size);
+      return contains_id(prefix_released_ids, prefix_released_count, cid) || matches_stale(idx, sl);
+    };
 
     // Pre-scan all contact IDs reported down in this packet so an unused
     // zero-filled slot appearing before an active contact (e.g. Contact ID 0
@@ -923,11 +959,7 @@ struct TouchTracker {
     for (uint32_t i = 0; i < nslots; ++i) {
       const TouchSlotLayout& sl = layout.slots[i];
       if (!read_tip(sl)) continue;
-      if (i >= cc_consume && sl.slot.present &&
-          contains_id(prefix_released_ids, prefix_released_count,
-                      read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size))) {
-        continue;
-      }
+      if (skip_stale_trailing(i, sl)) continue;
       if (pre_down_seen >= max_down_contacts) break;
       ++pre_down_seen;
       if (sl.slot.present) {
@@ -939,6 +971,7 @@ struct TouchTracker {
       return contains_id(pkt_down_ids, pkt_down_id_count, cid);
     };
 
+    StaleSlot next_stale_trailing[kMaxTouchSlots]{};
     uint8_t pkt_down_mask = 0;
     uint8_t released_in_pkt = 0;
     uint8_t restart_mask = 0;
@@ -947,12 +980,14 @@ struct TouchTracker {
       const TouchSlotLayout& sl = layout.slots[i];
       bool down = read_tip(sl);
       if (down) {
-        if (i >= cc_consume && sl.slot.present &&
-            contains_id(prefix_released_ids, prefix_released_count,
-                        read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size))) {
+        if (skip_stale_trailing(i, sl)) {
+          next_stale_trailing[i] = snap_slot(sl);
           continue;
         }
-        if (down_seen >= max_down_contacts) continue;
+        if (down_seen >= max_down_contacts) {
+          if (i >= cc_consume && sl.slot.present) next_stale_trailing[i] = snap_slot(sl);
+          continue;
+        }
         ++down_seen;
       }
       int64_t raw_x = (sl.x.logical_min < 0)
@@ -979,6 +1014,7 @@ struct TouchTracker {
           if (s >= 0) {
             if (released_in_pkt & (1u << s)) restart_mask |= static_cast<uint8_t>(1u << s);
             finger[s] = {true, fx, fy};
+            owner_phys_slot[s] = static_cast<int8_t>(i);
             pkt_down_mask |= static_cast<uint8_t>(1u << s);
             frame_seen_mask |= static_cast<uint8_t>(1u << s);
           }
@@ -990,17 +1026,21 @@ struct TouchTracker {
             if (finger[s].down) released_in_pkt |= static_cast<uint8_t>(1u << s);
             finger[s] = {false, fx, fy};
             slot_id[s] = kFreeId;
+            owner_phys_slot[s] = -1;
             frame_seen_mask |= static_cast<uint8_t>(1u << s);
           }
         }
       } else {
         size_t s = i;
         finger[s] = {down, fx, fy};
+        owner_phys_slot[s] = down ? static_cast<int8_t>(i) : -1;
         if (down) pkt_down_mask |= static_cast<uint8_t>(1u << s);
         else slot_id[s] = kFreeId;
         frame_seen_mask |= static_cast<uint8_t>(1u << s);
       }
     }
+
+    for (size_t i = 0; i < kMaxTouchSlots; ++i) stale_trailing[i] = next_stale_trailing[i];
 
     if (cc_frame_active) {
       pending_contacts = (pending_contacts > cc_consume) ? (pending_contacts - cc_consume) : 0u;
@@ -1014,6 +1054,7 @@ struct TouchTracker {
             if (finger[i].down && !(frame_seen_mask & (1u << i))) {
               finger[i].down = false;
               slot_id[i] = kFreeId;
+              owner_phys_slot[i] = -1;
             }
           }
         }
@@ -1022,6 +1063,7 @@ struct TouchTracker {
       for (size_t i = layout.slot_count; i < kMaxTouchSlots; ++i) {
         finger[i] = {};
         slot_id[i] = kFreeId;
+        owner_phys_slot[i] = -1;
       }
     }
 
