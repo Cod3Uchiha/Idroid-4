@@ -1783,8 +1783,10 @@ Sys do_fcntl(const uint64_t* a) {
       }
       const int32_t id = static_cast<int32_t>(arg);
       owner.type = id < 0 ? F_OWNER_PGRP : F_OWNER_PID;
-      if (id) owner.pid = id < 0 ? proc::host_pgid_of_guest(-id) : proc::host_pid_of(id);
-      if (owner.pid < 0) owner = {F_OWNER_PID, 0};  // XNU does not look for the process
+      if (id && id != INT32_MIN) owner.pid = id < 0 ? proc::host_pgid_of_guest(-id) : proc::host_pid_of(id);
+      // XNU does not look for the process, and keeps the number. The host keeps none that is
+      // not there: such an owner is accepted, and F_GETOWN answers 0.
+      if (owner.pid < 0) owner = {F_OWNER_PID, 0};
       return host(fcntl(fd, F_SETOWN_EX, &owner));
     }
     case 59:   // F_ADDSIGS
@@ -2971,6 +2973,8 @@ void reset_fd_slots_after_fork() {
   for (auto& slot : fd_slots) new (&slot) Lock();
   for (auto& list : fd_watches) list = nullptr;  // other threads' stacks: gone
 }
+
+Lock& guest_slot(int fd) { return fd_slot(fd); }
 
 int close_guest_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
