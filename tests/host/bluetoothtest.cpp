@@ -109,6 +109,7 @@ int main() {
   auto supported = command(0x1002);
   assert(supported.size() == 71 && (supported[7] & 0x90) == 0x90);  // Create Connection and Cancel
   assert((supported[16] & 0x30) == 0x30);  // Read/Write Automatic Flush Timeout
+  assert(command(0x1003)[13] & 0x40);  // Non-flushable Packet Boundary Flag
   command(0x0c28, {1,0,2,0}, 2);
   assert(command(0x0c14).size() == 255);
   assert(command(0xfce2, Bytes(251, 7)).size() == 258);

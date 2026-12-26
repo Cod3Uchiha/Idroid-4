@@ -132,7 +132,10 @@ struct Controller {
           data[0] = 0x04;  // encryption
           data[3] = 0x40;  // inquiry with RSSI
           data[4] = 0x40;  // LE
-          data[6] = 0x09;  // extended inquiry and simple pairing
+          // 24B156 refuses a reliable channel (the headset's control channel)
+          // beside flushable media without the Non-flushable Packet Boundary
+          // Flag. acl() takes both kinds of first fragment.
+          data[6] = 0x49;  // extended inquiry, simple pairing, non-flushable flag
           data[7] = 0x80;  // feature pages
         } else if (page == 1) data[0] = pairing | le_host;
         event[2] += 8;
