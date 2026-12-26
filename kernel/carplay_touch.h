@@ -945,13 +945,15 @@ struct TouchTracker {
     // (e.g. a packed device moved the surviving contact into slot 0 for its
     // final release). Comparing against prev_phys keeps an unchanged inactive
     // prefix entry from cancelling motion of a fresh contact that later reuses
-    // the same ID in a higher slot, and tracking stale_trailing prevents
+    // the same ID in a higher slot; rejecting trailing duplicates of IDs
+    // already down in the counted prefix prevents stale copies from
+    // overwriting live coordinates; and tracking stale_trailing prevents
     // repeated release packets from resurrecting an unchanged trailing record.
+    uint32_t prefix_down_ids[kMaxTouchSlots]{};
+    size_t prefix_down_count = 0;
     uint32_t prefix_released_ids[kMaxTouchSlots]{};
     size_t prefix_released_count = 0;
     if (cc_frame_active && nslots > cc_consume) {
-      uint32_t prefix_down_ids[kMaxTouchSlots]{};
-      size_t prefix_down_count = 0;
       for (uint32_t i = 0; i < cc_consume; ++i) {
         const TouchSlotLayout& sl = layout.slots[i];
         if (sl.slot.present && read_tip(sl)) {
@@ -975,7 +977,9 @@ struct TouchTracker {
     auto skip_stale_trailing = [&](uint32_t idx, const TouchSlotLayout& sl) -> bool {
       if (idx < cc_consume || !sl.slot.present) return false;
       uint32_t cid = read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size);
-      return contains_id(prefix_released_ids, prefix_released_count, cid) || matches_stale(idx, sl);
+      return contains_id(prefix_released_ids, prefix_released_count, cid) ||
+             contains_id(prefix_down_ids, prefix_down_count, cid) ||
+             matches_stale(idx, sl);
     };
 
     // Pre-scan all contact IDs reported down in this packet so an unused

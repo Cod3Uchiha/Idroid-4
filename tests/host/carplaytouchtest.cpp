@@ -1025,6 +1025,24 @@ int main() {
   assert(tri_tracker.decode(par3_layout, make_par3_cc(0, 2, 800, 700, 1, 2, 800, 700, 1, 3, 520, 500, 1), tracked));
   assert(tri_tracker.find_slot(2) == -1 && tri_tracker.find_slot(3) == 1 &&
          tracked[1].down && tracked[1].x == 0.52f);
+  // 3-slot packed device: a stale trailing duplicate of a counted moving contact must not
+  // overwrite its updated coordinates when the down budget still has room.
+  TouchTracker dup_tracker{};
+  assert(dup_tracker.decode(par3_layout, make_par3_cc(0, 1, 200, 300, 1, 2, 400, 400, 1, 3, 800, 700, 3), tracked));
+  assert(dup_tracker.find_slot(1) == -1 && dup_tracker.find_slot(2) == 0 &&
+         dup_tracker.find_slot(3) == 1 && tracked[1].down && tracked[1].x == 0.8f);
+  // cc=2 lifts ID 2 in slot 0, moves ID 3 to x=600 in slot 1, and leaves stale ID 3 at x=800 in slot 2.
+  assert(dup_tracker.decode(par3_layout, make_par3_cc(0, 2, 400, 400, 1, 3, 600, 700, 1, 3, 800, 700, 2), tracked));
+  assert(dup_tracker.find_slot(2) == -1 && dup_tracker.find_slot(3) == 1 &&
+         tracked[1].down && tracked[1].x == 0.6f && dup_tracker.stale_trailing[2].valid &&
+         dup_tracker.stale_trailing[2].cid == 3 && dup_tracker.stale_trailing[2].raw_x == 800);
+  // Repeating the same packet keeps ID 3 at x=600.
+  assert(dup_tracker.decode(par3_layout, make_par3_cc(0, 2, 400, 400, 1, 3, 600, 700, 1, 3, 800, 700, 2), tracked));
+  assert(dup_tracker.find_slot(3) == 1 && tracked[1].down && tracked[1].x == 0.6f);
+  // Subsequent lift of ID 3 in slot 0 while stale slot 2 still holds x=800 releases ID 3 cleanly.
+  assert(dup_tracker.decode(par3_layout, make_par3_cc(0, 3, 600, 700, 0, 0, 0, 0, 1, 3, 800, 700, 1), tracked));
+  assert(dup_tracker.find_slot(3) == -1 && !tracked[0].down && !tracked[1].down &&
+         !dup_tracker.in_split_frame && dup_tracker.pending_contacts == 0);
   // Slot-indexed parallel descriptor (no Contact ID) with Contact Count.
   static constexpr uint8_t parallel_2slot_noid_cc[] = {
       0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,
