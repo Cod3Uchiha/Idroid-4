@@ -23,16 +23,27 @@ import java.io.IOException;
 
 final class MicLink {
     private static final String KEY = "guestMicrophone";
+    private static final String MAC_KEY = "macMicrophone";
     static final int REQUEST = 396;
     private static final String PCM = "mic-pcm.fifo";
     private static final String DEMAND = "mic-demand.fifo";
     private final MainActivity panel;
+    private final File home;
     private volatile Thread worker;
     private final Object gate = new Object();
     private FileDescriptor wakeWriter;  // guarded by gate
 
+    static boolean supported(Device device) {
+        return device == Device.PHONE || device == Device.MAC;
+    }
+
+    private static String preferenceKey(Context c) {
+        return Device.current(c) == Device.MAC ? MAC_KEY : KEY;
+    }
+
     static boolean optedIn(Context c) {
-        return c.getSharedPreferences("panel", 0).getBoolean(KEY, false);
+        return supported(Device.current(c))
+                && c.getSharedPreferences("panel", 0).getBoolean(preferenceKey(c), false);
     }
 
     static boolean enabled(Context c) {
@@ -41,14 +52,18 @@ final class MicLink {
     }
 
     static void toggle(Activity a, boolean on) {
+        if (!supported(Device.current(a))) return;
         if (on && a.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             a.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST);
             return;
         }
-        a.getSharedPreferences("panel", 0).edit().putBoolean(KEY, on).apply();
+        a.getSharedPreferences("panel", 0).edit().putBoolean(preferenceKey(a), on).apply();
     }
 
-    MicLink(MainActivity panel) { this.panel = panel; }
+    MicLink(MainActivity panel) {
+        this.panel = panel;
+        this.home = Kernel.home(panel);
+    }
 
     // 只有冷启动能增加输入设备。重连时只检查现有通道，不给运行中的系统补建。
     static void prepare(Context c, File home) {
@@ -97,17 +112,18 @@ final class MicLink {
     }
 
     static boolean available(Context c) {
-        if (Device.current(c) != Device.PHONE) return false;
+        if (!supported(Device.current(c))) return false;
+        File home = Kernel.home(c);
         if (!enabled(c)) {
-            removePipes(c.getFilesDir());
+            removePipes(home);
             return false;
         }
-        return prepared(c.getFilesDir());
+        return prepared(home);
     }
 
     void focus(boolean focused) {
         synchronized (gate) {
-            if (!focused || !enabled(panel) || Device.current(panel) != Device.PHONE) {
+            if (!focused || !enabled(panel)) {
                 Thread old = worker;
                 worker = null;
                 if (old != null) old.interrupt();
@@ -127,7 +143,7 @@ final class MicLink {
 
     private FileDescriptor pipe(String name) throws Exception {
         // 宿主侧不进入客体文件系统。保持读写端以便在音频服务重启时继续等待。
-        File file = new File(panel.getFilesDir(), name);
+        File file = new File(home, name);
         FileDescriptor fd = Os.open(file.getPath(), OsConstants.O_RDWR | OsConstants.O_CLOEXEC |
                 OsConstants.O_NOFOLLOW | OsConstants.O_NONBLOCK, 0);
         try {
@@ -196,6 +212,8 @@ final class MicLink {
 
     private void serveDemand() throws Exception {
         FileDescriptor demand = null, pcm = null;
+        // The Mac HAL normalizes PCM16 directly. Only the phone applies input gain.
+        final int divisor = Device.current(panel) == Device.MAC ? 1 : 8;
         AudioRecord recorder = null;
         AcousticEchoCanceler echo = null;
         FileDescriptor[] wake;
@@ -271,8 +289,7 @@ final class MicLink {
                 // 首批有效数据与 10 ms 静音一起写入，避免设备预热时提前耗尽缓冲。
                 // 前 48 帧淡入。前半段始终留空，后半段只写本次采集到的帧。
                 for (int i = 0; i < n; i++) {
-                    // 数字麦克风输入会再经过客体的增益处理，预留余量。
-                    int v = samples[i] / 8;
+                    int v = samples[i] / divisor;
                     if (fade + i < 48) v = v * (fade + i) / 48;
                     int offset = lead + 4 * i;
                     data[offset] = data[offset + 2] = (byte)v;

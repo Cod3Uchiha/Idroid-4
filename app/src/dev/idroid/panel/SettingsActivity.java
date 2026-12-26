@@ -177,8 +177,11 @@ public final class SettingsActivity extends Activity {
         }
         if (rebuildIcons != null && rebuildIcons.isChecked() != panelPrefs.getBoolean(
                 IconCache.REBUILD + Device.current(this).model, false)) render();
-        if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
-                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) render();
+        if (resumedOnce && page == Page.HARDWARE) {
+            Device current = Device.current(this);
+            if ((MicLink.supported(current) && micEnabled != MicLink.enabled(this))
+                    || (current == Device.PHONE && cellularGranted != CellularLink.granted(this))) render();
+        }
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
         if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
@@ -1291,13 +1294,14 @@ public final class SettingsActivity extends Activity {
                             "wide angle lens ultrawide 广角 超广角 镜头", Page.HARDWARE,
                             R.drawable.ic_ui_home_hardware, blue);
                 }
-                indexSetting(R.string.mic_input,
-                        "microphone audio input 麦克风 录音 语音", Page.HARDWARE,
-                        R.drawable.ic_ui_home_hardware, blue);
                 indexSetting(R.string.settings_audio_effects,
                         "audio effects sound equalizer 音效 声音 均衡器", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
+            if (MicLink.supported(current))
+                indexSetting(R.string.mic_input,
+                        "microphone audio input 麦克风 录音 语音", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
             if (ios) {
                 indexSetting(R.string.settings_background_audio,
                         "background audio music playback media controls lock screen 后台 听歌 音乐 播放 锁屏", Page.HARDWARE,
@@ -1920,7 +1924,7 @@ public final class SettingsActivity extends Activity {
         title.setText(R.string.settings_cat_hardware);
         Device current = Device.current(this);
         android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-        LinearLayout g = current.ios() ? group(null) : null;
+        LinearLayout g = (current.ios() || current == Device.MAC) ? group(null) : null;
         if (current == Device.PHONE) {
             ui.switchRow(g, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
                     prefs.getBoolean(CameraLink.ENABLED, true),
@@ -1929,15 +1933,21 @@ public final class SettingsActivity extends Activity {
                 ui.switchRow(g, getString(R.string.camera_wide), getString(R.string.camera_wide_detail),
                         prefs.getBoolean(CameraLink.PREFER_WIDE, false),
                         (button, checked) -> prefs.edit().putBoolean(CameraLink.PREFER_WIDE, checked).apply());
+        }
+        if (MicLink.supported(current)) {
             boolean optedIn = MicLink.optedIn(this);
             micEnabled = MicLink.enabled(this);
-            ui.switchRow(g, getString(R.string.mic_input),
-                    getString(!optedIn ? R.string.mic_disabled :
-                            micEnabled ? R.string.mic_enabled : R.string.mic_revoked), optedIn,
+            boolean mac = current == Device.MAC;
+            int off = mac ? R.string.mic_mac_disabled : R.string.mic_disabled;
+            int on = mac ? R.string.mic_mac_enabled : R.string.mic_enabled;
+            ui.switchRow(g, getString(R.string.mic_input), getString(!optedIn ? off :
+                            micEnabled ? on : R.string.mic_revoked), optedIn,
                     (button, checked) -> {
                         MicLink.toggle(this, checked);
                         button.post(this::render);
                     });
+        }
+        if (current == Device.PHONE) {
             boolean on = prefs.getBoolean(MainActivity.AUDIO_EFFECTS, false);
             ui.switchRow(g, getString(R.string.settings_audio_effects),
                     getString(on ? R.string.settings_audio_effects_on
