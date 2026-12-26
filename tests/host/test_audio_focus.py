@@ -9,14 +9,17 @@ import unittest
 
 import audio_stubs
 
-# A game plays with background sound on, iDroid goes behind, and another app plays.
-AWAY = """
+# A game plays with background sound on.
+PLAYS = """
     service(true);
     AudioLink link = new AudioLink();
     link.start(app, new java.io.File("audio.sock"));
     sound();
     check(until(Fixture::heard, 3000), "the game is not heard");
-    onMain(() -> check(BackgroundService.keepAudio(link), "not kept in the background"));
+"""
+# Then iDroid goes behind, and another app plays.
+AWAY = PLAYS + """
+    onMain(() -> leave(link));
     Thread.sleep(200);
     check(heard(), "not heard in the background");
     app.audio.takenByAnother();
@@ -62,10 +65,38 @@ class AudioFocusTest(unittest.TestCase):
             sample = -0f;
             Thread.sleep(200);
             onMain(BackgroundService::takeAudio);
-            onMain(() -> check(BackgroundService.keepAudio(link), "not kept again"));
+            onMain(() -> leave(link));
             sample = 0.1f;
             Thread.sleep(1200);
             check(app.audio.requests == 1 && !heard(), "took the focus from behind the other app");
+        """)
+
+    def test_a_new_theme_is_not_a_return(self):
+        # In split screen, beside the app that took the focus.
+        audio_stubs.run(self, PLAYS + """
+            app.audio.takenByAnother();
+            check(until(() -> android.media.AudioTrack.last.volume == 0, 1000), "plays over the other app");
+            recreate(link);
+            Thread.sleep(1200);
+            check(app.audio.requests == 1 && !heard(), "took the focus though the user never left");
+            check(PanelLink.keys.isEmpty(), "iOS was asked to pause");
+            onMain(() -> leave(link));
+            Thread.sleep(200);
+            onMain(BackgroundService::takeAudio);
+            check(until(Fixture::heard, 3000), "silent after leaving and returning");
+        """)
+
+    def test_a_new_theme_on_return(self):
+        # Changed in Settings: the panel is back, and is made again at once.
+        audio_stubs.run(self, AWAY + """
+            sample = -0f;
+            Thread.sleep(200);
+            onMain(BackgroundService::takeAudio);
+            recreate(link);
+            Thread.sleep(200);
+            check(app.audio.requests == 1, "stopped the other app's music for silence");
+            sample = 0.1f;
+            check(until(Fixture::heard, 3000), "iDroid is back in front, and the game stays silent");
         """)
 
     def test_silent_while_away(self):

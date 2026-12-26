@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 
 PANEL = Path(__file__).resolve().parents[2] / "app/src/dev/idroid/panel"
+# How the panel's onStop hands its link over.
+KEEP, = [s for s in (PANEL / "MainActivity.java").read_text(encoding="utf-8").splitlines() if "BackgroundService.keepAudio(" in s]
 SOURCES = ("AudioLink", "AudioCatchUp", "AudioIdlePolicy", "BackgroundService", "BootWait")
 
 BUILDER = "public static class Builder {\n%s\n}\n"
@@ -282,7 +284,15 @@ STUBS = {
         static void restart(android.content.Context c) { }""",
     "dev.idroid.panel.GamepadAudio":
         "static android.media.AudioDeviceInfo headset(android.content.Context c) { return null; }",
-    "dev.idroid.panel.MainActivity": 'static final String AUDIO_EFFECTS = "audio-effects";',
+    "dev.idroid.panel.MainActivity": """
+        static final String AUDIO_EFFECTS = "audio-effects";
+        private final Object self = this, visible = this;
+        private final AudioLink sound;
+        MainActivity(AudioLink link) { sound = link; }
+        boolean isChangingConfigurations() { return false; }
+        void onStop() {
+            %s
+        }""" % KEEP,
     "dev.idroid.panel.WatchActivity": "static boolean companion;\nstatic class KeepAlive { }",
     "dev.idroid.panel.AppLanguage":
         "static android.content.Context wrap(android.content.Context c) { return c; }",
@@ -331,6 +341,17 @@ STUBS = {
         static boolean heard() {
             android.media.AudioTrack t = android.media.AudioTrack.last;
             return t != null && t.on && t.volume == 1;
+        }
+        /** The panel goes from the screen (main thread). */
+        static void leave(AudioLink link) { new MainActivity(link).onStop(); }
+        /** Its activity is made again, as for a new theme, in one go on the main thread. */
+        static void recreate(AudioLink link) throws Exception {
+            onMain(() -> {
+                new MainActivity(link) {
+                    @Override boolean isChangingConfigurations() { return true; }
+                }.onStop();
+                check(BackgroundService.takeAudio() == link, "the link is gone");
+            });
         }
         /** A system runs, with Settings > background sound on or off. */
         static void service(boolean background) {

@@ -93,8 +93,9 @@ final class AudioLink {
     // racing an in-flight request cannot leave a stopped activity holding focus.
     private boolean focusGranted;   // grant received, currently owns focus
     private boolean focusPending;   // DELAYED request awaiting a GAIN callback
-    private volatile boolean focusLostForBurst;  // permanent loss: no retry until the next burst
-    private volatile boolean askAgain;  // the lost focus may be asked for within this burst
+    private volatile boolean focusLostForBurst;  // permanent loss: no retry until the next burst, or askAgain
+    private boolean away;  // the panel has left the screen, guarded by this
+    private volatile boolean askAgain;  // back on the screen: this burst's next sound asks for the lost focus
     private volatile boolean trackWantsFocus;  // a playback burst is active and needs focus
     private long nextFocusRetryMs;  // retry deadline for an outright FAILED request
 
@@ -141,8 +142,8 @@ final class AudioLink {
                     break;
                 case android.media.AudioManager.AUDIOFOCUS_LOSS:
                     // Permanent loss is NOT auto-restored. Unregister the request so a late
-                    // GAIN cannot resurrect it, stay muted for the rest of the burst, and
-                    // re-request only when a new burst starts.
+                    // GAIN cannot resurrect it, stay muted, and re-request only when a new
+                    // burst starts or, within this one, once the panel has left and is back.
                     focusLostForBurst = true;
                     releaseClaimLocked();
                     Listener l = listener;
@@ -165,16 +166,23 @@ final class AudioLink {
     /** `l` is also told of a focus this burst had lost before. */
     synchronized void listen(Listener l) {
         listener = l;
-        if (l != null) askAgain = false;  // away again
         if (l != null && trackWantsFocus && focusLostForBurst) l.onFocusLost();
     }
 
+    /** The panel leaves the screen, and not only for its activity to be made again. */
+    synchronized void left() {
+        away = true;
+        askAgain = false;
+    }
+
     /**
-     * The panel is in front again. A sound that never paused, such as a game's, begins no new
-     * burst: it is to ask for the focus it lost for good while away, as a new link's would.
+     * A panel has the link again. If it had left the screen, a sound that never paused, such as
+     * a game's, begins no new burst: it is to ask for the focus it lost for good, as a new
+     * link's would. An activity made again in view changes nothing.
      */
     synchronized void returned() {
-        askAgain = trackWantsFocus && focusLostForBurst;
+        if (away) askAgain = trackWantsFocus && focusLostForBurst;
+        away = false;
     }
 
     /** Not for the silence that iOS sends for a while after a pause: Android's music may be on. */
@@ -329,7 +337,7 @@ final class AudioLink {
             focusPending = delayed;  // DELAYED waits for a GAIN callback, does not retry
             focusGain = granted ? 1f : 0f;
             // Retry only an outright FAILED request, never a DELAYED one (it has a
-            // callback) and never a permanent loss (wait for the next burst).
+            // callback) and never a permanent loss (wait for the next burst or askAgain).
             long retryAt = (!granted && !delayed)
                     ? android.os.SystemClock.elapsedRealtime() + FOCUS_RETRY_MS : 0;
             if (!granted && !delayed) {
@@ -390,8 +398,8 @@ final class AudioLink {
     private void abandonFocus() {
         if (audioManager == null) return;
         synchronized (this) {
-            // focusLostForBurst is deliberately kept: a permanent LOSS must last until a
-            // new burst calls requestFocus(), not be cleared by its drain's abandon.
+            // focusLostForBurst is deliberately kept: a permanent LOSS must last until
+            // requestFocus() is called for a new burst or askAgain, not be cleared by its drain's abandon.
             releaseClaimLocked();
             nextFocusRetryMs = 0;
         }
