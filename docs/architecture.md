@@ -624,7 +624,10 @@ There is no call audio, microphone or LE Audio support.
 The sink also offers AVRCP absolute volume, so iOS sends full-scale samples
 and sets Android's media volume. Otherwise both would lower the sound, and it
 would jump as the guest switches between the headset and its speaker. iOS
-starts from Android's level when it connects and hears of later changes. The
+hears of Android's level when it connects and of later changes. At first it
+keeps a level of its own, or sets the one it remembers. Until it follows, it
+is told Android's again and can lower that but not raise it by more than one
+key press. The
 level it reports for its own speaker is ignored meanwhile, and gets Android's
 once the headset has gone. Key presses are not passed on.
 

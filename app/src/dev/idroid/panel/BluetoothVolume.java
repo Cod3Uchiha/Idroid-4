@@ -24,10 +24,20 @@ final class BluetoothVolume {
     private static final int NOT_IMPLEMENTED = 8, ACCEPTED = 9, REJECTED = 10, STABLE = 12, CHANGED = 13, INTERIM = 15;
     private static final byte[] SIG = {0, 0x19, 0x58}; // the Bluetooth SIG's company ID
 
+    // One press of an iPhone's volume key is a 16th. One more for rounding.
+    private static final int PRESS = 127 / 16 + 2;
+    // Looks at the level, four a second, until iOS has its sound on this end.
+    private static final int SETTLE = 8;
+
     private final Level level;
     private int listener = -1; // transaction label of the guest's pending notification
     private float heard;       // the level behind the last answer
     private boolean used;
+    // iOS does not take over the level it reads at first. It keeps its own, or
+    // sets the one it remembers, and either can be far too loud. Until it is
+    // seen to follow this end, it is told the level again and can only lower it.
+    private boolean agreed;
+    private int tell = -1; // looks left until then, or -1
 
     BluetoothVolume(Level level) { this.level = level; }
 
@@ -37,6 +47,8 @@ final class BluetoothVolume {
     void closed() {
         listener = -1;
         used = false;
+        agreed = false;
+        tell = -1;
     }
 
     private static int step(float level) { return Math.round(Math.max(0, Math.min(1, level)) * 127); }
@@ -67,6 +79,7 @@ final class BluetoothVolume {
             if (first == 3) return pdu(p, STABLE, pdu, 3, 1, VOLUME_CHANGED);
         } else if (pdu == 0x31 && type == NOTIFY && size == 5) { // Register Notification
             if (first == VOLUME_CHANGED) {
+                if (!used) tell = SETTLE;
                 listener = p[0] & 0xf0;
                 used = true;
                 heard = level.get();
@@ -75,6 +88,12 @@ final class BluetoothVolume {
         } else if (pdu == 0x50 && type == CONTROL && size == 1) { // Set Absolute Volume
             int wanted = first & 127;
             used = true;
+            heard = level.get();
+            if (!agreed && wanted > step(heard) + PRESS) {
+                tell = 0;
+                return pdu(p, ACCEPTED, pdu, step(heard));
+            }
+            agreed = true;
             int set = step(level.set(wanted / 127f));
             heard = level.get();
             return pdu(p, ACCEPTED, pdu, set);
@@ -82,11 +101,16 @@ final class BluetoothVolume {
         return pdu(p, REJECTED, pdu, 1); // invalid parameter
     }
 
-    /** Tells the guest, once per registration, that the level changed since the last answer. Or null. */
+    /**
+     * Tells the guest, once per registration, that the level changed since the
+     * last answer, or that it still has to follow it. Or null.
+     */
     byte[] changed() {
+        if (tell > 0) --tell;
         if (listener < 0) return null;
         float now = level.get();
-        if (now == heard) return null;
+        if (now == heard && tell != 0) return null;
+        if (tell == 0) tell = -1;
         heard = now;
         byte[] p = {(byte) listener, PROFILE >> 8, PROFILE & 255};
         listener = -1;
