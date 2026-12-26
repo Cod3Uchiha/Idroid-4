@@ -914,6 +914,79 @@ int main() {
   assert(sparse_tracker.decode(par_cc_layout, make_par_cc(1, 0, 520, 500, 1, 9, 900, 900, 1), tracked));
   assert(sparse_tracker.find_slot(0) == 0 && sparse_tracker.find_slot(9) == -1 &&
          tracked[0].down && !tracked[1].down);
+  // Explicit non-padding lift of active ID 0 in slot 0 must override a stale trailing ID 0 down.
+  assert(sparse_tracker.decode(par_cc_layout, make_par_cc(0, 0, 520, 500, 1, 0, 500, 500, 1), tracked));
+  assert(sparse_tracker.find_slot(0) == -1 && !tracked[0].down && !tracked[1].down &&
+         !sparse_tracker.in_split_frame && sparse_tracker.pending_contacts == 0);
+  // Repacked active contact lifted in slot 0 while stale slot 1 still reports it down.
+  TouchTracker repack_tracker{};
+  assert(repack_tracker.decode(par_cc_layout, make_par_cc(1, 1, 200, 300, 1, 2, 800, 700, 2), tracked));
+  assert(repack_tracker.find_slot(1) == 0 && repack_tracker.find_slot(2) == 1);
+  // ID 2 is repacked into slot 0 while slot 1 retains a stale down record for ID 2.
+  assert(repack_tracker.decode(par_cc_layout, make_par_cc(1, 2, 820, 700, 1, 2, 800, 700, 1), tracked));
+  assert(repack_tracker.find_slot(1) == -1 && repack_tracker.find_slot(2) == 1 && tracked[1].down);
+  // ID 2 lifts explicitly in slot 0 while stale slot 1 still reports ID 2 down; must release.
+  assert(repack_tracker.decode(par_cc_layout, make_par_cc(0, 2, 820, 700, 1, 2, 800, 700, 1), tracked));
+  assert(repack_tracker.find_slot(2) == -1 && !tracked[0].down && !tracked[1].down &&
+         !repack_tracker.in_split_frame && repack_tracker.pending_contacts == 0);
+  // A non-padding inactive ID in slot 0 must not block a fresh press reusing that ID in slot 1.
+  assert(repack_tracker.decode(par_cc_layout, make_par_cc(0, 2, 820, 700, 1, 2, 400, 400, 1), tracked));
+  assert(repack_tracker.find_slot(2) == 0 && tracked[0].down && tracked[0].x == 0.4f);
+  // 3-slot parallel descriptor: skipping a stale trailing duplicate must not consume the cc budget.
+  static constexpr uint8_t parallel_3slot_cc[] = {
+      0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,
+      0x09, 0x22, 0xa1, 0x02,
+      0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+      0x09, 0x51, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0x05, 0x01, 0x15, 0x00, 0x26, 0xe8, 0x03, 0x75, 0x10, 0x95, 0x01,
+      0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+      0xc0,
+      0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,
+      0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+      0x09, 0x51, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0x05, 0x01, 0x15, 0x00, 0x26, 0xe8, 0x03, 0x75, 0x10, 0x95, 0x01,
+      0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+      0xc0,
+      0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,
+      0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+      0x09, 0x51, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0x05, 0x01, 0x15, 0x00, 0x26, 0xe8, 0x03, 0x75, 0x10, 0x95, 0x01,
+      0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+      0xc0,
+      0x05, 0x0d, 0x09, 0x54, 0x15, 0x00, 0x25, 0x0a, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0xc0,
+  };
+  TouchLayout par3_layout{};
+  assert(parse_descriptor(
+      std::string_view(reinterpret_cast<const char*>(parallel_3slot_cc), sizeof parallel_3slot_cc),
+      &par3_layout));
+  auto make_par3_cc = [](uint8_t t0, uint8_t id0, uint16_t x0, uint16_t y0,
+                         uint8_t t1, uint8_t id1, uint16_t x1, uint16_t y1,
+                         uint8_t t2, uint8_t id2, uint16_t x2, uint16_t y2, uint8_t cc) {
+    char buf[19] = {
+        static_cast<char>(t0), static_cast<char>(id0),
+        static_cast<char>(x0 & 0xff), static_cast<char>(x0 >> 8),
+        static_cast<char>(y0 & 0xff), static_cast<char>(y0 >> 8),
+        static_cast<char>(t1), static_cast<char>(id1),
+        static_cast<char>(x1 & 0xff), static_cast<char>(x1 >> 8),
+        static_cast<char>(y1 & 0xff), static_cast<char>(y1 >> 8),
+        static_cast<char>(t2), static_cast<char>(id2),
+        static_cast<char>(x2 & 0xff), static_cast<char>(x2 >> 8),
+        static_cast<char>(y2 & 0xff), static_cast<char>(y2 >> 8),
+        static_cast<char>(cc),
+    };
+    return std::string(buf, sizeof buf);
+  };
+  TouchTracker tri_tracker{};
+  assert(tri_tracker.decode(par3_layout, make_par3_cc(1, 2, 800, 700, 1, 3, 500, 500, 0, 0, 0, 0, 2), tracked));
+  assert(tri_tracker.find_slot(2) == 0 && tri_tracker.find_slot(3) == 1);
+  // Slot 0 lifts ID 2, slot 1 holds stale ID 2 down, slot 2 carries surviving ID 3 with cc=1.
+  assert(tri_tracker.decode(par3_layout, make_par3_cc(0, 2, 800, 700, 1, 2, 800, 700, 1, 3, 520, 500, 1), tracked));
+  assert(tri_tracker.find_slot(2) == -1 && tri_tracker.find_slot(3) == 1 &&
+         tracked[1].down && tracked[1].x == 0.52f);
   // Slot-indexed parallel descriptor (no Contact ID) with Contact Count.
   static constexpr uint8_t parallel_2slot_noid_cc[] = {
       0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,

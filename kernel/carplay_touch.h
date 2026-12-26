@@ -865,6 +865,55 @@ struct TouchTracker {
       }
     }
 
+    auto contains_id = [](const uint32_t (&ids)[kMaxTouchSlots], size_t count, uint32_t cid) {
+      for (size_t j = 0; j < count; ++j) {
+        if (ids[j] == cid) return true;
+      }
+      return false;
+    };
+    auto push_unique_id = [&](uint32_t (&ids)[kMaxTouchSlots], size_t& count, uint32_t cid) {
+      if (!contains_id(ids, count, cid) && count < kMaxTouchSlots) ids[count++] = cid;
+    };
+    auto is_zero_padding = [&](const TouchSlotLayout& sl) -> bool {
+      if (read_ubits(payload, payload_len, sl.tip.bit_offset, sl.tip.bit_size) != 0u) return false;
+      if (sl.in_range.present &&
+          read_ubits(payload, payload_len, sl.in_range.bit_offset, sl.in_range.bit_size) != 0u) {
+        return false;
+      }
+      if (sl.slot.present &&
+          read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size) != 0u) {
+        return false;
+      }
+      return read_ubits(payload, payload_len, sl.x.bit_offset, sl.x.bit_size) == 0u &&
+             read_ubits(payload, payload_len, sl.y.bit_offset, sl.y.bit_size) == 0u;
+    };
+
+    // When scanning past Contact Count for sparse parallel slots, an explicit
+    // non-padding lift of an active contact in the counted prefix takes
+    // precedence over a stale trailing tip-down record with the same ID.
+    uint32_t prefix_released_ids[kMaxTouchSlots]{};
+    size_t prefix_released_count = 0;
+    if (cc_frame_active && nslots > cc_consume) {
+      uint32_t prefix_down_ids[kMaxTouchSlots]{};
+      size_t prefix_down_count = 0;
+      for (uint32_t i = 0; i < cc_consume; ++i) {
+        const TouchSlotLayout& sl = layout.slots[i];
+        if (sl.slot.present && read_tip(sl)) {
+          push_unique_id(prefix_down_ids, prefix_down_count,
+                         read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size));
+        }
+      }
+      for (uint32_t i = 0; i < cc_consume; ++i) {
+        const TouchSlotLayout& sl = layout.slots[i];
+        if (!sl.slot.present || read_tip(sl) || is_zero_padding(sl)) continue;
+        uint32_t cid = read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size);
+        int s = find_slot(cid);
+        if (s >= 0 && finger[s].down && !contains_id(prefix_down_ids, prefix_down_count, cid)) {
+          push_unique_id(prefix_released_ids, prefix_released_count, cid);
+        }
+      }
+    }
+
     // Pre-scan all contact IDs reported down in this packet so an unused
     // zero-filled slot appearing before an active contact (e.g. Contact ID 0
     // in slot 1 while slot 0 is zero-padded) cannot spuriously release it.
@@ -874,27 +923,20 @@ struct TouchTracker {
     for (uint32_t i = 0; i < nslots; ++i) {
       const TouchSlotLayout& sl = layout.slots[i];
       if (!read_tip(sl)) continue;
+      if (i >= cc_consume && sl.slot.present &&
+          contains_id(prefix_released_ids, prefix_released_count,
+                      read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size))) {
+        continue;
+      }
       if (pre_down_seen >= max_down_contacts) break;
       ++pre_down_seen;
       if (sl.slot.present) {
-        uint32_t cid = read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size);
-        bool seen = false;
-        for (size_t j = 0; j < pkt_down_id_count; ++j) {
-          if (pkt_down_ids[j] == cid) {
-            seen = true;
-            break;
-          }
-        }
-        if (!seen && pkt_down_id_count < kMaxTouchSlots) {
-          pkt_down_ids[pkt_down_id_count++] = cid;
-        }
+        push_unique_id(pkt_down_ids, pkt_down_id_count,
+                       read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size));
       }
     }
     auto id_down_in_pkt = [&](uint32_t cid) {
-      for (size_t j = 0; j < pkt_down_id_count; ++j) {
-        if (pkt_down_ids[j] == cid) return true;
-      }
-      return false;
+      return contains_id(pkt_down_ids, pkt_down_id_count, cid);
     };
 
     uint8_t pkt_down_mask = 0;
@@ -905,6 +947,11 @@ struct TouchTracker {
       const TouchSlotLayout& sl = layout.slots[i];
       bool down = read_tip(sl);
       if (down) {
+        if (i >= cc_consume && sl.slot.present &&
+            contains_id(prefix_released_ids, prefix_released_count,
+                        read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size))) {
+          continue;
+        }
         if (down_seen >= max_down_contacts) continue;
         ++down_seen;
       }
