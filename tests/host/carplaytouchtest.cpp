@@ -947,6 +947,29 @@ int main() {
          tracked[0].y == 0.41f);
   assert(repack_tracker.decode(par_cc_layout, make_par_cc(0, 2, 820, 700, 0, 2, 420, 410, 1), tracked));
   assert(repack_tracker.find_slot(2) == -1 && !tracked[0].down && !tracked[1].down);
+  // Direct packed final release without an intermediate down report in slot 0:
+  // cc=2 lifts ID 1 in slot 0 while ID 2 stays in slot 1, then cc=1 repacks ID 2
+  // up into slot 0 while unused slot 1 retains its previous ID 2 down record.
+  TouchTracker direct_repack{};
+  assert(direct_repack.decode(par_cc_layout, make_par_cc(1, 1, 200, 300, 1, 2, 800, 700, 2), tracked));
+  assert(direct_repack.find_slot(1) == 0 && direct_repack.find_slot(2) == 1);
+  assert(direct_repack.decode(par_cc_layout, make_par_cc(0, 1, 200, 300, 1, 2, 800, 700, 2), tracked));
+  assert(direct_repack.find_slot(1) == -1 && direct_repack.find_slot(2) == 1 &&
+         tracked[1].down && direct_repack.owner_phys_slot[1] == 1);
+  assert(direct_repack.decode(par_cc_layout, make_par_cc(0, 2, 800, 700, 1, 2, 800, 700, 1), tracked));
+  assert(direct_repack.find_slot(2) == -1 && !tracked[0].down && !tracked[1].down &&
+         !direct_repack.in_split_frame && direct_repack.pending_contacts == 0);
+  // Repeating the direct repacked release must keep ID 2 released.
+  assert(direct_repack.decode(par_cc_layout, make_par_cc(0, 2, 800, 700, 1, 2, 800, 700, 1), tracked));
+  assert(direct_repack.find_slot(2) == -1 && !tracked[0].down && !tracked[1].down);
+  // Fresh press reusing ID 2 in slot 1 must track motion while slot 0 remains unchanged, then lift.
+  assert(direct_repack.decode(par_cc_layout, make_par_cc(0, 2, 800, 700, 1, 2, 400, 400, 1), tracked));
+  assert(direct_repack.find_slot(2) == 0 && tracked[0].down && tracked[0].x == 0.4f);
+  assert(direct_repack.decode(par_cc_layout, make_par_cc(0, 2, 800, 700, 1, 2, 420, 410, 1), tracked));
+  assert(direct_repack.find_slot(2) == 0 && tracked[0].down && tracked[0].x == 0.42f &&
+         tracked[0].y == 0.41f);
+  assert(direct_repack.decode(par_cc_layout, make_par_cc(0, 2, 800, 700, 0, 2, 420, 410, 1), tracked));
+  assert(direct_repack.find_slot(2) == -1 && !tracked[0].down && !tracked[1].down);
   // 3-slot parallel descriptor: skipping a stale trailing duplicate must not consume the cc budget.
   static constexpr uint8_t parallel_3slot_cc[] = {
       0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,
