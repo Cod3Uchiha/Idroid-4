@@ -889,6 +889,11 @@ void* serve(void* opaque) {
           // The company in the peer's own Device ID. The guest asks for it
           // before authentication, so it has to come before the offer.
           classic.manufacturer = record[1] | record[2] << 8;
+        } else if (n == 1 && record[0] == 'T' && paging && !classic.routing) {
+          // Android has no connection to its saved headset: page timeout. Any
+          // other failure makes iOS offer to forget the association.
+          end_offer();
+          if (!classic.finish(events, false, 4)) break;
         } else if (n == 1 && record[0] == 'R' && paging && !classic.routing) {
           // Only a positive Link Key Request Reply can resume an existing
           // audio route. Do not import Android's list of paired devices.

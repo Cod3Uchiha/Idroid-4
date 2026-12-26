@@ -448,7 +448,11 @@ int main() {
     assert(event(rx) == Bytes({4,3,11,5,0,0,6,5,4,3,2,1,1,0}));
     ended(offer);
   }
-  for (uint8_t invalid : {'B', 'R'}) {
+  page();
+  send_bytes(offer, {'T'});  // Android's saved headset is away
+  assert(event(rx) == Bytes({4,3,11,4,0,0,6,5,4,3,2,1,1,0}));
+  ended(offer);
+  for (uint8_t invalid : {'B', 'R', 'T'}) {
     page();
     send_bytes(offer, {'B'});
     send_bytes(offer, {invalid});  // no renewal or switch to a saved key

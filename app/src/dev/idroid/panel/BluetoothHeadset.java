@@ -22,6 +22,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -30,7 +31,8 @@ import java.util.concurrent.TimeUnit;
  * Control channel of the Apple headset that plays the guest's audio. The
  * guest exchanges messages with the headset itself, so its model, features
  * and proof of authenticity are always the headset's own. Nothing here
- * interprets, answers or logs a message.
+ * interprets, answers or logs a message. Only the first is repeated until the
+ * headset answers.
  */
 final class BluetoothHeadset implements BluetoothSink.Headset {
     private static final ParcelUuid SERVICE =
@@ -41,6 +43,10 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
     private static final String FOUND = "android.bluetooth.device.action.SDP_RECORD";
     private static final String RECORD = "android.bluetooth.device.extra.SDP_RECORD";
     private static final int LOOKUP_MS = 3000;
+    // AirPods can ignore the first message while another app on the phone has
+    // a channel of its own, as HyperOS does. They answer it when it comes
+    // again. 24B156 sends it once and gives up after six seconds.
+    private static final int REPEAT_MS = 500, REPEATS = 10;
 
     // A headset keeps its identity. Look it up once per run of the app.
     private static BluetoothDevice known;
@@ -220,6 +226,7 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
     private final class Link implements Runnable {
         final ArrayBlockingQueue<byte[]> input = new ArrayBlockingQueue<>(64);
         final ArrayBlockingQueue<byte[]> output = new ArrayBlockingQueue<>(64);
+        final CountDownLatch answered = new CountDownLatch(1);
         volatile boolean connected, ended;
         boolean reported; // owner thread
         private Thread writer;
@@ -238,6 +245,10 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
                 signal();
                 new Thread(() -> read(s), "bt-headset-read").start();
                 OutputStream out = s.getOutputStream();
+                byte[] first = output.take();
+                out.write(first);
+                for (int i = 0; i < REPEATS && !answered.await(REPEAT_MS, TimeUnit.MILLISECONDS)
+                        && output.isEmpty(); ++i) out.write(first);
                 while (!ended) out.write(output.take());
             } catch (IOException | InterruptedException | RuntimeException closed) {
                 // Refused, disconnected or no longer wanted.
@@ -252,6 +263,7 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
             try {
                 InputStream in = s.getInputStream();
                 for (int n; !ended && (n = in.read(data)) > 0; ) {
+                    answered.countDown();
                     if (!input.offer(Arrays.copyOf(data, n))) break;
                     signal();
                 }

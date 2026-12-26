@@ -134,6 +134,8 @@ final class BluetoothPairing extends BroadcastReceiver {
         car = incoming;
         peer = socket;
         selected = audio.take(request, requestedAt);
+        // A search also finds headsets that Android has saved. Use its connection.
+        if (selected != null && selected.getBondState() == BluetoothDevice.BOND_BONDED) selected = null;
         audio.clear();
         boot = Kernel.generation();
         startBy = requestedAt + 1500;
@@ -160,6 +162,10 @@ final class BluetoothPairing extends BroadcastReceiver {
             }
             BluetoothDevice saved = adapter.getRemoteDevice(Arrays.copyOfRange(request, 1, 7));
             if (BluetoothOutput.keySize(activity, saved) == 0) {
+                // Away from Android, or its sound goes elsewhere. iOS says
+                // that it is not in reach and keeps the association.
+                if (saved.getBondState() == BluetoothDevice.BOND_BONDED && open())
+                    Os.write(peer.getFileDescriptor(), new byte[]{'T'}, 0, 1);
                 stop();
                 return;
             }
@@ -167,7 +173,7 @@ final class BluetoothPairing extends BroadcastReceiver {
             resume = !routed;
             listen(10);
             offer();
-        } catch (RuntimeException unavailable) {
+        } catch (ErrnoException | IOException | RuntimeException unavailable) {
             stop();
         }
     }

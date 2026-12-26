@@ -291,6 +291,22 @@ public class HeadsetReplay {
         sink.receive(packet(1, bytes(6,40,4,0, 69,0,69,1)));
         check(guest.remove()[4] == 7 && s.closed, "guest hangs up");
         h.pump(sink);
+        s = connect(d, h, sink, 5);
+        s.answered.countDown();
+        ready(h, sink);
+        sink.receive(packet(69, bytes(7, 7)));
+        for (int i = 0; i < 2; ++i)
+            check(Arrays.equals(s.fromHost.poll(5, TimeUnit.SECONDS), bytes(7, 7)), "first message until answered");
+        s.toHost.add(bytes(8));
+        until(h, sink, 1);
+        check(Arrays.equals(guest.remove(), packet(325, bytes(8))), "late answer");
+        s.fromHost.clear();
+        check(s.fromHost.poll(1200, TimeUnit.MILLISECONDS) == null, "no repetition after an answer");
+        sink.receive(packet(69, bytes(9)));
+        check(Arrays.equals(s.fromHost.poll(5, TimeUnit.SECONDS), bytes(9)), "and on with the next");
+        sink.receive(packet(1, bytes(6,41,4,0, 69,0,69,1)));
+        check(guest.remove()[4] == 7 && s.closed, "guest hangs up again");
+        h.pump(sink);
         s = connect(d, h, sink, 4); // still connecting when the link ends
         sink.close();
         h.release();
