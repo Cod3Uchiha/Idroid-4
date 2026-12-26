@@ -61,6 +61,7 @@ type codePatch struct {
 	expect      []uint32
 	words       []uint32
 	sum         string // the SHA-256, in hex, of the bytes that words replaces
+	keep        bool   // made with and without a GPU: not in restoreFile, which ikernel puts back
 }
 
 func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&0x3FFFFFF) }
@@ -686,7 +687,97 @@ const (
 	pacgaMask      = 0xFFE0FC00
 	pacga          = 0x9AC03000 // PACGA Xd, Xn, Xm|SP
 	udfPacga       = 0x00008000 // UDF #(1<<15 | m<<10 | n<<5 | d): PACGA for ikernel to do
+
+	// FEAT_PAuth_LR (Armv9.5), which an arm64e_x1 cache (an iPhone Duo's) has in most functions'
+	// prologue and return: the PAC instructions that take the PC as a second modifier.
+	insnPaciasp   = 0xD503233F
+	insnPacibsp   = 0xD503237F
+	insnAutiasp   = 0xD50323BF
+	insnAutibsp   = 0xD50323FF
+	insnPacia1716 = 0xD503211F
+	insnPacib1716 = 0xD503215F
+	insnAutia1716 = 0xD503219F
+	insnAutib1716 = 0xD50321DF
+	paciasppc     = 0xDAC1A3FE // PACIASPPC
+	pacibsppc     = 0xDAC1A7FE // PACIBSPPC
+	pacnbiasppc   = 0xDAC183FE // PACNBIASPPC
+	pacnbibsppc   = 0xDAC187FE // PACNBIBSPPC
+	pacia171615   = 0xDAC18BFE // PACIA171615
+	pacib171615   = 0xDAC18FFE // PACIB171615
+	autia171615   = 0xDAC1BBFE // AUTIA171615
+	autib171615   = 0xDAC1BFFE // AUTIB171615
+	pcLabelMask   = 0xFFE0001F
+	autiasppc     = 0xF380001F // AUTIASPPC label (imm16 in bits 20:5)
+	autibsppc     = 0xF3A0001F // AUTIBSPPC label
+	retaasppc     = 0x5500001F // RETAASPPC label
+	retabsppc     = 0x5520001F // RETABSPPC label
+	pcRegAuthMask = 0xFFFFFC1F
+	autiasppcr    = 0xDAC1901E // AUTIASPPCR Xn
+	autibsppcr    = 0xDAC1941E // AUTIBSPPCR Xn
+	pcRegRetMask  = 0xFFFFFFE0
+	retaasppcr    = 0xD65F0BE0 // RETAASPPCR Xm (Xm = 31: RETAA)
+	retabsppcr    = 0xD65F0FE0 // RETABSPPCR Xm (Xm = 31: RETAB)
+
+	// FEAT_CPA (Armv9.5), the checked pointer arithmetic of an arm64e_x1 cache.
+	ptArithMask = 0xFFE0E000
+	addpt       = 0x9A002000 // ADDPT Xd|SP, Xn|SP, Xm, LSL #imm3
+	subpt       = 0xDA002000 // SUBPT Xd|SP, Xn|SP, Xm, LSL #imm3
+	ptMulMask   = 0xFFE00000
+	maddpt      = 0x9B600000 // MADDPT/MSUBPT Xd, Xn, Xm, Xa (o0 in bit 15)
+	addExtUxtx  = 0x8B206000 // ADD Xd|SP, Xn|SP, Xm, UXTX #imm3 (0..4)
+	addShifted  = 0x8B000000 // ADD Xd, Xn, Xm, LSL #imm6
+	maddBase    = 0x9B000000 // MADD/MSUB Xd, Xn, Xm, Xa
 )
+
+// plainPcPauth is the Armv8.3 form of an Armv9.5 PAuth_LR instruction w, or 0 where w is none.
+// The signature only has to agree with its check, so the second modifier, the PC, is dropped
+// from both alike: what signs with SP and the PC becomes what signs with SP. The returns
+// become RET, as RETAA and RETAB do in plainPauth.
+func plainPcPauth(w uint32) uint32 {
+	switch {
+	case w == paciasppc || w == pacnbiasppc:
+		return insnPaciasp
+	case w == pacibsppc || w == pacnbibsppc:
+		return insnPacibsp
+	case w == pacia171615:
+		return insnPacia1716
+	case w == pacib171615:
+		return insnPacib1716
+	case w == autia171615:
+		return insnAutia1716
+	case w == autib171615:
+		return insnAutib1716
+	case w&pcLabelMask == autiasppc, w&pcRegAuthMask == autiasppcr:
+		return insnAutiasp
+	case w&pcLabelMask == autibsppc, w&pcRegAuthMask == autibsppcr:
+		return insnAutibsp
+	case w&pcLabelMask == retaasppc, w&pcLabelMask == retabsppc,
+		w&pcRegRetMask == retaasppcr && w != insnRetaa, w&pcRegRetMask == retabsppcr && w != insnRetab:
+		return insnRet
+	}
+	return 0
+}
+
+// plainCpa is the plain arithmetic of an Armv9.5 checked pointer instruction w, or 0 where w is
+// none or has no one-instruction form. Without the check enabled ADDPT is an ADD: with a shift of
+// up to 4 the extended-register ADD (which takes SP, as ADDPT does), beyond it the shifted one
+// where neither register is SP. MADDPT and MSUBPT are MADD and MSUB.
+func plainCpa(w uint32) uint32 {
+	switch {
+	case w&ptArithMask == addpt, w&ptArithMask == subpt:
+		sub := w & (1 << 30)
+		rm, imm3, rn, rd := (w>>16)&0x1F, (w>>10)&7, (w>>5)&0x1F, w&0x1F
+		if imm3 <= 4 {
+			return addExtUxtx | sub | rm<<16 | imm3<<10 | rn<<5 | rd
+		}
+		if rn != 31 && rd != 31 {
+			return addShifted | sub | rm<<16 | imm3<<10 | rn<<5 | rd
+		}
+	case w&ptMulMask == maddpt:
+		return maddBase | w&^ptMulMask
+	}
+	return 0
+}
 
 // emptySlotCheck is what the word at off becomes on a host without LSE2, or 0 where it stays.
 // A method cache's entry is 16 bytes, the method's address and its selector. libobjc fills an
@@ -854,6 +945,12 @@ func rewriteImage(b []byte, m mapping, h uint64, o Options, tsd *[]uint64) int {
 					*tsd = append(*tsd, (addr+off-from)<<5|uint64(w&31))
 				}
 				p := plainPauth(w)
+				if p == 0 {
+					p = plainPcPauth(w)
+				}
+				if p == 0 {
+					p = plainCpa(w)
+				}
 				if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
 					p = insnNop
 				}
@@ -968,7 +1065,7 @@ func selectCodePatches(dir string) {
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
 	replaced.Unlock()
-	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+	f, err := os.Open(mainCacheFile(dir))
 	if err != nil {
 		return
 	}
@@ -1339,7 +1436,7 @@ func applyCodePatches(b []byte) (int, error) {
 	replaced.Lock()
 	for _, l := range todo {
 		for i, w := range l.p.words {
-			if replaced.uuid != "" {
+			if replaced.uuid != "" && !l.p.keep {
 				replaced.words[l.p.addr+uint64(i)*4] = le.Uint32(b[l.off+uint64(i)*4:])
 			}
 			le.PutUint32(b[l.off+uint64(i)*4:], w)
@@ -1422,6 +1519,9 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	sort.Strings(all)
 	var files []string
 	for _, p := range all {
+		if filepath.Base(p) == islandFile {
+			continue
+		}
 		if discardCacheFile(filepath.Base(p)) {
 			if err := os.Remove(p); err != nil {
 				return err
@@ -1461,6 +1561,9 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	wg.Wait()
 	if failure != nil {
 		return failure
+	}
+	if err := islandCSSC(dir); err != nil {
+		return err
 	}
 	return saveRestoreFiles(dir)
 }
@@ -1581,6 +1684,9 @@ func patchCache(dir string) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 	}
+	if err := islandCSSC(dir); err != nil {
+		return err
+	}
 	return saveRestoreFiles(dir)
 }
 
@@ -1632,7 +1738,7 @@ func refreshCachePatches(root string) error {
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
 		d := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+		if fileExists(mainCacheFile(d)) {
 			dir = d
 			break
 		}
@@ -1689,7 +1795,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 		"System/Library/Caches/com.apple.dyld",
 	} {
 		d := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+		if fileExists(mainCacheFile(d)) { // an iPhone Duo's is arm64e_x1's
 			dir = d
 			break
 		}
@@ -1707,7 +1813,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 	}
 	fmt.Printf("this processor's cores do not agree on PACGA (%s): ikernel computes it for the shared cache\n",
 		describeCores(codes))
-	at, err := imageAddresses(filepath.Join(dir, "dyld_shared_cache_arm64e"), pacgaImages)
+	at, err := imageAddresses(mainCacheFile(dir), pacgaImages)
 	if err != nil {
 		return err
 	}
@@ -2013,7 +2119,25 @@ func refreshMacCachePatches(root string) error {
 // system has them (APFS: only the blocks the preparation changes take space), for
 // prepareCache to prepare: the main file and its subcaches, not the symbols, the atlas or
 // what other tools leave beside them (ipsw's .a2s).
-var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(\.[0-9]+(\.dyld[a-z]+)?)?$`)
+var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(_x1)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
+
+// mainCacheFile is the path of the cache's main file in dir: dyld_shared_cache_arm64e, or
+// dyld_shared_cache_arm64e_x1 where the firmware is built for arm64e_x1 (an iPhone Duo's,
+// whose code has Armv9.5's PAuth_LR, CPA and CSSC) and has no plain arm64e cache.
+func mainCacheFile(dir string) string {
+	p := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	if _, err := os.Stat(p); err != nil {
+		if x1 := p + "_x1"; fileExists(x1) {
+			return x1
+		}
+	}
+	return p
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
 
 func cloneCache(src, dir string) error {
 	if dir == "" {
@@ -2043,6 +2167,10 @@ func cloneCache(src, dir string) error {
 	}
 	if os.SameFile(from, dest) {
 		return errors.New("cache -from requires a separate destination directory")
+	}
+	// The islands were made for the files replaced here: the new ones' branches go to none yet.
+	if err := os.Remove(filepath.Join(dir, islandFile)); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	for _, name := range all {
 		if !cacheFileName.MatchString(name) {
