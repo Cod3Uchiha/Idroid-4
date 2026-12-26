@@ -49,7 +49,8 @@ final class BluetoothSink {
     private BluetoothRfcommClient client;
     private boolean reconnectCarPlay;
     private int guestPsm; // the guest's own control service, while this end connects to it
-    private boolean headsetGone;
+    private int foundPsm; // the same before that
+    private boolean headsetWanted, headsetGone;
     private int serverChannel;
     private int identifier;
     private byte[] configuration;
@@ -130,13 +131,29 @@ final class BluetoothSink {
     /** True while the guest's audio connection is set up. */
     boolean opened() { return opened; }
 
-    // Called once, after the guest had the chance to open the channel. With
-    // its AACPServerConnection feature 24B156 leaves that to the headset.
-    void startHeadset() throws IOException {
-        Channel ch = channel(HEADSET);
-        if (client != null || ch.remote != 0 || ch.pending != 0) return;
+    // With its AACPServerConnection feature 24B156 publishes a control
+    // service of its own, which newer headsets connect to. It answers this
+    // lookup at once only during its own lookup of the headset, and
+    // otherwise holds it back for good.
+    private void findGuestControl() throws IOException {
+        if (headset == null || client != null) return;
         client = new BluetoothRfcommClient(GUEST_CONTROL_UUID, false);
         connectToGuest(channel(SDP_CLIENT), 1);
+    }
+
+    // Called once with audio set up, after the guest had the chance to open
+    // the channel itself.
+    void startHeadset() throws IOException {
+        headsetWanted = true;
+        openGuestControl();
+    }
+
+    private void openGuestControl() throws IOException {
+        Channel ch = channel(HEADSET);
+        if (!headsetWanted || foundPsm == 0 || ch.remote != 0 || ch.pending != 0) return;
+        guestPsm = foundPsm;
+        foundPsm = 0;
+        headset.open(); // the guest gets the channel only if the headset accepts it
     }
 
     // Called once on the selected head unit's serial-only ACL. Give iOS
@@ -237,11 +254,8 @@ final class BluetoothSink {
         ch.closing = nextId();
         signal(6, ch.closing, bytes(ch.remote, ch.remote >> 8, ch.local, 0));
         if (headset != null) {
-            Channel control = channel(HEADSET);
-            if (found > 0 && control.remote == 0) {
-                guestPsm = found;
-                headset.open(); // the guest gets the channel only if the headset accepts it
-            }
+            if (found > 0) foundPsm = found;
+            openGuestControl();
             return;
         }
         Channel serial = channel(RFCOMM);
@@ -321,7 +335,10 @@ final class BluetoothSink {
             if (cid == RFCOMM) rfcomm.receive(data, ch.mtu);
             else if (cid == SDP_CLIENT) discoveryResponse(ch, data);
             else if (cid == HEADSET) headset.send(data);
-            else send(ch.remote, cid == SDP ? service(data, ch.mtu) : avdtp(data));
+            else if (cid == SDP) {
+                findGuestControl(); // before the reply that can end the guest's own lookup
+                send(ch.remote, service(data, ch.mtu));
+            } else send(ch.remote, avdtp(data));
         }
     }
 

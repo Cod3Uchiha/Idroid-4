@@ -435,9 +435,9 @@ struct ClassicPairing {
         memcpy(info, pdu, sizeof info);
       return true;
     }
-    // The sink reserves CID 0x40 for SDP. Media channels require an
+    // The sink reserves CIDs 0x40 and 0x44 for SDP. Media channels require an
     // Encryption Change in addition to the verified physical transport.
-    if (!encrypted && (pdu[3] || (pdu[2] != 1 && pdu[2] != 0x40))) return finish(events);
+    if (!encrypted && (pdu[3] || (pdu[2] != 1 && pdu[2] != 0x40 && pdu[2] != 0x44))) return finish(events);
     return send(panel, pdu, total, MSG_NOSIGNAL) == total || finish(events);
   }
 

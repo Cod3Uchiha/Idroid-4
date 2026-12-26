@@ -545,6 +545,11 @@ int main() {
   send_bytes(offer, {'A',16});
   assert(!ready(rx, 30));
   assert(command(0x0c27, {1,0}) == Bytes({4,14,8,1,0x27,12,0,1,0,0,0}));
+  for (uint8_t cid : {0x40, 0x44}) { // SDP in both directions needs none
+    send_bytes(tx, {2,1,32,5,0,1,0,cid,0,0});
+    assert(event(rx) == Bytes({4,19,5,1,1,0,1,0}));
+    fromGuest({1,0,cid,0,0});
+  }
   send_bytes(tx, {2,1,32,5,0,1,0,66,0,0}); // media before Encryption Change
   assert(event(rx) == Bytes({4,19,5,1,1,0,1,0}));
   assert(event(rx) == down);

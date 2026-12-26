@@ -59,6 +59,7 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
     private void headsetRecords() throws IOException {
         open(64, 1);
         send(64, 2,0,1,0,8, 0x35,3,0x19,0x12,0,0,20,0);
+        expect(1, 2,2,4,0, 1,0,68,0); // the lookup in the other direction
         expect(321, 3,0,1,0,9, 0,1,0,1, 0,1,0,3, 0);
         send(64, 4,0,2,0,14, 0,1,0,3,3,0, 0x35,5,10,0,0,255,255,0);
         expect(321, 5,0,2,0,64, 0,61,0x35,59, 9,0,0,10,0,1,0,3, 9,0,1,0x35,3,0x19,0x12,0,
@@ -143,15 +144,19 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
     }
 
     private void findGuestControl(byte[] answer) throws IOException {
-        sink.startHeadset();
-        expect(1, 2,1,4,0, 1,0,68,0);
-        sink.startHeadset(); // only once
-        accept(1, 68, 128);
+        open(64, 1);
+        send(64, 2,0,1,0,8, 0x35,3,0x19,0x12,0,0,20,0);
+        // The guest answers only while it still waits for this end's reply.
+        expect(1, 2,2,4,0, 1,0,68,0);
+        expect(321, 3,0,1,0,9, 0,1,0,1, 0,1,0,3, 0);
+        send(64, 2,0,1,0,8, 0x35,3,0x19,0x12,0,0,20,0);
+        expect(321, 3,0,1,0,9, 0,1,0,1, 0,1,0,3, 0); // only once
+        accept(2, 68, 128);
         check(Arrays.equals(reply(384), join(bytes(6,0,1,0,30, 0x35,17,0x1c), GUEST_CONTROL_UUID,
                 bytes(0,192, 0x35,6,9,0,1,9,0,4, 0))));
         sink.receive(packet(68, answer));
-        expect(1, 6,3,4,0, 128,1,68,0);
-        send(1, 7,3,4,0, 128,1,68,0);
+        expect(1, 6,4,4,0, 128,1,68,0);
+        send(1, 7,4,4,0, 128,1,68,0);
         check(replies.isEmpty());
     }
 
@@ -159,32 +164,36 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         Headset real = new Headset();
         BluetoothSinkTest test = new BluetoothSinkTest(real);
         test.findGuestControl(fragment(1, guestControl(0x100d), 0));
+        check(real.opens == 0); // not before audio is set up
+        test.sink.startHeadset();
         check(real.opens == 1);
         test.send(1, 2,31,4,0, 1,0x10,69,1); // the guest's own attempt comes too late
         test.expect(1, 3,31,8,0, 0,0,69,1,4,0,0,0);
         test.sink.headsetOpened(true);
-        test.expect(1, 2,4,4,0, 0x0d,0x10,69,0);
+        test.expect(1, 2,5,4,0, 0x0d,0x10,69,0);
         check(!test.sink.headsetReady());
-        test.accept(4, 69, 129);
+        test.accept(5, 69, 129);
         check(test.sink.headsetReady());
         test.send(69, 1,2,3);
         check(Arrays.equals(real.sent, bytes(1,2,3)));
         test.sink.headsetMessage(bytes(4,5));
         test.expect(385, 4,5);
         test.sink.headsetClosed();
-        test.expect(1, 6,6,4,0, 129,1,69,0);
-        test.send(1, 7,6,4,0, 129,1,69,0);
+        test.expect(1, 6,7,4,0, 129,1,69,0);
+        test.send(1, 7,7,4,0, 129,1,69,0);
         test.acceptHeadset(33); // the guest can still open one itself
 
         real = new Headset();
         test = new BluetoothSinkTest(real);
         test.findGuestControl(fragment(1, bytes(0x35,0), 0)); // no such service
+        test.sink.startHeadset();
         check(real.opens == 0);
         test.acceptHeadset(33);
 
         real = new Headset();
         test = new BluetoothSinkTest(real);
         test.findGuestControl(fragment(1, guestControl(0x100d), 0));
+        test.sink.startHeadset();
         test.sink.headsetOpened(false); // the headset refuses: the guest is not asked
         check(test.replies.isEmpty());
         test.acceptHeadset(33);
@@ -192,21 +201,39 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         real = new Headset();
         test = new BluetoothSinkTest(real);
         test.findGuestControl(fragment(1, guestControl(0x100d), 0));
+        test.sink.startHeadset();
         test.sink.headsetOpened(true);
-        test.expect(1, 2,4,4,0, 0x0d,0x10,69,0);
-        test.send(1, 3,4,8,0, 0,0,69,0,2,0,0,0); // the guest refuses
+        test.expect(1, 2,5,4,0, 0x0d,0x10,69,0);
+        test.send(1, 3,5,8,0, 0,0,69,0,2,0,0,0); // the guest refuses
         check(real.closes == 1 && test.replies.isEmpty());
 
         real = new Headset();
         test = new BluetoothSinkTest(real);
         test.findGuestControl(fragment(1, guestControl(0x100d), 0));
+        test.sink.startHeadset();
         test.sink.headsetOpened(true);
-        test.expect(1, 2,4,4,0, 0x0d,0x10,69,0);
+        test.expect(1, 2,5,4,0, 0x0d,0x10,69,0);
         test.sink.headsetClosed(); // the headset goes away before the guest answers
         check(test.replies.isEmpty());
-        test.send(1, 3,4,8,0, 129,1,69,0,0,0,0,0);
+        test.send(1, 3,5,8,0, 129,1,69,0,0,0,0,0);
         check(test.reply(1)[0] == 4);
-        test.expect(1, 6,6,4,0, 129,1,69,0);
+        test.expect(1, 6,7,4,0, 129,1,69,0);
+
+        // Audio is set up before the guest's answer arrives.
+        real = new Headset();
+        test = new BluetoothSinkTest(real);
+        test.sink.startHeadset();
+        check(real.opens == 0 && test.replies.isEmpty());
+        test.findGuestControl(fragment(1, guestControl(0x100d), 0));
+        check(real.opens == 1);
+
+        // The guest opened its own channel meanwhile.
+        real = new Headset();
+        test = new BluetoothSinkTest(real);
+        test.findGuestControl(fragment(1, guestControl(0x100d), 0));
+        test.acceptHeadset(33);
+        test.sink.startHeadset();
+        check(real.opens == 1 && test.replies.isEmpty());
 
         for (int psm : new int[]{0x19, 0x100c, 0x110d}) {
             BluetoothRfcommClient invalid = new BluetoothRfcommClient(GUEST_CONTROL_UUID, false);

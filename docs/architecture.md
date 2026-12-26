@@ -627,8 +627,9 @@ reports support there. For such a headset the panel reads its Device ID
 through Android, repeats it in the guest-facing SDP server and opens the
 same service on the real headset when `bluetoothd` asks for it. With its
 `AACPServerConnection` feature, 24B156 publishes a service of its own instead
-and leaves the connection to the headset. So the panel looks that service up
-once audio is set up, and connects the real headset to it. Messages
+and leaves the connection to the headset. iOS answers a lookup of that service
+only during its own lookup of the headset, so the panel starts it then. Once
+audio is set up it connects the real headset to the service. Messages
 pass through unchanged in both directions and are never logged, so model,
 features and the authenticity check are the headset's own. Android has no
 public API for this. If a hidden call fails or the headset refuses the
