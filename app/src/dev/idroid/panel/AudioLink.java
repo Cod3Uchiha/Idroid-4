@@ -94,6 +94,7 @@ final class AudioLink {
     private boolean focusGranted;   // grant received, currently owns focus
     private boolean focusPending;   // DELAYED request awaiting a GAIN callback
     private volatile boolean focusLostForBurst;  // permanent loss: no retry until the next burst
+    private volatile boolean askAgain;  // the lost focus may be asked for within this burst
     private volatile boolean trackWantsFocus;  // a playback burst is active and needs focus
     private long nextFocusRetryMs;  // retry deadline for an outright FAILED request
 
@@ -164,7 +165,34 @@ final class AudioLink {
     /** `l` is also told of a focus this burst had lost before. */
     synchronized void listen(Listener l) {
         listener = l;
+        if (l != null) askAgain = false;  // away again
         if (l != null && trackWantsFocus && focusLostForBurst) l.onFocusLost();
+    }
+
+    /**
+     * The panel is in front again. A sound that never paused, such as a game's, begins no new
+     * burst: it is to ask for the focus it lost for good while away, as a new link's would.
+     */
+    synchronized void returned() {
+        askAgain = trackWantsFocus && focusLostForBurst;
+    }
+
+    /** Not for the silence that iOS sends for a while after a pause: Android's music may be on. */
+    private void askAgainIfHeard(byte[] pcm, int length, int bits) {
+        if (!sounds(pcm, length, bits)) return;
+        synchronized (this) {  // with the request: the panel may be leaving
+            if (!askAgain) return;
+            askAgain = false;
+            requestFocus();
+        }
+    }
+
+    /** Whether a sample is above 16-bit PCM's last bit. A float mix may hold -0, or a filter's tail. */
+    static boolean sounds(byte[] pcm, int length, int bits) {
+        ByteBuffer b = ByteBuffer.wrap(pcm, 0, length).order(ByteOrder.LITTLE_ENDIAN);
+        while (b.hasRemaining())
+            if (bits == 32 ? Math.abs(b.getFloat()) > 1f / 32768 : Math.abs(b.getShort()) > 1) return true;
+        return false;
     }
 
     /** Whether iOS is playing something that this device lets be heard. */
@@ -175,6 +203,7 @@ final class AudioLink {
     private void setPlaying(boolean on) {
         if (trackWantsFocus == on) return;
         if (on) focusLostForBurst = false;  // a loss was the last burst's
+        askAgain = false;
         trackWantsFocus = on;
         Listener l = listener;
         if (l != null) l.onPlaying();
@@ -647,6 +676,7 @@ final class AudioLink {
                         latencyMs = clampSyncMs(halLatencyMs + (int) (written * 1000L / rate));
                         s.setSoTimeout(IDLE_MS);
                     } else {
+                        if (askAgain) askAgainIfHeard(buf, usable, bits);
                         int head = track.getPlaybackHeadPosition();
                         int delta = head - lastHead;
                         if (delta > 0) {

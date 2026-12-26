@@ -101,7 +101,9 @@ public class BackgroundService extends Service {
     /** The held link, for the panel that is back on the screen; null: there is none. */
     static AudioLink takeAudio() {
         BackgroundService s = running;
-        return s == null ? null : s.releaseAudio();
+        AudioLink link = s == null ? null : s.releaseAudio();
+        if (link != null) link.returned();
+        return link;
     }
 
     /** A sound setting changed while the panel is away (main thread). */
