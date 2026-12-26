@@ -1589,15 +1589,15 @@ func patchCache(dir string) error {
 // its own soon after would keep the stamp and lose the changes, and no later boot would make
 // them again. Replaced in tests.
 var syncCache = func(dir string) error {
-	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
+	all, err := os.ReadDir(dir) // filepath.Glob hides a failed read
 	if err != nil {
 		return err
 	}
-	for _, p := range all {
-		if !cacheFileName.MatchString(filepath.Base(p)) {
+	for _, e := range all {
+		if !cacheFileName.MatchString(e.Name()) {
 			continue
 		}
-		f, err := os.Open(p)
+		f, err := os.Open(filepath.Join(dir, e.Name()))
 		if err != nil {
 			return err
 		}
@@ -1606,7 +1606,7 @@ var syncCache = func(dir string) error {
 			err = cerr
 		}
 		if err != nil {
-			return fmt.Errorf("flush %s: %w", filepath.Base(p), err)
+			return fmt.Errorf("flush %s: %w", e.Name(), err)
 		}
 	}
 	return nil

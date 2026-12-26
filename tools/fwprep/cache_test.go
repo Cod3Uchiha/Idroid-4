@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -1712,9 +1711,14 @@ func TestCacheFlushedBeforeStamp(t *testing.T) {
 				if s, _ := os.ReadFile(stamp); string(s) == c.version {
 					t.Error("stamped before the flush")
 				}
-				if flushes == 1 {
-					return errors.New("no")
+				if flushes > 1 {
+					return flush(d)
 				}
+				// The first cannot read the directory.
+				if err := os.Rename(d, d+".away"); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Rename(d+".away", d)
 				return flush(d)
 			}
 			if err := c.refresh(root); err == nil {
