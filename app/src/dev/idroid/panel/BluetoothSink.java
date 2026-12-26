@@ -539,46 +539,65 @@ final class BluetoothSink {
             bytes(9,3,0x11, 9,0,1) // category 1: a player's keys
     };
 
-    // Apple adds feature lists to the Device ID record. 24B156 treats a model
-    // that must support its authentication but does not list it as not genuine,
-    // and then ignores what the headset reports. Android parses only the
+    // Apple adds feature lists to the Device ID record. Android parses only the
     // standard attributes, and an L2CAP socket to SDP would replace Android's
-    // own SDP callbacks. These values are what AirPods Pro A3064 answered.
-    // The other models that must support it get only that bit and the one that
-    // iOS takes for granted with older models. iOS then asks the headset
-    // itself, and one that cannot answer is still not genuine.
-    private static final int[] APPLE_AIRPODS = {1, 0x4c, 0x2027};
-    private static final byte[][] FEATURES = {
-            bytes(9,0xa0,0, 10,0x5e,0xfb,0x30,0xff),
-            bytes(9,0xa0,1, 11,0,0,0,0,0x1b,0x7c,0x7c,0),
-            bytes(9,0xaf,0xff, 9,0,2)
-    };
-    // The same without bit 26 of the first list and bit 27 of the second. With
-    // either, 24B156 scales the samples for the headset instead of setting its
-    // volume. The volume of this end is Android's. Also without bit 25 of the
-    // second, lossless audio over USB: this end has no USB, and iOS presents
-    // any headset with it as AirPods Max.
-    private static final byte[][] OWN_VOLUME = {
-            bytes(9,0xa0,0, 10,0x5a,0xfb,0x30,0xff),
-            bytes(9,0xa0,1, 11,0,0,0,0,0x11,0x7c,0x7c,0),
-            FEATURES[2]
-    };
+    // own SDP callbacks. Most of what a headset can do does not depend on them:
+    // 24B156 takes its looks from the model, and Spatial Audio, hearing, EQ and
+    // newer features from the headset's own answer on the control channel. The
+    // lists hold the basic features below, bit by bit as 24B156 reads them.
+    private static final int IN_EAR = 1 << 1, APPLE_AUDIO = 1 << 12, DOUBLE_TAP = 1 << 14, ON_HEAD = 1 << 15,
+            NOISE_CONTROL = 1 << 16 | 1 << 17 | 1 << 28, SCALED = 1 << 26, SHARING = 1 << 27, PRESS_AND_HOLD = 1 << 30;
+    // In the second list. A model that must support Apple's authentication but
+    // does not list it is not genuine for 24B156, which then ignores what the
+    // headset reports. With it, iOS asks the headset, and one that cannot
+    // answer is still not genuine.
+    private static final int AUTHENTICATION = 1 << 12, USB_LOSSLESS = 1 << 25, SCALED_2 = 1 << 27;
+    // What AirPods Pro 3 (A3064) answered.
+    private static final int PRO_3 = 0x5efb30ff, PRO_3_SECOND = 0x1b7c7c00;
 
-    private static final int[] AUTHENTICATING = {
-            0x2014, 0x2019, 0x201b, 0x201d, 0x201e, 0x2020, 0x2024, 0x2028, 0x202d, 0x2030, 0x2032, 0x2036, 0x2037
-    };
-    private static final byte[][] AUTHENTICATION = {
-            bytes(9,0xa0,0, 10,0,0,0x10,0),
-            bytes(9,0xa0,1, 11,0,0,0,0,0,0,0x10,0)
-    };
+    /** Both lists of an Apple model, or null for one that needs none. */
+    private static int[] features(int product) {
+        switch (product) {
+            case 0x2002: // AirPods
+                return new int[]{APPLE_AUDIO | IN_EAR | DOUBLE_TAP, 0};
+            case 0x200f: // AirPods 2
+                return new int[]{APPLE_AUDIO | IN_EAR | DOUBLE_TAP | SHARING, 0};
+            case 0x2013: // AirPods 3
+                return new int[]{APPLE_AUDIO | IN_EAR | SHARING | PRESS_AND_HOLD, 0};
+            case 0x200e: // AirPods Pro
+                return new int[]{APPLE_AUDIO | IN_EAR | SHARING | PRESS_AND_HOLD | NOISE_CONTROL, 0};
+            case 0x200a: case 0x201f: // AirPods Max, Lightning and USB-C
+                return new int[]{APPLE_AUDIO | ON_HEAD | SHARING | NOISE_CONTROL, 0};
+            case 0x2019: // AirPods 4, by the list of the same generation
+                return new int[]{PRO_3 & ~NOISE_CONTROL, PRO_3_SECOND};
+            case 0x201b: case 0x2014: case 0x2024: // AirPods 4 with ANC, AirPods Pro 2, Lightning and USB-C
+            case 0x2027: // AirPods Pro 3
+                return new int[]{PRO_3, PRO_3_SECOND};
+            case 0x201d: case 0x201e: case 0x2020: case 0x2028: case 0x202d:
+            case 0x2030: case 0x2032: case 0x2036: case 0x2037: // others that must authenticate
+                return new int[]{APPLE_AUDIO, AUTHENTICATION};
+            default:
+                return null;
+        }
+    }
 
     private static byte[][] identity(int[] id, boolean ownVolume) {
-        byte[][] record = standardIdentity(id), features = {};
-        if (Arrays.equals(Arrays.copyOfRange(id, 1, 4), APPLE_AIRPODS)) features = ownVolume ? OWN_VOLUME : FEATURES;
-        else if (id[1] == APPLE_AIRPODS[0] && id[2] == APPLE_AIRPODS[1]
-                && Arrays.binarySearch(AUTHENTICATING, id[3]) >= 0) features = AUTHENTICATION;
-        byte[][] all = Arrays.copyOf(record, record.length + features.length);
-        System.arraycopy(features, 0, all, record.length, features.length);
+        byte[][] record = standardIdentity(id);
+        int[] lists = id[1] == 1 && id[2] == 0x4c ? features(id[3]) : null;
+        if (lists == null) return record;
+        int first = lists[0], second = lists[1];
+        if (ownVolume) {
+            // With either of these, 24B156 scales the samples for the headset
+            // instead of setting its volume. The volume of this end is Android's.
+            first &= ~SCALED;
+            second &= ~SCALED_2;
+        }
+        // This end has no USB, and iOS presents any headset with it as AirPods Max.
+        second &= ~USB_LOSSLESS;
+        byte[][] all = Arrays.copyOf(record, record.length + 3);
+        all[record.length] = bytes(9,0xa0,0, 10,first >> 24,first >> 16,first >> 8,first);
+        all[record.length + 1] = bytes(9,0xa0,1, 11,0,0,0,0,second >> 24,second >> 16,second >> 8,second);
+        all[record.length + 2] = bytes(9,0xaf,0xff, 9,0,2);
         return all;
     }
 

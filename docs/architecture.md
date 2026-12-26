@@ -648,14 +648,18 @@ reported model and features and the answer to iOS's cryptographic
 authenticity check are the headset's own. iOS skips that check and ignores
 the reported features if the link itself does not look like an Apple headset.
 The panel therefore passes the company of the headset's Device ID to the
-virtual controller. Apple's Device ID record also lists features that
-Android does not return, so the sink holds those of the models it knows,
-currently AirPods Pro A3064. It leaves out the two bits that let iOS scale the
-samples itself instead of setting the headset's volume, and the one for
-lossless audio over USB, which a link through the panel cannot offer. iOS treats the other
-newer models as not genuine if they do not list the authenticity check, so
-they get only the bits for that and still have to pass it. What else only their
-own list would tell iOS is missing for them. Messages from the headset can fill the 2582
+virtual controller. Apple's Device ID record also has two lists of basic
+features, such as ear detection and noise control, that Android does not
+return. The sink therefore holds them for each AirPods model. Those of AirPods
+Pro 3 are what the headset answered. The ones for the same generation derive
+from them, and older models get just the features they are known to have. Other
+models that iOS expects to authenticate get only the bits for that and still
+have to pass it. Everything else comes from the headset: its model decides how
+iOS presents it, and its own answer on the control channel lists Spatial Audio,
+hearing features, EQ and the like. The lists leave out the two bits that let
+iOS scale the samples itself instead of setting the headset's volume, and the
+one for lossless audio over USB, which a link through the panel cannot offer.
+Messages from the headset can fill the 2582
 bytes 24B156 accepts there, not just the 1000 of the other channels. A longer
 one ends the control channel. Android has no
 public API for this. If a hidden call fails or the headset refuses the
