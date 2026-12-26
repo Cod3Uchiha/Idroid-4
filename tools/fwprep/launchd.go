@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1190,12 +1191,6 @@ func jobCmd(args []string) (result error) {
 			packagesErr = errors.Join(packagesErr, fmt.Errorf("the packages' IOKit services are still listed: %w", err))
 		}
 	}
-	// Restore on demand alongside the other optional jobs, only at guest boot.
-	if screenTimeUsageEnabled(*root) {
-		restored["com.apple.contextstored"] = true
-		restored["com.apple.coreduetd"] = true
-		restored["com.apple.UsageTrackingAgent"] = true
-	}
 	// CarPlay and WatchConnectivity share the package restoration path so
 	// the job cache and disabled.plist agree without editing the saved .orig.
 	phone := (*carPlay || *companion) && phoneRoot(*root)
@@ -1206,13 +1201,22 @@ func jobCmd(args []string) (result error) {
 		restored["com.apple.carkitd"] = true
 		restored["com.apple.caraccessoryd"] = true
 	}
+	// Restore on demand alongside the other optional jobs, only at guest boot.
+	withoutUsage := restored
+	if screenTimeUsageEnabled(*root) {
+		restored = maps.Clone(restored)
+		restored["com.apple.contextstored"] = true
+		restored["com.apple.coreduetd"] = true
+		restored["com.apple.UsageTrackingAgent"] = true
+	}
 	if len(restored) == 0 {
 		if err := syncRestoredJobs(*root, nil); err != nil {
 			packagesErr = errors.Join(packagesErr, fmt.Errorf("optional firmware jobs are still registered: %w", err))
 		}
 	}
 	stageErr := stageSystemApps(*root)
-	jobErr := disableDaemonsBut(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), restored)
+	launchdDB := filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")
+	jobErr := disableDaemonsBut(launchdDB, isWatch(*root), restored)
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
@@ -1250,7 +1254,16 @@ func jobCmd(args []string) (result error) {
 	// Once the cache is whole and made of the firmware's again, where it had to be: the jobs
 	// requested by CarPlay, the watch companion or packages' IOKit services.
 	if len(restored) > 0 {
-		if err := syncRestoredJobs(*root, restored); err != nil {
+		err := syncRestoredJobs(*root, restored)
+		if err != nil && phone && len(restored) > len(withoutUsage) {
+			// A damaged .orig may only be needed for Screen Time. Retry the
+			// original requests before telling the app to stop CarPlay.
+			fmt.Fprintf(os.Stderr, "fwprep: retrying without Screen Time usage jobs: %v\n", err)
+			if err = syncRestoredJobs(*root, withoutUsage); err == nil {
+				err = disableDaemonsBut(launchdDB, isWatch(*root), withoutUsage)
+			}
+		}
+		if err != nil {
 			if phone {
 				// CarPlay is on by default: without its jobs the rest of a boot's
 				// preparation still runs, and the app leaves CarPlay out of this one.
