@@ -31,8 +31,8 @@ import java.util.concurrent.TimeUnit;
  * Control channel of the Apple headset that plays the guest's audio. The
  * guest exchanges messages with the headset itself, so its model, features
  * and proof of authenticity are always the headset's own. Nothing here
- * interprets, answers or logs a message. Only the first is repeated until the
- * headset answers.
+ * interprets, answers or logs a message. Only the first is sent again, on a
+ * new channel, when the headset stays silent.
  */
 final class BluetoothHeadset implements BluetoothSink.Headset {
     private static final ParcelUuid SERVICE =
@@ -43,10 +43,11 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
     private static final String FOUND = "android.bluetooth.device.action.SDP_RECORD";
     private static final String RECORD = "android.bluetooth.device.extra.SDP_RECORD";
     private static final int LOOKUP_MS = 3000;
-    // AirPods can ignore the first message while another app on the phone has
-    // a channel of its own, as HyperOS does. They answer it when it comes
-    // again. 24B156 sends it once and gives up after six seconds.
-    private static final int REPEAT_MS = 500, REPEATS = 10;
+    // AirPods stay silent on their second channel since they connected, when
+    // another app on the phone has the first, as HyperOS does. The next one
+    // works. The same message again on the silent channel gets an error. They
+    // answer within 100 ms. 24B156 gives up after six seconds.
+    private static final int ANSWER_MS = 500, CHANNELS = 4;
 
     // A headset keeps its identity. Look it up once per run of the app.
     private static BluetoothDevice known;
@@ -234,21 +235,19 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
 
         @Override public void run() {
             try {
-                BluetoothSocket s = socket(device);
-                synchronized (this) {
-                    socket = s;
-                    if (ended) return;
-                    writer = Thread.currentThread();
-                }
-                s.connect();
+                BluetoothSocket s = connect();
+                if (s == null) return;
                 connected = true;
                 signal();
-                new Thread(() -> read(s), "bt-headset-read").start();
-                OutputStream out = s.getOutputStream();
                 byte[] first = output.take();
-                out.write(first);
-                for (int i = 0; i < REPEATS && !answered.await(REPEAT_MS, TimeUnit.MILLISECONDS)
-                        && output.isEmpty(); ++i) out.write(first);
+                s.getOutputStream().write(first);
+                for (int i = 1; i < CHANNELS && !answered.await(ANSWER_MS, TimeUnit.MILLISECONDS); ++i) {
+                    if (!drop(s)) break;
+                    s = connect();
+                    if (s == null) return;
+                    s.getOutputStream().write(first);
+                }
+                OutputStream out = s.getOutputStream();
                 while (!ended) out.write(output.take());
             } catch (IOException | InterruptedException | RuntimeException closed) {
                 // Refused, disconnected or no longer wanted.
@@ -257,22 +256,55 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
             }
         }
 
+        // Null when the channel is no longer wanted.
+        private BluetoothSocket connect() throws IOException {
+            BluetoothSocket s = socket(device);
+            synchronized (this) {
+                if (!ended) socket = s;
+                writer = Thread.currentThread();
+            }
+            if (ended) {
+                BluetoothHeadset.close(s);
+                return null;
+            }
+            s.connect();
+            new Thread(() -> read(s), "bt-headset-read").start();
+            return s;
+        }
+
+        // Gives up a silent channel, unless its answer has just come.
+        private boolean drop(BluetoothSocket s) {
+            synchronized (this) {
+                if (socket != s || answered.getCount() == 0) return false;
+                socket = null;
+            }
+            BluetoothHeadset.close(s);
+            return true;
+        }
+
+        private synchronized boolean accept(BluetoothSocket s) {
+            if (socket != s) return false;
+            answered.countDown();
+            return true;
+        }
+
         // L2CAP keeps message boundaries. Each read returns one message.
         private void read(BluetoothSocket s) {
             byte[] data = new byte[Math.max(1024, s.getMaxReceivePacketSize())];
             try {
                 InputStream in = s.getInputStream();
                 for (int n; !ended && (n = in.read(data)) > 0; ) {
-                    answered.countDown();
-                    if (!input.offer(Arrays.copyOf(data, n))) break;
+                    if (!accept(s) || !input.offer(Arrays.copyOf(data, n))) break;
                     signal();
                 }
             } catch (IOException | RuntimeException closed) {
                 // The headset or the owner closed the channel.
             } finally {
-                end();
+                if (current(s)) end();
             }
         }
+
+        private synchronized boolean current(BluetoothSocket s) { return socket == s; }
 
         void end() {
             BluetoothSocket s;

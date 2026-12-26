@@ -295,15 +295,19 @@ public class HeadsetReplay {
         s.answered.countDown();
         ready(h, sink);
         sink.receive(packet(69, bytes(7, 7)));
-        for (int i = 0; i < 2; ++i)
-            check(Arrays.equals(s.fromHost.poll(5, TimeUnit.SECONDS), bytes(7, 7)), "first message until answered");
-        s.toHost.add(bytes(8));
-        until(h, sink, 1);
-        check(Arrays.equals(guest.remove(), packet(325, bytes(8))), "late answer");
-        s.fromHost.clear();
-        check(s.fromHost.poll(1200, TimeUnit.MILLISECONDS) == null, "no repetition after an answer");
         sink.receive(packet(69, bytes(9)));
-        check(Arrays.equals(s.fromHost.poll(5, TimeUnit.SECONDS), bytes(9)), "and on with the next");
+        check(Arrays.equals(s.fromHost.poll(5, TimeUnit.SECONDS), bytes(7, 7)), "first message");
+        BluetoothSocket next = socket(d); // the first channel stays silent
+        check(s.closed && s.fromHost.isEmpty(), "one message on a silent channel");
+        s.toHost.add(bytes(1)); // too late
+        next.answered.countDown();
+        check(Arrays.equals(next.fromHost.poll(5, TimeUnit.SECONDS), bytes(7, 7)), "the same on a new channel");
+        next.toHost.add(bytes(8));
+        until(h, sink, 1);
+        check(Arrays.equals(guest.remove(), packet(325, bytes(8))), "the guest sees one channel and one answer");
+        check(Arrays.equals(next.fromHost.poll(5, TimeUnit.SECONDS), bytes(9)), "and on with the next");
+        check(d.sockets.poll(1200, TimeUnit.MILLISECONDS) == null && !next.closed, "no more channels after an answer");
+        s = next;
         sink.receive(packet(1, bytes(6,41,4,0, 69,0,69,1)));
         check(guest.remove()[4] == 7 && s.closed, "guest hangs up again");
         h.pump(sink);

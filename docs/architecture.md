@@ -664,7 +664,9 @@ iOS scale the samples itself instead of setting the headset's volume, and the
 one for lossless audio over USB, which a link through the panel cannot offer.
 Messages from the headset can fill the 2582
 bytes 24B156 accepts there, not just the 1000 of the other channels. A longer
-one ends the control channel. Android has no
+one ends the control channel. AirPods stay silent on the first channel from here
+if another app on the phone already has one, as HyperOS does. The app then
+opens the next and sends the guest's first message there. Android has no
 public API for this. If a hidden call fails or the headset refuses the
 channel, the guest keeps the plain audio sink. The rendered audio still
 takes the SBC path above.
