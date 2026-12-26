@@ -446,7 +446,7 @@ struct ClassicPairing {
   }
 
   bool receive(int events, int panel) {
-    uint8_t data[sizeof pdu];
+    uint8_t data[4 + 2582];  // the guest's MTU for a headset's control messages
     ssize_t n = recv(panel, data, sizeof data, MSG_TRUNC);
     if (n < 0 && (errno == EINTR || errno == EAGAIN)) return true;
     if (n < 4 || n > ssize_t(sizeof data) || (data[0] | data[1] << 8) + 4 != n) return finish(events);

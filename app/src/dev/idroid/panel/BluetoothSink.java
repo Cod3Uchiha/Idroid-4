@@ -36,6 +36,8 @@ final class BluetoothSink {
     }
 
     static final int MTU = 1000;
+    // What 24B156 takes on its headset channel. AirPods send more than MTU there.
+    static final int HEADSET_MTU = 2582;
     static final int HEADSET_PSM = 0x1001;
     private static final int SDP = 0x40, SIGNAL = 0x41, MEDIA = 0x42, RFCOMM = 0x43, SDP_CLIENT = 0x44,
             HEADSET = 0x45;
@@ -114,7 +116,7 @@ final class BluetoothSink {
         Channel ch = channel(HEADSET);
         require(ch.ready());
         // A message is never split. Without room for it, end just this channel.
-        if (message.length > Math.min(ch.mtu, MTU)) {
+        if (message.length > Math.min(ch.mtu, HEADSET_MTU)) {
             headset.close();
             headsetClosed();
         } else send(ch.remote, message);
@@ -296,7 +298,7 @@ final class BluetoothSink {
     }
 
     private void send(int cid, byte[] body) throws IOException {
-        require(body.length <= MTU);
+        require(body.length <= HEADSET_MTU);
         output.send(append(bytes(body.length, body.length >> 8, cid, cid >> 8), body));
     }
 

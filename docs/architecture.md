@@ -637,7 +637,9 @@ the reported features if the link itself does not look like an Apple headset.
 The panel therefore passes the company of the headset's Device ID to the
 virtual controller. Apple's Device ID record also lists features that
 Android does not return, so the sink holds those of the models it knows,
-currently AirPods Pro A3064. Android has no
+currently AirPods Pro A3064. Messages from the headset can fill the 2582
+bytes 24B156 accepts there, not just the 1000 of the other channels. A longer
+one ends the control channel. Android has no
 public API for this. If a hidden call fails or the headset refuses the
 channel, the guest keeps the plain audio sink. The rendered audio still
 takes the SBC path above.

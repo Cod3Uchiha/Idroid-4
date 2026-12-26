@@ -121,6 +121,12 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         check(Arrays.equals(headset.sent, message));
         sink.headsetMessage(message);
         check(Arrays.equals(reply(325), message));
+        send(1, 4,11,8,0, 69,0,0,0,1,2,0x16,0x0a); // the size 24B156 takes
+        expect(1, 5,11,6,0, 69,1,0,0,0,0);
+        message = new byte[0x0a16];
+        message[0x0a15] = 1;
+        sink.headsetMessage(message);
+        check(Arrays.equals(reply(325), message) && sink.headsetReady());
         send(1, 2,34,4,0, 1,0x10,70,1); // one channel at a time
         expect(1, 3,34,8,0, 0,0,70,1,4,0,0,0);
 
