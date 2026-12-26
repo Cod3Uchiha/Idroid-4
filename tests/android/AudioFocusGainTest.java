@@ -41,11 +41,15 @@ public final class AudioFocusGainTest {
         AudioLink link = new AudioLink();
         Field focusGainField = AudioLink.class.getDeclaredField("focusGain");
         Field appliedGainField = AudioLink.class.getDeclaredField("appliedGain");
+        Field focusGainSeqField = AudioLink.class.getDeclaredField("focusGainSeq");
+        Field appliedGainSeqField = AudioLink.class.getDeclaredField("appliedGainSeq");
         Field activeField = AudioLink.class.getDeclaredField("active");
         Method setGain = AudioLink.class.getDeclaredMethod("setFocusGainLocked", float.class);
         Method release = AudioLink.class.getDeclaredMethod("releaseClaimLocked");
         focusGainField.setAccessible(true);
         appliedGainField.setAccessible(true);
+        focusGainSeqField.setAccessible(true);
+        appliedGainSeqField.setAccessible(true);
         activeField.setAccessible(true);
         setGain.setAccessible(true);
         release.setAccessible(true);
@@ -76,8 +80,14 @@ public final class AudioFocusGainTest {
             synchronized (link) {
                 setGain.invoke(link, 0f);
                 appliedGainField.setFloat(link, 0f);
+                check(focusGainSeqField.getInt(link) != appliedGainSeqField.getInt(link),
+                        "focusGainSeq differs from appliedGainSeq after same-gain update");
             }
             check(link.applyFocusGain(track), "applyFocusGain reapplies after seq bump");
+            synchronized (link) {
+                check(appliedGainSeqField.getInt(link) == focusGainSeqField.getInt(link),
+                        "appliedGainSeq matches focusGainSeq after reapply");
+            }
 
             // Concurrent grant/loss vs applyFocusGain must never leave appliedGain == 1f when focusGain == 0f.
             int iterations = 2000;
@@ -134,6 +144,12 @@ public final class AudioFocusGainTest {
             }
         } finally {
             track.release();
+        }
+        synchronized (link) {
+            // Queue a fresh gain generation so the released-track call deterministically invokes setVolume.
+            setGain.invoke(link, 0f);
+            check(focusGainSeqField.getInt(link) != appliedGainSeqField.getInt(link),
+                    "pending gain update queued for released-track check");
         }
         check(!link.applyFocusGain(track), "applyFocusGain returns false for released AudioTrack");
         System.out.println("AudioFocusGainTest passed");
