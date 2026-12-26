@@ -43,6 +43,18 @@ iOS's unified log, which the shared logs do not carry; to capture that log, see
 Add findings to #2377 rather than opening a new issue, and remove your Apple Account's email,
 tokens and serials from anything you post.
 
+## Notifications from other apps do not arrive
+
+iOS's own notifications work: a timer, an alarm or a reminder shows its alert, and stays in
+Notification Center. Notifications from other apps do not arrive while the app is in the
+background. They are delivered through Apple's push service, which asks a device for a
+certificate only Apple issues, to a device it has activated; this one has no such identity to
+present, so `apsd` has nothing to register with. An app's own banner while it is open in front
+is all that arrives, and it is not kept. Android's notifications are unaffected: they show in
+Android's own shade, over iOS as anywhere else. Carrying them into iOS is an idea, not a
+feature, and it is discussed in
+[#3826](https://github.com/tiann/iDroid/issues/3826).
+
 ## First boot stuck (v0.1)
 
 On v0.1, a boot that stays on the Apple logo or "Starting iOS for the first time" has three known
