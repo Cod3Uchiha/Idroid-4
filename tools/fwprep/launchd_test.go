@@ -4736,3 +4736,72 @@ func TestWatchHealthliteMigration(t *testing.T) {
 		}
 	}
 }
+
+// audioaccessoryd answers Settings' page of connected AirPods. An iPhone starts it on demand;
+// where the guest has no Bluetooth it would spin, and its job stays out.
+func TestCloudpairdOnlyWithBluetooth(t *testing.T) {
+	const label = "com.apple.cloudpaird"
+	for _, device := range []struct {
+		name, product string
+		pad, want     bool
+	}{
+		{"iPhone", "iPhone OS", false, true},
+		{"iPad", "iPhone OS", true, false},
+		{"TV", "Apple TVOS", false, false},
+		{"watch", "Watch OS", false, false},
+	} {
+		root := t.TempDir()
+		write := func(path string, doc any, format int) {
+			t.Helper()
+			b, err := plist.Marshal(doc, format)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path = filepath.Join(root, path)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write("System/Library/CoreServices/SystemVersion.plist", map[string]any{"ProductName": device.product}, plist.XMLFormat)
+		if device.pad {
+			write(padCameraProfile, map[string]any{}, plist.XMLFormat)
+		}
+		write("System/Library/xpc/launchd.plist", map[string]any{"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.SpringBoard.plist": map[string]any{"Label": "com.apple.SpringBoard"},
+			cloudpairdJobKey: map[string]any{
+				"Label":        label,
+				"KeepAlive":    map[string]any{"SuccessfulExit": false},
+				"LaunchEvents": map[string]any{"com.apple.alarm": true},
+				"MachServices": map[string]any{"com.apple.AudioAccessoryServices": true},
+			},
+		}}, plist.BinaryFormat)
+		if err := pruneLaunchdCache(root); err != nil {
+			t.Fatalf("%s: %v", device.name, err)
+		}
+		jobs, ok := binaryLaunchdJobs(filepath.Join(root, "System/Library/xpc/launchd.plist"))
+		if !ok {
+			t.Fatalf("%s: no cache", device.name)
+		}
+		job, got := jobs[cloudpairdJobKey].(map[string]any)
+		if got != device.want {
+			t.Errorf("%s: job present = %t, want %t", device.name, got, device.want)
+		}
+		if got && (job["MachServices"] == nil || job["KeepAlive"] != nil || job["LaunchEvents"] != nil) {
+			t.Errorf("%s: not on demand only: %v", device.name, job)
+		}
+	}
+	db := t.TempDir()
+	b, _ := plist.Marshal(map[string]any{label: true}, plist.XMLFormat)
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ = os.ReadFile(filepath.Join(db, "disabled.plist")); strings.Contains(string(b), label) {
+		t.Error("an existing iPhone root keeps it disabled")
+	}
+}

@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v42\n"
+const launchdPruneVersion = "p1-2-v43\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -77,9 +77,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.companionappd",
 
 	// Hearing accessibility (Live Listen, hearing modes of AirPods and hearing devices): heard
-	// talks to audioaccessoryd's com.apple.HearingModeService (cloudpaird, pruned below, which
-	// without Bluetooth spins itself), reconnecting without pause while it is missing, and holds
-	// launchd and itself busy and the interface stalled.
+	// talks to audioaccessoryd's com.apple.HearingModeService (cloudpaird), reconnecting
+	// without pause while it is missing, and holds launchd and itself busy and the interface
+	// stalled.
 	"com.apple.accessibility.heard",
 
 	// Hardware / firmware / accessory / UWB / NFC / camera ISP updaters absent on Android.
@@ -221,7 +221,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.appmanagedfeaturesd",
 
 	// Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
-	"com.apple.cloudpaird",
 	"com.apple.coreservices.useractivityd",
 	"com.apple.carkitd",
 	"com.apple.bluetoothuserd",
@@ -387,7 +386,13 @@ var accountServiceLabels = []string{
 //	had here, and shows nothing until it knows: a query that fails is only logged, so without
 //	the daemon the app stays black. Nothing else asks for it: it starts when Fitness is opened
 //	(pruneLaunchdDocWith leaves out the service apsd would start it by at every boot).
+//	com.apple.cloudpaird: audioaccessoryd. The page Settings opens for connected AirPods asks
+//	its com.apple.AudioAccessoryServices for the paired devices, synchronously on the main
+//	thread, and never gets an answer while the service is missing: Settings hangs. It was
+//	disabled from before the guest had Bluetooth, without which it spins, so an iPad's and a
+//	TV's cache still leave it out (pruneLaunchdCache).
 var launchdReenabledLabels = append([]string{
+	"com.apple.cloudpaird",
 	"com.apple.fitcore",
 	"com.apple.passd",
 	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
@@ -517,6 +522,8 @@ var launchdCoreKeepLabels = map[string]bool{
 	"com.apple.aonsensed":                      true,
 	"dev.idroid.installd":                      true,
 }
+
+const cloudpairdJobKey = "/System/Library/LaunchDaemons/com.apple.cloudpaird.plist"
 
 const launchdCacheSumFile = ".launchd.sha256"
 
@@ -697,6 +704,9 @@ func pruneLaunchdCache(root string) error {
 
 	tv := isTV(root)
 	pruneLaunchdDocWith(doc, watch, appCryptex, tv)
+	if jobs, ok := doc["LaunchDaemons"].(map[string]any); ok && (tv || isPad(root)) {
+		delete(jobs, cloudpairdJobKey) // only an iPhone's guest gets Bluetooth
+	}
 	if jobs, ok := doc["LaunchDaemons"].(map[string]any); origErr == nil && !watch && (!ok || !hasNativeJobs(jobs)) {
 		return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons after pruning; restore the matching firmware's original and retry")
 	}
@@ -751,6 +761,7 @@ var watchDisabledLabels = []string{
 	"com.apple.locationd",
 	"com.apple.passd",
 	"com.apple.fitcore",
+	"com.apple.cloudpaird",
 }
 
 // productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
@@ -771,6 +782,12 @@ func isWatch(root string) bool { return productName(root) == "Watch OS" }
 
 // isTV identifies tvOS from its SystemVersion.plist.
 func isTV(root string) bool { return productName(root) == "Apple TVOS" }
+
+// isPad says whether the root is an iPad's, by the camera profile of its board.
+func isPad(root string) bool {
+	_, err := os.Stat(filepath.Join(root, padCameraProfile))
+	return err == nil
+}
 
 // isMac says whether the root's firmware is macOS (SystemVersion.plist's ProductName).
 func isMac(root string) bool { return productName(root) == "macOS" }
