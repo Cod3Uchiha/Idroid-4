@@ -555,10 +555,12 @@ final class BluetoothSink {
     };
     // The same without bit 26 of the first list and bit 27 of the second. With
     // either, 24B156 scales the samples for the headset instead of setting its
-    // volume. The volume of this end is Android's.
+    // volume. The volume of this end is Android's. Also without bit 25 of the
+    // second, lossless audio over USB: this end has no USB, and iOS presents
+    // any headset with it as AirPods Max.
     private static final byte[][] OWN_VOLUME = {
             bytes(9,0xa0,0, 10,0x5a,0xfb,0x30,0xff),
-            bytes(9,0xa0,1, 11,0,0,0,0,0x13,0x7c,0x7c,0),
+            bytes(9,0xa0,1, 11,0,0,0,0,0x11,0x7c,0x7c,0),
             FEATURES[2]
     };
 

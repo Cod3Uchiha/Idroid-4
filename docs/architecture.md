@@ -651,7 +651,8 @@ The panel therefore passes the company of the headset's Device ID to the
 virtual controller. Apple's Device ID record also lists features that
 Android does not return, so the sink holds those of the models it knows,
 currently AirPods Pro A3064. It leaves out the two bits that let iOS scale the
-samples itself instead of setting the headset's volume. iOS treats the other
+samples itself instead of setting the headset's volume, and the one for
+lossless audio over USB, which a link through the panel cannot offer. iOS treats the other
 newer models as not genuine if they do not list the authenticity check, so
 they get only the bits for that and still have to pass it. What else only their
 own list would tell iOS is missing for them. Messages from the headset can fill the 2582

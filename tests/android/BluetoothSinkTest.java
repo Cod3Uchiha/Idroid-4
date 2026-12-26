@@ -166,8 +166,9 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         send(64, 4,0,1,0,14, 0,1,0,3,3,0, 0x35,5,10,0xa0,0,0xaf,0xff,0);
         expect(1, 2,2,4,0, 1,0,68,0);
         // With a volume of its own the guest is not to scale the samples.
+        // It has no USB for lossless audio either.
         if (known) expect(321, 5,0,1,0,31, 0,28,0x35,26, 9,0xa0,0,10,phone == null ? 0x5e : 0x5a,0xfb,0x30,0xff,
-                9,0xa0,1,11,0,0,0,0,phone == null ? 0x1b : 0x13,0x7c,0x7c,0, 9,0xaf,0xff,9,0,2, 0);
+                9,0xa0,1,11,0,0,0,0,phone == null ? 0x1b : 0x11,0x7c,0x7c,0, 9,0xaf,0xff,9,0,2, 0);
         else expect(321, 5,0,1,0,5, 0,2,0x35,0, 0);
     }
 
