@@ -16,6 +16,8 @@ final class BluetoothSink {
         void send(byte[] pdu) throws IOException;
         void play(int rate, short[] samples, int count) throws IOException;
         void pause();
+        // Null leaves the volume to the guest, which then scales the samples.
+        default BluetoothVolume.Level level() { return null; }
     }
 
     /**
@@ -40,12 +42,13 @@ final class BluetoothSink {
     static final int HEADSET_MTU = 2582;
     static final int HEADSET_PSM = 0x1001;
     private static final int SDP = 0x40, SIGNAL = 0x41, MEDIA = 0x42, RFCOMM = 0x43, SDP_CLIENT = 0x44,
-            HEADSET = 0x45;
+            HEADSET = 0x45, VOLUME = 0x46;
     private static final int SEID = 1 << 2;
     private final Output output;
     private final Channel[] channels;
     private final BluetoothRfcomm rfcomm;
     private final Headset headset;
+    private final BluetoothVolume volume;
     private final byte[][] identity;
     private final boolean audio;
     private BluetoothRfcommClient client;
@@ -77,8 +80,10 @@ final class BluetoothSink {
         this.output = output;
         this.audio = audio;
         this.headset = headset;
-        identity = headset == null ? null : identity(headset.identity());
-        channels = new Channel[headset != null ? 6 : accessory == null ? 3 : audio ? 4 : 5];
+        BluetoothVolume.Level level = audio ? output.level() : null;
+        volume = level == null ? null : new BluetoothVolume(level);
+        identity = headset == null ? null : identity(headset.identity(), volume != null);
+        channels = new Channel[volume != null ? 7 : headset != null ? 6 : accessory == null ? 3 : audio ? 4 : 5];
         for (int i = 0; i < channels.length; ++i) channels[i] = new Channel(SDP + i);
         rfcomm = accessory == null ? null : new BluetoothRfcomm(toGuest -> {
             // While retiring the old CarPlay channels for a replacement socket, never let
@@ -128,6 +133,16 @@ final class BluetoothSink {
         if (ch.remote == 0 || ch.opening != 0 || ch.closing != 0) return;
         ch.closing = nextId();
         signal(6, ch.closing, bytes(ch.remote, ch.remote >> 8, ch.local, 0));
+    }
+
+    /** True while the guest sends full-scale samples and sets this end's volume instead. */
+    boolean controlsVolume() { return volume != null && volume.used(); }
+
+    /** Tells the guest about a level it did not set. */
+    void volumeChanged() throws IOException {
+        if (volume == null || !channel(VOLUME).ready()) return;
+        byte[] news = volume.changed();
+        if (news != null) send(channel(VOLUME).remote, news);
     }
 
     /** True while the guest's audio connection is set up. */
@@ -337,6 +352,10 @@ final class BluetoothSink {
             if (cid == RFCOMM) rfcomm.receive(data, ch.mtu);
             else if (cid == SDP_CLIENT) discoveryResponse(ch, data);
             else if (cid == HEADSET) headset.send(data);
+            else if (cid == VOLUME) {
+                byte[] answer = volume.receive(data);
+                if (answer != null) send(ch.remote, answer);
+            }
             else if (cid == SDP) {
                 findGuestControl(); // before the reply that can end the guest's own lookup
                 send(ch.remote, service(data, ch.mtu));
@@ -348,8 +367,9 @@ final class BluetoothSink {
         int result = 0;
         boolean serial = psm == 3 && rfcomm != null;
         boolean toHeadset = psm == HEADSET_PSM && headset != null;
-        Channel ch = channel(psm == 1 ? SDP : serial ? RFCOMM : toHeadset ? HEADSET : opened ? MEDIA : SIGNAL);
-        if (psm != 1 && !(audio && psm == 0x19) && !serial && !toHeadset) result = 2; // PSM not supported
+        boolean toVolume = psm == BluetoothVolume.PSM && volume != null;
+        Channel ch = channel(psm == 1 ? SDP : serial ? RFCOMM : toHeadset ? HEADSET : toVolume ? VOLUME : opened ? MEDIA : SIGNAL);
+        if (psm != 1 && !(audio && psm == 0x19) && !serial && !toHeadset && !toVolume) result = 2; // PSM not supported
         else if (remote < 0x40) result = 6;
         else {
             if (ch.remote != 0 || ch.pending != 0 || (toHeadset && guestPsm != 0)) result = 4;
@@ -444,6 +464,7 @@ final class BluetoothSink {
                             client = null;
                     }
                 } else if (ch.local == HEADSET) headset.close();
+                else if (ch.local == VOLUME) volume.closed();
                 else if (ch.local != SDP && ch.local != SDP_CLIENT) reset();
                 ch.remote = ch.pending = ch.closing = ch.opening = 0;
                 ch.configured = false;
@@ -496,6 +517,28 @@ final class BluetoothSink {
             bytes(9,0,5, 0x35,3,0x19,0x10,2)
     };
 
+    // Both ends of AVRCP, as headsets list them. The guest sets the volume of
+    // the target. The controller sends no key presses yet.
+    private static final byte[] AVRCP = bytes(
+            9,0,4, 0x35,16, 0x35,6, 0x19,1,0, 9,0,BluetoothVolume.PSM, 0x35,6, 0x19,0,0x17, 9,1,3);
+    private static final byte[] AVRCP_PROFILE = bytes(9,0,9, 0x35,8, 0x35,6, 0x19,0x11,0x0e, 9,1,4);
+    private static final byte[][] VOLUME_TARGET = {
+            bytes(9,0,0, 10,0,1,0,5),
+            bytes(9,0,1, 0x35,3,0x19,0x11,0x0c),
+            AVRCP,
+            bytes(9,0,5, 0x35,3,0x19,0x10,2),
+            AVRCP_PROFILE,
+            bytes(9,3,0x11, 9,0,2) // category 2: an amplifier
+    };
+    private static final byte[][] CONTROLLER = {
+            bytes(9,0,0, 10,0,1,0,6),
+            bytes(9,0,1, 0x35,6,0x19,0x11,0x0e,0x19,0x11,0x0f),
+            AVRCP,
+            bytes(9,0,5, 0x35,3,0x19,0x10,2),
+            AVRCP_PROFILE,
+            bytes(9,3,0x11, 9,0,1) // category 1: a player's keys
+    };
+
     // Apple adds feature lists to the Device ID record. 24B156 treats a model
     // that must support its authentication but does not list it as not genuine,
     // and then ignores what the headset reports. Android parses only the
@@ -507,12 +550,20 @@ final class BluetoothSink {
             bytes(9,0xa0,1, 11,0,0,0,0,0x1b,0x7c,0x7c,0),
             bytes(9,0xaf,0xff, 9,0,2)
     };
+    // The same without bit 26 of the first list and bit 27 of the second. With
+    // either, 24B156 scales the samples for the headset instead of setting its
+    // volume. The volume of this end is Android's.
+    private static final byte[][] OWN_VOLUME = {
+            bytes(9,0xa0,0, 10,0x5a,0xfb,0x30,0xff),
+            bytes(9,0xa0,1, 11,0,0,0,0,0x13,0x7c,0x7c,0),
+            FEATURES[2]
+    };
 
-    private static byte[][] identity(int[] id) {
+    private static byte[][] identity(int[] id, boolean ownVolume) {
         byte[][] record = standardIdentity(id);
         if (!Arrays.equals(Arrays.copyOfRange(id, 1, 4), APPLE_AIRPODS)) return record;
         byte[][] all = Arrays.copyOf(record, record.length + FEATURES.length);
-        System.arraycopy(FEATURES, 0, all, record.length, FEATURES.length);
+        System.arraycopy(ownVolume ? OWN_VOLUME : FEATURES, 0, all, record.length, FEATURES.length);
         return all;
     }
 
@@ -587,12 +638,13 @@ final class BluetoothSink {
     // range. Also handle the combined search/attribute query for iAP2.
     private byte[] service(byte[] p, int mtu) throws IOException {
         require(p.length >= 5 && be(p, 3) == p.length - 5);
-        boolean extra = rfcomm != null || headset != null;
+        boolean extra = rfcomm != null || headset != null || volume != null;
         if (p[0] == 4 && p.length >= 11) {
             if (be(p, 9) < 7 || (!extra && be(p, 9) < RECORD.length + 2))
                 return response(p, 1, bytes(0,3));
             int handle = be(p, 5) == 1 ? be(p, 7) : 0;
             byte[][] record = handle == 2 && rfcomm != null ? ACCESSORY
+                    : volume != null && handle == 5 ? VOLUME_TARGET : volume != null && handle == 6 ? CONTROLLER
                     : headset == null ? null : handle == 3 ? identity : handle == 4 ? CONTROL : null;
             if (record != null) {
                 byte[] list = select(record, p, 11);
@@ -616,7 +668,9 @@ final class BluetoothSink {
             } else return response(p, 1, bytes(0,3));
             byte[] uuid = Arrays.copyOfRange(p, 7, end);
             byte[][][] records = {accessory ? ACCESSORY : null, contains(identity, uuid) ? identity : null,
-                    headset != null && contains(CONTROL, uuid) ? CONTROL : null};
+                    headset != null && contains(CONTROL, uuid) ? CONTROL : null,
+                    volume != null && contains(VOLUME_TARGET, uuid) ? VOLUME_TARGET : null,
+                    volume != null && contains(CONTROLLER, uuid) ? CONTROLLER : null};
             int limit = be(p, end);
             if (search && limit != 0 && p.length == end + 3 && p[end + 2] == 0) {
                 byte[] handles = audio ? bytes(0,1,0,1) : bytes();
@@ -625,7 +679,8 @@ final class BluetoothSink {
                 int count = handles.length / 4;
                 return response(p, 3, append(bytes(0,count,0,count), append(handles, bytes(0))));
             }
-            boolean other = accessory || records[1] != null || records[2] != null;
+            boolean other = false;
+            for (byte[][] record : records) other |= record != null;
             if (!search && limit >= 7 && ((!audio && other) || fullRange(p, end + 2))) {
                 byte[] lists = audio ? sequence(RECORD) : bytes();
                 for (byte[][] record : records) {

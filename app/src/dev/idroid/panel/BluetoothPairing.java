@@ -436,6 +436,7 @@ final class BluetoothPairing extends BroadcastReceiver {
                         car = null; // ownership passes to the output worker
                         LocalSocket owned = peer;
                         detach();
+                        if (output != null) output.stop(); // the guest has one audio link
                         output = sink;
                         try { new Thread(sink, "bt-audio").start(); }
                         catch (RuntimeException unavailable) { close(owned); stop(); }
@@ -457,7 +458,7 @@ final class BluetoothPairing extends BroadcastReceiver {
 
     void stop() {
         if (pending == WAIT_FOCUS) pending = 0;
-        stopOutput();
+        if (output != null && !output.stays()) stopOutput();
         if (car != null) car.close();
         car = null;
         if (peer == null) return;

@@ -266,6 +266,7 @@ STUBS = {
                 android.net.LocalSocket s, BluetoothCarPlay.Session car) {}
         static int keySize(android.content.Context c, android.bluetooth.BluetoothDevice d) { return 16; }
         boolean focus(boolean foreground) { return foreground; }
+        boolean stays() { return false; }
         void stop() {}
         public void run() {}
     """,

@@ -77,7 +77,7 @@ public class BackgroundService extends Service {
         if (s != null) s.stopSelf();
     }
 
-    private static boolean audioWanted(Context c) {
+    static boolean audioWanted(Context c) {
         return Device.current(c).ios()
                 && c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(BACKGROUND_AUDIO, false);
     }

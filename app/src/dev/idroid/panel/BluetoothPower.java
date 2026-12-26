@@ -40,6 +40,7 @@ final class BluetoothPower {
 
     void focus(boolean foreground) {
         focused = foreground;
+        if (foreground) BluetoothOutput.hidden = false;
         pairing.focus(foreground);
         if (foreground && pending == WAIT_FOCUS) authorized();
         // A system prompt obscures the panel. No radio work is allowed
@@ -59,6 +60,7 @@ final class BluetoothPower {
 
     void stop() {
         focused = false;
+        BluetoothOutput.hidden = true;
         pairing.stopCarInquiry();
         pairing.audio.clear();
         pairing.stop();

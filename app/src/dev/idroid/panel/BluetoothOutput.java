@@ -37,6 +37,12 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     private final FileDescriptor fd;
     private final int generation;
     private final BluetoothCarPlay.Session car;
+    // No panel is on the screen. The guest's sound then needs the same
+    // permission as through the speaker, see BackgroundService.
+    static volatile boolean hidden;
+    private static final int SETTLE_MS = 1500;
+    private static volatile boolean ownVolume;
+    private static volatile long ownVolumeUntil;
     private volatile boolean stopped;
     private volatile boolean blurred; // the panel has lost its focus since this link opened
     private AudioTrack track;
@@ -96,15 +102,52 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     // Android's own Wi-Fi prompt takes the panel's focus. A car can turn off
     // its access point as soon as this link closes, so keep the link for as
     // long as the approved request lasts, and no longer than that even if the
-    // focus is back first. A speaker still closes with the focus.
+    // focus is back first. A headset stays connected, as it does on an iPhone:
+    // a guest that lost it does not connect again by itself.
     private boolean allowed() {
-        return !blurred || (car != null && car.joining());
+        return car == null || !blurred || car.joining();
     }
 
     /** Main thread. False if the link has to close with the focus. */
     boolean focus(boolean foreground) {
         if (!foreground) blurred = true;
         return allowed();
+    }
+
+    /** True if this link outlives the panel's focus and its Activity. */
+    boolean stays() { return car == null; }
+
+    /**
+     * Whether the guest sets Android's media volume through its headset. The
+     * level it reports for its own speaker is then not the one that is heard.
+     * Also for a moment afterwards, until iOS is back on its speaker.
+     */
+    static boolean controlsVolume() {
+        return ownVolume || SystemClock.elapsedRealtime() < ownVolumeUntil;
+    }
+
+    private static void controlsVolume(boolean now) {
+        if (ownVolume && !now) ownVolumeUntil = SystemClock.elapsedRealtime() + SETTLE_MS;
+        ownVolume = now;
+    }
+
+    @Override public BluetoothVolume.Level level() {
+        AudioManager manager = car == null ? context.getSystemService(AudioManager.class) : null;
+        if (manager == null) return null;
+        int max = Math.max(1, manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        return new BluetoothVolume.Level() {
+            @Override public float get() {
+                return manager.getStreamVolume(AudioManager.STREAM_MUSIC) / (float) max;
+            }
+
+            @Override public float set(float level) {
+                int step = Math.round(level * max);
+                if (manager.getStreamVolume(AudioManager.STREAM_MUSIC) != step)
+                    manager.setStreamVolume(AudioManager.STREAM_MUSIC, step, 0);
+                // Android can refuse a level that is too loud.
+                return manager.getStreamVolume(AudioManager.STREAM_MUSIC) == step ? level : get();
+            }
+        };
     }
 
     @Override public void run() {
@@ -136,6 +179,8 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
                         if (!Kernel.carPlayBluetooth() || !BluetoothLink.permitted(context) || car.keySize() < 0) break;
                     } else if (keySize(context, device) == 0) break;
                     checkAt = now + 250;
+                    controlsVolume(sink.controlsVolume());
+                    sink.volumeChanged();
                 }
                 if (now >= discoverAt) {
                     discoverAt = Long.MAX_VALUE;
@@ -172,6 +217,7 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
         } finally {
             sink.close();
             if (headset != null) headset.release();
+            if (car == null) controlsVolume(false);
             stop();
         }
     }
@@ -186,6 +232,10 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
 
     @Override public void play(int rate, short[] samples, int count) throws IOException {
         if (car != null) throw new IOException("No A2DP route");
+        if (hidden && !BackgroundService.audioWanted(context)) {
+            pause();
+            return;
+        }
         AudioTrack player;
         synchronized (this) {
             if (stopped) throw new IOException();

@@ -314,7 +314,7 @@ class BluetoothHeadsetTest(unittest.TestCase):
             (folder / "HeadsetReplay.java").write_text(DRIVER)
             sources = [PANEL / (name + ".java") for name in
                        ("BluetoothHeadset", "BluetoothSink", "BluetoothSbc",
-                        "BluetoothRfcomm", "BluetoothRfcommClient")]
+                        "BluetoothRfcomm", "BluetoothRfcommClient", "BluetoothVolume")]
             subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
                             *folder.glob("*.java"), *sources], check=True)
             subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.HeadsetReplay"], check=True, timeout=30)

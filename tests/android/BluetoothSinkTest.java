@@ -49,6 +49,96 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         @Override public void close() { ++closes; }
     }
 
+    // Android's volume, in 15 steps.
+    private static final class Phone implements BluetoothVolume.Level {
+        int step = 6, limit = 15;
+        @Override public float get() { return step / 15f; }
+        @Override public float set(float level) {
+            int wanted = Math.round(level * 15);
+            step = Math.min(wanted, limit);
+            return step == wanted ? level : get();
+        }
+    }
+
+    private Phone phone;
+
+    @Override public BluetoothVolume.Level level() { return phone; }
+
+    private BluetoothSinkTest(Phone phone, Headset headset) {
+        this.phone = phone;
+        sink = new BluetoothSink(this, headset);
+    }
+
+    private void volumeRecords(int first) throws IOException {
+        open(64, 1);
+        send(64, 2,0,1,0,8, 0x35,3,0x19,0x11,0x0c,0,20,0);
+        if (first != 0) expect(1, 2,first,4,0, 1,0,68,0);
+        expect(321, 3,0,1,0,9, 0,1,0,1, 0,1,0,5, 0);
+        send(64, 2,0,2,0,8, 0x35,3,0x19,0x11,0x0e,0,20,0); // the profile of both
+        expect(321, 3,0,2,0,13, 0,2,0,2, 0,1,0,5, 0,1,0,6, 0);
+        send(64, 4,0,3,0,14, 0,1,0,5,3,0, 0x35,5,10,0,0,255,255,0);
+        expect(321, 5,0,3,0,69, 0,66,0x35,64, 9,0,0,10,0,1,0,5, 9,0,1,0x35,3,0x19,0x11,0x0c,
+                9,0,4,0x35,16,0x35,6,0x19,1,0,9,0,0x17,0x35,6,0x19,0,0x17,9,1,3,
+                9,0,5,0x35,3,0x19,0x10,2, 9,0,9,0x35,8,0x35,6,0x19,0x11,0x0e,9,1,4, 9,3,0x11,9,0,2, 0);
+    }
+
+    // AVRCP 1.4 absolute volume, with AV/C and AVCTP headers.
+    private void volumeControl() throws IOException {
+        sink.volumeChanged(); // no channel yet
+        send(1, 2,4,4,0, 0x1b,0,64,1); // browsing
+        expect(1, 3,4,8,0, 0,0,64,1,2,0,0,0);
+        open(70, 0x17);
+        send(70, 0x10,0x11,0x0e, 1,0xff,0x30, 7,255,255,255,255);
+        expect(327, 0x12,0x11,0x0e, 12,0xff,0x30, 7,0x48,0,0x19,0x58);
+        send(70, 0x20,0x11,0x0e, 1,0xff,0x31, 7,255,255,255,255);
+        expect(327, 0x22,0x11,0x0e, 12,0xff,0x31, 7,0x48,255,255,255);
+        send(70, 0x30,0x11,0x0f, 1,0x48,0);
+        expect(327, 0x33,0x11,0x0f); // another profile
+        send(70, 0x32,0x11,0x0e, 9,0x48,0); // an answer
+        send(70, 0x34,0x11,0x0e, 9,0x48,0); // a fragment
+        send(70, 0x30);
+        check(replies.isEmpty());
+        send(70, 0x40,0x11,0x0e, 0,0x48,0x7c,0x44,0);
+        expect(327, 0x42,0x11,0x0e, 8,0x48,0x7c,0x44,0);
+        send(70, 0x50,0x11,0x0e, 1,0x48,0,0,0x19,0x58, 0x10,0,0,1, 3);
+        expect(327, 0x52,0x11,0x0e, 12,0x48,0,0,0x19,0x58, 0x10,0,0,3, 3,1,13);
+        send(70, 0x50,0x11,0x0e, 1,0x48,0,0,0x19,0x58, 0x10,0,0,1, 2);
+        expect(327, 0x52,0x11,0x0e, 12,0x48,0,0,0x19,0x58, 0x10,0,0,5, 2,1,0,0x19,0x58);
+        send(70, 0x50,0x11,0x0e, 1,0x48,0,0,0x19,0x58, 0x20,0,0,0);
+        expect(327, 0x52,0x11,0x0e, 10,0x48,0,0,0x19,0x58, 0x20,0,0,1, 0);
+        send(70, 0x50,0x11,0x0e, 1,0x48,0,0,0x19,0x58, 0x10,0,0,2, 3); // one byte short
+        expect(327, 0x52,0x11,0x0e, 10,0x48,0,0,0x19,0x58, 0x10,0,0,1, 1);
+        send(70, 0x50,0x11,0x0e, 3,0x48,0,0,0x19,0x58, 0x31,0,0,5, 1,0,0,0,0);
+        expect(327, 0x52,0x11,0x0e, 10,0x48,0,0,0x19,0x58, 0x31,0,0,1, 1);
+        check(!sink.controlsVolume());
+
+        // iOS starts from the phone's level.
+        send(70, 0x60,0x11,0x0e, 3,0x48,0,0,0x19,0x58, 0x31,0,0,5, 13,0,0,0,0);
+        expect(327, 0x62,0x11,0x0e, 15,0x48,0,0,0x19,0x58, 0x31,0,0,2, 13,51);
+        check(sink.controlsVolume());
+        send(70, 0x70,0x11,0x0e, 0,0x48,0,0,0x19,0x58, 0x50,0,0,1, 100);
+        expect(327, 0x72,0x11,0x0e, 9,0x48,0,0,0x19,0x58, 0x50,0,0,1, 100);
+        check(phone.step == 12);
+        sink.volumeChanged(); // Android's step is close enough
+        check(replies.isEmpty());
+        phone.limit = 10;
+        send(70, 0x80,0x11,0x0e, 0,0x48,0,0,0x19,0x58, 0x50,0,0,1, 127);
+        expect(327, 0x82,0x11,0x0e, 9,0x48,0,0,0x19,0x58, 0x50,0,0,1, 85); // what Android allowed
+        sink.volumeChanged();
+        check(replies.isEmpty());
+        phone.step = 3;
+        sink.volumeChanged();
+        expect(327, 0x62,0x11,0x0e, 13,0x48,0,0,0x19,0x58, 0x31,0,0,2, 13,25);
+        phone.step = 4;
+        sink.volumeChanged(); // one answer for each registration
+        check(replies.isEmpty());
+        send(1, 6,11,4,0, 70,0,71,1);
+        expect(1, 7,11,4,0, 70,0,71,1);
+        check(!sink.controlsVolume() && pauses == 0);
+        sink.volumeChanged();
+        check(replies.isEmpty());
+    }
+
     private BluetoothSinkTest(Headset headset) { sink = new BluetoothSink(this, headset); }
 
     private static byte[] join(byte[]... parts) {
@@ -62,8 +152,9 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         open(64, 1);
         send(64, 4,0,1,0,14, 0,1,0,3,3,0, 0x35,5,10,0xa0,0,0xaf,0xff,0);
         expect(1, 2,2,4,0, 1,0,68,0);
-        if (known) expect(321, 5,0,1,0,31, 0,28,0x35,26, 9,0xa0,0,10,0x5e,0xfb,0x30,0xff,
-                9,0xa0,1,11,0,0,0,0,0x1b,0x7c,0x7c,0, 9,0xaf,0xff,9,0,2, 0);
+        // With a volume of its own the guest is not to scale the samples.
+        if (known) expect(321, 5,0,1,0,31, 0,28,0x35,26, 9,0xa0,0,10,phone == null ? 0x5e : 0x5a,0xfb,0x30,0xff,
+                9,0xa0,1,11,0,0,0,0,phone == null ? 0x1b : 0x13,0x7c,0x7c,0, 9,0xaf,0xff,9,0,2, 0);
         else expect(321, 5,0,1,0,5, 0,2,0x35,0, 0);
     }
 
@@ -750,6 +841,12 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         Headset airpods = new Headset();
         airpods.identity = new int[]{0x102, 1, 0x4c, 0x2027, 0x429};
         new BluetoothSinkTest(airpods).headsetFeatures(true);
+        new BluetoothSinkTest(new Phone(), airpods).headsetFeatures(true);
+        new BluetoothSinkTest(new Phone(), new Headset()).volumeRecords(2);
+        BluetoothSinkTest speaker = new BluetoothSinkTest(new Phone(), null);
+        speaker.volumeRecords(0);
+        speaker.volumeControl();
+        speaker.stream();
         headset.headsetChannel(real);
         headset.stream();
         connectsToGuest();

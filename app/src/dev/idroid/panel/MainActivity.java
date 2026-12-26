@@ -1704,7 +1704,8 @@ public class MainActivity extends Activity {
             boolean landing = android.os.SystemClock.uptimeMillis() - guestAt < 1500;
             // Not before the answer to whose volume is newer: until then the phone's step is
             // not the one iOS is to get.
-            if (linkDecided && volumeAtHide < 0 && !landing
+            // A headset takes the volume itself. iOS's own follows once that has gone.
+            if (linkDecided && volumeAtHide < 0 && !landing && !BluetoothOutput.controlsVolume()
                     && (sentVolume < 0 || Math.abs(v - sentVolume) > 0.5f / maxVolume)) {
                 sentVolume = v;
                 saveSentVolume(v);
@@ -1780,6 +1781,7 @@ public class MainActivity extends Activity {
         int atHide = volumeAtHide;
         volumeAtHide = -1;  // the question is answered once, for this link
         try {
+            if (BluetoothOutput.controlsVolume()) return;  // what iOS replays is its speaker's
             // The phone's level when iOS's was last the one applied: the step at iDroid
             // going behind, or — after a process that died there has no such field — the
             // one it last told iOS.
@@ -1818,6 +1820,7 @@ public class MainActivity extends Activity {
         } else if (muteReplay) {
             muteReplay = false;  // no replay came: a record of iOS's own is not one to drop
         }
+        if (BluetoothOutput.controlsVolume()) return;  // its speaker's, not the headset's
         guestVolume = v;
         guestAt = android.os.SystemClock.uptimeMillis();
         sentVolume = v;  // what the phone has now came from iOS

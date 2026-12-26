@@ -619,7 +619,18 @@ its actual routes before each write. Android controls encoding and
 transmission to the physical headset. This covers media playback only.
 The guest sends in real time, also while Android's stream still starts, so
 `BluetoothPace` skips ahead when more than 300 ms are waiting.
-There is no call audio, microphone, AVRCP or LE Audio support.
+There is no call audio, microphone or LE Audio support.
+
+The sink also offers AVRCP absolute volume, so iOS sends full-scale samples
+and sets Android's media volume. Otherwise both would lower the sound, and it
+would jump as the guest switches between the headset and its speaker. iOS
+starts from Android's level when it connects and hears of later changes. The
+level it reports for its own speaker is ignored meanwhile, and gets Android's
+once the headset has gone. Key presses are not passed on.
+
+The link stays up without the panel, because iOS does not connect to a lost
+headset again by itself. While no panel is on the screen its sound follows the
+same setting as the speaker's. A link to an accessory still ends with the focus.
 
 Apple and Beats headsets also have a control service on L2CAP PSM 0x1001.
 iOS renders Spatial Audio itself, but only offers it once the headset
@@ -637,7 +648,8 @@ the reported features if the link itself does not look like an Apple headset.
 The panel therefore passes the company of the headset's Device ID to the
 virtual controller. Apple's Device ID record also lists features that
 Android does not return, so the sink holds those of the models it knows,
-currently AirPods Pro A3064. Messages from the headset can fill the 2582
+currently AirPods Pro A3064. It leaves out the two bits that let iOS scale the
+samples itself instead of setting the headset's volume. Messages from the headset can fill the 2582
 bytes 24B156 accepts there, not just the 1000 of the other channels. A longer
 one ends the control channel. Android has no
 public API for this. If a hidden call fails or the headset refuses the
