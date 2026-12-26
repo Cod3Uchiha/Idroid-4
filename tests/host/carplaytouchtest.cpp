@@ -1082,6 +1082,22 @@ int main() {
   assert(tracked[0].down && tracked[1].down);
   assert(sparse_noid_tracker.decode(par_noid_layout, make_par_noid(0, 200, 300, 1, 840, 700, 1), tracked));
   assert(!tracked[0].down && tracked[1].down && tracked[1].x == 0.84f);
+  // Slot-indexed packed cc=1 report with an over-budget trailing slot: when slot 0 lifts
+  // while slot 1 stays unchanged, slot 1 must remain suppressed (including on repeats) until
+  // its raw coordinates change.
+  TouchTracker noid_stale_tracker{};
+  assert(noid_stale_tracker.decode(par_noid_layout, make_par_noid(1, 200, 300, 1, 800, 700, 1), tracked));
+  assert(tracked[0].down && !tracked[1].down && noid_stale_tracker.stale_trailing[1].valid &&
+         noid_stale_tracker.stale_trailing[1].raw_x == 800);
+  assert(noid_stale_tracker.decode(par_noid_layout, make_par_noid(0, 200, 300, 1, 800, 700, 1), tracked));
+  assert(!tracked[0].down && !tracked[1].down && !noid_stale_tracker.in_split_frame &&
+         noid_stale_tracker.pending_contacts == 0);
+  assert(noid_stale_tracker.decode(par_noid_layout, make_par_noid(0, 200, 300, 1, 800, 700, 1), tracked));
+  assert(!tracked[0].down && !tracked[1].down);
+  assert(noid_stale_tracker.decode(par_noid_layout, make_par_noid(0, 200, 300, 1, 820, 710, 1), tracked));
+  assert(!tracked[0].down && tracked[1].down && tracked[1].x == 0.82f && tracked[1].y == 0.71f);
+  assert(noid_stale_tracker.decode(par_noid_layout, make_par_noid(0, 0, 0, 0, 0, 0, 0), tracked));
+  assert(!tracked[0].down && !tracked[1].down);
 
   ButtonArrayGroup extreme_group{};
   extreme_group.logical_min = INT32_MIN;

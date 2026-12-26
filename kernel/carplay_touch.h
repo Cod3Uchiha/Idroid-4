@@ -917,7 +917,7 @@ struct TouchTracker {
               read_ubits(payload, payload_len, sl.y.bit_offset, sl.y.bit_size)};
     };
     auto matches_stale = [&](uint32_t idx, const TouchSlotLayout& sl) -> bool {
-      if (idx >= kMaxTouchSlots || !sl.slot.present || !stale_trailing[idx].valid) return false;
+      if (idx >= kMaxTouchSlots || !stale_trailing[idx].valid) return false;
       const StaleSlot cur = snap_slot(sl);
       const StaleSlot& prev = stale_trailing[idx];
       return cur.cid == prev.cid && cur.raw_x == prev.raw_x && cur.raw_y == prev.raw_y;
@@ -975,11 +975,15 @@ struct TouchTracker {
     }
 
     auto skip_stale_trailing = [&](uint32_t idx, const TouchSlotLayout& sl) -> bool {
-      if (idx < cc_consume || !sl.slot.present) return false;
-      uint32_t cid = read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size);
-      return contains_id(prefix_released_ids, prefix_released_count, cid) ||
-             contains_id(prefix_down_ids, prefix_down_count, cid) ||
-             matches_stale(idx, sl);
+      if (idx < cc_consume) return false;
+      if (sl.slot.present) {
+        uint32_t cid = read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size);
+        if (contains_id(prefix_released_ids, prefix_released_count, cid) ||
+            contains_id(prefix_down_ids, prefix_down_count, cid)) {
+          return true;
+        }
+      }
+      return matches_stale(idx, sl);
     };
 
     // Pre-scan all contact IDs reported down in this packet so an unused
@@ -1017,7 +1021,7 @@ struct TouchTracker {
           continue;
         }
         if (down_seen >= max_down_contacts) {
-          if (i >= cc_consume && sl.slot.present) next_stale_trailing[i] = snap_slot(sl);
+          if (i >= cc_consume && i < kMaxTouchSlots) next_stale_trailing[i] = snap_slot(sl);
           continue;
         }
         ++down_seen;
