@@ -147,6 +147,19 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         return out.toByteArray();
     }
 
+    // Another model that iOS expects to prove itself gets just the bits for that.
+    private static void otherModel(int source, int vendor, int product, boolean proves) throws IOException {
+        Headset other = new Headset();
+        other.identity = new int[]{0x103, source, vendor, product, 1};
+        BluetoothSinkTest test = new BluetoothSinkTest(new Phone(), other);
+        test.open(64, 1);
+        test.send(64, 4,0,1,0,14, 0,1,0,3,3,0, 0x35,5,10,0xa0,0,0xaf,0xff,0);
+        test.expect(1, 2,2,4,0, 1,0,68,0);
+        if (proves) test.expect(321, 5,0,1,0,25, 0,22,0x35,20, 9,0xa0,0,10,0,0,0x10,0,
+                9,0xa0,1,11,0,0,0,0,0,0,0x10,0, 0);
+        else test.expect(321, 5,0,1,0,5, 0,2,0x35,0, 0);
+    }
+
     // Android leaves out the feature lists. Only a known model gets them.
     private void headsetFeatures(boolean known) throws IOException {
         open(64, 1);
@@ -842,6 +855,12 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         airpods.identity = new int[]{0x102, 1, 0x4c, 0x2027, 0x429};
         new BluetoothSinkTest(airpods).headsetFeatures(true);
         new BluetoothSinkTest(new Phone(), airpods).headsetFeatures(true);
+        otherModel(1, 0x4c, 0x2014, true);
+        otherModel(1, 0x4c, 0x2037, true);
+        otherModel(1, 0x4c, 0x200e, false);
+        otherModel(1, 0x4c, 0x201f, false);
+        otherModel(2, 0x4c, 0x2014, false);
+        otherModel(1, 0x4d, 0x2014, false);
         new BluetoothSinkTest(new Phone(), new Headset()).volumeRecords(2);
         BluetoothSinkTest speaker = new BluetoothSinkTest(new Phone(), null);
         speaker.volumeRecords(0);

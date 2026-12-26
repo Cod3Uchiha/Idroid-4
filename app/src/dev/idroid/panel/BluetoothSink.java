@@ -544,6 +544,9 @@ final class BluetoothSink {
     // and then ignores what the headset reports. Android parses only the
     // standard attributes, and an L2CAP socket to SDP would replace Android's
     // own SDP callbacks. These values are what AirPods Pro A3064 answered.
+    // The other models that must support it get only that bit and the one that
+    // iOS takes for granted with older models. iOS then asks the headset
+    // itself, and one that cannot answer is still not genuine.
     private static final int[] APPLE_AIRPODS = {1, 0x4c, 0x2027};
     private static final byte[][] FEATURES = {
             bytes(9,0xa0,0, 10,0x5e,0xfb,0x30,0xff),
@@ -559,11 +562,21 @@ final class BluetoothSink {
             FEATURES[2]
     };
 
+    private static final int[] AUTHENTICATING = {
+            0x2014, 0x2019, 0x201b, 0x201d, 0x201e, 0x2020, 0x2024, 0x2028, 0x202d, 0x2030, 0x2032, 0x2036, 0x2037
+    };
+    private static final byte[][] AUTHENTICATION = {
+            bytes(9,0xa0,0, 10,0,0,0x10,0),
+            bytes(9,0xa0,1, 11,0,0,0,0,0,0,0x10,0)
+    };
+
     private static byte[][] identity(int[] id, boolean ownVolume) {
-        byte[][] record = standardIdentity(id);
-        if (!Arrays.equals(Arrays.copyOfRange(id, 1, 4), APPLE_AIRPODS)) return record;
-        byte[][] all = Arrays.copyOf(record, record.length + FEATURES.length);
-        System.arraycopy(ownVolume ? OWN_VOLUME : FEATURES, 0, all, record.length, FEATURES.length);
+        byte[][] record = standardIdentity(id), features = {};
+        if (Arrays.equals(Arrays.copyOfRange(id, 1, 4), APPLE_AIRPODS)) features = ownVolume ? OWN_VOLUME : FEATURES;
+        else if (id[1] == APPLE_AIRPODS[0] && id[2] == APPLE_AIRPODS[1]
+                && Arrays.binarySearch(AUTHENTICATING, id[3]) >= 0) features = AUTHENTICATION;
+        byte[][] all = Arrays.copyOf(record, record.length + features.length);
+        System.arraycopy(features, 0, all, record.length, features.length);
         return all;
     }
 

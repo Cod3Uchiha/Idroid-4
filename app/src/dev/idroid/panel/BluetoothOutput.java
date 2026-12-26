@@ -9,15 +9,19 @@ import android.bluetooth.EncryptionStatus;
 import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.net.LocalSocket;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
 import android.system.StructPollfd;
+import android.util.Log;
 
 import java.io.FileDescriptor;
 import java.io.IOException;
@@ -46,6 +50,7 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     private volatile boolean stopped;
     private volatile boolean blurred; // the panel has lost its focus since this link opened
     private AudioTrack track;
+    private final BluetoothFocus focus;
     private BluetoothPace pace; // owner thread, as written
     private int written; // frames, wraps like the playback position
 
@@ -56,6 +61,38 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
         fd = socket.getFileDescriptor();
         generation = Kernel.generation();
         this.car = car;
+        focus = new BluetoothFocus(new Focus());
+    }
+
+    private final class Focus implements BluetoothFocus.Host {
+        private final AudioManager manager = context.getSystemService(AudioManager.class);
+        private AudioFocusRequest request;
+
+        @Override public int request(int claim) {
+            if (manager == null) return BluetoothFocus.GRANTED;
+            request = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(MEDIA)
+                    .setOnAudioFocusChangeListener(change -> focus.changed(claim, change),
+                            new Handler(Looper.getMainLooper()))
+                    .setWillPauseWhenDucked(true) // the track's own volume does it
+                    .setAcceptsDelayedFocusGain(true).build();
+            return manager.requestAudioFocus(request);
+        }
+
+        @Override public void abandon() {
+            if (request != null) manager.abandonAudioFocusRequest(request);
+            request = null;
+        }
+
+        @Override public void pause() {
+            new Thread(() -> {
+                try {
+                    PanelLink.tap(PanelLink.socketPath(context), PanelLink.USAGE_PAUSE);
+                } catch (IOException e) {
+                    Log.w("iDroid", "iOS was not told to pause", e);
+                }
+            }, "bt-pause").start();
+        }
     }
 
     private static boolean matches(AudioDeviceInfo port, BluetoothDevice device) {
@@ -262,6 +299,7 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
         // for every batch, including after the track has started playing.
         List<AudioDeviceInfo> routes = player.getRoutedDevices();
         if (routes.size() != 1 || !matches(routes.get(0), device) || stopped) throw new IOException();
+        player.setVolume(focus.play(samples, count, SystemClock.elapsedRealtime()));
         // Never wait for the player. The guest's next packets would queue up behind it.
         if (!pace.play(samples, count, written - player.getPlaybackHeadPosition())) return;
         int n = player.write(samples, 0, count, AudioTrack.WRITE_NON_BLOCKING);
@@ -270,6 +308,7 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     }
 
     @Override public synchronized void pause() {
+        focus.release();
         AudioTrack player = track;
         track = null;
         if (player != null) {

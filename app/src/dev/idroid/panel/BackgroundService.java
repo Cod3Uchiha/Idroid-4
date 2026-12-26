@@ -91,6 +91,7 @@ public class BackgroundService extends Service {
             @Override public void onPlaying() { s.main.post(s::audioChanged); }
             // iOS does not know of Android's focus and would play on unheard.
             @Override public void onFocusLost() {
+                if (BluetoothOutput.controlsVolume()) return; // to its own headset
                 s.main.post(() -> s.tap(PanelLink.USAGE_PAUSE));
             }
         });
