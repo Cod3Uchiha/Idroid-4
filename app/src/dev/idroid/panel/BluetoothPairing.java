@@ -111,6 +111,8 @@ final class BluetoothPairing extends BroadcastReceiver {
     void select(LocalSocket socket, byte[] request, long requestedAt) {
         if (!audio.recent(request, requestedAt)
                 || pending != 0 || !focused || selected != null || offered) {
+            // iOS also comes by itself, right after a headset was away.
+            away(socket, request);
             close(socket);
             return;
         }
@@ -124,6 +126,7 @@ final class BluetoothPairing extends BroadcastReceiver {
             stopCarInquiry();
         }
         if (Build.VERSION.SDK_INT < 37 && incoming == null) {
+            away(socket, request);
             close(socket);
             return;
         }
@@ -162,10 +165,8 @@ final class BluetoothPairing extends BroadcastReceiver {
             }
             BluetoothDevice saved = adapter.getRemoteDevice(Arrays.copyOfRange(request, 1, 7));
             if (BluetoothOutput.keySize(activity, saved) == 0) {
-                // Away from Android, or its sound goes elsewhere. iOS says
-                // that it is not in reach and keeps the association.
-                if (saved.getBondState() == BluetoothDevice.BOND_BONDED && open())
-                    Os.write(peer.getFileDescriptor(), new byte[]{'T'}, 0, 1);
+                // Away from Android, or its sound goes elsewhere.
+                away(peer, request);
                 stop();
                 return;
             }
@@ -173,8 +174,22 @@ final class BluetoothPairing extends BroadcastReceiver {
             resume = !routed;
             listen(10);
             offer();
-        } catch (ErrnoException | IOException | RuntimeException unavailable) {
+        } catch (RuntimeException unavailable) {
             stop();
+        }
+    }
+
+    // A headset that Android has saved is just not in reach. After any other
+    // refusal iOS takes its key for wrong and offers only to forget it.
+    private void away(LocalSocket socket, byte[] request) {
+        try {
+            BluetoothAdapter adapter = BluetoothLink.adapter(activity);
+            if (adapter != null && request.length == 7 && request[0] == 'C'
+                    && adapter.getRemoteDevice(Arrays.copyOfRange(request, 1, 7)).getBondState()
+                    == BluetoothDevice.BOND_BONDED)
+                Os.write(socket.getFileDescriptor(), new byte[]{'T'}, 0, 1);
+        } catch (ErrnoException | IOException | RuntimeException gone) {
+            // The guest gave up, or Android's Bluetooth is off.
         }
     }
 

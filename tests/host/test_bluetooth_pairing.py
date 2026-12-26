@@ -143,8 +143,9 @@ STUBS = {
         public static int poll(StructPollfd[] fds, int timeout) throws ErrnoException { return 0; }
         public static int read(java.io.FileDescriptor fd, byte[] b, int o, int l)
                 throws ErrnoException, java.io.IOException { return 0; }
+        public static final java.io.ByteArrayOutputStream written = new java.io.ByteArrayOutputStream();
         public static int write(java.io.FileDescriptor fd, byte[] b, int o, int l)
-                throws ErrnoException, java.io.IOException { return l; }
+                throws ErrnoException, java.io.IOException { written.write(b, o, l); return l; }
     """,
     "android.bluetooth.BluetoothClass": """
         public int getDeviceClass() { return 0x240404; }
@@ -234,7 +235,12 @@ STUBS = {
         public boolean isEnabled() { return enabled; }
         public int getScanMode() { return scanMode; }
         public boolean isDiscovering() { return false; }
-        public BluetoothDevice getRemoteDevice(byte[] addr) { return new BluetoothDevice(); }
+        public int remoteBond = BluetoothDevice.BOND_BONDED;
+        public BluetoothDevice getRemoteDevice(byte[] addr) {
+            BluetoothDevice d = new BluetoothDevice();
+            d.bondState = remoteBond;
+            return d;
+        }
         public BluetoothServerSocket listenUsingRfcommWithServiceRecord(String name, java.util.UUID uuid) {
             return new BluetoothServerSocket();
         }
@@ -264,7 +270,8 @@ STUBS = {
     "dev.idroid.panel.BluetoothOutput": """
         BluetoothOutput(android.content.Context c, android.bluetooth.BluetoothDevice d,
                 android.net.LocalSocket s, BluetoothCarPlay.Session car) {}
-        static int keySize(android.content.Context c, android.bluetooth.BluetoothDevice d) { return 16; }
+        static int keySize = 16;
+        static int keySize(android.content.Context c, android.bluetooth.BluetoothDevice d) { return keySize; }
         boolean focus(boolean foreground) { return foreground; }
         boolean stays() { return false; }
         void stop() {}
@@ -487,6 +494,24 @@ public final class PairingReplay {
         live.close();
         pairing.stopCarInquiry();
         check(again.closed && srv7.closed, "closing the session and the inquiry releases both sockets");
+
+        // A saved headset that is away from Android is out of reach, when the
+        // user taps it and when iOS tries again by itself.
+        android.os.Build.VERSION.SDK_INT = 37;
+        BluetoothOutput.keySize = 0;
+        android.system.Os.written.reset();
+        byte[] page = {'C', 1, 2, 3, 4, 5, 6};
+        pairing.audio.input(android.os.SystemClock.elapsedRealtime());
+        for (int i = 1; i <= 3; ++i) {
+            LocalSocket paged = new LocalSocket();
+            pairing.select(paged, page, android.os.SystemClock.elapsedRealtime());
+            check(paged.closed && "TTT".substring(0, i).equals(android.system.Os.written.toString()),
+                    "a saved headset that is away must be out of reach, page " + i);
+        }
+        BluetoothLink.adapter(act).remoteBond = android.bluetooth.BluetoothDevice.BOND_NONE;
+        LocalSocket unknown = new LocalSocket();
+        pairing.select(unknown, page, android.os.SystemClock.elapsedRealtime());
+        check(unknown.closed && android.system.Os.written.size() == 3, "other peers are refused as before");
 
         System.out.println("PairingReplay: ok");
     }
