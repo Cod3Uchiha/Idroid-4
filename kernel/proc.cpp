@@ -1721,7 +1721,7 @@ static void clear_assumed_identity();
     if (trap::entitlement(resolved, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
   if (trap::entitlement(resolved, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
   if (profile) set_sandboxed();
-  sandbox::on_exec(resolved);
+  sandbox::on_exec(resolved, argc, argv);
   probes_enable(only_matches(resolved));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
