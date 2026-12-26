@@ -22,6 +22,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -44,6 +46,9 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
     private static BluetoothDevice known;
     private static int[] knownIdentity;
 
+    private static FutureTask<int[]> search; // main thread
+    private static BluetoothDevice searched;
+
     private final BluetoothDevice device;
     private final int[] identity;
     private final FileDescriptor[] wake;
@@ -61,19 +66,45 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
      * not on the main thread. Null for any other headset or without an
      * answer. The guest then keeps its ordinary audio sink.
      */
-    static synchronized BluetoothHeadset find(Context context, BluetoothDevice device) {
+    static BluetoothHeadset find(Context context, BluetoothDevice device) {
         try {
-            ParcelUuid[] services = device.getUuids();
-            if (services == null || !Arrays.asList(services).contains(SERVICE)) return null;
-            if (!device.equals(known)) {
-                int[] identity = lookup(context, device);
-                if (identity == null) return null;
-                known = device;
-                knownIdentity = identity;
-            }
-            return new BluetoothHeadset(device, knownIdentity);
+            int[] identity = identify(context, device);
+            return identity == null ? null : new BluetoothHeadset(device, identity);
         } catch (ErrnoException | RuntimeException unavailable) {
             return null;
+        }
+    }
+
+    private static synchronized int[] identify(Context context, BluetoothDevice device) {
+        ParcelUuid[] services = device.getUuids();
+        if (services == null || !Arrays.asList(services).contains(SERVICE)) return null;
+        if (!device.equals(known)) {
+            int[] identity = lookup(context, device);
+            if (identity == null) return null;
+            known = device;
+            knownIdentity = identity;
+        }
+        return knownIdentity;
+    }
+
+    /**
+     * The Bluetooth company number in the headset's Device ID, 0 without one
+     * or -1 while Android still looks. Main thread, call again until then.
+     */
+    static int company(Context context, BluetoothDevice device) {
+        if (!device.equals(searched)) {
+            FutureTask<int[]> next = new FutureTask<>(() -> identify(context, device));
+            new Thread(next, "bt-identity").start();
+            search = next;
+            searched = device;
+        }
+        if (!search.isDone()) return -1;
+        searched = null; // a later connection looks again after a failure
+        try {
+            int[] identity = search.get();
+            return identity == null || identity[1] != 1 ? 0 : identity[2];
+        } catch (InterruptedException | ExecutionException unavailable) {
+            return 0;
         }
     }
 

@@ -630,8 +630,14 @@ same service on the real headset when `bluetoothd` asks for it. With its
 and leaves the connection to the headset. iOS answers a lookup of that service
 only during its own lookup of the headset, so the panel starts it then. Once
 audio is set up it connects the real headset to the service. Messages
-pass through unchanged in both directions and are never logged, so model,
-features and the authenticity check are the headset's own. Android has no
+pass through unchanged in both directions and are never logged, so the
+reported model and features and the answer to iOS's cryptographic
+authenticity check are the headset's own. iOS skips that check and ignores
+the reported features if the link itself does not look like an Apple headset.
+The panel therefore passes the company of the headset's Device ID to the
+virtual controller. Apple's Device ID record also lists features that
+Android does not return, so the sink holds those of the models it knows,
+currently AirPods Pro A3064. Android has no
 public API for this. If a hidden call fails or the headset refuses the
 channel, the guest keeps the plain audio sink. The rendered audio still
 takes the SBC path above.

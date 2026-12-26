@@ -494,7 +494,27 @@ final class BluetoothSink {
             bytes(9,0,5, 0x35,3,0x19,0x10,2)
     };
 
+    // Apple adds feature lists to the Device ID record. 24B156 treats a model
+    // that must support its authentication but does not list it as not genuine,
+    // and then ignores what the headset reports. Android parses only the
+    // standard attributes, and an L2CAP socket to SDP would replace Android's
+    // own SDP callbacks. These values are what AirPods Pro A3064 answered.
+    private static final int[] APPLE_AIRPODS = {1, 0x4c, 0x2027};
+    private static final byte[][] FEATURES = {
+            bytes(9,0xa0,0, 10,0x5e,0xfb,0x30,0xff),
+            bytes(9,0xa0,1, 11,0,0,0,0,0x1b,0x7c,0x7c,0),
+            bytes(9,0xaf,0xff, 9,0,2)
+    };
+
     private static byte[][] identity(int[] id) {
+        byte[][] record = standardIdentity(id);
+        if (!Arrays.equals(Arrays.copyOfRange(id, 1, 4), APPLE_AIRPODS)) return record;
+        byte[][] all = Arrays.copyOf(record, record.length + FEATURES.length);
+        System.arraycopy(FEATURES, 0, all, record.length, FEATURES.length);
+        return all;
+    }
+
+    private static byte[][] standardIdentity(int[] id) {
         return new byte[][]{
                 bytes(9,0,0, 10,0,1,0,3),
                 bytes(9,0,1, 0x35,3,0x19,0x12,0),

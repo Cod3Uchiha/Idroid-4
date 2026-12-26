@@ -529,6 +529,7 @@ int main() {
   auto resume = [&](bool saved, bool reported = false, bool serial = false) {
     page();
     if (serial) send_bytes(offer, {'S'});
+    if (reported && !serial) send_bytes(offer, {'M',0x4c,0});  // the headset's company
     if (serial && reported) send_bytes(offer, {1,2,3,4,5,6,4,1,0x24,'C'});
     else if (reported) send_bytes(offer, {1,2,3,4,5,6,4,4,0x24,'B'});
     else send_bytes(offer, {'R'});
@@ -542,7 +543,18 @@ int main() {
   resume(false);  // an Android record alone must never create a guest key
   assert(event(rx) == down);
   ended(offer);
+  auto company = [&](Bytes expected) {
+    send_bytes(tx, {1,0x1d,4,2,1,0});
+    assert(event(rx) == Bytes({4,15,4,0,1,0x1d,4}));
+    assert(event(rx) == Bytes({4,12,8,0,1,0,9,expected[0],expected[1],0,0}));
+  };
+  resume(true);
+  company({0xff,0xff});  // never a guess
+  send_bytes(offer, {'Y'});
+  assert(event(rx) == down);
+  ended(offer);
   resume(true, true);  // a saved row was also reported as the active sink
+  company({0x4c,0});
   send_bytes(offer, {'A',16});
   assert(!ready(rx, 30));
   assert(command(0x0c27, {1,0}) == Bytes({4,14,8,1,0x27,12,0,1,0,0,0}));

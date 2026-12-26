@@ -189,6 +189,14 @@ public class HeadsetReplay {
         return d;
     }
 
+    static int company(BluetoothDevice d) throws Exception {
+        for (long end = System.nanoTime() + 5_000_000_000L; System.nanoTime() < end; Thread.sleep(1)) {
+            int company = BluetoothHeadset.company(context, d);
+            if (company >= 0) return company;
+        }
+        throw new AssertionError("company lookup");
+    }
+
     static BluetoothSocket socket(BluetoothDevice d) throws Exception {
         BluetoothSocket s = d.sockets.poll(5, TimeUnit.SECONDS);
         check(s != null && s.psm == 0x1001, "control socket");
@@ -238,6 +246,8 @@ public class HeadsetReplay {
         BluetoothHeadset h = BluetoothHeadset.find(context, d);
         check(h != null && Arrays.equals(h.identity(), new int[]{0x103, 1, 0x1234, 0x5678, 0x9abc}), "identity");
         int lookups = context.registered;
+        check(company(d) == 0x1234 && context.registered == lookups, "the headset's own company");
+        check(company(other) == 0, "no company without the control service");
         BluetoothHeadset again = BluetoothHeadset.find(context, d);
         check(again != null && context.registered == lookups, "one lookup per headset");
         again.release();

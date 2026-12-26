@@ -387,6 +387,19 @@ final class BluetoothPairing extends BroadcastReceiver {
                     stop();
                     return;
                 }
+                if (selected != null && car == null) {
+                    // The guest asks for the company before it authenticates.
+                    int company = BluetoothHeadset.company(activity, bonded);
+                    if (company < 0 && open()) {
+                        handler.postDelayed(route, 50);
+                        return;
+                    }
+                    if (company > 0 && Os.write(peer.getFileDescriptor(),
+                            new byte[]{'M', (byte) company, (byte) (company >> 8)}, 0, 3) != 3) {
+                        stop();
+                        return;
+                    }
+                }
                 BluetoothClass cls = bonded.getBluetoothClass();
                 if (car != null && Os.write(peer.getFileDescriptor(), new byte[]{'S'}, 0, 1) != 1) {
                     stop();

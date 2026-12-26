@@ -42,7 +42,8 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
     private static final class Headset implements BluetoothSink.Headset {
         int opens, closes;
         byte[] sent;
-        @Override public int[] identity() { return new int[]{0x103, 1, 0x1234, 0x5678, 0x9abc}; } // made up
+        int[] identity = {0x103, 1, 0x1234, 0x5678, 0x9abc}; // made up
+        @Override public int[] identity() { return identity; }
         @Override public void open() { ++opens; }
         @Override public void send(byte[] message) { sent = message; }
         @Override public void close() { ++closes; }
@@ -54,6 +55,16 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         for (byte[] part : parts) out.write(part, 0, part.length);
         return out.toByteArray();
+    }
+
+    // Android leaves out the feature lists. Only a known model gets them.
+    private void headsetFeatures(boolean known) throws IOException {
+        open(64, 1);
+        send(64, 4,0,1,0,14, 0,1,0,3,3,0, 0x35,5,10,0xa0,0,0xaf,0xff,0);
+        expect(1, 2,2,4,0, 1,0,68,0);
+        if (known) expect(321, 5,0,1,0,31, 0,28,0x35,26, 9,0xa0,0,10,0x5e,0xfb,0x30,0xff,
+                9,0xa0,1,11,0,0,0,0,0x1b,0x7c,0x7c,0, 9,0xaf,0xff,9,0,2, 0);
+        else expect(321, 5,0,1,0,5, 0,2,0x35,0, 0);
     }
 
     private void headsetRecords() throws IOException {
@@ -729,6 +740,10 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         Headset real = new Headset();
         BluetoothSinkTest headset = new BluetoothSinkTest(real);
         headset.headsetRecords();
+        new BluetoothSinkTest(new Headset()).headsetFeatures(false);
+        Headset airpods = new Headset();
+        airpods.identity = new int[]{0x102, 1, 0x4c, 0x2027, 0x429};
+        new BluetoothSinkTest(airpods).headsetFeatures(true);
         headset.headsetChannel(real);
         headset.stream();
         connectsToGuest();

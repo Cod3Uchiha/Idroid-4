@@ -269,6 +269,9 @@ STUBS = {
         void stop() {}
         public void run() {}
     """,
+    "dev.idroid.panel.BluetoothHeadset": """
+        static int company(android.content.Context c, android.bluetooth.BluetoothDevice d) { return 0; }
+    """,
     "dev.idroid.panel.BluetoothRfcomm": """
         interface Factory { Accessory open(GuestPort toGuest) throws java.io.IOException; }
         interface Accessory { void send(byte[] data) throws java.io.IOException; void close(); }

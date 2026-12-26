@@ -411,6 +411,7 @@ struct ClassicPairing {
   bool serial_peer = false;
   uint8_t key_size = 0;
   uint16_t flush_timeout = 0;
+  uint16_t manufacturer = 0xffff;  // of the peer's controller, if the panel knows
   // The audio sink negotiates a 1000-byte MTU. Reassemble the 251-byte
   // ACL fragments before passing a single packet to the panel.
   uint8_t pdu[1004]{};
@@ -631,7 +632,7 @@ struct ClassicPairing {
         return send_event(events, changed, sizeof changed);
       }
       uint8_t features[] = {4, 11, 11, 0, 1,0, uint8_t(outgoing ? 4 : 0),0,0,0x40,0,0,9,0};
-      constexpr uint8_t version[] = {4, 12, 8, 0, 1,0, 9, 0xff,0xff, 0,0};
+      uint8_t version[] = {4, 12, 8, 0, 1,0, 9, uint8_t(manufacturer),uint8_t(manufacturer >> 8), 0,0};
       return op == 0x041b ? send_event(events, features, sizeof features)
                           : send_event(events, version, sizeof version);
     }
@@ -884,6 +885,10 @@ void* serve(void* opaque) {
           // one bounded wait for the selected A2DP output, even on a late bond.
           classic.routing = true;
           classic.deadline = now + std::chrono::seconds(12);
+        } else if (n == 3 && record[0] == 'M' && paging) {
+          // The company in the peer's own Device ID. The guest asks for it
+          // before authentication, so it has to come before the offer.
+          classic.manufacturer = record[1] | record[2] << 8;
         } else if (n == 1 && record[0] == 'R' && paging && !classic.routing) {
           // Only a positive Link Key Request Reply can resume an existing
           // audio route. Do not import Android's list of paired devices.
