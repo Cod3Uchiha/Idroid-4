@@ -149,6 +149,7 @@ static std::mutex g_swap_test_lock;
 static std::condition_variable g_swap_test_cv;
 static pthread_t g_swap_main_tid;
 static bool g_swap_track_presents = false;
+static bool g_combined_swaps = false;
 static std::vector<uint32_t> g_swap_presented;
 static std::vector<std::pair<uint64_t, uint64_t>> g_swap_signaled;
 static uint32_t g_swap_block_on_surface = 0;
@@ -211,9 +212,21 @@ void event_signal(uint64_t name, uint64_t value) {
   }
   g_swap_test_cv.notify_all();
 }
-gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t,
-                                 uint32_t, uint64_t) {
-  return gpulink::SwapResult::Separate;
+gpulink::SwapResult swap_surface(uint32_t surface, uint64_t, uint64_t, uint64_t wait_name, uint64_t wait_value,
+                                 uint32_t timeout, uint64_t signal_name, uint64_t signal_value, uint32_t, uint64_t) {
+  if (!g_combined_swaps) return gpulink::SwapResult::Separate;
+  return gpulink::run_swap(
+      [&] { return event_wait(wait_name, wait_value, timeout); },
+      [&](uint64_t* copied) {
+        bool copy = false;
+        const bool shown = present_surface(surface, &copy);
+        *copied = copy;
+        return shown;
+      },
+      [&] {
+        event_signal(signal_name, signal_value);
+        return true;
+      });
 }
 bool present_surface(uint32_t surface, bool* copied, uint64_t, uint64_t, uint32_t, uint64_t) {
   if (g_present_surface_hook) return g_present_surface_hook(surface, copied);
@@ -4022,6 +4035,86 @@ int main() {
           check_child("host resumed before queue drained and presented every subsequent swap consecutively",
                       consecutive_to_172);
         }
+        g_swap_wait_hook = nullptr;
+        g_present_surface_hook = nullptr;
+      }
+
+      // L: The host copied 172. Lose one texture with more frames queued.
+      // The first replacement must release the old front before its wait.
+      // The next can resume presentation, but only once per loss.
+      {
+        constexpr uint32_t kLost = 173, kTwice = 180, kHidden = 187, kQueued = 195;
+        static std::atomic<uint32_t> declined{0};
+        static std::atomic<bool> released{false}, notified{false};
+        static int missed_at = -1;  // both hooks run on the display thread
+        g_swap_wait_hook = [](uint64_t name, uint64_t value, uint32_t) {
+          const uint32_t first = declined.load();
+          if (name != 9 || value != first + 1) return true;
+          {
+            std::lock_guard<std::mutex> lock(g_swap_test_lock);
+            released = !g_swap_signaled.empty() && g_swap_signaled.back().first == 8 &&
+                       g_swap_signaled.back().second == 600 + first;
+          }
+          // A scan between retirement and recovery must be told of the
+          // new readable picture before another possibly blocking present.
+          if (first == kLost && hostlink::g_front_lock) {
+            hostlink::Picture pic{};
+            if (hostlink::g_front_lock(&pic))
+              hostlink::g_front_unlock();
+            else
+              missed_at = g_changed_calls;
+          }
+          return true;
+        };
+        g_present_surface_hook = [](uint32_t surface, bool* copied) {
+          if (surface == kLost + 2) notified = missed_at >= 0 && g_changed_calls > missed_at;
+          if (surface == kQueued - 1) hostlink::g_changed_hook();  // hold the previous copy
+          if (surface == kHidden) std::this_thread::sleep_for(std::chrono::milliseconds(120));
+          const bool accepts = surface != declined.load() && surface != kTwice + 2;
+          if (copied) *copied = accepts;
+          return accepts;
+        };
+        g_combined_swaps = true;
+        for (uint32_t first : {kLost, kTwice, kHidden, kQueued}) {
+          declined = first;
+          released = false;
+          // In the last case the delay precedes the refusal, unlike a hidden display.
+          const uint32_t block = first == kQueued ? first - 1 : first;
+          arm_block(block);
+          check_child("enqueue blocker", sendFrame(block, block, 0x3008, 600 + block, 0x3009, block) == 0);
+          check_child("present blocked", wait_blocked());
+          for (uint32_t s = block + 1; s <= first + 6; ++s)
+            check_child("queue replacement", sendFrame(s, s, 0x3008, 600 + s, 0x3009, s) == 0);
+          if (first == kQueued) std::this_thread::sleep_for(std::chrono::milliseconds(120));
+          unblock();
+          {
+            std::unique_lock<std::mutex> lock(g_swap_test_lock);
+            check_child("replacement copied", g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+              return !g_swap_signaled.empty() && g_swap_signaled.back().second == 606 + first;
+            }));
+            std::vector<uint32_t> attempts;
+            for (uint32_t id : g_swap_presented)
+              if (id >= first) attempts.push_back(id - first);
+            if (first == kHidden)
+              check_child("no retry after hidden wait", attempts == std::vector<uint32_t>{0, 6});
+            else if (first == kTwice)
+              check_child("second decline drains the burst", attempts == std::vector<uint32_t>{0, 2, 6});
+            else
+              check_child(first == kQueued ? "slow previous copy permits retry" : "first retry resumes the host",
+                          attempts == std::vector<uint32_t>{0, 2, 3, 4, 5, 6});
+            if (first == kLost) check_child("missed scan notified before retry", notified);
+            check_child("release before replacement wait", released);
+            std::vector<uint64_t> actual, expected;
+            for (const auto& [port, value] : g_swap_signaled)
+              if (port == 8 && value >= 600 + block) actual.push_back(value);
+            for (uint32_t s = block; s <= first + 6; ++s) expected.push_back(600 + s);
+            check_child("each release once and in order", actual == expected);
+          }
+          bool holds_ok = wait_front(first + 6);
+          for (uint32_t s = block; s < first + 6; ++s) holds_ok &= holds_of(s) == 0;
+          check_child("recovery keeps only the new front", holds_ok);
+        }
+        g_combined_swaps = false;
         g_swap_wait_hook = nullptr;
         g_present_surface_hook = nullptr;
       }
