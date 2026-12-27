@@ -647,49 +647,65 @@ int guest_env(const char* gpath, const char** out) {
     out[n++] = bluetooth::kTransport;
     return n;
   }
-  // Only SpringBoard draws the shared status bar and the Home Screen. The library keeps the
-  // stock choice where there is one, and is told where the panel has its camera hole. Respect
-  // developer overrides.
+  static bool has_systemhook_checked = false;
+  static bool has_systemhook = false;
+  if (!has_systemhook_checked) {
+    char sh_host[path::kMax];
+    has_systemhook = path::resolve("/usr/lib/SystemHook-idroid.dylib", true, sh_host) == 0 &&
+                     access(sh_host, R_OK) == 0;
+    has_systemhook_checked = true;
+  }
+  // When SystemHook-idroid.dylib is installed, it owns per-process dylib injection for
+  // status bar, camera zoom, map snapshot, AirDrop, and sensors; keep IDROID_CAMERA_HOLE
+  // in SpringBoard's environment so the status bar library still sees it.
   if (identity::phone() &&
       !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-    char host[path::kMax];
-    if (path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host) == 0 && access(host, R_OK) == 0) {
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib";
-      static const char* hole = getenv("IDROID_CAMERA_HOLE");
-      static const std::string variable = std::string("IDROID_CAMERA_HOLE=") + (hole ? hole : "");
-      if (hole) out[n++] = variable.c_str();
+    static const char* hole = getenv("IDROID_CAMERA_HOLE");
+    static const std::string variable = std::string("IDROID_CAMERA_HOLE=") + (hole ? hole : "");
+    if (hole) out[n++] = variable.c_str();
+  }
+  if (!has_systemhook) {
+    // Only SpringBoard draws the shared status bar and the Home Screen. The library keeps the
+    // stock choice where there is one, and is told where the panel has its camera hole. Respect
+    // developer overrides.
+    if (identity::phone() &&
+        !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
+      for (int i = 0; i < n; ++i)
+        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+      char host[path::kMax];
+      if (path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host) == 0 && access(host, R_OK) == 0) {
+        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib";
+      }
     }
-  }
-  // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
-  if (identity::phone() && std::string_view(gpath).ends_with("/Camera.app/Camera")) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-    char identifier[64], host[path::kMax];
-    if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
-        std::string_view(identifier) == "com.apple.camera" &&
-        path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
-  }
-  // The Maps widget can request a snapshot before loading Metal. Load its MapKit
-  // adapter at exec, only where installed and without replacing a developer's override.
-  if (identity::phone() &&
-      std::string_view(gpath).ends_with("/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget")) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-    char host[path::kMax];
-    if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
-  }
-  // AirDrop's window in the share sheet: its adapter hands what is shared to Android's Quick
-  // Share, since there is no AWDL here to find anyone with (guest/airdrop/AirDrop.m).
-  if (identity::phone() && std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-    char host[path::kMax];
-    if (path::resolve("/usr/libexec/idroid-airdrop.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-airdrop.dylib";
+    // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
+    if (identity::phone() && std::string_view(gpath).ends_with("/Camera.app/Camera")) {
+      for (int i = 0; i < n; ++i)
+        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+      char identifier[64], host[path::kMax];
+      if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
+          std::string_view(identifier) == "com.apple.camera" &&
+          path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
+        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
+    }
+    // The Maps widget can request a snapshot before loading Metal. Load its MapKit
+    // adapter at exec, only where installed and without replacing a developer's override.
+    if (identity::phone() &&
+        std::string_view(gpath).ends_with("/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget")) {
+      for (int i = 0; i < n; ++i)
+        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+      char host[path::kMax];
+      if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
+        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
+    }
+    // AirDrop's window in the share sheet: its adapter hands what is shared to Android's Quick
+    // Share, since there is no AWDL here to find anyone with (guest/airdrop/AirDrop.m).
+    if (identity::phone() && std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
+      for (int i = 0; i < n; ++i)
+        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+      char host[path::kMax];
+      if (path::resolve("/usr/libexec/idroid-airdrop.dylib", true, host) == 0 && access(host, R_OK) == 0)
+        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-airdrop.dylib";
+    }
   }
   // The JDK's ZGC on macOS takes 47-bit addresses as given and puts its heap at 4 TiB and up
   // (from 4 to 8 TiB at the least). Guest addresses end below that (vm::guest_hi; Android's
@@ -701,7 +717,7 @@ int guest_env(const char* gpath, const char** out) {
   if (vm::guest_hi() < (uint64_t{1} << 43))
     out[n++] = "_JAVA_OPTIONS=-XX:+IgnoreUnrecognizedVMOptions -XX:-UseZGC";
   // Leave explicit developer overrides alone, including those used for tracing.
-  if (identity::phone() && panel::motion_client(gpath)) {
+  if (!has_systemhook && identity::phone() && panel::motion_client(gpath)) {
     for (int i = 0; i < n; ++i)
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];
@@ -1226,17 +1242,22 @@ static int validate_exec_image_impl(const char* path_in, const char* base) {
     int resolve_error = path::resolve(interpreter.c_str(), true, resolved_host, nullptr, base);
     int exec_error = resolve_error == 0 && access(resolved_host, X_OK) != 0 ? errno : 0;
     if ((resolve_error != 0 || exec_error != 0) && g_packages_enabled) {
-      const char* fallback = nullptr;
-      if (interpreter == "/bin/sh") fallback = "/var/jb/bin/sh";
-      else if (interpreter == "/bin/bash") fallback = "/var/jb/bin/bash";
-      else if (interpreter == "/usr/bin/env") fallback = "/var/jb/usr/bin/env";
-      if (fallback) {
-        char fallback_host[path::kMax];
-        if (path::resolve(fallback, true, fallback_host, nullptr, base) == 0 &&
-            access(fallback_host, X_OK) == 0) {
-          interpreter = fallback;
-          resolve_error = 0;
-          exec_error = 0;
+      static constexpr const char* kRhRoot = "/private/var/containers/Bundle/Application/.jbroot-000114514191980C";
+      const char* rel = nullptr;
+      if (interpreter == "/bin/sh") rel = "/bin/sh";
+      else if (interpreter == "/bin/bash") rel = "/bin/bash";
+      else if (interpreter == "/usr/bin/env") rel = "/usr/bin/env";
+      if (rel) {
+        const std::string candidates[2] = {std::string(kRhRoot) + rel, std::string("/var/jb") + rel};
+        for (const std::string& cand : candidates) {
+          char fallback_host[path::kMax];
+          if (path::resolve(cand.c_str(), true, fallback_host, nullptr, base) == 0 &&
+              access(fallback_host, X_OK) == 0) {
+            interpreter = cand;
+            resolve_error = 0;
+            exec_error = 0;
+            break;
+          }
         }
       }
     }
@@ -1368,18 +1389,23 @@ static void clear_assumed_identity();
     int resolve_error = path::resolve(interpreter.c_str(), true, host);
     int exec_error = resolve_error == 0 && access(host, X_OK) != 0 ? errno : 0;
     if ((resolve_error != 0 || exec_error != 0) && g_packages_enabled) {
-      const char* fallback = nullptr;
-      if (interpreter == "/bin/sh") fallback = "/var/jb/bin/sh";
-      else if (interpreter == "/bin/bash") fallback = "/var/jb/bin/bash";
-      else if (interpreter == "/usr/bin/env") fallback = "/var/jb/usr/bin/env";
-      if (fallback) {
-        char fallback_host[path::kMax];
-        if (path::resolve(fallback, true, fallback_host) == 0 &&
-            access(fallback_host, X_OK) == 0) {
-          interpreter = fallback;
-          shebang[0] = fallback;
-          resolve_error = 0;
-          exec_error = 0;
+      static constexpr const char* kRhRoot = "/private/var/containers/Bundle/Application/.jbroot-000114514191980C";
+      const char* rel = nullptr;
+      if (interpreter == "/bin/sh") rel = "/bin/sh";
+      else if (interpreter == "/bin/bash") rel = "/bin/bash";
+      else if (interpreter == "/usr/bin/env") rel = "/usr/bin/env";
+      if (rel) {
+        const std::string candidates[2] = {std::string(kRhRoot) + rel, std::string("/var/jb") + rel};
+        for (const std::string& cand : candidates) {
+          char fallback_host[path::kMax];
+          if (path::resolve(cand.c_str(), true, fallback_host) == 0 &&
+              access(fallback_host, X_OK) == 0) {
+            interpreter = cand;
+            shebang[0] = cand;
+            resolve_error = 0;
+            exec_error = 0;
+            break;
+          }
         }
       }
     }
@@ -1421,7 +1447,9 @@ static void clear_assumed_identity();
     for (int i = 0; i < nenv; ++i) {
       if (strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
         insert_idx = i;
-      } else if (strcmp(envp[i], "_SafeMode=1") == 0 || strcmp(envp[i], "_MSSafeMode=1") == 0) {
+      } else if (strcmp(envp[i], "DISABLE_TWEAKS=1") == 0 ||
+                 strcmp(envp[i], "_SafeMode=1") == 0 ||
+                 strcmp(envp[i], "_MSSafeMode=1") == 0) {
         safe_mode_env = true;
       }
     }
@@ -1515,7 +1543,11 @@ static void clear_assumed_identity();
     const uint8_t daemon = tweaks_opt_in && self().pid != 1 ? tweak_daemon(path_buf) : 0;
     const bool daemon_target =
         daemon && g->tweak_daemons[daemon - 1].crashes.load(std::memory_order_acquire) < kTweakDaemonCrashes;
-    if (tweaks_opt_in && !safe_mode_env && !safe_mode_active && (is_tweak_target(path_buf) || daemon_target) &&
+    // When SystemHook-idroid.dylib is installed, LaunchHook + SystemHook own tweak loading;
+    // keep the legacy ikernel fallback only when SystemHook is absent.
+    const bool systemhook_active = host_exists("/usr/lib/SystemHook-idroid.dylib");
+    if (!systemhook_active && tweaks_opt_in && !safe_mode_env && !safe_mode_active &&
+        (is_tweak_target(path_buf) || daemon_target) &&
         !host_exists("/var/mobile/.eksafemode") &&
         !host_exists("/var/jb/var/mobile/.eksafemode") &&
         !host_exists("/var/jb/usr/lib/ellekit/.safemode")) {
@@ -2022,9 +2054,9 @@ bool is_protected_daemon(const char* path) {
       "keybagd",              "usermanagerd",        "MobileFileIntegrity", "apfs_iosd",
       "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
-      "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
-      "idroid-dns",           "idroid-location",     "idroid-cellular",  "idroid-anisette",
-      "idroid-nacd",          "cameracaptured",
+      "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-daemon",
+      "idroid-installd",      "idroid-dns",          "idroid-location",  "idroid-cellular",
+      "idroid-anisette",      "idroid-nacd",         "cameracaptured",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
@@ -3377,13 +3409,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             resolve_spawn_path_actions(gpath, fa_actions, hpath, canonical, effective_cwd);
         if (spawn_err == 0) {
           resolved = true;
-          jb_spawn = !strncmp(canonical, "/var/jb/", 8) ||
-                     !strncmp(canonical, "/private/var/jb/", 16);
+          jb_spawn = is_bootstrap_tool(canonical);
         } else if (gpath[0] == '/') {
-          // Keep file-action errors for eligible absolute /var/jb targets rather than masking them as EPERM.
+          // Keep file-action errors for eligible absolute bootstrap targets rather than masking them as EPERM.
           char jb_host[path::kMax], jb_canon[path::kMax];
-          if (path::resolve(gpath, true, jb_host, jb_canon) == 0 &&
-              (!strncmp(jb_canon, "/var/jb/", 8) || !strncmp(jb_canon, "/private/var/jb/", 16)))
+          if (path::resolve(gpath, true, jb_host, jb_canon) == 0 && is_bootstrap_tool(jb_canon))
             return trap::Sys::fail(spawn_err);
         }
       }
@@ -4237,8 +4267,42 @@ bool consume_container(const char* path) {
 
 bool has_container() { return g && self().has_container.load(std::memory_order_acquire); }
 
+static bool is_roothide_dir_name(std::string_view name) {
+  if (name.size() != 24 || name.substr(0, 8) != ".jbroot-") return false;
+  uint64_t val = 0;
+  for (size_t i = 8; i < 24; ++i) {
+    char c = name[i];
+    uint8_t nib = 0;
+    if (c >= '0' && c <= '9') nib = static_cast<uint8_t>(c - '0');
+    else if (c >= 'a' && c <= 'f') nib = static_cast<uint8_t>(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') nib = static_cast<uint8_t>(c - 'A' + 10);
+    else return false;
+    val = (val << 4) | nib;
+  }
+  uint8_t check = 0;
+  for (int b = 1; b <= 7; ++b) check ^= static_cast<uint8_t>(val >> (b * 8));
+  return check == static_cast<uint8_t>(val);
+}
+
 bool is_bootstrap_tool(const char* path) {
-  return strncmp(path, "/private/var/jb/", 16) == 0 && strncmp(path + 16, "Applications/", 13) != 0;
+  if (!path) return false;
+  std::string_view sv(path);
+  std::string_view rel;
+  if (sv.starts_with("/private/var/jb/")) {
+    rel = sv.substr(16);
+  } else if (sv.starts_with("/var/jb/")) {
+    rel = sv.substr(8);
+  } else {
+    static constexpr std::string_view kPrivRh = "/private/var/containers/Bundle/Application/";
+    static constexpr std::string_view kVarRh = "/var/containers/Bundle/Application/";
+    std::string_view tail;
+    if (sv.starts_with(kPrivRh)) tail = sv.substr(kPrivRh.size());
+    else if (sv.starts_with(kVarRh)) tail = sv.substr(kVarRh.size());
+    else return false;
+    if (tail.size() <= 25 || tail[24] != '/' || !is_roothide_dir_name(tail.substr(0, 24))) return false;
+    rel = tail.substr(25);
+  }
+  return !rel.empty() && !rel.starts_with("Applications/");
 }
 
 bool container_expected() {

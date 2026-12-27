@@ -8,10 +8,12 @@
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef MADV_WIPEONFORK
@@ -59,6 +61,9 @@ enum : uint32_t {
   KEVENT_FLAG_WORKQ = 0x20, KEVENT_FLAG_WORKQ_MANAGER = 0x200, KEVENT_FLAG_WORKLOOP = 0x400,
 };
 constexpr uint32_t NOTE_TRIGGER = 0x01000000;
+constexpr uint32_t NOTE_DELETE = 0x00000001, NOTE_WRITE = 0x00000002, NOTE_EXTEND = 0x00000004,
+                   NOTE_ATTRIB = 0x00000008, NOTE_LINK = 0x00000010, NOTE_RENAME = 0x00000020,
+                   NOTE_REVOKE = 0x00000040;
 constexpr int32_t kManagerQos = 0x02000000;  // _PTHREAD_PRIORITY_EVENT_MANAGER_FLAG
 bool is_manager(int32_t qos) { return qos & kManagerQos; }
 constexpr uint32_t MACH_RCV_MSG = 0x2;
@@ -95,8 +100,14 @@ struct Knote {
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   proc::ExitWatch* exit_watch;
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
-  uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
-  int32_t p_status;           // its exit status
+  union {
+    uint32_t p_pending;      // EVFILT_PROC: NOTE_* bits not yet delivered
+    uint32_t vnode_pending;  // EVFILT_VNODE: NOTE_* bits not yet delivered
+  };
+  union {
+    int32_t p_status;  // EVFILT_PROC: its exit status
+    int32_t vnode_wd;  // EVFILT_VNODE: inotify watch descriptor (-1 = none)
+  };
   uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals
   bool busy;                  // being produced (g_lock may be dropped meanwhile)
   bool dying;                 // being dropped (g_lock may be dropped meanwhile)
@@ -316,6 +327,7 @@ void wl_hash_insert(uint64_t id, int kq) {
 }
 
 int g_epoll = -1;
+int g_vnode_fd = -1;
 constexpr int kSockBits = 65536;
 uint64_t g_sock_connecting[kSockBits / 64];
 uint64_t g_fd_in_epoll[kSockBits / 64];        // non-edge fds currently registered in g_epoll (g_lock)
@@ -769,6 +781,85 @@ void unwatch_edge(Knote& k) {
 
 // Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
 constexpr uint64_t kNetworkEvent = 1ull << 62;
+constexpr uint64_t kVnodeEvent = 1ull << 61;
+
+bool ensure_vnode_fd() {
+  if (g_vnode_fd >= 0) return true;
+  if (g_epoll < 0) return false;
+  int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  if (fd < 0) return false;
+  epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.u64 = kVnodeEvent;
+  if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) < 0) {
+    close(fd);
+    return false;
+  }
+  g_vnode_fd = fd;
+  return true;
+}
+
+uint32_t inotify_mask_for_vnode(uint32_t fflags) {
+  uint32_t mask = 0;
+  if (fflags & (NOTE_DELETE | NOTE_REVOKE)) mask |= IN_DELETE_SELF;
+  if (fflags & (NOTE_WRITE | NOTE_EXTEND)) {
+    mask |= IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
+  }
+  if (fflags & (NOTE_ATTRIB | NOTE_LINK)) mask |= IN_ATTRIB;
+  if (fflags & NOTE_RENAME) mask |= IN_MOVE_SELF;
+  return mask ? mask : (IN_DELETE_SELF | IN_MOVE_SELF | IN_ATTRIB | IN_MODIFY | IN_CREATE | IN_DELETE |
+                        IN_MOVED_FROM | IN_MOVED_TO);
+}
+
+uint32_t vnode_notes_from_inotify(uint32_t mask) {
+  uint32_t notes = 0;
+  if (mask & (IN_DELETE_SELF | IN_UNMOUNT)) notes |= NOTE_DELETE | NOTE_LINK | NOTE_REVOKE;
+  if (mask & (IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
+    notes |= NOTE_WRITE | NOTE_EXTEND;
+  if (mask & IN_ATTRIB) notes |= NOTE_ATTRIB | NOTE_LINK;
+  if (mask & IN_MOVE_SELF) notes |= NOTE_RENAME;
+  return notes;
+}
+
+void remove_vnode_watch(int i) {
+  Knote& k = g_knotes[i];
+  if (k.kev.filter != EVFILT_VNODE) return;
+  int wd = k.vnode_wd;
+  if (wd < 0) return;
+  k.vnode_wd = -1;
+  if (g_vnode_fd < 0) return;
+  for (int j = 0; j < g_knote_end; ++j) {
+    if (j != i && g_knotes[j].used && !g_knotes[j].dying &&
+        g_knotes[j].kev.filter == EVFILT_VNODE && g_knotes[j].vnode_wd == wd)
+      return;
+  }
+  inotify_rm_watch(g_vnode_fd, wd);
+}
+
+void drain_vnode_events() {
+  if (g_vnode_fd < 0) return;
+  alignas(inotify_event) char buf[4096];
+  for (;;) {
+    ssize_t n = read(g_vnode_fd, buf, sizeof buf);
+    if (n <= 0) break;
+    ssize_t off = 0;
+    while (off + static_cast<ssize_t>(sizeof(inotify_event)) <= n) {
+      const auto* ev = reinterpret_cast<const inotify_event*>(buf + off);
+      off += static_cast<ssize_t>(sizeof(inotify_event)) + static_cast<ssize_t>(ev->len);
+      uint32_t notes = vnode_notes_from_inotify(ev->mask);
+      for (int j = 0; j < g_knote_end; ++j) {
+        Knote& k = g_knotes[j];
+        if (!k.used || k.dying || k.kev.filter != EVFILT_VNODE || k.vnode_wd != ev->wd) continue;
+        if (ev->mask & IN_IGNORED) k.vnode_wd = -1;
+        uint32_t matched = notes & k.kev.fflags;
+        if (matched) {
+          k.vnode_pending |= matched;
+          activate(j);
+        }
+      }
+    }
+  }
+}
 
 void* epoll_main(void*) {
   epoll_event evs[64];
@@ -782,6 +873,10 @@ void* epoll_main(void*) {
         temp_unlock();
         trap::necp_route_event();
         g_lock.lock();
+        continue;
+      }
+      if (evs[i].data.u64 == kVnodeEvent) {
+        drain_vnode_events();
         continue;
       }
       int fd = evs[i].data.fd;
@@ -1285,6 +1380,7 @@ int find(int kq, uint64_t ident, int16_t filter, uint64_t udata, bool udata_spec
 void drop(int i) {
   Knote& k = g_knotes[i];
   if (k.edge_fd >= 0) unwatch_edge(k);
+  if (k.kev.filter == EVFILT_VNODE && k.vnode_wd >= 0) remove_vnode_watch(i);
   // Out of service before g_lock is dropped below: no collector may produce it then.
   k.enabled = false;
   k.active = false;
@@ -1501,6 +1597,44 @@ int apply(int kq, const Kev& c) {
       case EVFILT_USER:
         if (c.fflags & NOTE_TRIGGER) activate(i);
         break;
+      case EVFILT_VNODE: {
+        k.vnode_wd = -1;
+        k.vnode_pending = 0;
+        int fd = static_cast<int>(c.ident);
+        mark_tracked_fd(fd);
+        if (fcntl(fd, F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
+        k.kev.flags |= EV_CLEAR;
+        struct stat st{};
+        bool unlinked = fstat(fd, &st) == 0 && st.st_nlink == 0;
+        if (unlinked) {
+          uint32_t matched = (NOTE_DELETE | NOTE_LINK) & k.kev.fflags;
+          if (matched) {
+            k.vnode_pending |= matched;
+            activate(i);
+          }
+          break;
+        }
+        char proc_fd[64];
+        snprintf(proc_fd, sizeof proc_fd, "/proc/self/fd/%d", fd);
+        char path_buf[PATH_MAX];
+        ssize_t plen = readlink(proc_fd, path_buf, sizeof path_buf - 1);
+        if (plen > 0 && ensure_vnode_fd()) {
+          path_buf[plen] = '\0';
+          static constexpr const char kDeleted[] = " (deleted)";
+          if (plen >= static_cast<ssize_t>(sizeof kDeleted - 1) &&
+              strcmp(path_buf + plen - (sizeof kDeleted - 1), kDeleted) == 0) {
+            uint32_t matched = (NOTE_DELETE | NOTE_LINK) & k.kev.fflags;
+            if (matched) {
+              k.vnode_pending |= matched;
+              activate(i);
+            }
+          } else {
+            int wd = inotify_add_watch(g_vnode_fd, path_buf, inotify_mask_for_vnode(k.kev.fflags));
+            if (wd >= 0) k.vnode_wd = wd;
+          }
+        }
+        break;
+      }
       case EVFILT_PROC: {
         uint32_t execs, forks;
         bool exited;
@@ -1800,6 +1934,17 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
         return false;
       }
       out->data = pending;
+      break;
+    }
+    case EVFILT_VNODE: {
+      uint32_t notes = k.vnode_pending;
+      k.vnode_pending = 0;
+      k.active = false;
+      if (!notes) {
+        active_list_remove(i);
+        return false;
+      }
+      out->fflags = notes;
       break;
     }
     case EVFILT_PROC: {
@@ -2552,7 +2697,8 @@ int fd_closed(int fd) {
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (!k.used || k.dying || k.kev.ident != uint64_t(fd)) continue;
-    if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE && k.kev.filter != EVFILT_SOCK) continue;
+    if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE &&
+        k.kev.filter != EVFILT_SOCK && k.kev.filter != EVFILT_VNODE) continue;
     if (k.busy) {
       k.enabled = false;
       k.active = false;
@@ -2604,6 +2750,7 @@ static void reset_queues(bool exec) {
         set_fd_in_epoll(efd, false);
       }
       if (k.edge_fd >= 0) unwatch_edge(k);
+      if (k.kev.filter == EVFILT_VNODE && k.vnode_wd >= 0) remove_vnode_watch(i);
     }
     for (int w = 0; w < kSockBits / 64; ++w) {
       uint64_t bits = g_fd_in_epoll[w];
@@ -2697,6 +2844,10 @@ void reset_after_fork() {
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
   reset_queues(false);
+  if (g_vnode_fd >= 0) {
+    close(g_vnode_fd);
+    g_vnode_fd = -1;
+  }
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;
   g_threads_started = g_epoll_started = g_timer_started = g_proc_started = false;
