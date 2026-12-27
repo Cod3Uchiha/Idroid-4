@@ -1057,15 +1057,19 @@ var restoreForGPUByCache = map[string]bool{
 func selectCodePatches(dir string) {
 	macBluetoothAudio = 0
 	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
-	for _, p := range codePatches {
-		if !p.phone {
-			activePatches = append(activePatches, p)
+	main := mainCacheFile(dir)
+	isX1 := strings.HasSuffix(main, "_x1")
+	if !isX1 {
+		for _, p := range codePatches {
+			if !p.phone {
+				activePatches = append(activePatches, p)
+			}
 		}
 	}
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
 	replaced.Unlock()
-	f, err := os.Open(mainCacheFile(dir))
+	f, err := os.Open(main)
 	if err != nil {
 		return
 	}
@@ -1075,12 +1079,14 @@ func selectCodePatches(dir string) {
 		return
 	}
 	id := fmt.Sprintf("%x", uuid)
-	if id == phoneCacheUUID {
-		activePatches = codePatches
-	} else if id == padCacheUUID {
-		for _, p := range codePatches {
-			if p.phone && p.alsoPad {
-				activePatches = append(activePatches, p)
+	if !isX1 {
+		if id == phoneCacheUUID {
+			activePatches = codePatches
+		} else if id == padCacheUUID {
+			for _, p := range codePatches {
+				if p.phone && p.alsoPad {
+					activePatches = append(activePatches, p)
+				}
 			}
 		}
 	}
@@ -1512,6 +1518,7 @@ func discardCacheFile(name string) bool {
 // use for (the symbols, the atlas).
 func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	selectCodePatches(dir)
+	mainBase := filepath.Base(mainCacheFile(dir))
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -1519,14 +1526,15 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	sort.Strings(all)
 	var files []string
 	for _, p := range all {
-		if filepath.Base(p) == islandFile {
+		name := filepath.Base(p)
+		if name == islandFile {
 			continue
 		}
-		if discardCacheFile(filepath.Base(p)) {
+		if discardCacheFile(name) {
 			if err := os.Remove(p); err != nil {
 				return err
 			}
-		} else {
+		} else if isCacheFamilyFile(name, mainBase) {
 			files = append(files, p)
 		}
 	}
@@ -1663,15 +1671,35 @@ func mapFile(path string, fn func(b []byte) error) error {
 	return fn(b)
 }
 
+// mapFileReadOnly maps path read-only without changing its mode or following symlinks.
+func mapFileReadOnly(path string, fn func(b []byte) error) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() < 0x200 {
+		return err
+	}
+	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ, syscall.MAP_PRIVATE)
+	if err != nil {
+		return err
+	}
+	defer syscall.Munmap(b)
+	return fn(b)
+}
+
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
 func patchCache(dir string) error {
 	selectCodePatches(dir)
+	mainBase := filepath.Base(mainCacheFile(dir))
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
 	}
 	for _, p := range all {
-		if !cacheFileName.MatchString(filepath.Base(p)) {
+		if !isCacheFamilyFile(filepath.Base(p), mainBase) {
 			continue
 		}
 		if err := mapFile(p, func(b []byte) error {
@@ -1813,7 +1841,9 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 	}
 	fmt.Printf("this processor's cores do not agree on PACGA (%s): ikernel computes it for the shared cache\n",
 		describeCores(codes))
-	at, err := imageAddresses(mainCacheFile(dir), pacgaImages)
+	main := mainCacheFile(dir)
+	mainBase := filepath.Base(main)
+	at, err := imageAddresses(main, pacgaImages)
 	if err != nil {
 		return err
 	}
@@ -1822,7 +1852,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 		return err
 	}
 	for _, p := range all {
-		if !cacheFileName.MatchString(filepath.Base(p)) {
+		if !isCacheFamilyFile(filepath.Base(p), mainBase) {
 			continue
 		}
 		if err := mapFile(p, func(b []byte) error {
@@ -2121,6 +2151,15 @@ func refreshMacCachePatches(root string) error {
 // what other tools leave beside them (ipsw's .a2s).
 var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(_x1)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 
+// isCacheFamilyFile reports whether name is mainBase or one of its subcaches, excluding
+// files belonging to a different cache architecture family (arm64e vs arm64e_x1).
+func isCacheFamilyFile(name, mainBase string) bool {
+	if !cacheFileName.MatchString(name) {
+		return false
+	}
+	return name == mainBase || strings.HasPrefix(name, mainBase+".")
+}
+
 // mainCacheFile is the path of the cache's main file in dir: dyld_shared_cache_arm64e, or
 // dyld_shared_cache_arm64e_x1 where the firmware is built for arm64e_x1 (an iPhone Duo's,
 // whose code has Armv9.5's PAuth_LR, CPA and CSSC) and has no plain arm64e cache.
@@ -2149,8 +2188,24 @@ func cloneCache(src, dir string) error {
 	if err != nil {
 		return err
 	}
-	if len(all) == 0 {
+	var srcFiles []string
+	hasPlain, hasX1 := false, false
+	for _, name := range all {
+		if !cacheFileName.MatchString(name) {
+			continue
+		}
+		srcFiles = append(srcFiles, name)
+		if strings.HasPrefix(name, "dyld_shared_cache_arm64e_x1") {
+			hasX1 = true
+		} else {
+			hasPlain = true
+		}
+	}
+	if len(srcFiles) == 0 {
 		return fmt.Errorf("no dyld_shared_cache_arm64e* in %s", src)
+	}
+	if hasPlain && hasX1 {
+		return fmt.Errorf("mixed arm64e and arm64e_x1 caches in %s", src)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -2168,18 +2223,25 @@ func cloneCache(src, dir string) error {
 	if os.SameFile(from, dest) {
 		return errors.New("cache -from requires a separate destination directory")
 	}
-	// The islands were made for the files replaced here: the new ones' branches go to none yet.
-	if err := os.Remove(filepath.Join(dir, islandFile)); err != nil && !os.IsNotExist(err) {
+	// Remove obsolete cache files (including the other architecture family, extra subcaches,
+	// discarded sidecars, and islands made for the replaced files) before copying the new ones.
+	existing, err := fs.Glob(os.DirFS(dir), "dyld_shared_cache_arm64e*")
+	if err != nil {
 		return err
 	}
-	for _, name := range all {
-		if !cacheFileName.MatchString(name) {
+	for _, name := range existing {
+		if !cacheFileName.MatchString(name) && !discardCacheFile(name) && name != islandFile {
 			continue
 		}
-		p, to := filepath.Join(src, name), filepath.Join(dir, name)
-		if err := os.Remove(to); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
+	}
+	if err := os.Remove(filepath.Join(dir, islandPendingFile)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, name := range srcFiles {
+		p, to := filepath.Join(src, name), filepath.Join(dir, name)
 		if runtime.GOOS == "darwin" && exec.Command("cp", "-c", p, to).Run() == nil {
 			continue
 		}

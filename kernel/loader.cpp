@@ -302,13 +302,15 @@ T rd(const uint8_t* p) {
 uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
 uint64_t be64(const uint8_t* p) { return (uint64_t(be32(p)) << 32) | be32(p + 4); }
 
-bool is_cache_file(const char* name) {
-  static const char kPrefix[] = "dyld_shared_cache_arm64e";
-  if (strncmp(name, kPrefix, sizeof kPrefix - 1) != 0) return false;
+bool is_cache_file(const char* name, const char* family = g_cache_name) {
+  const size_t flen = strlen(family);
+  if (strncmp(name, family, flen) != 0) return false;
+  if (name[flen] == '\0') return true;
+  if (name[flen] != '.') return false;
   const char* dot = strrchr(name, '.');
-  if (!dot) return true;
   return strcmp(dot, ".atlas") != 0 && strcmp(dot, ".symbols") != 0 &&
-         strcmp(dot, ".map") != 0 && strcmp(dot, ".json") != 0;
+         strcmp(dot, ".map") != 0 && strcmp(dot, ".json") != 0 &&
+         strncmp(dot, ".tmp-", 5) != 0;
 }
 
 int to_host_prot(uint32_t p) {

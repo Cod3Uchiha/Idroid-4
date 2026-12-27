@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -1809,5 +1810,341 @@ func TestCloneCacheDropsIslands(t *testing.T) {
 	// And again, with no islands there: nothing to remove is no error.
 	if err := cloneCache(src, dir); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// syntheticX1Cache builds a minimal dyld_shared_cache_arm64e_x1 main or subcache file
+// containing one executable mapping (with one Mach-O image whose __text holds insns) and an
+// optional second mapping at gapEnd so islandCSSC has an unused address gap between them.
+func syntheticX1Cache(baseAddr, gapEnd uint64, uuid string, insns []uint32) ([]byte, uint64) {
+	const (
+		headerSize = 0x4000
+		mapSize    = 0x2000
+		textOff    = 0x1000
+	)
+	total := uint64(headerSize + mapSize)
+	if gapEnd > 0 {
+		total += 0x1000
+	}
+	b := make([]byte, total)
+	copy(b, "dyld_v1 arm64e_x1")
+	if id, err := hex.DecodeString(uuid); err == nil {
+		copy(b[0x58:], id)
+	}
+	const tbl = 0x200
+	nmaps := uint32(1)
+	if gapEnd > 0 {
+		nmaps = 2
+	}
+	le.PutUint32(b[0x10:], tbl)
+	le.PutUint32(b[0x14:], nmaps)
+	le.PutUint64(b[0xE8:], 0x4000000) // sharedRegionSize
+	// Mapping 0: executable image.
+	le.PutUint64(b[tbl:], baseAddr)
+	le.PutUint64(b[tbl+8:], mapSize)
+	le.PutUint64(b[tbl+16:], headerSize)
+	le.PutUint32(b[tbl+24:], 5)
+	le.PutUint32(b[tbl+28:], 5)
+	if gapEnd > 0 {
+		// Mapping 1: data page after the gap.
+		e := b[tbl+32:]
+		le.PutUint64(e, gapEnd)
+		le.PutUint64(e[8:], 0x1000)
+		le.PutUint64(e[16:], headerSize+mapSize)
+		le.PutUint32(e[24:], 3)
+		le.PutUint32(e[28:], 3)
+	}
+	// Minimal Mach-O header + __TEXT/__text + LC_ID_DYLIB at headerSize.
+	const segSize, idSize = 72 + 80, 24 + 32
+	h := uint64(headerSize)
+	le.PutUint32(b[h:], machMagic64)
+	le.PutUint32(b[h+4:], cpuTypeArm64)
+	le.PutUint32(b[h+16:], 2)
+	le.PutUint32(b[h+20:], segSize+idSize)
+	lc := h + 32
+	le.PutUint32(b[lc:], lcSegment64)
+	le.PutUint32(b[lc+4:], segSize)
+	copy(b[lc+8:], "__TEXT")
+	le.PutUint64(b[lc+24:], baseAddr)
+	le.PutUint64(b[lc+32:], mapSize)
+	le.PutUint32(b[lc+60:], 5)
+	le.PutUint32(b[lc+64:], 1)
+	sect := lc + 72
+	copy(b[sect:], "__text")
+	copy(b[sect+16:], "__TEXT")
+	le.PutUint64(b[sect+32:], baseAddr+textOff)
+	le.PutUint64(b[sect+40:], uint64(len(insns)*4))
+	le.PutUint32(b[sect+64:], sectInstrPure|sectInstrSome)
+	id := lc + segSize
+	le.PutUint32(b[id:], lcIDDylib)
+	le.PutUint32(b[id+4:], idSize)
+	le.PutUint32(b[id+8:], 24)
+	copy(b[id+24:], "/usr/lib/libx1test.dylib")
+	codeOff := uint64(headerSize + textOff)
+	for i, w := range insns {
+		le.PutUint32(b[codeOff+uint64(i)*4:], w)
+	}
+	return b, codeOff
+}
+
+func TestSelectCodePatchesUnrecognizedX1(t *testing.T) {
+	oldPatches, oldAudio := activePatches, macBluetoothAudio
+	defer func() { activePatches, macBluetoothAudio = oldPatches, oldAudio }()
+
+	// Map an ordinary iPhone patch address that has no expect/sum guard (0x1846BA540)
+	// as well as a CSSC instruction, in an x1 cache whose UUID is not in patchesByCache.
+	const (
+		iphonePatchAddr = 0x1846BA540
+		baseAddr        = iphonePatchAddr - 0x1000 // __text starts at iphonePatchAddr
+		gapEnd          = baseAddr + 0x100000
+		sentinel0       = 0xD503201F // NOP (distinct from CAMetalContextCreate patch)
+		sentinel1       = 0xAA0003E0 // mov x0, x0 (distinct from RET)
+		csscUmax        = 0x9AC26420 // umax x0, x1, x2
+		x1UUID          = "0102030405060708090a0b0c0d0e0f10"
+	)
+	b, codeOff := syntheticX1Cache(baseAddr, gapEnd, x1UUID, []uint32{sentinel0, sentinel1, csscUmax, insnRet})
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "dyld_shared_cache_arm64e_x1")
+	if err := os.WriteFile(mainPath, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareCache(dir, Options{}, nil); err != nil {
+		t.Fatalf("prepareCache on unrecognized x1 cache: %v", err)
+	}
+	if len(activePatches) != 0 {
+		t.Fatalf("unrecognized x1 cache inherited %d firmware patches, want 0", len(activePatches))
+	}
+	got, err := os.ReadFile(mainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w0, w1 := le.Uint32(got[codeOff:]), le.Uint32(got[codeOff+4:]); w0 != sentinel0 || w1 != sentinel1 {
+		t.Fatalf("words at ordinary iPhone patch address %#x changed to %#08x %#08x, want %#08x %#08x",
+			iphonePatchAddr, w0, w1, sentinel0, sentinel1)
+	}
+	if !fileExists(filepath.Join(dir, islandFile)) {
+		t.Fatal("expected CSSC islands file to be generated for unrecognized x1 cache")
+	}
+	if gotUmax := le.Uint32(got[codeOff+8:]); gotUmax>>26 != 0x05 {
+		t.Fatalf("CSSC instruction was not replaced with branch: %#08x", gotUmax)
+	}
+	// Explicit UUID entry in patchesByCache must still apply to x1 caches.
+	patchesByCache[x1UUID] = []codePatch{{addr: iphonePatchAddr, expect: []uint32{sentinel0}, words: []uint32{0xD2800020}}}
+	defer delete(patchesByCache, x1UUID)
+	if err := patchCache(dir); err != nil {
+		t.Fatalf("patchCache with explicit x1 UUID: %v", err)
+	}
+	got, err = os.ReadFile(mainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w0 := le.Uint32(got[codeOff:]); w0 != 0xD2800020 {
+		t.Fatalf("explicit x1 patch not applied: got %#08x, want 0xd2800020", w0)
+	}
+}
+
+func TestIslandCSSCEmptyMainMappings(t *testing.T) {
+	dir := t.TempDir()
+	b := make([]byte, 0x1000)
+	copy(b, "dyld_v1 arm64e_x1")
+	le.PutUint32(b[0x10:], 0x200)
+	le.PutUint32(b[0x14:], 0) // zero mappings
+	if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e_x1"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := islandCSSC(dir)
+	if err == nil || !strings.Contains(err.Error(), "empty mapping table") {
+		t.Fatalf("islandCSSC(empty main mappings) = %v, want empty mapping table error", err)
+	}
+}
+
+func TestIslandCSSCPersistBeforePatchAndRetry(t *testing.T) {
+	const (
+		mainBase = 0x180000000
+		gapEnd   = 0x180100000
+		subBase  = 0x180104000
+		csscUmax = 0x9AC26420 // umax x0, x1, x2
+		csscCtz  = 0x5AC01883 // ctz w3, w4
+		csscNop  = 0x5AC0189F // ctz wzr, w4 -> NOP
+		x1UUID   = "1112131415161718191a1b1c1d1e1f20"
+	)
+	makeDir := func(t *testing.T) (dir, mainPath, subPath string, mainOff, subOff uint64) {
+		t.Helper()
+		dir = t.TempDir()
+		mb, moff := syntheticX1Cache(mainBase, gapEnd, x1UUID, []uint32{csscUmax, insnRet})
+		sb, soff := syntheticX1Cache(subBase, 0, x1UUID, []uint32{csscCtz, csscNop, insnRet})
+		mainPath = filepath.Join(dir, "dyld_shared_cache_arm64e_x1")
+		subPath = filepath.Join(dir, "dyld_shared_cache_arm64e_x1.01")
+		if err := os.WriteFile(mainPath, mb, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(subPath, sb, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir, mainPath, subPath, moff, soff
+	}
+	wordAt := func(t *testing.T, p string, off uint64) uint32 {
+		t.Helper()
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return le.Uint32(b[off:])
+	}
+
+	t.Run("persist failure leaves cache untouched", func(t *testing.T) {
+		oldPatches, oldWrite := activePatches, islandWriteFile
+		defer func() { activePatches, islandWriteFile = oldPatches, oldWrite }()
+		dir, mainPath, subPath, mainOff, subOff := makeDir(t)
+		islandWriteFile = func(path string, data []byte) error {
+			if filepath.Base(path) == islandFile {
+				return errors.New("simulated no space left on device")
+			}
+			return writeFileAtomic(path, data)
+		}
+		if err := islandCSSC(dir); err == nil {
+			t.Fatal("expected error when persisting islands file fails")
+		}
+		if fileExists(filepath.Join(dir, islandFile)) || fileExists(filepath.Join(dir, islandPendingFile)) {
+			t.Fatal("islands or pending file left behind after persist failure")
+		}
+		if got := wordAt(t, mainPath, mainOff); got != csscUmax {
+			t.Fatalf("main cache was mutated before islands persisted: %#08x, want %#08x", got, csscUmax)
+		}
+		if got := wordAt(t, subPath, subOff); got != csscCtz {
+			t.Fatalf("subcache was mutated before islands persisted: %#08x, want %#08x", got, csscCtz)
+		}
+		// Retry via patchCache once storage is available again.
+		islandWriteFile = writeFileAtomic
+		if err := patchCache(dir); err != nil {
+			t.Fatalf("retry patchCache after persist failure: %v", err)
+		}
+		if !fileExists(filepath.Join(dir, islandFile)) || fileExists(filepath.Join(dir, islandPendingFile)) {
+			t.Fatal("expected islands file present and pending journal cleared after retry")
+		}
+		if got := wordAt(t, mainPath, mainOff); got>>26 != 0x05 {
+			t.Fatalf("main CSSC not patched on retry: %#08x", got)
+		}
+		if got := wordAt(t, subPath, subOff); got>>26 != 0x05 {
+			t.Fatalf("subcache CSSC not patched on retry: %#08x", got)
+		}
+		if got := wordAt(t, subPath, subOff+4); got != insnNop {
+			t.Fatalf("subcache ZR CSSC = %#08x, want NOP", got)
+		}
+	})
+
+	t.Run("interrupted branch application finishes on retry", func(t *testing.T) {
+		oldPatches, oldApply := activePatches, islandApplyFile
+		defer func() { activePatches, islandApplyFile = oldPatches, oldApply }()
+		dir, mainPath, subPath, mainOff, subOff := makeDir(t)
+		islandApplyFile = func(path string, patches []islandPatch) error {
+			if filepath.Base(path) == "dyld_shared_cache_arm64e_x1.01" {
+				return errors.New("simulated interruption before subcache")
+			}
+			return applyIslandFile(path, patches)
+		}
+		if err := islandCSSC(dir); err == nil {
+			t.Fatal("expected error on simulated interruption during branch replacement")
+		}
+		if !fileExists(filepath.Join(dir, islandFile)) || !fileExists(filepath.Join(dir, islandPendingFile)) {
+			t.Fatal("expected both islands file and pending journal to remain after interrupted apply")
+		}
+		mainBranch := wordAt(t, mainPath, mainOff)
+		if mainBranch>>26 != 0x05 {
+			t.Fatalf("main branch not written before interruption: %#08x", mainBranch)
+		}
+		if got := wordAt(t, subPath, subOff); got != csscCtz {
+			t.Fatalf("subcache unexpectedly modified before interruption: %#08x", got)
+		}
+		// Retry via patchCache (-patch-only): finishes the remaining subcache and clears journal.
+		islandApplyFile = applyIslandFile
+		if err := patchCache(dir); err != nil {
+			t.Fatalf("retry patchCache after interruption: %v", err)
+		}
+		if fileExists(filepath.Join(dir, islandPendingFile)) {
+			t.Fatal("pending journal still present after successful retry")
+		}
+		if got := wordAt(t, mainPath, mainOff); got != mainBranch {
+			t.Fatalf("main branch changed on retry: %#08x, want %#08x", got, mainBranch)
+		}
+		if got := wordAt(t, subPath, subOff); got>>26 != 0x05 {
+			t.Fatalf("subcache branch missing after retry: %#08x", got)
+		}
+		if got := wordAt(t, subPath, subOff+4); got != insnNop {
+			t.Fatalf("subcache NOP missing after retry: %#08x", got)
+		}
+		// A second retry is a clean no-op.
+		if err := patchCache(dir); err != nil {
+			t.Fatalf("idempotent patchCache: %v", err)
+		}
+	})
+}
+
+func TestCloneCacheReplacesFamily(t *testing.T) {
+	write := func(t *testing.T, dir string, files map[string]string) {
+		t.Helper()
+		for name, content := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Direction 1: arm64e -> arm64e_x1 removes obsolete plain arm64e files.
+	srcX1, dst := t.TempDir(), t.TempDir()
+	write(t, dst, map[string]string{
+		"dyld_shared_cache_arm64e":         "old plain main",
+		"dyld_shared_cache_arm64e.01":      "old plain 01",
+		"dyld_shared_cache_arm64e.symbols": "old symbols",
+	})
+	write(t, srcX1, map[string]string{
+		"dyld_shared_cache_arm64e_x1":    "new x1 main",
+		"dyld_shared_cache_arm64e_x1.01": "new x1 01",
+	})
+	if err := cloneCache(srcX1, dst); err != nil {
+		t.Fatalf("cloneCache arm64e -> arm64e_x1: %v", err)
+	}
+	for _, gone := range []string{"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e.01", "dyld_shared_cache_arm64e.symbols"} {
+		if fileExists(filepath.Join(dst, gone)) {
+			t.Errorf("obsolete file %s remained after replacing with arm64e_x1", gone)
+		}
+	}
+	if got := filepath.Base(mainCacheFile(dst)); got != "dyld_shared_cache_arm64e_x1" {
+		t.Fatalf("mainCacheFile = %s, want dyld_shared_cache_arm64e_x1", got)
+	}
+
+	// Direction 2: arm64e_x1 -> arm64e removes obsolete x1 files, islands, and pending journal.
+	srcPlain := t.TempDir()
+	write(t, dst, map[string]string{
+		islandFile:        "old islands",
+		islandPendingFile: "old pending",
+	})
+	write(t, srcPlain, map[string]string{
+		"dyld_shared_cache_arm64e":    "new plain main",
+		"dyld_shared_cache_arm64e.01": "new plain 01",
+	})
+	if err := cloneCache(srcPlain, dst); err != nil {
+		t.Fatalf("cloneCache arm64e_x1 -> arm64e: %v", err)
+	}
+	for _, gone := range []string{"dyld_shared_cache_arm64e_x1", "dyld_shared_cache_arm64e_x1.01", islandFile, islandPendingFile} {
+		if fileExists(filepath.Join(dst, gone)) {
+			t.Errorf("obsolete file %s remained after replacing with arm64e", gone)
+		}
+	}
+	if got := filepath.Base(mainCacheFile(dst)); got != "dyld_shared_cache_arm64e" {
+		t.Fatalf("mainCacheFile = %s, want dyld_shared_cache_arm64e", got)
+	}
+
+	// Mixed source directory is rejected before modifying destination.
+	srcMixed := t.TempDir()
+	write(t, srcMixed, map[string]string{
+		"dyld_shared_cache_arm64e":    "plain",
+		"dyld_shared_cache_arm64e_x1": "x1",
+	})
+	if err := cloneCache(srcMixed, dst); err == nil {
+		t.Fatal("expected error for mixed arm64e and arm64e_x1 source")
+	}
+	if !fileExists(filepath.Join(dst, "dyld_shared_cache_arm64e")) {
+		t.Fatal("destination was modified when mixed source was rejected")
 	}
 }

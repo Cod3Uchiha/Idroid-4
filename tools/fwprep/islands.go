@@ -3,11 +3,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // An arm64e_x1 cache (an iPhone Duo's) is built for Armv9.5, and has some 690,000 of CSSC's
@@ -25,7 +28,12 @@ import (
 // sets them again, or calls or returns, before anything may read them (flagsDead), that is all;
 // elsewhere the island keeps them in a register saved on the stack meanwhile. CTZ is RBIT and CLZ,
 // CNT counts in a vector register it saves likewise.
-const islandFile = "dyld_shared_cache_arm64e_x1.idroid-islands"
+const (
+	islandFile        = "dyld_shared_cache_arm64e_x1.idroid-islands"
+	islandPendingFile = "idroid-islands.pending"
+	islandPendingMagic = "ISLP"
+	islandPendingVer   = 1
+)
 
 const (
 	islandAlign   = 0x4000     // the cache's page
@@ -242,27 +250,163 @@ const (
 
 type islandGap struct{ lo, hi, next uint64 }
 
+type islandPatch struct {
+	off  uint64
+	word uint32
+}
+
+type fileIslandPatches struct {
+	name    string
+	patches []islandPatch
+}
+
+// Injectable hooks for failure-and-retry tests of island persistence and branch replacement.
+var (
+	islandWriteFile = writeFileAtomic
+	islandApplyFile = applyIslandFile
+)
+
+func encodeIslandPending(plan []fileIslandPatches) []byte {
+	n := 12
+	for _, f := range plan {
+		n += 8 + len(f.name) + len(f.patches)*12
+	}
+	out := make([]byte, 0, n)
+	out = append(out, islandPendingMagic...)
+	out = le.AppendUint32(out, islandPendingVer)
+	out = le.AppendUint32(out, uint32(len(plan)))
+	for _, f := range plan {
+		out = le.AppendUint32(out, uint32(len(f.name)))
+		out = append(out, f.name...)
+		out = le.AppendUint32(out, uint32(len(f.patches)))
+		for _, p := range f.patches {
+			out = le.AppendUint64(out, p.off)
+			out = le.AppendUint32(out, p.word)
+		}
+	}
+	return out
+}
+
+func readIslandPending(path string) ([]fileIslandPatches, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) < 12 || string(b[:4]) != islandPendingMagic || le.Uint32(b[4:]) != islandPendingVer {
+		return nil, errors.New("corrupt pending island patch journal")
+	}
+	nfiles := le.Uint32(b[8:])
+	pos := 12
+	plan := make([]fileIslandPatches, 0, nfiles)
+	for i := uint32(0); i < nfiles; i++ {
+		if len(b)-pos < 4 {
+			return nil, errors.New("truncated pending island patch journal")
+		}
+		nameLen := int(le.Uint32(b[pos:]))
+		pos += 4
+		if nameLen <= 0 || len(b)-pos < nameLen+4 {
+			return nil, errors.New("truncated pending island patch journal")
+		}
+		name := string(b[pos : pos+nameLen])
+		pos += nameLen
+		if !cacheFileName.MatchString(name) {
+			return nil, fmt.Errorf("invalid cache file %q in pending island journal", name)
+		}
+		npatches := int(le.Uint32(b[pos:]))
+		pos += 4
+		if npatches < 0 || npatches > (len(b)-pos)/12 {
+			return nil, errors.New("truncated pending island patch journal")
+		}
+		patches := make([]islandPatch, npatches)
+		for j := 0; j < npatches; j++ {
+			patches[j] = islandPatch{
+				off:  le.Uint64(b[pos:]),
+				word: le.Uint32(b[pos+8:]),
+			}
+			pos += 12
+		}
+		plan = append(plan, fileIslandPatches{name: name, patches: patches})
+	}
+	if pos != len(b) {
+		return nil, errors.New("trailing bytes in pending island patch journal")
+	}
+	return plan, nil
+}
+
+func applyIslandFile(path string, patches []islandPatch) error {
+	return mapFile(path, func(b []byte) error {
+		for _, p := range patches {
+			if p.off > uint64(len(b)) || uint64(len(b))-p.off < 4 {
+				return fmt.Errorf("patch offset %#x out of range", p.off)
+			}
+			le.PutUint32(b[p.off:], p.word)
+		}
+		return unix.Msync(b, unix.MS_SYNC)
+	})
+}
+
+func applyIslandPlan(dir string, plan []fileIslandPatches) error {
+	for _, f := range plan {
+		if err := islandApplyFile(filepath.Join(dir, f.name), f.patches); err != nil {
+			return fmt.Errorf("%s: %w", f.name, err)
+		}
+	}
+	return nil
+}
+
 // islandCSSC puts CSSC's islands in the cache in dir, an arm64e_x1 one, where its file of
-// islands is not there yet (cloneCache removes it with the files it replaces). Only instruction sections are looked at, and not corecrypto's.
+// islands is not there yet (cloneCache removes it with the files it replaces). Only instruction
+// sections are looked at, and not corecrypto's.
+//
+// Islands are persisted before any cache instruction is replaced with a branch:
+//  1. Scan cache files read-only and collect every replacement and island body.
+//  2. Persist the pending replacement plan and the complete islands file atomically.
+//  3. Apply the branches/NOPs to the cache files and msync them, then remove the pending plan.
+//
+// If step 2 fails, no cache file has been modified. If step 3 is interrupted, both the islands
+// file and the pending plan remain on disk so the next run replays and finishes the replacements.
 func islandCSSC(dir string) error {
 	main := mainCacheFile(dir)
-	if !strings.HasSuffix(main, "_x1") || fileExists(filepath.Join(dir, islandFile)) {
+	if !strings.HasSuffix(main, "_x1") {
 		return nil
 	}
+	islandPath := filepath.Join(dir, islandFile)
+	pendingPath := filepath.Join(dir, islandPendingFile)
+	if fileExists(islandPath) {
+		if !fileExists(pendingPath) {
+			return nil
+		}
+		plan, err := readIslandPending(pendingPath)
+		if err != nil {
+			return fmt.Errorf("%s: %w", islandPendingFile, err)
+		}
+		if err := applyIslandPlan(dir, plan); err != nil {
+			return err
+		}
+		if err := os.Remove(pendingPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if err := os.Remove(pendingPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	mainBase := filepath.Base(main)
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e_x1*"))
 	if err != nil {
 		return err
 	}
+	sort.Strings(all)
 	var files []string
 	var maps []mapping
 	var base, regionEnd, dynLo, dynHi uint64
 	for _, p := range all {
-		if !cacheFileName.MatchString(filepath.Base(p)) {
+		if !isCacheFamilyFile(filepath.Base(p), mainBase) {
 			continue
 		}
-		// Mapped, not read: only the header and its mapping table are looked at here, and a
+		// Mapped read-only: only the header and its mapping table are looked at here, and a
 		// subcache is some gigabytes.
-		err := mapFile(p, func(b []byte) error {
+		err := mapFileReadOnly(p, func(b []byte) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
 			}
@@ -271,6 +415,9 @@ func islandCSSC(dir string) error {
 				return err
 			}
 			if p == main {
+				if len(m) == 0 {
+					return fmt.Errorf("%s: empty mapping table", filepath.Base(p))
+				}
 				base = m[0].addr
 				regionEnd = base + le.Uint64(b[0xE8:])
 				dynLo, dynHi = base+le.Uint64(b[0x1F0:]), base+le.Uint64(b[0x1F0:])+le.Uint64(b[0x1F8:])
@@ -320,9 +467,11 @@ func islandCSSC(dir string) error {
 		return best
 	}
 	words := map[*islandGap][]uint32{}
+	var plan []fileIslandPatches
 	made, left, nops := 0, 0, 0
 	for _, p := range files {
-		err := mapFile(p, func(b []byte) error {
+		var patches []islandPatch
+		err := mapFileReadOnly(p, func(b []byte) error {
 			plain, err := plainMappings(b)
 			if err != nil {
 				return err
@@ -347,7 +496,7 @@ func islandCSSC(dir string) error {
 						}
 						code, nop := islandCode(w, pc, g.next, dead)
 						if nop {
-							le.PutUint32(b[off:], insnNop)
+							patches = append(patches, islandPatch{off: off, word: insnNop})
 							nops++
 							continue
 						}
@@ -356,7 +505,7 @@ func islandCSSC(dir string) error {
 							continue
 						}
 						words[g] = append(words[g], code...)
-						le.PutUint32(b[off:], branch(pc, g.next))
+						patches = append(patches, islandPatch{off: off, word: branch(pc, g.next)})
 						g.next += uint64(len(code)) * 4
 						made++
 					}
@@ -366,6 +515,9 @@ func islandCSSC(dir string) error {
 		})
 		if err != nil {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
+		}
+		if len(patches) > 0 {
+			plan = append(plan, fileIslandPatches{name: filepath.Base(p), patches: patches})
 		}
 	}
 	// The file: a header of 0x4000 bytes (magic, mapping table at 0x200), then each used gap's
@@ -402,9 +554,28 @@ func islandCSSC(dir string) error {
 		}
 		si++
 	}
+	if len(plan) > 0 {
+		if err := islandWriteFile(pendingPath, encodeIslandPending(plan)); err != nil {
+			return err
+		}
+	}
+	if err := islandWriteFile(islandPath, out); err != nil {
+		if len(plan) > 0 {
+			_ = os.Remove(pendingPath)
+		}
+		return err
+	}
+	if len(plan) > 0 {
+		if err := applyIslandPlan(dir, plan); err != nil {
+			return err
+		}
+		if err := os.Remove(pendingPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
 	fmt.Fprintf(os.Stderr, "fwprep: CSSC: %d islands, %d NOPs, %d left to ikernel (%d KB in %d gaps)\n",
 		made, nops, left, (foff-islandAlign)>>10, len(segs))
-	return writeFileAtomic(filepath.Join(dir, islandFile), out)
+	return nil
 }
 
 // eachCodeSection calls fn with the file offset and size of each instruction section of the
