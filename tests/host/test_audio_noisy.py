@@ -11,6 +11,7 @@ START = """
     link.start(app, new java.io.File("audio.sock"));
 """
 NOISY = "app.broadcast(android.media.AudioManager.ACTION_AUDIO_BECOMING_NOISY);\n"
+LISTENING = 'check(until(() -> app.receivers.size() == 1, 3000), "nothing listens");\n'  # sound shows that by itself
 PLAYING = 'sound();\ncheck(until(Fixture::heard, 3000), "not heard");\n'
 PAUSED = 'check(until(() -> PanelLink.keys.contains(PanelLink.USAGE_PAUSE), 1000), "the music goes on aloud");\n'
 
@@ -26,7 +27,7 @@ class AudioNoisyTest(unittest.TestCase):
         audio_stubs.run(self, START + PLAYING + "onMain(() -> leave(link));\n" + NOISY + PAUSED)
 
     def test_nothing_plays(self):
-        audio_stubs.run(self, START + NOISY + """
+        audio_stubs.run(self, START + LISTENING + NOISY + """
             Thread.sleep(300);
             check(PanelLink.keys.isEmpty(), "a key for silence");
         """)
