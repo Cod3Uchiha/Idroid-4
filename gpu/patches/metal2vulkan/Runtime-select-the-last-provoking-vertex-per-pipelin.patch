@@ -52,10 +52,10 @@ index 87bda7da2f0eed9528a864a737990e26849c8345..deeee6e57ca87c7ad9bf68eaec285910
  
  Where the device lists `VK_EXT_border_color_swizzle` and reports `borderColorSwizzleFromImage`,
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..f353dc14144562b1f4b186a43602661a3b88e5b9 100644
+index 23e45e040530da2ff4a548ecf863768db74cc83e..6224c731f30e69e9e145098c210e53ad08182fed 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1059,6 +1059,7 @@ impl Device {
+@@ -1069,6 +1069,7 @@ impl Device {
              mut local_read,
              mut divisor,
              mut raster_order,
@@ -63,7 +63,7 @@ index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..f353dc14144562b1f4b186a43602661a
              mut border_swizzle,
              mut linear_attachment,
              mut fault,
-@@ -1139,6 +1140,9 @@ impl Device {
+@@ -1149,6 +1150,9 @@ impl Device {
          {
              features = features.push_next(&mut divisor);
          }
