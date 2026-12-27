@@ -88,15 +88,23 @@ constexpr uint32_t kRgfxSelDeviceInfo = 0x10b;
 constexpr uint32_t kRgfxSubmitBatchBytes = 4096;
 constexpr uint32_t kRgfxControlRingId = 0;
 constexpr uint32_t kRgfxCmdObjectDestroy = 513;
+constexpr uint32_t kRgfxCmdBufferAtOffset = 518;
+constexpr uint32_t kRgfxCmdTextureFromBuffer = 520;
 constexpr uint32_t kRgfxCmdLibraryCreate = 524;
 constexpr uint32_t kRgfxCmdRenderPipelineCreate = 525;
 constexpr uint32_t kRgfxCmdComputePipelineCreate = 526;
 constexpr uint32_t kRgfxCmdLibraryFromRegion = 530;
 constexpr uint32_t kRgfxCmdLibraryLookup = 531;
+constexpr uint32_t kRgfxCmdLinearTextureFromBuffer = 539;
 constexpr uint32_t kRgfxCmdMeshRenderPipelineCreate = 558;
 constexpr uint32_t kRgfxCmdDynamicLibraryCreate = 569;
+constexpr uint32_t kRgfxCmdHeapOverPool = 572;
 constexpr uint32_t kRgfxMsgHeaderSize = 16;
 constexpr uint32_t kRgfxObjectDestroySize = 24;
+constexpr uint32_t kRgfxBufferAtOffsetSize = 56;
+constexpr uint32_t kRgfxHeapOverPoolSize = 56;
+constexpr uint32_t kRgfxTextureFromBufferMinSize = 104;
+constexpr uint32_t kRgfxLinearTextureFromBufferMinSize = 112;
 constexpr uint32_t kRgfxWireVersion = 3;
 constexpr uint64_t kRgfxAllocationsOffset = 4ull << 20;
 constexpr uint32_t kRgfxContextObjIdShift = 40;
@@ -333,6 +341,390 @@ struct PoolBlock {
 std::map<uint64_t, PoolBlock> g_pool_blocks;  // pool offset -> mapped guest VA & size
 std::vector<int> g_pending_pool_fds;          // in-flight PoolTake dma-buf fds (g_lock)
 int g_opens = 0;  // the 'RGFX' connections this process holds
+
+// Shared pool write-protection tracking for copied-over linear/buffer textures.
+// Async-signal-safe state below is read lock-free by handle_pool_write_fault() and prepare_write().
+constexpr size_t kMaxWatchBlocks = 256;
+constexpr uint8_t kPoolWatchMaxFaults = 4;
+
+struct WatchBlock {
+  std::atomic<uint32_t> active{0};
+  uint64_t va = 0;
+  uint64_t end = 0;
+  uint64_t pool_offset = 0;
+};
+
+struct PoolHeapInfo {
+  uint64_t pool_offset = 0;
+  uint64_t size = 0;
+};
+
+struct PoolBufferInfo {
+  uint64_t pool_offset = 0;
+  uint64_t offset = 0;
+  uint64_t length = 0;
+};
+
+struct PoolTextureWatch {
+  uint64_t block_va = 0;
+  uint64_t block_pool_offset = 0;
+  uint32_t first_page = 0;
+  uint32_t end_page = 0;
+};
+
+WatchBlock g_watch_blocks[kMaxWatchBlocks];
+std::atomic<gpulink::ShmRpc*> g_watch_rpc{nullptr};
+std::atomic<uint32_t> g_pool_watch_active{0};
+std::atomic<uint32_t> g_watch_fault_inflight{0};
+std::atomic<bool> g_pool_watch_need_reprotect{false};
+std::atomic<uint8_t> g_watch_page_faults[gpulink::kPoolWatchPages];
+std::atomic<uint8_t> g_watch_page_ever_prot[gpulink::kPoolWatchPages];
+std::atomic<uint32_t> g_watch_host_step{0};  // host page size in 4 KiB units (1 on 4K, 4 on 16K)
+
+uint32_t pool_watch_host_step() {
+  uint32_t s = g_watch_host_step.load(std::memory_order_acquire);
+  if (s) return s;
+  const long ps = sysconf(_SC_PAGESIZE);
+  s = (ps > 4096 && (ps & (ps - 1)) == 0 && (ps % 4096) == 0 && ps <= 65536)
+          ? static_cast<uint32_t>(ps >> 12)
+          : 1u;
+  g_watch_host_step.store(s, std::memory_order_release);
+  return s;
+}
+
+// Guarded by g_lock.
+uint16_t g_pool_page_refs[gpulink::kPoolWatchPages];
+std::map<uint64_t, PoolHeapInfo> g_pool_heaps;
+std::map<uint64_t, PoolBufferInfo> g_pool_buffers;
+std::map<uint64_t, PoolTextureWatch> g_pool_textures;
+std::vector<uint64_t> g_pool_pending_protect;
+
+void pool_watch_drain_inflight() {
+  while (g_watch_fault_inflight.load(std::memory_order_acquire) != 0) gpulink::shm_rpc_pause();
+}
+
+void pool_watch_update_active_locked() {
+  uint32_t count = 0;
+  if (g_watch_rpc.load(std::memory_order_relaxed) != nullptr) {
+    for (const auto& b : g_watch_blocks) {
+      if (b.active.load(std::memory_order_relaxed) == 1) count++;
+    }
+  }
+  g_pool_watch_active.store(count, std::memory_order_release);
+}
+
+void pool_watch_unprotect_run_locked(gpulink::ShmRpc* rpc, uint64_t va_start, uint32_t first_page,
+                                     uint32_t end_page, bool restore_rw) {
+  if (first_page >= end_page || end_page > gpulink::kPoolWatchPages) return;
+  if (rpc) {
+    for (uint32_t p = first_page; p < end_page;) {
+      const uint32_t w = p >> 6;
+      const uint32_t b0 = p & 63u;
+      const uint32_t take = std::min<uint32_t>(64u - b0, end_page - p);
+      const uint64_t bits = (take == 64u) ? ~uint64_t{0} : (((uint64_t{1} << take) - 1u) << b0);
+      rpc->pool_prot[w].fetch_and(~bits, std::memory_order_seq_cst);
+      rpc->pool_dirty[w].fetch_or(bits, std::memory_order_seq_cst);
+      p += take;
+    }
+  }
+  if (restore_rw && va_start) {
+    (void)mprotect(reinterpret_cast<void*>(va_start),
+                   static_cast<size_t>(end_page - first_page) << 12, PROT_READ | PROT_WRITE);
+  }
+}
+
+void pool_watch_protect_tex_locked(gpulink::ShmRpc* rpc, const PoolTextureWatch& tw) {
+  if (!rpc || !tw.block_va || tw.first_page >= tw.end_page || tw.end_page > gpulink::kPoolWatchPages)
+    return;
+  const uint32_t step = pool_watch_host_step();
+  uint32_t p = tw.first_page;
+  while (p < tw.end_page) {
+    const uint32_t w = p >> 6;
+    const uint64_t bit = uint64_t{1} << (p & 63u);
+    const bool eligible = g_pool_page_refs[p] > 0 &&
+                          g_watch_page_faults[p].load(std::memory_order_relaxed) < kPoolWatchMaxFaults &&
+                          (rpc->pool_prot[w].load(std::memory_order_acquire) & bit) == 0;
+    if (!eligible) {
+      p += step;
+      continue;
+    }
+    const uint32_t run_start = p;
+    p += step;
+    while (p < tw.end_page) {
+      const uint32_t pw = p >> 6;
+      const uint64_t pbit = uint64_t{1} << (p & 63u);
+      if (g_pool_page_refs[p] == 0 ||
+          g_watch_page_faults[p].load(std::memory_order_relaxed) >= kPoolWatchMaxFaults ||
+          (rpc->pool_prot[pw].load(std::memory_order_acquire) & pbit) != 0)
+        break;
+      p += step;
+    }
+    const uint32_t run_end = std::min(p, tw.end_page);
+    const uint64_t va =
+        tw.block_va + ((static_cast<uint64_t>(run_start) << 12) - tw.block_pool_offset);
+    for (uint32_t ep = run_start; ep < run_end; ++ep)
+      g_watch_page_ever_prot[ep].store(1, std::memory_order_release);
+    if (mprotect(reinterpret_cast<void*>(va), static_cast<size_t>(run_end - run_start) << 12,
+                 PROT_READ) != 0)
+      continue;
+    for (uint32_t q = run_start; q < run_end;) {
+      const uint32_t qw = q >> 6;
+      const uint32_t b0 = q & 63u;
+      const uint32_t take = std::min<uint32_t>(64u - b0, run_end - q);
+      const uint64_t bits = (take == 64u) ? ~uint64_t{0} : (((uint64_t{1} << take) - 1u) << b0);
+      rpc->pool_dirty[qw].fetch_or(bits, std::memory_order_seq_cst);
+      rpc->pool_prot[qw].fetch_or(bits, std::memory_order_seq_cst);
+      q += take;
+    }
+  }
+}
+
+void pool_watch_flush_pending_locked() {
+  gpulink::ShmRpc* rpc = g_watch_rpc.load(std::memory_order_acquire);
+  if (!rpc) return;
+  if (!g_pool_pending_protect.empty()) {
+    for (uint64_t tex_id : g_pool_pending_protect) {
+      auto it = g_pool_textures.find(tex_id);
+      if (it != g_pool_textures.end()) pool_watch_protect_tex_locked(rpc, it->second);
+    }
+    g_pool_pending_protect.clear();
+  }
+  if (g_pool_watch_need_reprotect.exchange(false, std::memory_order_acq_rel)) {
+    for (const auto& [id, tw] : g_pool_textures) pool_watch_protect_tex_locked(rpc, tw);
+  }
+}
+
+void pool_watch_add_block_locked(uint64_t pool_offset, uint64_t va, uint64_t size) {
+  if (!va || !size || pool_offset >= gpulink::kPoolWatchMaxBytes) return;
+  if (pool_offset + size > gpulink::kPoolWatchMaxBytes) return;
+  const uint32_t p0 = static_cast<uint32_t>(pool_offset >> 12);
+  const uint32_t p1 = static_cast<uint32_t>((pool_offset + size) >> 12);
+  for (uint32_t p = p0; p < p1; ++p) {
+    g_pool_page_refs[p] = 0;
+    g_watch_page_faults[p].store(0, std::memory_order_relaxed);
+    g_watch_page_ever_prot[p].store(0, std::memory_order_relaxed);
+  }
+  for (auto& b : g_watch_blocks) {
+    if (b.active.load(std::memory_order_relaxed) == 0) {
+      b.va = va;
+      b.end = va + size;
+      b.pool_offset = pool_offset;
+      b.active.store(1, std::memory_order_release);
+      pool_watch_update_active_locked();
+      return;
+    }
+  }
+}
+
+void pool_watch_remove_block_locked(uint64_t pool_offset, bool restore_rw) {
+  gpulink::ShmRpc* rpc = g_watch_rpc.load(std::memory_order_acquire);
+  for (auto& b : g_watch_blocks) {
+    if (b.active.load(std::memory_order_relaxed) == 1 && b.pool_offset == pool_offset) {
+      const uint64_t va = b.va;
+      const uint64_t size = b.end - b.va;
+      b.active.store(0, std::memory_order_release);
+      pool_watch_update_active_locked();
+      pool_watch_drain_inflight();
+      const uint32_t p0 = static_cast<uint32_t>(pool_offset >> 12);
+      const uint32_t p1 = static_cast<uint32_t>((pool_offset + size) >> 12);
+      pool_watch_unprotect_run_locked(rpc, va, p0, p1, restore_rw);
+      for (uint32_t p = p0; p < p1; ++p) {
+        g_pool_page_refs[p] = 0;
+        g_watch_page_faults[p].store(0, std::memory_order_relaxed);
+        g_watch_page_ever_prot[p].store(0, std::memory_order_relaxed);
+      }
+      break;
+    }
+  }
+  for (auto it = g_pool_textures.begin(); it != g_pool_textures.end();)
+    it = (it->second.block_pool_offset == pool_offset) ? g_pool_textures.erase(it) : ++it;
+  for (auto it = g_pool_buffers.begin(); it != g_pool_buffers.end();)
+    it = (it->second.pool_offset == pool_offset) ? g_pool_buffers.erase(it) : ++it;
+  for (auto it = g_pool_heaps.begin(); it != g_pool_heaps.end();)
+    it = (it->second.pool_offset == pool_offset) ? g_pool_heaps.erase(it) : ++it;
+}
+
+void pool_watch_set_rpc_locked(gpulink::ShmRpc* rpc) {
+  if (rpc) {
+    g_watch_rpc.store(rpc, std::memory_order_release);
+    pool_watch_update_active_locked();
+    return;
+  }
+  gpulink::ShmRpc* old = g_watch_rpc.exchange(nullptr, std::memory_order_acq_rel);
+  pool_watch_update_active_locked();
+  pool_watch_drain_inflight();
+  if (old) {
+    for (const auto& [poff, pb] : g_pool_blocks) {
+      if (poff + pb.size <= gpulink::kPoolWatchMaxBytes) {
+        pool_watch_unprotect_run_locked(old, pb.va, static_cast<uint32_t>(poff >> 12),
+                                        static_cast<uint32_t>((poff + pb.size) >> 12), true);
+      }
+    }
+  }
+}
+
+void pool_watch_reset_locked(bool unmapped) {
+  gpulink::ShmRpc* old = g_watch_rpc.exchange(nullptr, std::memory_order_acq_rel);
+  for (auto& b : g_watch_blocks) b.active.store(0, std::memory_order_release);
+  g_pool_watch_active.store(0, std::memory_order_release);
+  g_pool_watch_need_reprotect.store(false, std::memory_order_relaxed);
+  pool_watch_drain_inflight();
+  for (const auto& [id, tw] : g_pool_textures) {
+    if (!unmapped) {
+      const uint64_t va =
+          tw.block_va + ((static_cast<uint64_t>(tw.first_page) << 12) - tw.block_pool_offset);
+      pool_watch_unprotect_run_locked(old, va, tw.first_page, tw.end_page, true);
+    }
+    for (uint32_t p = tw.first_page; p < tw.end_page && p < gpulink::kPoolWatchPages; ++p) {
+      g_pool_page_refs[p] = 0;
+      g_watch_page_faults[p].store(0, std::memory_order_relaxed);
+      g_watch_page_ever_prot[p].store(0, std::memory_order_relaxed);
+    }
+  }
+  g_pool_textures.clear();
+  g_pool_buffers.clear();
+  g_pool_heaps.clear();
+  g_pool_pending_protect.clear();
+}
+
+void pool_watch_destroy_object_locked(uint64_t obj_id) {
+  g_pool_heaps.erase(obj_id);
+  g_pool_buffers.erase(obj_id);
+  auto it = g_pool_textures.find(obj_id);
+  if (it == g_pool_textures.end()) return;
+  const PoolTextureWatch tw = it->second;
+  g_pool_textures.erase(it);
+  gpulink::ShmRpc* rpc = g_watch_rpc.load(std::memory_order_acquire);
+  for (uint32_t p = tw.first_page; p < tw.end_page; ++p) {
+    if (g_pool_page_refs[p] > 0) --g_pool_page_refs[p];
+  }
+  uint32_t p = tw.first_page;
+  while (p < tw.end_page) {
+    if (g_pool_page_refs[p] != 0) {
+      ++p;
+      continue;
+    }
+    const uint32_t run_start = p++;
+    while (p < tw.end_page && g_pool_page_refs[p] == 0) ++p;
+    const uint32_t run_end = p;
+    const uint64_t va =
+        tw.block_va + ((static_cast<uint64_t>(run_start) << 12) - tw.block_pool_offset);
+    pool_watch_unprotect_run_locked(rpc, va, run_start, run_end, true);
+    for (uint32_t q = run_start; q < run_end; ++q)
+      g_watch_page_faults[q].store(0, std::memory_order_relaxed);
+  }
+}
+
+void pool_watch_note_texture_locked(uint64_t tex_obj_id, uint64_t buf_obj_id, uint64_t offset,
+                                    uint64_t bytes_per_row, uint64_t bytes_per_image,
+                                    uint32_t height, uint32_t mip_levels, uint32_t array_length) {
+  if (mip_levels > 1) return;
+  auto bit = g_pool_buffers.find(buf_obj_id);
+  if (bit == g_pool_buffers.end()) return;
+  const PoolBufferInfo& bi = bit->second;
+  if (offset >= bi.length) return;
+  const uint64_t avail = bi.length - offset;
+  uint64_t tex_bytes = avail;
+  if (array_length > 1 && bytes_per_image > 0) {
+    const unsigned __int128 prod = static_cast<unsigned __int128>(bytes_per_image) * array_length;
+    if (prod < avail) tex_bytes = static_cast<uint64_t>(prod);
+  } else if (height > 0 && bytes_per_row > 0) {
+    const unsigned __int128 prod = static_cast<unsigned __int128>(bytes_per_row) * height;
+    if (prod < avail) tex_bytes = static_cast<uint64_t>(prod);
+  }
+  if (!tex_bytes) return;
+  auto pit = g_pool_blocks.upper_bound(bi.pool_offset);
+  if (pit == g_pool_blocks.begin()) return;
+  --pit;
+  const uint64_t blk_poff = pit->first;
+  const PoolBlock pb = pit->second;
+  const uint64_t abs_start = bi.pool_offset + bi.offset + offset;
+  const uint64_t abs_end = abs_start + tex_bytes;
+  if (abs_start < blk_poff || abs_end > blk_poff + pb.size || abs_end > gpulink::kPoolWatchMaxBytes)
+    return;
+  const uint32_t step = pool_watch_host_step();
+  const uint32_t p0 = static_cast<uint32_t>(abs_start >> 12) & ~(step - 1u);
+  const uint32_t p1 = (static_cast<uint32_t>((abs_end + 4095ull) >> 12) + step - 1u) & ~(step - 1u);
+  if (p0 >= p1 || p1 > gpulink::kPoolWatchPages) return;
+  if (g_pool_textures.find(tex_obj_id) != g_pool_textures.end())
+    pool_watch_destroy_object_locked(tex_obj_id);
+  for (uint32_t p = p0; p < p1; ++p) {
+    if (g_pool_page_refs[p] < UINT16_MAX) ++g_pool_page_refs[p];
+  }
+  g_pool_textures[tex_obj_id] = {pb.va, blk_poff, p0, p1};
+  g_pool_pending_protect.push_back(tex_obj_id);
+}
+
+void pool_watch_note_message_locked(const uint8_t* msg, size_t size) {
+  if (size < kRgfxMsgHeaderSize + sizeof(uint64_t)) return;
+  uint32_t type = 0;
+  uint64_t obj_id = 0;
+  memcpy(&type, msg, sizeof type);
+  memcpy(&obj_id, msg + kRgfxMsgHeaderSize, sizeof obj_id);
+  switch (type) {
+    case kRgfxCmdObjectDestroy:
+      if (size == kRgfxObjectDestroySize) pool_watch_destroy_object_locked(obj_id);
+      break;
+    case kRgfxCmdHeapOverPool:
+      if (size >= kRgfxHeapOverPoolSize) {
+        uint64_t pool_offset = 0, size_bytes = 0;
+        memcpy(&pool_offset, msg + 32, sizeof pool_offset);
+        memcpy(&size_bytes, msg + 40, sizeof size_bytes);
+        g_pool_heaps[obj_id] = {pool_offset, size_bytes};
+      }
+      break;
+    case kRgfxCmdBufferAtOffset:
+      if (size >= kRgfxBufferAtOffsetSize) {
+        uint64_t heap_id = 0, offset = 0, length = 0;
+        memcpy(&heap_id, msg + 24, sizeof heap_id);
+        memcpy(&offset, msg + 32, sizeof offset);
+        memcpy(&length, msg + 40, sizeof length);
+        auto hit = g_pool_heaps.find(heap_id);
+        if (hit != g_pool_heaps.end())
+          g_pool_buffers[obj_id] = {hit->second.pool_offset, offset, length};
+      }
+      break;
+    case kRgfxCmdTextureFromBuffer:
+      if (size >= kRgfxTextureFromBufferMinSize) {
+        uint64_t buf_id = 0, offset = 0, bpr = 0;
+        uint32_t height = 0, mips = 0, arr = 1;
+        memcpy(&buf_id, msg + 32, sizeof buf_id);
+        memcpy(&offset, msg + 40, sizeof offset);
+        memcpy(&bpr, msg + 48, sizeof bpr);
+        memcpy(&height, msg + 68, sizeof height);
+        memcpy(&mips, msg + 76, sizeof mips);
+        memcpy(&arr, msg + 80, sizeof arr);
+        pool_watch_note_texture_locked(obj_id, buf_id, offset, bpr, 0, height, mips, arr);
+      }
+      break;
+    case kRgfxCmdLinearTextureFromBuffer:
+      if (size >= kRgfxLinearTextureFromBufferMinSize) {
+        uint64_t buf_id = 0, offset = 0, bpr = 0, bpi = 0;
+        uint32_t height = 0, mips = 0, arr = 1;
+        memcpy(&buf_id, msg + 32, sizeof buf_id);
+        memcpy(&offset, msg + 40, sizeof offset);
+        memcpy(&bpr, msg + 48, sizeof bpr);
+        memcpy(&bpi, msg + 56, sizeof bpi);
+        memcpy(&height, msg + 76, sizeof height);
+        memcpy(&mips, msg + 84, sizeof mips);
+        memcpy(&arr, msg + 88, sizeof arr);
+        pool_watch_note_texture_locked(obj_id, buf_id, offset, bpr, bpi, height, mips, arr);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+void pool_watch_note_batch_locked(const std::string& struct_in) {
+  for (size_t at = 0; at + kRgfxMsgHeaderSize <= struct_in.size();) {
+    uint32_t words[2] = {};
+    memcpy(words, struct_in.data() + at, sizeof words);
+    if (words[1] < kRgfxMsgHeaderSize || words[1] > struct_in.size() - at) break;
+    pool_watch_note_message_locked(reinterpret_cast<const uint8_t*>(struct_in.data() + at), words[1]);
+    at += words[1];
+  }
+}
 
 void close_pending_pool_fd_locked(int& fd) {
   if (fd < 0) return;
@@ -738,6 +1130,7 @@ int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rp
       return -1;
     }
     g_ordered_rpc = rpc;
+    pool_watch_set_rpc_locked(rpc);
     *out_rpc = rpc;
   }
   return fd;
@@ -753,7 +1146,10 @@ void give_ordered(int fd, gpulink::ShmRpc* rpc, uint32_t generation, bool good) 
   g_ordered_busy = false;
   if (!good) {
     if (g_ordered_fd == fd) g_ordered_fd = -1;
-    if (g_ordered_rpc == rpc) g_ordered_rpc = nullptr;
+    if (g_ordered_rpc == rpc) {
+      g_ordered_rpc = nullptr;
+      pool_watch_set_rpc_locked(nullptr);
+    }
     g_ordered_dirty.store(false, std::memory_order_relaxed);
     if (rpc) {
       gpulink::shm_rpc_close(rpc);
@@ -875,6 +1271,7 @@ void end_client() {
   for (int fd : g_busy) shutdown(fd, SHUT_RDWR);
   for (int fd : g_connecting) shutdown(fd, SHUT_RDWR);
   g_connecting.clear();
+  pool_watch_reset_locked(/*unmapped=*/true);
   if (g_ordered_rpc) {
     gpulink::shm_rpc_close(g_ordered_rpc);
     if (!g_ordered_busy) munmap(g_ordered_rpc, sizeof(gpulink::ShmRpc));
@@ -1086,11 +1483,19 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
         if (it == g_pool_blocks.end()) return kIOReturnNotFound;
         const PoolBlock b = it->second;
         g_pool_blocks.erase(it);
+        pool_watch_remove_block_locked(in[0], /*restore_rw=*/false);
         vm::release(b.va, b.size);
         memobj::bump_maps_gen();
         have_give_target = true;
         give_gen = g_generation;
         give_owner = g_client;
+      }
+      if (op == gpulink::kMethod &&
+          (selector == kRgfxSelDoorbell || selector == kRgfxSelSubmitBatch ||
+           selector == kRgfxSelSurfaceRetire) &&
+          (!g_pool_pending_protect.empty() ||
+           g_pool_watch_need_reprotect.load(std::memory_order_relaxed))) {
+        pool_watch_flush_pending_locked();
       }
       one_way = can_send_one_way_locked(op, selector, in, struct_in, out);
     }
@@ -1102,6 +1507,10 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     if (fd == -2) return kIOReturnNotOpen;
     if (fd < 0) return kIOReturnNotReady;
     if (one_way) {
+      if (selector == kRgfxSelSubmitBatch) {
+        std::lock_guard<std::mutex> hold(g_lock);
+        if (generation == g_generation) pool_watch_note_batch_locked(struct_in);
+      }
       rq.op = gpulink::kMethodNoReply;
       const bool sent =
           rpc ? gpulink::shm_rpc_enqueue(rpc, rq, struct_in.data(), nullptr, thread_ending, fd)
@@ -1118,6 +1527,11 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       *unconfirmed = owner;
     give_ordered(fd, rpc, generation, answered);
   } else {
+    if (op == gpulink::kMethod && selector == kRgfxSelWaitCompletions &&
+        g_pool_watch_active.load(std::memory_order_relaxed) != 0) {
+      std::lock_guard<std::mutex> hold(g_lock);
+      pool_watch_flush_pending_locked();
+    }
     if (selector != kRgfxSelWaitCompletions && !drain_ordered(require_open)) {
       std::lock_guard<std::mutex> hold(g_lock);
       return (require_open && g_opens == 0) ? kIOReturnNotOpen : kIOReturnAborted;
@@ -1156,24 +1570,31 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
         if (!is_tracked_queue_locked(in[0])) g_queues.push_back(in[0]);
       } else if (selector == kRgfxSelQueueDestroy && in.size() == 1) {
         forget_queue_locked(in[0]);
-      } else if (selector == kRgfxSelSubmit && struct_in.size() == kRgfxObjectDestroySize) {
-        uint32_t type = 0;
-        uint64_t obj_id = 0;
-        memcpy(&type, struct_in.data(), sizeof type);
-        memcpy(&obj_id, struct_in.data() + kRgfxMsgHeaderSize, sizeof obj_id);
-        if (type == kRgfxCmdObjectDestroy) forget_queue_locked(obj_id);
-      } else if (selector == kRgfxSelSubmitBatch && !g_queues.empty()) {
-        for (size_t at = 0; at + kRgfxObjectDestroySize <= struct_in.size();) {
-          uint32_t words[2] = {};
-          memcpy(words, struct_in.data() + at, sizeof words);
-          if (words[1] < kRgfxMsgHeaderSize || words[1] > struct_in.size() - at) break;
-          if (words[0] == kRgfxCmdObjectDestroy && words[1] == kRgfxObjectDestroySize) {
-            uint64_t obj_id = 0;
-            memcpy(&obj_id, struct_in.data() + at + kRgfxMsgHeaderSize, sizeof obj_id);
-            forget_queue_locked(obj_id);
-          }
-          at += words[1];
+      } else if (selector == kRgfxSelSubmit) {
+        if (struct_in.size() == kRgfxObjectDestroySize) {
+          uint32_t type = 0;
+          uint64_t obj_id = 0;
+          memcpy(&type, struct_in.data(), sizeof type);
+          memcpy(&obj_id, struct_in.data() + kRgfxMsgHeaderSize, sizeof obj_id);
+          if (type == kRgfxCmdObjectDestroy) forget_queue_locked(obj_id);
         }
+        pool_watch_note_message_locked(reinterpret_cast<const uint8_t*>(struct_in.data()),
+                                       struct_in.size());
+      } else if (selector == kRgfxSelSubmitBatch) {
+        if (!g_queues.empty()) {
+          for (size_t at = 0; at + kRgfxObjectDestroySize <= struct_in.size();) {
+            uint32_t words[2] = {};
+            memcpy(words, struct_in.data() + at, sizeof words);
+            if (words[1] < kRgfxMsgHeaderSize || words[1] > struct_in.size() - at) break;
+            if (words[0] == kRgfxCmdObjectDestroy && words[1] == kRgfxObjectDestroySize) {
+              uint64_t obj_id = 0;
+              memcpy(&obj_id, struct_in.data() + at + kRgfxMsgHeaderSize, sizeof obj_id);
+              forget_queue_locked(obj_id);
+            }
+            at += words[1];
+          }
+        }
+        pool_watch_note_batch_locked(struct_in);
       }
     }
   }
@@ -1208,6 +1629,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
         } else {
           out[0] = va;
           g_pool_blocks[out[1]] = {va, rp.map_size};
+          pool_watch_add_block_locked(out[1], va, rp.map_size);
           memobj::bump_maps_gen();
           return 0;
         }
@@ -1449,6 +1871,7 @@ void close(uint32_t type) {
     // The process's connections share its one client at the host, which the last ends.
     if (g_opens > 0) return;
     // Unmap Shared pool blocks before closing the host client (and posting CONTEXT_CLOSE).
+    pool_watch_reset_locked(/*unmapped=*/true);
     for (const auto& [offset, b] : g_pool_blocks) vm::release(b.va, b.size);
     end_client();
     if (g_window) vm::release(g_window, g_record.region_size);
@@ -1541,6 +1964,7 @@ void reset_after_fork() {
   }
   // Drop inherited in-flight PoolTake fds and writable Shared pool mappings without sending
   // PoolGive for the parent's blocks.
+  pool_watch_reset_locked(/*unmapped=*/true);
   for (int fd : g_pending_pool_fds) ::close(fd);
   g_pending_pool_fds.clear();
   for (const auto& [offset, b] : g_pool_blocks) vm::release(b.va, b.size);
@@ -1548,6 +1972,90 @@ void reset_after_fork() {
   if (g_window) vm::release(g_window, g_record.region_size);
   g_window = 0;
   g_opens = 0;
+}
+
+bool handle_pool_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr) {
+  if (g_pool_watch_active.load(std::memory_order_relaxed) == 0) return false;
+  if (sig != SIGSEGV || (si_code != SEGV_ACCERR && si_code != SEGV_MAPERR) || pc == addr)
+    return false;
+  struct Guard {
+    Guard() { g_watch_fault_inflight.fetch_add(1, std::memory_order_acq_rel); }
+    ~Guard() { g_watch_fault_inflight.fetch_sub(1, std::memory_order_release); }
+  } inflight;
+  gpulink::ShmRpc* rpc = g_watch_rpc.load(std::memory_order_acquire);
+  if (!rpc) return false;
+  const uint32_t step = pool_watch_host_step();
+  const uint64_t host_page = static_cast<uint64_t>(step) << 12;
+  const uint64_t step_mask = (step == 64u) ? ~uint64_t{0} : ((uint64_t{1} << step) - 1u);
+  for (const auto& b : g_watch_blocks) {
+    if (b.active.load(std::memory_order_acquire) != 1) continue;
+    if (addr < b.va || addr >= b.end) continue;
+    const uint64_t page_va = addr & ~(host_page - 1ull);
+    const uint64_t pool_page = (b.pool_offset + (page_va - b.va)) >> 12;
+    if (pool_page + step > gpulink::kPoolWatchPages) return false;
+    const uint32_t w = static_cast<uint32_t>(pool_page >> 6);
+    const uint64_t bits = step_mask << (pool_page & 63u);
+    const uint64_t prev = rpc->pool_prot[w].fetch_and(~bits, std::memory_order_seq_cst);
+    rpc->pool_dirty[w].fetch_or(bits, std::memory_order_seq_cst);
+    if ((prev & bits) != 0) {
+      const uint8_t fc = g_watch_page_faults[pool_page].load(std::memory_order_relaxed);
+      const uint8_t next_fc = fc < 255 ? static_cast<uint8_t>(fc + 1) : 255;
+      for (uint32_t s = 0; s < step; ++s)
+        g_watch_page_faults[pool_page + s].store(next_fc, std::memory_order_relaxed);
+      if (next_fc < kPoolWatchMaxFaults)
+        g_pool_watch_need_reprotect.store(true, std::memory_order_release);
+      return mprotect(reinterpret_cast<void*>(page_va), static_cast<size_t>(host_page),
+                      PROT_READ | PROT_WRITE) == 0;
+    }
+    if (g_watch_page_ever_prot[pool_page].load(std::memory_order_acquire) != 0) {
+      return mprotect(reinterpret_cast<void*>(page_va), static_cast<size_t>(host_page),
+                      PROT_READ | PROT_WRITE) == 0;
+    }
+    return false;
+  }
+  return false;
+}
+
+bool prepare_write(uint64_t addr, uint64_t len) {
+  if (!len || g_pool_watch_active.load(std::memory_order_relaxed) == 0) return false;
+  const uint64_t hi = addr + len;
+  if (hi < addr) return false;
+  struct Guard {
+    Guard() { g_watch_fault_inflight.fetch_add(1, std::memory_order_acq_rel); }
+    ~Guard() { g_watch_fault_inflight.fetch_sub(1, std::memory_order_release); }
+  } inflight;
+  gpulink::ShmRpc* rpc = g_watch_rpc.load(std::memory_order_acquire);
+  if (!rpc) return false;
+  const uint32_t step = pool_watch_host_step();
+  const uint64_t host_page = static_cast<uint64_t>(step) << 12;
+  const uint64_t step_mask = (step == 64u) ? ~uint64_t{0} : ((uint64_t{1} << step) - 1u);
+  bool changed = false;
+  for (const auto& b : g_watch_blocks) {
+    if (b.active.load(std::memory_order_acquire) != 1) continue;
+    if (hi <= b.va || addr >= b.end) continue;
+    const uint64_t lo_va = std::max(addr, b.va) & ~(host_page - 1ull);
+    const uint64_t hi_va = std::min<uint64_t>((hi + host_page - 1ull) & ~(host_page - 1ull), b.end);
+    for (uint64_t va = lo_va; va < hi_va; va += host_page) {
+      const uint64_t pool_page = (b.pool_offset + (va - b.va)) >> 12;
+      if (pool_page + step > gpulink::kPoolWatchPages) break;
+      const uint32_t w = static_cast<uint32_t>(pool_page >> 6);
+      const uint64_t bits = step_mask << (pool_page & 63u);
+      if ((rpc->pool_prot[w].load(std::memory_order_acquire) & bits) != 0) {
+        rpc->pool_prot[w].fetch_and(~bits, std::memory_order_seq_cst);
+        rpc->pool_dirty[w].fetch_or(bits, std::memory_order_seq_cst);
+        const uint8_t fc = g_watch_page_faults[pool_page].load(std::memory_order_relaxed);
+        const uint8_t next_fc = fc < 255 ? static_cast<uint8_t>(fc + 1) : 255;
+        for (uint32_t s = 0; s < step; ++s)
+          g_watch_page_faults[pool_page + s].store(next_fc, std::memory_order_relaxed);
+        if (next_fc < kPoolWatchMaxFaults)
+          g_pool_watch_need_reprotect.store(true, std::memory_order_release);
+        if (mprotect(reinterpret_cast<void*>(va), static_cast<size_t>(host_page),
+                     PROT_READ | PROT_WRITE) == 0)
+          changed = true;
+      }
+    }
+  }
+  return changed;
 }
 
 int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,

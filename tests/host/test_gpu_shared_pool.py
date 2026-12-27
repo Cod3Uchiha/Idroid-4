@@ -132,6 +132,9 @@ bool owns_low_ram_fd() { return false; }
 void give_back() {}
 enum class ShmUpgrade { kOk, kFallback, kBroken };
 ShmUpgrade attach_shm_rpc(int, gpulink::ShmRpc**) { return ShmUpgrade::kFallback; }
+int g_pool_watch_resets = 0;
+void pool_watch_set_rpc_locked(gpulink::ShmRpc*) {}
+void pool_watch_reset_locked(bool) { ++g_pool_watch_resets; }
 ''' + "\n" + close_pending_locked + "\n" + close_pending + "\n" + send_only + "\n" + exchange + "\n" + take_connection + "\n" + take_ordered + "\n" + before_fork + "\n" + after_fork + "\n" + reset_after_fork + r'''
 }  // namespace gpu
 }  // namespace idroid
@@ -309,6 +312,245 @@ int main() {
         self.assertIn("kRgfxAccelMethodPoolGive", link)
         self.assertIn("PoolTake", doc)
         self.assertIn("PoolGive", doc)
+
+    def test_pool_watch_protect_fault_destroy_and_hysteresis(self):
+        compiler = shutil.which("c++")
+        if not compiler:
+            self.skipTest("requires a host C++ compiler")
+        gpu = GPU_CPP.read_text(encoding="utf-8")
+        funcs = "\n".join(
+            extract_function(gpu, sig)
+            for sig in [
+                "uint32_t pool_watch_host_step()",
+                "void pool_watch_drain_inflight()",
+                "void pool_watch_update_active_locked()",
+                "void pool_watch_unprotect_run_locked(",
+                "void pool_watch_protect_tex_locked(",
+                "void pool_watch_flush_pending_locked()",
+                "void pool_watch_add_block_locked(",
+                "void pool_watch_remove_block_locked(",
+                "void pool_watch_set_rpc_locked(",
+                "void pool_watch_reset_locked(",
+                "void pool_watch_destroy_object_locked(",
+                "void pool_watch_note_texture_locked(",
+                "void pool_watch_note_message_locked(",
+                "bool handle_pool_write_fault(",
+                "bool prepare_write(",
+            ]
+        )
+        source = r'''
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <vector>
+
+namespace idroid {
+namespace gpulink {
+inline constexpr uint64_t kPoolWatchMaxBytes = 1024ull << 20;
+inline constexpr uint32_t kPoolWatchPages = static_cast<uint32_t>(kPoolWatchMaxBytes >> 12);
+inline constexpr uint32_t kPoolWatchWords = kPoolWatchPages / 64;
+struct ShmRpc {
+  std::atomic<uint64_t> pool_prot[kPoolWatchWords];
+  std::atomic<uint64_t> pool_dirty[kPoolWatchWords];
+};
+inline void shm_rpc_pause() { std::atomic_signal_fence(std::memory_order_seq_cst); }
+}  // namespace gpulink
+
+namespace gpu {
+constexpr uint32_t kRgfxCmdObjectDestroy = 513;
+constexpr uint32_t kRgfxCmdBufferAtOffset = 518;
+constexpr uint32_t kRgfxCmdTextureFromBuffer = 520;
+constexpr uint32_t kRgfxCmdLinearTextureFromBuffer = 539;
+constexpr uint32_t kRgfxCmdHeapOverPool = 572;
+constexpr uint32_t kRgfxMsgHeaderSize = 16;
+constexpr uint32_t kRgfxObjectDestroySize = 24;
+constexpr uint32_t kRgfxBufferAtOffsetSize = 56;
+constexpr uint32_t kRgfxHeapOverPoolSize = 56;
+constexpr uint32_t kRgfxTextureFromBufferMinSize = 104;
+constexpr uint32_t kRgfxLinearTextureFromBufferMinSize = 112;
+
+struct PoolBlock { uint64_t va; uint64_t size; };
+std::map<uint64_t, PoolBlock> g_pool_blocks;
+
+constexpr size_t kMaxWatchBlocks = 256;
+constexpr uint8_t kPoolWatchMaxFaults = 4;
+struct WatchBlock {
+  std::atomic<uint32_t> active{0};
+  uint64_t va = 0;
+  uint64_t end = 0;
+  uint64_t pool_offset = 0;
+};
+struct PoolHeapInfo { uint64_t pool_offset = 0; uint64_t size = 0; };
+struct PoolBufferInfo { uint64_t pool_offset = 0; uint64_t offset = 0; uint64_t length = 0; };
+struct PoolTextureWatch { uint64_t block_va = 0; uint64_t block_pool_offset = 0; uint32_t first_page = 0; uint32_t end_page = 0; };
+
+WatchBlock g_watch_blocks[kMaxWatchBlocks];
+std::atomic<gpulink::ShmRpc*> g_watch_rpc{nullptr};
+std::atomic<uint32_t> g_pool_watch_active{0};
+std::atomic<uint32_t> g_watch_fault_inflight{0};
+std::atomic<bool> g_pool_watch_need_reprotect{false};
+std::atomic<uint8_t> g_watch_page_faults[gpulink::kPoolWatchPages];
+std::atomic<uint8_t> g_watch_page_ever_prot[gpulink::kPoolWatchPages];
+std::atomic<uint32_t> g_watch_host_step{0};
+uint16_t g_pool_page_refs[gpulink::kPoolWatchPages];
+std::map<uint64_t, PoolHeapInfo> g_pool_heaps;
+std::map<uint64_t, PoolBufferInfo> g_pool_buffers;
+std::map<uint64_t, PoolTextureWatch> g_pool_textures;
+std::vector<uint64_t> g_pool_pending_protect;
+''' + "\n" + funcs + r'''
+}  // namespace gpu
+}  // namespace idroid
+
+static void segv_handler(int sig, siginfo_t* si, void*) {
+#ifdef __APPLE__
+  int pass_sig = (sig == SIGBUS) ? SIGSEGV : sig;
+  int pass_code = (sig == SIGBUS) ? SEGV_ACCERR : si->si_code;
+#else
+  int pass_sig = sig;
+  int pass_code = si->si_code;
+#endif
+  if (idroid::gpu::handle_pool_write_fault(pass_sig, pass_code, 0,
+                                           reinterpret_cast<uint64_t>(si->si_addr)))
+    return;
+  _exit(99);
+}
+
+int main() {
+  using namespace idroid::gpu;
+  // On macOS arm64 host pages are 16 KiB (4 x 4 KiB pages); align all test ranges to host page size.
+  const size_t hp = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  const size_t blk_size = std::max<size_t>(64 * 1024, hp * 4);
+  void* mem = mmap(nullptr, blk_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(mem != MAP_FAILED);
+  auto* rpc = static_cast<idroid::gpulink::ShmRpc*>(
+      mmap(nullptr, sizeof(idroid::gpulink::ShmRpc), PROT_READ | PROT_WRITE,
+           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  assert(rpc != MAP_FAILED);
+
+  struct sigaction sa{};
+  sa.sa_sigaction = segv_handler;
+  sa.sa_flags = SA_SIGINFO;
+  assert(sigaction(SIGSEGV, &sa, nullptr) == 0);
+  assert(sigaction(SIGBUS, &sa, nullptr) == 0);
+
+  const uint64_t va = reinterpret_cast<uint64_t>(mem);
+  const uint64_t poff = 0x10000;  // 64 KiB -> page 16
+  g_pool_blocks[poff] = {va, blk_size};
+  pool_watch_add_block_locked(poff, va, blk_size);
+  pool_watch_set_rpc_locked(rpc);
+
+  // Create heap at poff and two buffers sharing host page 1 (offset hp..2*hp).
+  uint8_t heap_msg[kRgfxHeapOverPoolSize] = {};
+  uint32_t t = kRgfxCmdHeapOverPool; memcpy(heap_msg, &t, 4);
+  uint64_t heap_id = 1, po = poff, sz = blk_size;
+  memcpy(heap_msg + 16, &heap_id, 8);
+  memcpy(heap_msg + 32, &po, 8);
+  memcpy(heap_msg + 40, &sz, 8);
+  pool_watch_note_message_locked(heap_msg, sizeof heap_msg);
+
+  auto make_buf = [&](uint64_t bid, uint64_t off, uint64_t len) {
+    uint8_t m[kRgfxBufferAtOffsetSize] = {};
+    uint32_t ty = kRgfxCmdBufferAtOffset; memcpy(m, &ty, 4);
+    memcpy(m + 16, &bid, 8); memcpy(m + 24, &heap_id, 8);
+    memcpy(m + 32, &off, 8); memcpy(m + 40, &len, 8);
+    pool_watch_note_message_locked(m, sizeof m);
+  };
+  auto make_tex = [&](uint64_t tid, uint64_t bid, uint64_t len) {
+    uint8_t m[kRgfxLinearTextureFromBufferMinSize] = {};
+    uint32_t ty = kRgfxCmdLinearTextureFromBuffer; memcpy(m, &ty, 4);
+    uint64_t bpr = 256; uint32_t h = static_cast<uint32_t>(len / 256), mips = 1, arr = 1;
+    memcpy(m + 16, &tid, 8); memcpy(m + 32, &bid, 8);
+    memcpy(m + 48, &bpr, 8); memcpy(m + 76, &h, 4);
+    memcpy(m + 84, &mips, 4); memcpy(m + 88, &arr, 4);
+    pool_watch_note_message_locked(m, sizeof m);
+  };
+  auto destroy_obj = [&](uint64_t oid) {
+    uint8_t m[kRgfxObjectDestroySize] = {};
+    uint32_t ty = kRgfxCmdObjectDestroy; memcpy(m, &ty, 4);
+    memcpy(m + 16, &oid, 8);
+    pool_watch_note_message_locked(m, sizeof m);
+  };
+
+  // tex 10 covers [0, 2*hp); tex 11 covers [hp, 2*hp) -> shared second host page!
+  make_buf(2, 0, hp * 2);
+  make_buf(3, hp, hp);
+  make_tex(10, 2, hp * 2);
+  make_tex(11, 3, hp);
+  pool_watch_flush_pending_locked();
+
+  const uint32_t p_shared = static_cast<uint32_t>((poff + hp) >> 12);
+  const uint32_t p_only10 = static_cast<uint32_t>(poff >> 12);
+  assert(g_pool_page_refs[p_only10] == 1);
+  assert(g_pool_page_refs[p_shared] == 2);
+  assert((rpc->pool_prot[p_shared >> 6].load() >> (p_shared & 63)) & 1);
+  assert((rpc->pool_dirty[p_shared >> 6].load() >> (p_shared & 63)) & 1);
+
+  // Destroy tex 10: p_only10 must drop to 0 and unprotect, while p_shared must stay refs==1 & prot==1!
+  destroy_obj(10);
+  assert(g_pool_page_refs[p_only10] == 0);
+  assert(((rpc->pool_prot[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 0);
+  assert(g_pool_page_refs[p_shared] == 1);
+  assert(((rpc->pool_prot[p_shared >> 6].load() >> (p_shared & 63)) & 1) == 1);
+
+  // Real CPU store into protected p_shared triggers SIGSEGV -> handle_pool_write_fault restores RW!
+  rpc->pool_dirty[p_shared >> 6].store(0);
+  volatile uint32_t* shared_ptr = reinterpret_cast<volatile uint32_t*>(va + hp);
+  *shared_ptr = 0xCAFEBABEu;
+  assert(*shared_ptr == 0xCAFEBABEu);
+  assert(((rpc->pool_prot[p_shared >> 6].load() >> (p_shared & 63)) & 1) == 0);
+  assert(((rpc->pool_dirty[p_shared >> 6].load() >> (p_shared & 63)) & 1) == 1);
+
+  // Flush re-protects (fault count is 1 < 4), then prepare_write + stores hit hot-page hysteresis at 4.
+  for (int i = 1; i < kPoolWatchMaxFaults; ++i) {
+    pool_watch_flush_pending_locked();
+    assert(((rpc->pool_prot[p_shared >> 6].load() >> (p_shared & 63)) & 1) == 1);
+    if (i == 1) {
+      assert(prepare_write(va + hp, 64));
+    } else {
+      *shared_ptr = 0x1000u + static_cast<uint32_t>(i);
+    }
+  }
+  assert(g_watch_page_faults[p_shared].load() == kPoolWatchMaxFaults);
+  pool_watch_flush_pending_locked();
+  // After kPoolWatchMaxFaults, page stays permanently writable (prot == 0).
+  assert(((rpc->pool_prot[p_shared >> 6].load() >> (p_shared & 63)) & 1) == 0);
+
+  // Destroying tex 11 resets refcount and fault counter to 0.
+  destroy_obj(11);
+  assert(g_pool_page_refs[p_shared] == 0);
+  assert(g_watch_page_faults[p_shared].load() == 0);
+
+  pool_watch_reset_locked(false);
+  munmap(rpc, sizeof(idroid::gpulink::ShmRpc));
+  munmap(mem, blk_size);
+  printf("pool watch ok\n");
+  return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "pool_watch.cpp"
+            exe = Path(tmp) / "pool_watch"
+            src.write_text(source, encoding="utf-8")
+            subprocess.run(
+                [compiler, "-std=c++20", "-O2", str(src), "-o", str(exe)],
+                check=True,
+            )
+            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+            self.assertIn("pool watch ok", res.stdout)
+
+    def test_gpu_host_pool_watch_uses_64k_slices(self):
+        text = GPU_HOST.read_text(encoding="utf-8")
+        self.assertIn("kPoolWatchSliceBytes = 64ull << 10", text)
+        on_sync = extract_function(text, "static uint32_t on_pool_watch_sync(")
+        self.assertIn("for (uint32_t q = 0; q < 4; ++q)", on_sync)
+        self.assertIn("rpc->pool_dirty[global_word].fetch_and(~clear", on_sync)
 
 
 if __name__ == "__main__":

@@ -28,11 +28,15 @@
 namespace idroid::gpulink {
 
 inline constexpr uint32_t kShmRpcMagic = 0x43505247;  // "GRPC" (internal shm layout magic)
-inline constexpr uint32_t kShmRpcVersion = 1;
+inline constexpr uint32_t kShmRpcVersion = 2;
 inline constexpr uint32_t kShmRpcRingBytes = 256 * 1024;
 inline constexpr uint32_t kShmRpcRingMask = kShmRpcRingBytes - 1;
 inline constexpr uint32_t kShmRpcClientSpinNs = 30 * 1000;   // 30 us active reply spin
 inline constexpr uint32_t kShmRpcHostSpinNs = 20 * 1000;     // 20 us inter-call burst spin
+// Shared pool write-protection watch bitmaps: 1 bit per 4 KiB page across up to 1 GiB of pool.
+inline constexpr uint64_t kPoolWatchMaxBytes = 1024ull << 20;
+inline constexpr uint32_t kPoolWatchPages = static_cast<uint32_t>(kPoolWatchMaxBytes >> 12);
+inline constexpr uint32_t kPoolWatchWords = kPoolWatchPages / 64;
 
 static_assert((kShmRpcRingBytes & kShmRpcRingMask) == 0, "ring size must be power of two");
 static_assert(kShmRpcRingBytes >= 2 * (sizeof(Request) + kStructMax + 64),
@@ -72,10 +76,23 @@ struct alignas(4096) ShmRpc {
   // Single synchronous reply slot (client serializes ordered calls via g_ordered_lock).
   alignas(64) Reply reply;
   uint8_t reply_struct[kStructMax];
+
+  // Per-4KiB-page Shared pool write-protection bitmaps (indexed by pool_offset >> 12):
+  //   pool_prot[p] == 0: writable; host assumes CPU may have written page p.
+  //   pool_prot[p] == 1: ikernel called mprotect(PROT_READ), then set pool_dirty[p]=1 and
+  //                      pool_prot[p]=1 (seq_cst).
+  //   Before mprotect(PROT_READ|PROT_WRITE) on fault/prepare_write/destroy, ikernel clears
+  //   pool_prot[p]=0 and sets pool_dirty[p]=1 (seq_cst).
+  alignas(64) std::atomic<uint64_t> pool_prot[kPoolWatchWords];
+  alignas(64) std::atomic<uint64_t> pool_dirty[kPoolWatchWords];
 };
 
 inline void shm_rpc_init(ShmRpc* rpc) {
   memset(rpc, 0, offsetof(ShmRpc, req_ring));
+  for (uint32_t i = 0; i < kPoolWatchWords; ++i) {
+    rpc->pool_prot[i].store(0, std::memory_order_relaxed);
+    rpc->pool_dirty[i].store(0, std::memory_order_relaxed);
+  }
   rpc->magic = kShmRpcMagic;
   rpc->version = kShmRpcVersion;
   rpc->ring_bytes = kShmRpcRingBytes;

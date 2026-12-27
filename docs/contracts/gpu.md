@@ -71,8 +71,11 @@ is built and is tested: [gpu/README.md](../../gpu/README.md).
     `map_size` so `ikernel` maps coherent GPU memory directly into the guest process and
     unmaps it before `PoolGive` (selector `17`) or client close;
   - optionally, a per-client shared-memory SPSC RPC ring (`kAttachShmRpc`, when `kOpen`
-    advertises `kOpenShmRpc`) carrying ordered `kMethod` and `kMethodNoReply` calls
-    (`kernel/gpu_shm_rpc.h`).
+    advertises `kOpenShmRpc`) carrying ordered `kMethod` and `kMethodNoReply` calls plus
+    per-4 KiB-page Shared pool write-protection watch bitmaps (`pool_prot`/`pool_dirty` in
+    `kernel/gpu_shm_rpc.h`, version 2) so `gpu-host` can announce dirty or unprotected
+    copied-over texture pages to the translator before commit instead of re-copying static
+    Shared pool textures on every submission.
 
   The GPU host and the guest processes must therefore be able to map the same memory.
 - **G5. Presentation has two paths.** With a presenter (`kPresent`, `kSwap`), the swap's
