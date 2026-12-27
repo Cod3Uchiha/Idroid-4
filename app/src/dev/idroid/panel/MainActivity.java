@@ -792,6 +792,7 @@ public class MainActivity extends Activity {
                 if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
                     volumeKeys.handle(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP,
                             e.getAction() == KeyEvent.ACTION_DOWN, e.isCanceled(), !mac);
+                volumePinExit(e);
                 return true;
             // A headset's or keyboard's media keys: the consumer page's, as an iPhone's accessories send them.
             case KeyEvent.KEYCODE_HEADSETHOOK:
@@ -885,6 +886,57 @@ public class MainActivity extends Activity {
     static final String RIGHT_EDGE_HOME = "right-edge-home";
     static final String PIN_SCREEN = "pin-screen";
     private boolean pinAttemptedThisVisit;
+    private int unpinPresses;
+    private long unpinFirstPress, unpinDownAt = -1;
+    private boolean unpinVolumeUp;
+
+    private void resetVolumePinExit() {
+        unpinPresses = 0;
+        unpinDownAt = -1;
+        unpinVolumeUp = false;
+    }
+
+    /** Three short Volume Down presses within 1.5 seconds leave Android screen pinning. */
+    private void volumePinExit(KeyEvent e) {
+        android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
+        if (Device.current(this) != Device.PHONE || !resumed || !hasWindowFocus()
+                || e.isCanceled() || am == null
+                || am.getLockTaskModeState() != android.app.ActivityManager.LOCK_TASK_MODE_PINNED
+                || (e.getAction() != KeyEvent.ACTION_DOWN && e.getAction() != KeyEvent.ACTION_UP)) {
+            resetVolumePinExit();
+            return;
+        }
+        if (e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP) {
+            resetVolumePinExit();
+            unpinVolumeUp = e.getAction() == KeyEvent.ACTION_DOWN;
+            return;
+        }
+        if (e.getAction() == KeyEvent.ACTION_DOWN) {
+            if (e.getRepeatCount() == 0 && !unpinVolumeUp) unpinDownAt = e.getDownTime();
+            else {
+                unpinPresses = 0;
+                unpinDownAt = -1;
+            }
+            return;
+        }
+        boolean shortPress = unpinDownAt == e.getDownTime() && unpinDownAt >= 0
+                && e.getEventTime() - unpinDownAt <= 500;
+        unpinDownAt = -1;
+        if (!shortPress) {
+            unpinPresses = 0;
+            return;
+        }
+        long now = e.getEventTime();
+        if (unpinPresses == 0 || now - unpinFirstPress > 1500) {
+            unpinPresses = 0;
+            unpinFirstPress = now;
+        }
+        if (++unpinPresses == 3) {
+            resetVolumePinExit();
+            pinAttemptedThisVisit = true;
+            unpinIfPinned();
+        }
+    }
 
     /**
      * Single shared policy for right-edge gesture handling and exclusion: a right-edge swipe is
@@ -1460,6 +1512,7 @@ public class MainActivity extends Activity {
         returnKey.cancel();
         inputFocus(false);
         volumeKeys.cancel();
+        resetVolumePinExit();
         if (panel != null) panel.cancelTouches();
         if (bootHelp != null) bootHelp.hide();
         if (performance != null) performance.stop();
@@ -1501,6 +1554,7 @@ public class MainActivity extends Activity {
         } else {
             returnKey.cancel();
             volumeKeys.cancel();
+            resetVolumePinExit();
             if (!panelHasFocus() && panel != null) panel.cancelTouches();
             if (macControls != null) scheduleKeyRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
@@ -1888,6 +1942,7 @@ public class MainActivity extends Activity {
         if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
         if (macControls != null) macControls.releaseAllKeys();
         volumeKeys.cancel();
+        resetVolumePinExit();
         if (motionLink != null) { motionLink.release(); motionLink = null; }
         LocationLink.stop(this);
         CellularLink.stop();
