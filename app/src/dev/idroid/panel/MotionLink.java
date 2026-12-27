@@ -30,7 +30,7 @@ final class MotionLink implements SensorEventListener {
     private final SensorManager manager;
     private final long[] times = new long[TYPES.length];
     private final float[] values = new float[15];
-    private float headingError;
+    private float headingError = -1;
     private final float[] quaternion = new float[4], portrait = new float[4];
     private final float[] matrix = new float[9], angles = new float[3];
     private boolean magnetic;
@@ -150,8 +150,9 @@ final class MotionLink implements SensorEventListener {
         for (float component : portrait) data.putFloat(component);
         SensorManager.getRotationMatrixFromVector(matrix, portrait);
         SensorManager.getOrientation(matrix, angles);
-        data.putFloat(magnetic ? (float)((Math.toDegrees(angles[0]) + 360) % 360) : -1);
-        data.putFloat(magnetic ? headingError : -1);
+        boolean hasHeading = magnetic && times[5] != 0;
+        data.putFloat(hasHeading ? (float)((Math.toDegrees(angles[0]) + 360) % 360) : -1);
+        data.putFloat(hasHeading ? headingError : -1);
         return data.array();
     }
 
@@ -164,6 +165,8 @@ final class MotionLink implements SensorEventListener {
         Arrays.fill(values, 0);
         Arrays.fill(quaternion, 0);
         accuracy = 0;
+        headingError = -1;
+        magnetic = false;
     }
 
     @Override public synchronized void onSensorChanged(SensorEvent event) {
@@ -175,7 +178,8 @@ final class MotionLink implements SensorEventListener {
             float[] v = event.values;
             if (i == 5) {
                 SensorManager.getQuaternionFromVector(quaternion, v);
-                headingError = v.length > 4 && v[4] >= 0 ? (float)Math.toDegrees(v[4]) : -1;
+                headingError = v.length > 4 && Float.isFinite(v[4]) && v[4] >= 0
+                        ? (float)Math.toDegrees(v[4]) : -1;
             } else System.arraycopy(v, 0, values, 3 * i, 3);
             if (i == 2) accuracy = event.accuracy;
             times[i] = event.timestamp;
