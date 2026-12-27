@@ -38,6 +38,10 @@ class GpuSharedPoolLifecycleTest(unittest.TestCase):
         before_fork = extract_function(gpu, "void before_fork()")
         after_fork = extract_function(gpu, "void after_fork(bool child)")
         reset_after_fork = extract_function(gpu, "void reset_after_fork()")
+        close_pending_locked = extract_function(gpu, "void close_pending_pool_fd_locked(")
+        close_pending = extract_function(gpu, "void close_pending_pool_fd(")
+        send_only = extract_function(gpu, "bool send_only(")
+        exchange = extract_function(gpu, "bool exchange(")
         take_connection = extract_function(gpu, "int take_connection(")
         take_ordered = extract_function(gpu, "int take_ordered(")
 
@@ -55,11 +59,20 @@ class GpuSharedPoolLifecycleTest(unittest.TestCase):
 #include <map>
 #include <mutex>
 #include <new>
+#include <poll.h>
 #include <string>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+
+#ifndef MSG_CMSG_CLOEXEC
+#define MSG_CMSG_CLOEXEC 0
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 #include "kernel/gpu_link.h"
 
@@ -105,6 +118,7 @@ uint32_t g_generation = 0;
 std::map<uint64_t, uint64_t> g_blocks;
 struct PoolBlock { uint64_t va; uint64_t size; };
 std::map<uint64_t, PoolBlock> g_pool_blocks;
+std::vector<int> g_pending_pool_fds;
 uint64_t g_window = 0;
 int g_opens = 0;
 std::atomic<uint32_t> g_refusals_val{0};
@@ -112,14 +126,13 @@ std::atomic<uint32_t>* g_refusals = &g_refusals_val;
 
 int g_dial_calls = 0;
 int dial() { ++g_dial_calls; return -1; }
+bool thread_ending() { return false; }
 void close_plain() {}
 bool owns_low_ram_fd() { return false; }
 void give_back() {}
-bool exchange(int, const gpulink::Request&, const void*, gpulink::Reply&,
-              std::vector<uint8_t>&, int* = nullptr, bool* = nullptr) { return false; }
 enum class ShmUpgrade { kOk, kFallback, kBroken };
 ShmUpgrade attach_shm_rpc(int, gpulink::ShmRpc**) { return ShmUpgrade::kFallback; }
-''' + "\n" + take_connection + "\n" + take_ordered + "\n" + before_fork + "\n" + after_fork + "\n" + reset_after_fork + r'''
+''' + "\n" + close_pending_locked + "\n" + close_pending + "\n" + send_only + "\n" + exchange + "\n" + take_connection + "\n" + take_ordered + "\n" + before_fork + "\n" + after_fork + "\n" + reset_after_fork + r'''
 }  // namespace gpu
 }  // namespace idroid
 
@@ -204,6 +217,65 @@ int main() {
   // Parent still holds its intact mapping and pool block entry.
   assert(words[0] == 0x11223344u);
   assert(g_pool_blocks.size() == 1);
+  // 3. Fork between PoolTake descriptor receipt (exchange with track_pool_fd=true) and
+  // mapping publication: child must close the inherited in-flight dma-buf fd.
+  int sp[2];
+  assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
+  int send_pipe[2];
+  assert(pipe(send_pipe) == 0);
+  // Pre-queue reply with SCM_RIGHTS on sp[1] so exchange() receives it on sp[0].
+  {
+    idroid::gpulink::Reply srp{};
+    srp.result = 0;
+    srp.map_size = kLen;
+    srp.scalars_out = 3;
+    srp.out[1] = 0x40000;
+    srp.out[2] = kLen;
+    iovec iov{&srp, sizeof srp};
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))] = {};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof cbuf;
+    cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &send_pipe[0], sizeof(int));
+    assert(sendmsg(sp[1], &msg, 0) == static_cast<ssize_t>(sizeof srp));
+  }
+  idroid::gpulink::Request trq{};
+  trq.magic = idroid::gpulink::kMagic;
+  trq.op = idroid::gpulink::kMethod;
+  idroid::gpulink::Reply trp{};
+  std::vector<uint8_t> tbytes;
+  int recv_fd = -1;
+  assert(exchange(sp[0], trq, nullptr, trp, tbytes, &recv_fd, nullptr, true));
+  assert(recv_fd >= 0);
+  assert(g_pending_pool_fds.size() == 1 && g_pending_pool_fds[0] == recv_fd);
+
+  before_fork();
+  pid_t pid2 = fork();
+  assert(pid2 >= 0);
+  after_fork(pid2 == 0);
+  if (pid2 == 0) {
+    reset_after_fork();
+    assert(g_pending_pool_fds.empty());
+    // Inherited in-flight PoolTake descriptor must be closed in the child.
+    assert(fcntl(recv_fd, F_GETFD) == -1 && errno == EBADF);
+    _exit(0);
+  }
+  int status2 = 0;
+  assert(waitpid(pid2, &status2, 0) == pid2);
+  assert(WIFEXITED(status2) && WEXITSTATUS(status2) == 0);
+  // Parent still holds recv_fd until mapping/close removes it.
+  assert(fcntl(recv_fd, F_GETFD) != -1);
+  close_pending_pool_fd(recv_fd);
+  assert(recv_fd == -1 && g_pending_pool_fds.empty());
+  close(send_pipe[0]); close(send_pipe[1]);
+  close(sp[0]); close(sp[1]);
+
   munmap(va, kLen);
   close(backing);
   close(pipe_a[0]); close(pipe_a[1]);
