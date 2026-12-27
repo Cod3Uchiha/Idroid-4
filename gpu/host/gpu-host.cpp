@@ -5057,9 +5057,16 @@ class Host {
                              int dmabuf_fd, uint64_t fd_offset) {
     Host* h = static_cast<Host*>(ctx);
     const int duped = dmabuf_fd >= 0 ? fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 3) : -1;
-    if (dmabuf_fd >= 0 && duped < 0)
-      say("pool: dup(dmabuf_fd=%d) failed at %#llx: %s", dmabuf_fd, (unsigned long long)gpa,
-          strerror(errno));
+    if (duped < 0) {
+      say("pool: reject piece at %#llx (dmabuf_fd=%d, dup failed: %s)", (unsigned long long)gpa,
+          dmabuf_fd, dmabuf_fd >= 0 ? strerror(errno) : "invalid fd");
+      {
+        std::lock_guard<std::mutex> hold(h->pool_lock_);
+        h->pool_events_.push_back({false, gpa});
+      }
+      h->pool_cv_.notify_one();
+      return;
+    }
     {
       std::lock_guard<std::mutex> hold(h->pool_lock_);
       auto it = h->pool_pieces_.find(gpa);
