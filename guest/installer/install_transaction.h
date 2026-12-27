@@ -126,3 +126,17 @@ static NSString *replaceInstall(NSString *entry, NSString *dir, NSString *ident,
   }
   return why;
 }
+
+// Keeps the bundle available for rollback until its registration is gone.
+static inline BOOL removeBundle(NSString *path, NSString *ident, NSDictionary *info, RegisterBundle rebuild) {
+  NSString *backup = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".helper-backup"];
+  // From a removal that was cut short, before the app was installed again: the bundle at
+  // `path` is the one in use, and the old one must not stand in the way of every later removal.
+  if (realDirectory(path) && realDirectory(backup)) [NSFileManager.defaultManager removeItemAtPath:backup error:nil];
+  if (!absent(backup) || !moveAside(path, backup)) return NO;
+  if (!rebuild(ident, nil, NO, nil)) {
+    if (moveAside(backup, path)) rebuild(ident, path, YES, info);
+    return NO;
+  }
+  return [NSFileManager.defaultManager removeItemAtPath:backup error:nil];
+}
