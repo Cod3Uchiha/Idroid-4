@@ -16,6 +16,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
@@ -344,6 +345,13 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
   iovec local{const_cast<void*>(src), n};
   iovec remote{reinterpret_cast<void*>(dst), n};
   return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+Sys set_fd_nosigpipe(int fd, bool on) {
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0) return Sys::fail(darwin::err(errno));
+  if (fcntl(fd, F_SETFL, on ? flags | O_NOATIME : flags & ~O_NOATIME) < 0)
+    return Sys::fail(darwin::err(errno));
+  return Sys::ok();
 }
 }
 
@@ -3802,6 +3810,167 @@ int main() {
       }
 
       munmap(noacc, 2 * pg);
+    }
+  }
+
+  // SO_NOSIGPIPE on AF_INET and AF_UNIX: default 0, toggle via O_NOATIME, optlen validation,
+  // dup alias sharing, accept() inheritance, and sendto/sendmsg SIGPIPE vs EPIPE.
+  {
+    auto get_nosig = [](int fd, uint32_t cap = 4, uint32_t* out_len = nullptr, int* out_val = nullptr) {
+      *P<uint32_t>(kLen) = cap;
+      *P<int>(kData) = 0x5a5a5a5a;
+      auto r = call(B_getsockopt, {uint64_t(fd), 0xffff, 0x1022, G(kData), G(kLen)});
+      if (out_len) *out_len = *P<uint32_t>(kLen);
+      if (out_val) *out_val = *P<int>(kData);
+      return r;
+    };
+    auto set_nosig = [](int fd, int val, uint32_t len = 4) {
+      *P<int>(kData) = val;
+      return call(B_setsockopt, {uint64_t(fd), 0xffff, 0x1022, G(kData), len});
+    };
+
+    const int domains[] = {2 /*AF_INET*/, 1 /*AF_UNIX*/};
+    const int types[] = {SOCK_STREAM, SOCK_DGRAM};
+    for (int dom : domains) {
+      for (int type : types) {
+        auto sr = call(B_socket, {uint64_t(dom), uint64_t(type), 0});
+        check("SO_NOSIGPIPE socket opens", !sr.err);
+        if (sr.err) continue;
+        int fd = static_cast<int>(sr.v0);
+        int alias = dup(fd);
+        uint32_t len = 0;
+        int val = -1;
+        check("SO_NOSIGPIPE default is 0", !get_nosig(fd, 4, &len, &val).err && len == 4 && val == 0);
+        check("SO_NOSIGPIPE set len=2 returns EINVAL", set_nosig(fd, 1, 2).err == darwin::EINVAL_);
+        check("SO_NOSIGPIPE set len=0 returns EINVAL", set_nosig(fd, 1, 0).err == darwin::EINVAL_);
+        check("SO_NOSIGPIPE set 1 succeeds", !set_nosig(fd, 1).err);
+        check("SO_NOSIGPIPE get returns 1", !get_nosig(fd, 4, &len, &val).err && len == 4 && val == 1);
+        check("SO_NOSIGPIPE dup alias sees 1", !get_nosig(alias, 4, &len, &val).err && len == 4 && val == 1);
+        check("SO_NOSIGPIPE get len=2 truncates cleanly", !get_nosig(fd, 2, &len, &val).err && len == 2);
+        check("SO_NOSIGPIPE set 5 reads back 1", !set_nosig(fd, 5).err && !get_nosig(fd, 4, &len, &val).err && val == 1);
+        check("SO_NOSIGPIPE clear via alias reads back 0",
+              !set_nosig(alias, 0).err && !get_nosig(fd, 4, &len, &val).err && val == 0);
+        close(alias);
+        trap::net_fd_closed(fd);
+        close(fd);
+      }
+    }
+
+    // accept() inherits listener's SO_NOSIGPIPE.
+    auto ls = call(B_socket, {2, SOCK_STREAM, 0});
+    auto cs = call(B_socket, {2, SOCK_STREAM, 0});
+    check("SO_NOSIGPIPE accept setup sockets open", !ls.err && !cs.err);
+    if (!ls.err && !cs.err) {
+      int lfd = static_cast<int>(ls.v0), cfd = static_cast<int>(cs.v0);
+      darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
+      bool bound = !set_nosig(lfd, 1).err && !call(B_bind, {uint64_t(lfd), G(kAddr), 16}).err &&
+                   !call(B_listen, {uint64_t(lfd), 4}).err;
+      check("SO_NOSIGPIPE accept listener bind/listen succeeds", bound);
+      if (bound) {
+        *P<uint32_t>(kLen) = 16;
+        bool named = !call(B_getsockname, {uint64_t(lfd), G(kPeer), G(kLen)}).err;
+        check("SO_NOSIGPIPE accept getsockname succeeds", named);
+        if (named) {
+          uint16_t port = 0;
+          memcpy(&port, gmem + kPeer + 2, 2);
+          darwin_in(kAddr, port, htonl(INADDR_LOOPBACK));
+          bool connected = !call(B_connect, {uint64_t(cfd), G(kAddr), 16}).err;
+          check("SO_NOSIGPIPE accept connect succeeds", connected);
+          if (connected) {
+            auto ar = call(B_accept, {uint64_t(lfd), 0, 0});
+            check("SO_NOSIGPIPE accept succeeds", !ar.err);
+            if (!ar.err) {
+              int afd = static_cast<int>(ar.v0);
+              uint32_t len = 0;
+              int val = -1;
+              check("accept inherits listener SO_NOSIGPIPE",
+                    !get_nosig(afd, 4, &len, &val).err && len == 4 && val == 1);
+              trap::net_fd_closed(afd);
+              close(afd);
+            }
+          }
+        }
+      }
+      trap::net_fd_closed(cfd);
+      trap::net_fd_closed(lfd);
+      close(cfd);
+      close(lfd);
+    }
+
+    // Broken AF_UNIX stream socket: SO_NOSIGPIPE=1 and Darwin MSG_NOSIGNAL (0x80000) return
+    // EPIPE without SIGPIPE; default SO_NOSIGPIPE=0 without MSG_NOSIGNAL raises SIGPIPE.
+    constexpr uint64_t kDarwinMsgNoSignal = 0x80000;
+    struct MsgHdr {
+      uint64_t name;
+      uint32_t name_len;
+      iovec* iov;
+      int32_t count;
+      uint64_t control;
+      uint32_t control_len, flags;
+    };
+    int sp[2] = {-1, -1};
+    bool paired = socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0;
+    check("broken unix stream socketpair opens", paired);
+    if (paired) {
+      close(sp[1]);
+      gmem[kData] = 'x';
+      iovec iov{gmem + kData, 1};
+      memcpy(gmem + kAddr, &iov, sizeof iov);
+      MsgHdr mh{};
+      mh.iov = reinterpret_cast<iovec*>(gmem + kAddr);
+      mh.count = 1;
+      memcpy(gmem + kPeer, &mh, sizeof mh);
+      check("broken unix sendto with Darwin MSG_NOSIGNAL and SO_NOSIGPIPE=0 returns EPIPE",
+            call(B_sendto, {uint64_t(sp[0]), G(kData), 1, kDarwinMsgNoSignal, 0, 0}).err == darwin::EPIPE_);
+      check("broken unix sendmsg with Darwin MSG_NOSIGNAL and SO_NOSIGPIPE=0 returns EPIPE",
+            call(B_sendmsg, {uint64_t(sp[0]), G(kPeer), kDarwinMsgNoSignal}).err == darwin::EPIPE_);
+      check("broken unix sendto with SO_NOSIGPIPE=1 returns EPIPE",
+            !set_nosig(sp[0], 1).err &&
+            call(B_sendto, {uint64_t(sp[0]), G(kData), 1, 0, 0, 0}).err == darwin::EPIPE_);
+      check("broken unix sendmsg with SO_NOSIGPIPE=1 returns EPIPE",
+            call(B_sendmsg, {uint64_t(sp[0]), G(kPeer), 0}).err == darwin::EPIPE_);
+      check("broken unix clear SO_NOSIGPIPE to 0", !set_nosig(sp[0], 0).err);
+      fflush(stdout);
+      pid_t child = fork();
+      if (child == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        (void)call(B_sendto, {uint64_t(sp[0]), G(kData), 1, 0, 0, 0});
+        _exit(0);
+      }
+      int st = 0;
+      check("broken unix sendto with SO_NOSIGPIPE=0 raises SIGPIPE",
+            child > 0 && waitpid(child, &st, 0) == child && WIFSIGNALED(st) && WTERMSIG(st) == SIGPIPE);
+      trap::net_fd_closed(sp[0]);
+      close(sp[0]);
+    }
+
+    // AF_UNIX SOCK_DGRAM after shutdown(SHUT_WR): respects SO_NOSIGPIPE and MSG_NOSIGNAL.
+    int dp[2] = {-1, -1};
+    bool dpaired = socketpair(AF_UNIX, SOCK_DGRAM, 0, dp) == 0;
+    check("broken unix dgram socketpair opens", dpaired);
+    if (dpaired) {
+      check("unix dgram shutdown(SHUT_WR) succeeds", shutdown(dp[0], SHUT_WR) == 0);
+      gmem[kData] = 'd';
+      check("unix dgram sendto with Darwin MSG_NOSIGNAL returns EPIPE",
+            call(B_sendto, {uint64_t(dp[0]), G(kData), 1, kDarwinMsgNoSignal, 0, 0}).err == darwin::EPIPE_);
+      check("unix dgram sendto with SO_NOSIGPIPE=1 returns EPIPE",
+            !set_nosig(dp[0], 1).err &&
+            call(B_sendto, {uint64_t(dp[0]), G(kData), 1, 0, 0, 0}).err == darwin::EPIPE_);
+      check("unix dgram clear SO_NOSIGPIPE to 0", !set_nosig(dp[0], 0).err);
+      fflush(stdout);
+      pid_t child = fork();
+      if (child == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        (void)call(B_sendto, {uint64_t(dp[0]), G(kData), 1, 0, 0, 0});
+        _exit(0);
+      }
+      int st = 0;
+      check("unix dgram sendto with SO_NOSIGPIPE=0 raises SIGPIPE",
+            child > 0 && waitpid(child, &st, 0) == child && WIFSIGNALED(st) && WTERMSIG(st) == SIGPIPE);
+      trap::net_fd_closed(dp[0]);
+      trap::net_fd_closed(dp[1]);
+      close(dp[0]);
+      close(dp[1]);
     }
   }
 

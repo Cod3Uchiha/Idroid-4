@@ -1777,8 +1777,9 @@ int lo_convert(int fd, uint32_t port) {
     }
   }
   int status = fcntl(fd, F_GETFL);
+  const int carry = status >= 0 ? (status & (O_NONBLOCK | O_NOATIME)) : 0;
   // Set status before publishing any duplicate. Descriptor flags are per fd.
-  if (status < 0 || ((status & O_NONBLOCK) && fcntl(s, F_SETFL, O_NONBLOCK) < 0)) {
+  if (status < 0 || (carry && fcntl(s, F_SETFL, carry) < 0)) {
     int e = errno;
     unlink(un.sun_path);
     close(s);
@@ -2066,9 +2067,11 @@ Sys lo_connected(int fd, const Address& dst, Sys r) {
   return r;
 }
 
+// Translate Darwin MSG_* flags (XNU bsd/sys/socket.h) to Linux equivalents.
 int message_flags(uint32_t flags) {
   return ((flags & 0x1) ? MSG_OOB : 0) | ((flags & 2) ? MSG_PEEK : 0) |
-         ((flags & 0x40) ? MSG_WAITALL : 0) | ((flags & 0x80) ? MSG_DONTWAIT : 0);
+         ((flags & 0x40) ? MSG_WAITALL : 0) | ((flags & 0x80) ? MSG_DONTWAIT : 0) |
+         ((flags & 0x80000) ? MSG_NOSIGNAL : 0);
 }
 
 // Control messages: Darwin's header is 32-bit length, level, type (data at 12, each
@@ -3124,7 +3127,14 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     if (h.control && h.control_len && !lo_udp) {
       if (int e = control_to_host(fd, h.control, h.control_len, control)) return Sys::fail(e);
     }
-    int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
+    const bool inert = is_inert_ctl(fd);
+    int sflags = flags | ((inert || dgram) ? MSG_DONTWAIT : 0);
+    if (inert) sflags |= MSG_NOSIGNAL;
+    int fl = -1;
+    if (!(sflags & MSG_NOSIGNAL)) {
+      fl = fcntl(fd, F_GETFL);
+      if (fl >= 0 && (fl & O_NOATIME)) sflags |= MSG_NOSIGNAL;
+    }
     size_t size = 0;
     for (int32_t i = 0; i < h.count; ++i) size += iovs[i].iov_len;
     if (h.name && !lo_udp && !dgram) {
@@ -3144,7 +3154,9 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     msg.msg_controllen = control.size();
     long r;
     {
-      threads::BlockingGuard bg(!(sflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
+      const bool may_block =
+          !(sflags & MSG_DONTWAIT) && (fl >= 0 ? !(fl & O_NONBLOCK) : threads::fd_may_block(fd));
+      threads::BlockingGuard bg(may_block);
       r = sendmsg(fd, &msg, sflags);
       if (r < 0 && !h.name && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, sflags);
     }
@@ -3466,9 +3478,14 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   set_inert_ctl(conn, false);
   set_local_dgram(conn, false);
   tcp_endpoints::connected(conn);
-  // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
+  // Darwin's new socket inherits the listener's O_NONBLOCK and SO_NOSIGPIPE (O_NOATIME);
+  // Linux's starts without either.
   int flags = fcntl(fd, F_GETFL);
-  if (flags >= 0 && (flags & O_NONBLOCK)) fcntl(conn, F_SETFL, fcntl(conn, F_GETFL) | O_NONBLOCK);
+  const int inherit = flags >= 0 ? (flags & (O_NONBLOCK | O_NOATIME)) : 0;
+  if (inherit) {
+    int cflags = fcntl(conn, F_GETFL);
+    if (cflags >= 0) fcntl(conn, F_SETFL, cflags | inherit);
+  }
   return Sys::ok(static_cast<uint64_t>(conn));
 }
 
@@ -3858,6 +3875,21 @@ Sys reuse_socket_option(int fd, const uint64_t* a, bool get, bool is_reuseport) 
   return Sys::ok();
 }
 
+// SO_NOSIGPIPE (XNU bsd/sys/socket.h 0x1022) shares the open file description's
+// O_NOATIME bit with fcntl(F_SETNOSIGPIPE / F_GETNOSIGPIPE), matching XNU where
+// both toggle SOF_NOSIGPIPE on the socket.
+Sys socket_nosigpipe(int fd, const uint64_t* a, bool get) {
+  if (get) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return Sys::fail(d::err(errno));
+    return option_result(a, (flags & O_NOATIME) ? 1 : 0);
+  }
+  if (a[4] < sizeof(int)) return Sys::fail(d::EINVAL_);
+  int val = 0;
+  if (!copy_in(&val, a[3], sizeof val)) return Sys::fail(d::EFAULT_);
+  return set_fd_nosigpipe(fd, val != 0);
+}
+
 Sys socket_option(int fd, const uint64_t* a, bool get) {
   int level = a[1], opt = a[2];
   int domain;
@@ -3904,10 +3936,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       return Sys::fail(d::err(errno));
     return option_result(a, value);
   }
-  // Local sockets also have real send/receive deadlines and readable data.
-  // Use the same Darwin timeval and SO_NREAD conversions as Internet sockets.
+  // Local sockets also have real send/receive deadlines, readable data, and SO_NOSIGPIPE.
+  // Use the same Darwin conversions as Internet sockets.
   const bool local_io = domain == AF_UNIX && level == 0xffff &&
-                        (opt == 0x1005 || opt == 0x1006 || (get && opt == 0x1020));
+                        (opt == 0x1005 || opt == 0x1006 || opt == 0x1022 || (get && opt == 0x1020));
   if (domain != AF_INET && domain != AF_INET6 && !local_io &&
       !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0) && !type_query) {
     // Local socket pairs and inert control sockets have advisory options.
@@ -3921,7 +3953,6 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   const int darwin_level = level, darwin_opt = opt;
-  bool nosigpipe = false;
   bool policy = false;       // advisory int Darwin options: set is accepted, get answers 0
   bool uuid_policy = false;  // NECP / delegation uuid_t (16-byte) options
   bool bytes_policy = false; // variable-length NECP attributes option
@@ -4000,10 +4031,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoNwrite:
         if (!get) return Sys::fail(d::ENOPROTOOPT_);
         return queued_bytes(fd, a, opt == kSoNread);
-      case kSoNoSigPipe:
-        if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
-        nosigpipe = true;
-        break;
+      case kSoNoSigPipe: return socket_nosigpipe(fd, a, get);
       case kSoTimestamp:
       case kSoTimestampMonotonic:
       case kSoTimestampContinuous:
@@ -4365,14 +4393,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       return Sys::fail(d::EFAULT_);
     return Sys::ok();
   }
-  if (out_if || nosigpipe || policy) {
+  if (out_if || policy) {
     socklen_t len = 0;
     if (!copy_in(&len, a[4], sizeof len)) return Sys::fail(d::EFAULT_);
     if (len < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
-    if (nosigpipe) {
-      value = 1;
-    } else if (policy) {
+    if (policy) {
       value = 0;
     } else {
       // Network.framework associates a connected socket with its NECP path.
@@ -5337,7 +5363,9 @@ Sys net_dgram_write(int fd, iovec* iov, int count) {
   msghdr msg{};
   msg.msg_iov = iov;
   msg.msg_iovlen = count;
-  constexpr int flags = MSG_DONTWAIT | MSG_NOSIGNAL;
+  const bool inert = is_inert_ctl(fd);
+  const int fl = inert ? -1 : fcntl(fd, F_GETFL);
+  const int flags = MSG_DONTWAIT | ((inert || (fl >= 0 && (fl & O_NOATIME))) ? MSG_NOSIGNAL : 0);
   long r = sendmsg(fd, &msg, flags);
   if (r < 0 && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, flags);
   return sent(true, r);
@@ -5942,7 +5970,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       bool dgram = !e && local_dgram(fd);
       std::vector<uint8_t> control;
-      int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
+      const bool inert = !e && is_inert_ctl(fd);
+      int sflags = message_flags(a[3]) | ((inert || dgram) ? MSG_DONTWAIT : 0);
+      if (inert) sflags |= MSG_NOSIGNAL;
+      int fl = -1;
+      if (!e && !(sflags & MSG_NOSIGNAL)) {
+        fl = fcntl(fd, F_GETFL);
+        if (fl >= 0 && (fl & O_NOATIME)) sflags |= MSG_NOSIGNAL;
+      }
       if (!e && a[4] && !dgram) {
         iovec vec{reinterpret_cast<void*>(a[1]), a[2]};
         ssize_t mdns_r = -1;
@@ -5974,7 +6009,9 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       };
       long r = -1;
       if (!e) {
-        threads::BlockingGuard bg(!(sflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
+        const bool may_block =
+            !(sflags & MSG_DONTWAIT) && (fl >= 0 ? !(fl & O_NONBLOCK) : threads::fd_may_block(fd));
+        threads::BlockingGuard bg(may_block);
         r = send();
         if (r < 0 && !a[4] && net_lo_reconnect(fd)) r = send();
       }
