@@ -1084,14 +1084,14 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
       *written = kNeonWords;
       return 0;
     }
-    // arm_thread_state64: x0..x28, fp, lr, sp, pc, cpsr, flags (NO_PTRAUTH: plain pointers)
+    // arm_thread_state64: x0..x28, fp, lr, sp, pc, cpsr, flags
     uint64_t st[34];
     for (int i = 0; i < 29; ++i) st[i] = m.regs[i];
     st[29] = m.regs[29];
     st[30] = m.regs[30];
     st[31] = m.sp;
     st[32] = m.pc;
-    uint32_t tail[2] = {static_cast<uint32_t>(m.pstate), 1};
+    uint32_t tail[2] = {static_cast<uint32_t>(m.pstate), kThreadStateFlags};
     memcpy(&st[33], tail, 8);
     if (head) {
       out[0] = 6;  // ARM_THREAD_STATE64
