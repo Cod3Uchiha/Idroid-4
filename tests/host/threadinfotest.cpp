@@ -667,6 +667,248 @@ static void check_host_priority_info() {
         "HOST_PRIORITY_INFO honors caller capacity");
 }
 
+// Another caller has suspended the thread, which has not stopped yet: thread_suspend and
+// thread_get_state wait until it stands.
+static void check_second_suspender() {
+  constexpr uint32_t kPort = 0x5c03;
+  static std::atomic<ThreadHost*> target;
+  static std::atomic<int> step;
+  pthread_t t;
+  if (create_host_thread(&t, nullptr, [](void*) -> void* {
+        ThreadHost* th = thread_prepare();
+        sigset_t held;
+        sigemptyset(&held);
+        sigaddset(&held, kSuspendSignal);
+        pthread_sigmask(SIG_BLOCK, &held, nullptr);
+        __atomic_store_n(&th->thread_port, kPort, __ATOMIC_RELEASE);
+        target = th;
+        while (step.load() == 0) usleep(1000);
+        usleep(100000);  // on its way into a call, where it stands
+        memset(&th->fast_uc, 0, sizeof th->fast_uc);
+        th->fast_uc.uc_mcontext.pc = 0x180004444ull;
+        th->in_call = &th->fast_uc;
+        step = 2;
+        __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
+        while (step.load() != 3) usleep(1000);
+        const timespec none{};
+        while (sigtimedwait(&held, nullptr, &none) > 0) {}  // no handler is installed here
+        thread_retire();
+        return nullptr;
+      }, nullptr) != 0)
+    fatal("create_host_thread");
+  while (!target.load()) usleep(1000);
+  ThreadHost* th = target.load();
+  const uint32_t was = ipc::owned_thread;
+  ipc::owned_thread = kPort;
+  __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  step = 1;
+  struct Second { int rc, step; } second{};
+  pthread_t u;
+  if (pthread_create(&u, nullptr, [](void* p) -> void* {
+        auto* s = static_cast<Second*>(p);
+        s->rc = thread_suspend_port(kPort);
+        s->step = step.load();
+        return nullptr;
+      }, &second) != 0)
+    fatal("pthread_create");
+  uint32_t st[68] = {}, n = 68;
+  uint64_t pc = 0;
+  const int rc = thread_get_state_port(kPort, 6, st, &n);
+  memcpy(&pc, &st[64], sizeof pc);
+  check(rc == 0 && pc == 0x180004444ull, "thread_get_state waits for a thread another caller is suspending");
+  pthread_join(u, nullptr);
+  check(second.rc == 0 && second.step == 2, "thread_suspend waits for a thread another caller is suspending");
+  check(__atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST) == 2, "both callers' suspends count");
+  __atomic_store_n(&th->suspend_count, 0, __ATOMIC_SEQ_CST);
+  while (step.load() != 2) usleep(1000);
+  step = 3;
+  pthread_join(t, nullptr);
+  ipc::owned_thread = was;
+}
+
+// However many callers wait for a thread to stop, it gets about as many signals as from one: a
+// thread that is slow to stop must have time to get there between them.
+static void check_suspend_signal_rate() {
+  constexpr uint32_t kPort = 0x5c07;
+  constexpr int kCallers = 8;
+  static std::atomic<ThreadHost*> target;
+  static std::atomic<int> step, signals;
+  pthread_t t;
+  if (create_host_thread(&t, nullptr, [](void*) -> void* {
+        ThreadHost* th = thread_prepare();
+        sigset_t held;
+        sigemptyset(&held);
+        sigaddset(&held, kSuspendSignal);
+        pthread_sigmask(SIG_BLOCK, &held, nullptr);
+        __atomic_store_n(&th->thread_port, kPort, __ATOMIC_RELEASE);
+        target = th;
+        while (step.load() == 0) usleep(1000);
+        memset(&th->fast_uc, 0, sizeof th->fast_uc);
+        th->in_call = &th->fast_uc;
+        __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
+        while (step.load() != 2) usleep(1000);
+        const timespec none{};
+        while (sigtimedwait(&held, nullptr, &none) > 0) ++signals;
+        thread_retire();
+        return nullptr;
+      }, nullptr) != 0)
+    fatal("create_host_thread");
+  while (!target.load()) usleep(1000);
+  const uint32_t was = ipc::owned_thread;
+  ipc::owned_thread = kPort;
+  timespec from, to;
+  clock_gettime(CLOCK_MONOTONIC, &from);
+  pthread_t callers[kCallers];
+  static std::atomic<int> failed;
+  for (pthread_t& c : callers)
+    if (pthread_create(&c, nullptr, [](void*) -> void* {
+          if (thread_suspend_port(kPort) != 0) ++failed;
+          return nullptr;
+        }, nullptr) != 0)
+      fatal("pthread_create");
+  usleep(1500000);  // longer than a second, as a page fault can be when memory is short
+  step = 1;
+  for (pthread_t c : callers) pthread_join(c, nullptr);
+  clock_gettime(CLOCK_MONOTONIC, &to);
+  const long ms = (to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000;
+  __atomic_store_n(&target.load()->suspend_count, 0, __ATOMIC_SEQ_CST);
+  step = 2;
+  pthread_join(t, nullptr);
+  ipc::owned_thread = was;
+  check(failed.load() == 0, "every caller's thread_suspend succeeds");
+  // The first caller's: one every 2 ms for 100 ms, then one every 20 ms. The others add one in
+  // 100 ms each.
+  const long most = 51 + ms / 20 + kCallers * (ms / 100 + 1);
+  if (signals.load() > most) printf("  %d signals in %ld ms\n", signals.load(), ms);
+  check(signals.load() > 0 && signals.load() <= most,
+        "callers waiting for one thread do not each send it a signal every 2 ms");
+}
+
+// A caller that is itself to end (exec, thread_terminate) does not wait on for another thread, and
+// takes back its own suspend only. A second caller then still gets the thread to stop.
+static void check_ending_suspender() {
+  constexpr uint32_t kPort = 0x5c09;
+  static std::atomic<ThreadHost*> target;
+  static std::atomic<int> step, signalled;
+  pthread_t t;
+  if (create_host_thread(&t, nullptr, [](void*) -> void* {
+        ThreadHost* th = thread_prepare();
+        sigset_t held;
+        sigemptyset(&held);
+        sigaddset(&held, kSuspendSignal);
+        pthread_sigmask(SIG_BLOCK, &held, nullptr);
+        __atomic_store_n(&th->thread_port, kPort, __ATOMIC_RELEASE);
+        target = th;
+        while (step.load() == 0) usleep(1000);
+        const timespec none{}, wait = {5, 0};
+        while (sigtimedwait(&held, nullptr, &none) > 0) {}
+        signalled = sigtimedwait(&held, nullptr, &wait) == kSuspendSignal;
+        memset(&th->fast_uc, 0, sizeof th->fast_uc);
+        th->in_call = &th->fast_uc;
+        __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
+        while (step.load() != 2) usleep(1000);
+        while (sigtimedwait(&held, nullptr, &none) > 0) {}
+        thread_retire();
+        return nullptr;
+      }, nullptr) != 0)
+    fatal("create_host_thread");
+  while (!target.load()) usleep(1000);
+  const uint32_t was = ipc::owned_thread;
+  ipc::owned_thread = kPort;
+  struct Caller {
+    std::atomic<ThreadHost*> th{nullptr};
+    std::atomic<int> answer{-1};
+    pthread_t t;
+  };
+  auto start = [](Caller& c) {
+    if (create_host_thread(&c.t, nullptr, [](void* p) -> void* {
+          auto* c = static_cast<Caller*>(p);
+          c->th = thread_prepare();
+          c->answer = thread_suspend_port(kPort);
+          thread_retire();
+          return nullptr;
+        }, &c) != 0)
+      fatal("create_host_thread");
+  };
+  auto count = [] { return __atomic_load_n(&target.load()->suspend_count, __ATOMIC_SEQ_CST); };
+  auto end = [](Caller& c) {
+    __atomic_store_n(&c.th.load()->terminating, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 1000 && c.answer.load() < 0; ++i) usleep(2000);
+    check(c.answer.load() == 5, "thread_suspend gives up when its caller is to end");
+    pthread_join(c.t, nullptr);
+  };
+
+  Caller undone, first, second;
+  start(undone);
+  while (count() != 1) usleep(1000);
+  check(thread_resume_port(kPort) == 0 && count() == 0, "another thread resumes the thread meanwhile");
+  end(undone);
+  check(count() == 0, "a suspend already undone is not taken back again");
+  __atomic_store_n(&target.load()->suspend_count, 0, __ATOMIC_SEQ_CST);
+
+  start(first);
+  while (count() != 1) usleep(1000);
+  start(second);
+  while (count() != 2) usleep(1000);
+  end(first);
+  check(count() == 1, "the caller that gives up takes back its own suspend");
+  step = 1;
+  pthread_join(second.t, nullptr);
+  check(signalled.load() == 1 && second.answer.load() == 0,
+        "the second caller stops the thread when the first has given up");
+  __atomic_store_n(&target.load()->suspend_count, 0, __ATOMIC_SEQ_CST);
+  step = 2;
+  pthread_join(t, nullptr);
+  ipc::owned_thread = was;
+}
+
+// A thread that is resumed and suspended again at once clears `stopped` and sets it anew.
+// thread_get_state must not take the moment between for a thread without registers.
+static void check_state_between_stops() {
+  constexpr uint32_t kPort = 0x5c08;
+  static std::atomic<ThreadHost*> target;
+  static std::atomic<int> stop;
+  pthread_t t;
+  if (create_host_thread(&t, nullptr, [](void*) -> void* {
+        ThreadHost* th = thread_prepare();
+        sigset_t held;
+        sigemptyset(&held);
+        sigaddset(&held, kSuspendSignal);
+        pthread_sigmask(SIG_BLOCK, &held, nullptr);
+        static ucontext_t uc;
+        uc.uc_mcontext.pc = 0x180008888ull;
+        th->stopped_uc = &uc;
+        __atomic_store_n(&th->thread_port, kPort, __ATOMIC_RELEASE);
+        target = th;
+        for (int32_t on = 1; !stop.load(); on = !on) {
+          __atomic_store_n(&th->stopped, on, __ATOMIC_SEQ_CST);
+          for (int i = 0; i < 5; ++i) asm volatile("nop");
+        }
+        const timespec none{};
+        while (sigtimedwait(&held, nullptr, &none) > 0) {}
+        thread_retire();
+        return nullptr;
+      }, nullptr) != 0)
+    fatal("create_host_thread");
+  while (!target.load()) usleep(1000);
+  const uint32_t was = ipc::owned_thread;
+  ipc::owned_thread = kPort;
+  int bad = 0;
+  for (int i = 0; i < 5000; ++i) {
+    uint32_t st[68] = {}, n = 68;
+    uint64_t pc = 0;
+    const int rc = thread_get_state_port(kPort, 6, st, &n);
+    memcpy(&pc, &st[64], sizeof pc);
+    if (rc != 0 || pc != 0x180008888ull) ++bad;
+  }
+  check(__atomic_load_n(&target.load()->suspend_count, __ATOMIC_SEQ_CST) == 0, "thread_get_state leaves no suspend behind");
+  stop = 1;
+  pthread_join(t, nullptr);
+  ipc::owned_thread = was;
+  if (bad) printf("  %d of 5000 failed\n", bad);
+  check(bad == 0, "thread_get_state waits for a thread between two stops");
+}
+
 int main() {
   check_method_replies();
   check_resident_pages();
@@ -2639,6 +2881,11 @@ int main() {
     }
     ipc::owned_thread = 0;
   }
+
+  check_second_suspender();
+  check_suspend_signal_rate();
+  check_state_between_stops();
+  check_ending_suspender();
 
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
