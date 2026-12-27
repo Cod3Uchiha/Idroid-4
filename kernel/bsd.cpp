@@ -2950,7 +2950,7 @@ void init_status_lock() {
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
 }
 
-void reset_sync_after_fork() {
+void reset_sync_after_fork(bool exec) {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
@@ -2962,9 +2962,17 @@ void reset_sync_after_fork() {
   new (&g_ulock_overflow_lock) Lock();
   g_ulock_overflow_total.store(0, std::memory_order_relaxed);
   for (auto& w : g_ulock_overflow) w = {0, 0};
-  // The other threads are gone, and with them what they waited for; an entry one of them had
-  // half linked is left alone.
-  for (auto& b : g_mutex_grants) new (&b) MutexBucket();
+  // A fork's child has none of the threads that waited. One may have been changing a list, so
+  // the child leaves the entries alone. An exec has seen every other thread out of its call:
+  // the lists are whole, no lock is held, and the entries serve the new image.
+  for (auto& b : g_mutex_grants) {
+    if (!exec) new (&b) MutexBucket();
+    while (MutexGrant* g = b.used) {
+      g->waiters = 0;
+      g->grants = 0;
+      mutex_release(b, g);
+    }
+  }
   for (auto& q : g_rw_queues) q = RwQueue{};
   new (&g_rw_lock) Lock();
 }
