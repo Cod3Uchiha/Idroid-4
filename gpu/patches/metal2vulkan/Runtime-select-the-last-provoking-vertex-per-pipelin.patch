@@ -225,7 +225,7 @@ index 8b608a39c88e46cc23401591eabdac7c0467d8a2..3ff7d2e950eb49b01a9538f887ba325c
              .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
              .chain(
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 22a10890da37d3ad486eab984e3c58b1ef607e0f..eaf8fedf4e89eaa83bd37b911d59b626f26c92d9 100644
+index 310dfff12d194ee20dc9c0580a989c56ee83794a..19e2340fb55fbb36b0d71b8f0c67f729772ce8a3 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -17,7 +17,7 @@
@@ -265,7 +265,7 @@ index 22a10890da37d3ad486eab984e3c58b1ef607e0f..eaf8fedf4e89eaa83bd37b911d59b626
      /// ([`Cells::later_cell`]).
      later: Mutex<Vec<(vk::PrimitiveTopology, Raster, Arc<Main>)>>,
  }
-@@ -3636,6 +3637,7 @@ impl RenderCompiled {
+@@ -3649,6 +3650,7 @@ impl RenderCompiled {
          let raster = Raster {
              clamp: raster.clamp,
              lines: raster.lines && polygons,
@@ -273,7 +273,7 @@ index 22a10890da37d3ad486eab984e3c58b1ef607e0f..eaf8fedf4e89eaa83bd37b911d59b626
              positions: raster.positions,
          };
          // A pass with no input attachments cannot run a shader reading the alpha plane
-@@ -4191,6 +4193,11 @@ impl RenderCompiled {
+@@ -4204,6 +4206,11 @@ impl RenderCompiled {
              .polygon_mode(polygon_mode)
              .rasterizer_discard_enable(fixed.discard)
              .line_width(1.0);
