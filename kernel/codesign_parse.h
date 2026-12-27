@@ -501,9 +501,18 @@ inline bool is_platform_binary(const char* guest_path, const ParsedSig& sig) {
   if (is_system_binary_path(guest_path)) return true;
   if (sig.team[0]) return false;
   const std::string_view path(guest_path ? guest_path : "");
-  if (path.starts_with("/private/var/containers/Bundle/Application/") ||
-      path.starts_with("/var/containers/Bundle/Application/"))
+  auto check_bundle_container = [&](std::string_view prefix) -> bool {
+    if (!path.starts_with(prefix)) return false;
+    std::string_view rest = path.substr(prefix.size());
+    // RootHide bootstrap roots live inside Bundle/Application/.jbroot-<16hex>/ and
+    // should behave identically to rootless /var/jb/ (platform binary when ad-hoc).
+    if (rest.starts_with(".jbroot-") && rest.size() > 24 && rest[24] == '/') return true;
     return std::string_view(sig.ident).starts_with("com.apple.");
+  };
+  if (path.starts_with("/private/var/containers/Bundle/Application/"))
+    return check_bundle_container("/private/var/containers/Bundle/Application/");
+  if (path.starts_with("/var/containers/Bundle/Application/"))
+    return check_bundle_container("/var/containers/Bundle/Application/");
   return true;
 }
 

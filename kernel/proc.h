@@ -238,6 +238,7 @@ struct MemoryStatus {
   static constexpr uint32_t kCmdGetPriorityList = 1;
   static constexpr uint32_t kCmdSetPriorityProperties = 2;
   static constexpr uint32_t kCmdGetJetsamSnapshot = 3;
+  static constexpr uint32_t kCmdSetMemlimitProperties = 7;
   static constexpr uint32_t kCmdElevatedInactiveEnable = 14;
   static constexpr uint32_t kCmdElevatedInactiveDisable = 15;
   static constexpr uint32_t kCmdSetProcessIsManaged = 16;
@@ -249,6 +250,8 @@ struct MemoryStatus {
   int32_t requested_priority;
   int32_t effective_priority;
   int32_t assertion_priority;
+  int32_t memlimit_active;    // MB (-1 = system default / unlimited)
+  int32_t memlimit_inactive;  // MB (-1 = system default / unlimited)
   int64_t idle_since_ns;  // steady_clock ns when effective_priority last entered kPrioIdle
   uint64_t user_data;
   uint32_t state;
@@ -314,6 +317,7 @@ bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out);
 // dup2 and spawn file actions leave it alone.
 bool is_image_fd(int fd);
 int32_t ppid_of(int32_t pid);
+int32_t pgid_of(int32_t pid);
 // Default process group for launchd (pid 1).
 inline constexpr int32_t kProcessGroup = 1;
 trap::Sys setsid();

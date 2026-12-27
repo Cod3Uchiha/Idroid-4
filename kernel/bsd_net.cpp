@@ -4169,18 +4169,29 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   const bool type_query = get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX;
   const bool route_type = type_query && net_route_fd(fd);
   // A local socket's buffer sizes are real: Firefox's IPC channel (ipc_channel_posix.cc
-  // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0.
-  if (get && domain == AF_UNIX && level == 0xffff && (opt == 0x1001 || opt == 0x1002)) {
+  // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0; SwiftNIO
+  // also configures SO_SNDBUF/SO_RCVBUF and queries SO_ERROR on AF_UNIX channels.
+  if (domain == AF_UNIX && level == 0xffff && (opt == 0x1001 || opt == 0x1002)) {
+    const int lopt = opt == 0x1001 ? SO_SNDBUF : SO_RCVBUF;
+    if (get) {
+      int value = 0;
+      socklen_t size = sizeof value;
+      if (getsockopt(fd, SOL_SOCKET, lopt, &value, &size) < 0)
+        return Sys::fail(d::err(errno));
+      return option_result(a, value);
+    }
     int value = 0;
-    socklen_t size = sizeof value;
-    if (getsockopt(fd, SOL_SOCKET, opt == 0x1001 ? SO_SNDBUF : SO_RCVBUF, &value, &size) < 0)
+    if (!a[3] || a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+    if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+    if (setsockopt(fd, SOL_SOCKET, lopt, &value, sizeof value) < 0)
       return Sys::fail(d::err(errno));
-    return option_result(a, value);
+    return Sys::ok();
   }
-  // Local sockets also have real send/receive deadlines, readable data, and SO_NOSIGPIPE.
+  // Local sockets also have real send/receive deadlines, SO_ERROR, readable data, and SO_NOSIGPIPE.
   // Use the same Darwin conversions as Internet sockets.
   const bool local_io = domain == AF_UNIX && level == 0xffff &&
-                        (opt == 0x1005 || opt == 0x1006 || opt == 0x1022 || (get && opt == 0x1020));
+                        (opt == 0x1005 || opt == 0x1006 || opt == 0x1022 ||
+                         (get && (opt == 0x1007 || opt == 0x1020)));
   if (domain != AF_INET && domain != AF_INET6 && !local_io &&
       !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0) && !type_query) {
     // Local socket pairs and inert control sockets have advisory options.

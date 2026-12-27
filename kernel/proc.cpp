@@ -3885,13 +3885,26 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // exec_image() does not return, so release the host heap snapshot before entering it.
   std::vector<uint8_t>().swap(fa_actions);
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
-    for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) {
-        if (setexec) kevent::fd_gone(fd);
-        trap::net_fd_closed(fd);
-        fsevents::forget(fd);
-        trap::close_guest_slot(fd);
+    auto close_unlisted = [&](int fd) {
+      if (fd < 0 || fd == kLogFd) return;
+      if (fd < 1024 && keep[fd]) return;
+      if (setexec) kevent::fd_gone(fd);
+      trap::net_fd_closed(fd);
+      fsevents::forget(fd);
+      trap::close_guest_slot(fd);
+    };
+    for (int fd = 0; fd < 1024; ++fd) close_unlisted(fd);
+    if (DIR* dir = opendir("/proc/self/fd")) {
+      int dfd = dirfd(dir);
+      std::vector<int> extra;
+      while (dirent* ent = readdir(dir)) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+        int fd = atoi(ent->d_name);
+        if (fd >= 1024 && fd != dfd && fd != kLogFd) extra.push_back(fd);
       }
+      closedir(dir);
+      for (int fd : extra) close_unlisted(fd);
+    }
   }
   if (flags & 0x400) {
     if (!setexec) {
@@ -5658,14 +5671,70 @@ trap::Sys memorystatus_control(uint32_t cmd, int32_t pid, uint32_t flags, uint64
   static_assert(sizeof(GroupEntryV1) == 56 && offsetof(GroupEntryV1, user_data) == 16 &&
                 offsetof(GroupEntryV1, state) == 28);
 
+  // XNU arm64 memorystatus_priority_entry_t (bsd/sys/kern_memorystatus.h).
+  struct PriorityEntry {
+    int32_t pid;
+    int32_t priority;
+    uint64_t user_data;
+    int32_t limit;
+    uint32_t state;
+  };
+  static_assert(sizeof(PriorityEntry) == 24 && offsetof(PriorityEntry, user_data) == 8 &&
+                offsetof(PriorityEntry, limit) == 16 && offsetof(PriorityEntry, state) == 20);
+  // XNU arm64 memorystatus_memlimit_properties_t (bsd/sys/kern_memorystatus.h).
+  struct MemlimitProperties {
+    int32_t memlimit_active;
+    uint32_t memlimit_active_attr;
+    int32_t memlimit_inactive;
+    uint32_t memlimit_inactive_attr;
+  };
+  static_assert(sizeof(MemlimitProperties) == 16);
+
   auto lookup = [](int32_t target) -> Proc* {
     Proc* p = target == self().pid ? &self() : by_pid(target);
     return (p && !p->exited) ? p : nullptr;
   };
   switch (cmd) {
-    case MemoryStatus::kCmdGetPriorityList:
+    case MemoryStatus::kCmdGetPriorityList: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      std::vector<PriorityEntry> entries;
+      {
+        shm::Hold h(g->lock);
+        entries.reserve(64);
+        for (int i = 0; i < kMaxProcs; ++i) {
+          const Proc& p = g->procs[i];
+          if (p.pid <= 0 || p.exited) continue;
+          const int32_t prio = (p.memstat.state & MemoryStatus::kEffectiveInit)
+                                   ? p.memstat.effective_priority
+                                   : MemoryStatus::kPrioDefault;
+          const int32_t limit = p.memstat.memlimit_active > 0 ? p.memstat.memlimit_active : -1;
+          entries.push_back({p.pid, prio, p.memstat.user_data, limit, p.memstat.state});
+        }
+      }
+      const uint64_t bytes = static_cast<uint64_t>(entries.size()) * sizeof(PriorityEntry);
+      if (!buffer || buffersize == 0) return trap::Sys::ok(bytes);
+      if (buffersize < bytes) return trap::Sys::fail(d::EINVAL_);
+      if (bytes && !trap::copy_out(buffer, entries.data(), static_cast<size_t>(bytes)))
+        return trap::Sys::fail(d::EFAULT_);
+      return trap::Sys::ok(bytes);
+    }
+
     case MemoryStatus::kCmdGetJetsamSnapshot:
       return trap::Sys::ok(0);
+
+    case MemoryStatus::kCmdSetMemlimitProperties: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      if (pid == 0 || !buffer || buffersize != sizeof(MemlimitProperties))
+        return trap::Sys::fail(d::EINVAL_);
+      MemlimitProperties props{};
+      if (!trap::copy_in(&props, buffer, sizeof props)) return trap::Sys::fail(d::EFAULT_);
+      shm::Hold h(g->lock);
+      Proc* p = lookup(pid);
+      if (!p) return trap::Sys::fail(d::ESRCH_);
+      p->memstat.memlimit_active = props.memlimit_active;
+      p->memstat.memlimit_inactive = props.memlimit_inactive;
+      return trap::Sys::ok(0);
+    }
 
     case MemoryStatus::kCmdSetPriorityProperties: {
       if (!may_control()) return trap::Sys::fail(d::EPERM_);

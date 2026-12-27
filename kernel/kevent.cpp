@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <new>
 #include <climits>
@@ -670,6 +671,7 @@ bool sock_can_arm(const Knote& k) {
 uint32_t epoll_events(const Knote& k) {
   if (k.kev.filter == EVFILT_READ) return EPOLLIN | EPOLLRDHUP;
   if (k.kev.filter == EVFILT_WRITE) return EPOLLOUT;
+  if (k.kev.filter == EVFILT_EXCEPT) return EPOLLRDHUP | EPOLLPRI;
   if (k.kev.filter == EVFILT_SOCK) {
     if (k.sock_state & kDisconnected) return 0;
     uint32_t events = (k.sock_state & kConnected) ? 0u : static_cast<uint32_t>(EPOLLOUT);
@@ -885,7 +887,9 @@ void* epoll_main(void*) {
         int j = fd & 0xffff;
         Knote& k = g_knotes[j];
         if (k.edge_fd < 0 || k.watch_key != evs[i].data.u64) continue;
-        if (events & (EPOLLHUP | EPOLLRDHUP)) k.kev.flags |= EV_EOF;
+        if (k.kev.filter == EVFILT_WRITE ? (events & (EPOLLERR | EPOLLHUP))
+                                         : (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)))
+          k.kev.flags |= EV_EOF;
         activate(j);
         continue;
       }
@@ -918,7 +922,8 @@ void* epoll_main(void*) {
             remaining |= next;
             continue;
           }
-        } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP)) : (events & EPOLLHUP)) {
+        } else if (k.kev.filter == EVFILT_WRITE ? (events & (EPOLLERR | EPOLLHUP))
+                                                : (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP))) {
           k.kev.flags |= EV_EOF;
         }
         activate(j);
@@ -1576,6 +1581,17 @@ int apply(int kq, const Kev& c) {
         }
         epoll_arm(i);
         break;
+      case EVFILT_EXCEPT: {
+        int fd = static_cast<int>(c.ident);
+        mark_tracked_fd(fd);
+        if (fcntl(fd, F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
+        if (persistent_edge(c.flags)) {
+          if (int err = watch_edge(i)) { detach_knote(i); return err; }
+        } else {
+          epoll_arm(i);
+        }
+        break;
+      }
       case EVFILT_SOCK:
         mark_tracked_fd(static_cast<int>(c.ident));
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
@@ -1676,7 +1692,8 @@ int apply(int kq, const Kev& c) {
     // XNU keeps the original delivery mode on a descriptor re-add (kqrearm).
     // Keep its epoll registration too, including an EV_CLEAR private duplicate.
     uint16_t keep = c.filter == EVFILT_USER ? EV_CLEAR : 0;
-    if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE) keep = EV_CLEAR | EV_ONESHOT | EV_DISPATCH;
+    if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_EXCEPT)
+      keep = EV_CLEAR | EV_ONESHOT | EV_DISPATCH;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & (EV_EOF | keep)) | (c.flags & ~keep));
     if (c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags) {
       // Re-enabling the same watch does not replay a FIN. Subscribing anew to
@@ -1801,6 +1818,27 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
       out->data = k.kev.data;
       if (k.kev.flags & EV_CLEAR) k.active = false;
       break;
+    case EVFILT_EXCEPT: {
+      int fd = static_cast<int>(k.kev.ident);
+      struct pollfd pf{fd, static_cast<short>(POLLRDHUP | POLLPRI), 0};
+      int polled;
+      do polled = poll(&pf, 1, 0);
+      while (polled < 0 && errno == EINTR);
+      if (polled == 0) {
+        k.active = false;
+        active_list_remove(i);
+        epoll_arm(i);
+        return false;
+      }
+      out->fflags = 0;
+      if (polled > 0) {
+        if (pf.revents & (POLLERR | POLLHUP | POLLRDHUP)) out->flags |= EV_EOF;
+        if (pf.revents & POLLERR) out->fflags = static_cast<uint32_t>(d::err(ECONNRESET));
+        if (pf.revents & POLLPRI) out->data = 1;
+      }
+      k.active = false;
+      break;
+    }
     case EVFILT_READ:
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
@@ -1819,6 +1857,10 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
         active_list_remove(i);
         epoll_arm(i);  // not delivered: still enabled, waits for the next readiness
         return false;
+      }
+      if (polled > 0 && (pf.revents & POLLERR)) {
+        out->flags |= EV_EOF;
+        out->fflags = static_cast<uint32_t>(d::err(ECONNRESET));
       }
       int avail = 0;
       if (k.kev.filter == EVFILT_READ) {
