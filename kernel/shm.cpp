@@ -49,6 +49,10 @@ struct Header {
   uint64_t bump;  // offset of the first unused byte
   SizeClass classes[kClasses];
   Block* free_large;
+  // Processes stopped with a lock held (continue_owner). Whoever sends one of them SIGCONT is
+  // written in `continuer` meanwhile, as a lock's owner is; `stops`: see kOwed.
+  std::atomic<uint64_t> continuer;
+  std::atomic<uint64_t> stops[64];
 };
 
 Header* g_hdr;
@@ -70,8 +74,14 @@ constexpr uint32_t kWaiters = FUTEX_WAITERS, kTid = FUTEX_TID_MASK;
 // The owner's process was stopped with the lock held and runs only until it lets go (Lock::lock).
 // Linux sets this bit in robust futexes only.
 constexpr uint32_t kStopOwed = FUTEX_OWNER_DIED;
+// An entry of Header::stops: a host pid (the bits of kTid), whether that process still has to
+// stop itself, how many of its threads are about to or did (kStopping1 each), and in the upper
+// half when the entry was made (boot_ticks), which tells the process from a later one of that pid.
+constexpr uint64_t kOwed = 1u << 30, kStopping1 = 1u << 24, kStoppingAll = 63 * kStopping1;
+constexpr uint32_t kPid = (1u << 24) - 1;  // (Linux's pids are below 1 << 22)
 // How long a locker sleeps before it looks whether the owner still exists.
 constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
+constexpr uint32_t kGiveUpTicks = 100;  // a second (boot_ticks): Continuing, continue_process
 constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections without starving preempted holders
 
 #ifndef MADV_WIPEONFORK
@@ -138,6 +148,12 @@ inline int cached_tid() {
   return refresh_tid();
 }
 
+// This thread as the owner in a lock's word: its TID and, above it, when it read it.
+inline uint64_t self_word() {
+  const auto tid = static_cast<uint32_t>(cached_tid());
+  return static_cast<uint64_t>(t_seen) << 32 | tid;
+}
+
 [[noreturn]] void park_forever() {
   while (true) pause();
 }
@@ -170,6 +186,8 @@ bool try_enter_lock(int tid, uint32_t* relay_word = nullptr) {
   return true;
 }
 
+void stop_as_owed();
+
 bool leave_outer_lock() {
   t_lock_depth = 0;
   uint32_t prev = g_q->quiesce.fetch_sub(1, std::memory_order_acq_rel);
@@ -181,7 +199,7 @@ bool leave_outer_lock() {
   }
   if (__builtin_expect(t_stop_owed, 0)) {
     t_stop_owed = false;
-    kill(getpid(), SIGSTOP);
+    stop_as_owed();
   }
   return false;
 }
@@ -227,7 +245,160 @@ bool thread_alive(uint32_t tid, uint32_t seen, bool* stopped = nullptr) {
   return true;
 }
 
+// The process of thread `tid`, 0 if it is gone.
+pid_t process_of(uint32_t tid) {
+  char path[40], buf[1024];
+  snprintf(path, sizeof path, "/proc/%u/status", tid);
+  const int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  const ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return 0;
+  buf[n] = 0;
+  const char* f = strstr(buf, "\nTgid:");
+  return f ? atoi(f + 6) : 0;
+}
+
+struct SignalsBlocked {
+  SignalsBlocked() {
+    sigset_t all;
+    sigfillset(&all);
+    sigprocmask(SIG_SETMASK, &all, &old);
+  }
+  ~SignalsBlocked() { sigprocmask(SIG_SETMASK, &old, nullptr); }
+  sigset_t old;
+};
+
+// Held by the one thread that sends SIGCONT to a process of Header::stops, or that finds an
+// owner stopped and does: no other SIGCONT comes between its look and its own. Nobody waits for
+// a lock with it held. One that is stopped itself or died does not keep it, nor does one that
+// something else holds (a debugger, Android's freezer) for longer than kGiveUpTicks.
+class Continuing {
+ public:
+  Continuing() : me_(self_word()) {
+    uint64_t last = 0;
+    uint32_t since = 0;
+    for (int looks = 0;; ++looks) {
+      uint64_t v = 0;
+      if (g_hdr->continuer.compare_exchange_strong(v, me_)) return;
+      if (v != last) last = v, looks = 0, since = boot_ticks();
+      bool stopped = false;
+      if ((boot_ticks() - since >= kGiveUpTicks ||
+           (looks % 8 == 7 && (!thread_alive(v & kTid, v >> 32, &stopped) || stopped))) &&
+          g_hdr->continuer.compare_exchange_strong(v, me_))
+        return;
+      usleep(1000);
+    }
+  }
+  ~Continuing() {
+    uint64_t v = me_;
+    g_hdr->continuer.compare_exchange_strong(v, 0);
+  }
+  bool still() const { return g_hdr->continuer.load() == me_; }
+
+ private:
+  SignalsBlocked blocked_;
+  const uint64_t me_;
+};
+
+std::atomic<uint64_t>* find_stop(pid_t pid) {
+  for (auto& e : g_hdr->stops)
+    if ((e.load() & kPid) == static_cast<uint32_t>(pid)) return &e;
+  return nullptr;
+}
+
+// Changes process `pid`'s entry to change(entry), free once nothing is left in it, and returns
+// what it was; 0: it has no entry.
+template <typename F>
+uint64_t change_stop(pid_t pid, F change) {
+  std::atomic<uint64_t>* e = find_stop(pid);
+  uint64_t v = e ? e->load() : 0, to;
+  do {
+    if ((v & kPid) != static_cast<uint32_t>(pid)) return 0;
+    to = change(v);
+    if (!(to & (kOwed | kStoppingAll))) to = 0;
+  } while (!e->compare_exchange_weak(v, to));
+  return v;
+}
+
+// Records that `pid`, stopped now, is to stop itself again. With every entry in use by a live
+// process it does not: a job that runs on is better than an iOS that hangs. Continuing held.
+void owe_stop(pid_t pid) {
+  std::atomic<uint64_t>* e = find_stop(pid);
+  if (e && thread_alive(pid, e->load() >> 32)) {
+    e->fetch_or(kOwed);
+    return;
+  }
+  for (auto& other : g_hdr->stops) {
+    if (e) break;
+    const uint64_t v = other.load();
+    if (!v || !thread_alive(v & kPid, v >> 32)) e = &other;
+  }
+  if (e) e->store(static_cast<uint64_t>(boot_ticks()) << 32 | kOwed | static_cast<uint32_t>(pid));
+}
+
+// This process was continued only to let go of its locks: stops it again, unless a guest's
+// SIGCONT came meanwhile. One that comes from here on sees kStopping1 (continue_process).
+void stop_as_owed() {
+  const pid_t pid = getpid();
+  SignalsBlocked blocked;  // this thread is not ended before it takes its kStopping1 back
+  const uint64_t was = change_stop(
+      pid, [](uint64_t v) { return v & kOwed ? (v & ~kOwed) + kStopping1 : v; });
+  if (!(was & kOwed)) return;
+  syscall(SYS_tgkill, pid, gettid(), SIGSTOP);  // to this thread: it returns from here continued
+  change_stop(pid, [](uint64_t v) { return v & kStoppingAll ? v - kStopping1 : v; });
+}
+
+// A stop (SIGSTOP from another guest process, Ctrl-Z in a terminal) found thread `tid` with this
+// lock held, where XNU stops a process only on its way out of the kernel. All of iOS would wait
+// for it, a shell that could continue it included. So it runs on and stops itself once it holds
+// no lock (leave_outer_lock).
+void continue_owner(std::atomic<uint64_t>& lock, uint32_t tid) {
+  const pid_t pid = process_of(tid);
+  if (!pid) return;
+  Continuing c;
+  uint64_t v = lock.load();
+  bool stopped = false;
+  // Another waiter may have continued it, for this lock or another one.
+  if ((v & kTid) != tid || !thread_alive(tid, v >> 32, &stopped) || !stopped) return;
+  if (!c.still()) return;
+  // It stays stopped until the kill(): only a holder of Continuing continues it.
+  owe_stop(pid);
+  while ((v & kTid) == tid && !lock.compare_exchange_weak(v, v | kStopOwed)) {}
+  if ((v & kTid) == tid && c.still()) kill(pid, SIGCONT);
+}
+
 }  // namespace
+
+int continue_process(pid_t pid) {
+  int r = 0, e = 0;
+  // A thread of it that is about to stop it (stop_as_owed) may not have done so yet, and would
+  // undo a SIGCONT sent now. It is through once it has taken its kStopping1 back. (A process that
+  // something else holds, a debugger, does not get there: give up after a second.)
+  const uint32_t start = boot_ticks();
+  for (int i = 0;; ++i) {
+    bool stopping = false, stopped = false;
+    {
+      Continuing c;
+      const uint64_t was = change_stop(pid, [](uint64_t v) { return v & ~kOwed; });
+      stopping = was & kStoppingAll;
+      if (stopping && !thread_alive(pid, was >> 32, &stopped)) {
+        change_stop(pid, [](uint64_t) { return 0; });  // it was killed while stopped
+        stopping = false;
+      }
+      if (i == 0) {
+        r = kill(pid, SIGCONT);
+        e = errno;
+      } else if (stopped) {
+        kill(pid, SIGCONT);
+      }
+    }
+    if (r != 0 || !stopping || boot_ticks() - start >= kGiveUpTicks) break;
+    usleep(1000);
+  }
+  errno = e;
+  return r;
+}
 
 void Lock::lock() {
   const int tid_i = cached_tid();
@@ -287,14 +458,7 @@ void Lock::lock() {
         return;
       }
     } else if (stopped) {
-      // A stop (SIGSTOP from another guest process, Ctrl-Z in a terminal) found the owner here,
-      // where XNU stops a process only on its way out of the kernel. All of iOS would wait for it,
-      // a shell that could continue it included. So it runs on and stops itself once it holds no
-      // lock (leave_outer_lock). Of several waiters only the one that sets the bit continues it: a
-      // later SIGCONT would undo that stop. (If that one ended first, the next look finds the bit
-      // set and the owner still stopped.)
-      const auto owner = static_cast<pid_t>(v & kTid);  // a thread's id names its process too
-      if (s_.compare_exchange_strong(v, v | kStopOwed, std::memory_order_relaxed)) kill(owner, SIGCONT);
+      continue_owner(s_, v & kTid);
     }
   }
 }

@@ -6,6 +6,8 @@
 
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 
@@ -44,6 +46,7 @@ int main() {
   // Fail safely if this test was built without the linker wrapper.
   if (::kill(getpid(), 0) != 0 || calls != 1) return 1;
   calls = 0;
+  idroid::shm::init();
   static p::Table table{};
   p::g = &table;
   p::self().pid = 1;
@@ -668,17 +671,54 @@ int main() {
   other.host_pid = 0;
   expect("group of one reservation", -60, 9, 1, esrch, 0);
   // Ctrl-Z can stop a child that its parent has not recorded yet: fg's SIGCONT to the group
-  // reaches it when the parent goes on and does so. No other signal is kept.
-  calls = 0;
-  p::record_host_pid(other, 1000060);
-  require("a signal kept for a reservation", calls == 0);
-  other.host_pid = 0;
-  expect("SIGCONT to a group of one reservation", -60, kContinue, 1, esrch, 0);
-  calls = 0;
-  p::record_host_pid(other, 1000060);
-  require("the group's SIGCONT to a new child", calls == 1 && target == 1000060 && signo == SIGCONT);
-  p::record_host_pid(other, 1000060);
-  require("the group's SIGCONT, once", calls == 1);
+  // reaches it when the parent goes on and does so. No other signal is kept, and a child that is
+  // not stopped gets none: that SIGCONT was sent before the child was forked.
+  for (const char how : {'r', 's', 'p'}) {  // running, stopped, a stop pending
+    int ready[2];
+    if (pipe(ready)) return 1;
+    const pid_t host = fork();
+    if (host < 0) {
+      perror("fork");
+      return 1;
+    }
+    if (host == 0) {
+      prctl(PR_SET_PDEATHSIG, SIGKILL);
+      if (how == 'p') {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGTSTP);
+        sigprocmask(SIG_BLOCK, &set, nullptr);
+        raise(SIGTSTP);
+      }
+      (void)!write(ready[1], "", 1);
+      if (how == 's') raise(SIGSTOP);
+      for (;;) sleep(1);  // (bionic's pause() lets SIGTSTP through)
+    }
+    char byte;
+    int status = 0;
+    bool there = read(ready[0], &byte, 1) == 1;
+    if (how == 's') there &= waitpid(host, &status, WUNTRACED) == host && WIFSTOPPED(status);
+    close(ready[0]);
+    close(ready[1]);
+    require("the child is there", there);
+    other.host_pid = 0;
+    expect("SIGTERM to a group of one reservation", -60, 15, 1, esrch, 0);
+    calls = 0;
+    p::record_host_pid(other, host);
+    require("a signal kept for a reservation", calls == 0);
+    other.host_pid = 0;
+    expect("SIGCONT to a group of one reservation", -60, kContinue, 1, esrch, 0);
+    calls = 0;
+    p::record_host_pid(other, host);
+    if (how == 'r') require("no SIGCONT from before the child was forked", calls == 0);
+    else require("the group's SIGCONT to a stopped new child", calls == 1 && target == host && signo == SIGCONT);
+    calls = 0;
+    p::record_host_pid(other, host);
+    require("the group's SIGCONT, once", calls == 0);
+    syscall(SYS_kill, host, SIGKILL);  // (kill() is this test's own)
+    waitpid(host, nullptr, 0);
+  }
+  other.host_pid = 1000060;
   expect("missing group", -4000, 0, 1, esrch, 0);
 
   // An identity the thread assumed counts for one process, not for a group.

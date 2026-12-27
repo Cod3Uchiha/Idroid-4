@@ -491,13 +491,41 @@ void discard_child(int pslot, int slot, int32_t pid) {
   w.send();
 }
 
+// Is this host process stopped, or about to be by a signal it already has? If /proc does not say:
+// yes. It is asked twice, as a stop is for a moment neither pending nor in effect.
+static bool host_stopped(pid_t host) {
+  constexpr unsigned long long kStops = 1ull << (SIGSTOP - 1) | 1ull << (SIGTSTP - 1) |
+                                        1ull << (SIGTTIN - 1) | 1ull << (SIGTTOU - 1);
+  char path[40], buf[2048];
+  snprintf(path, sizeof path, "/proc/%d/status", host);
+  for (int i = 0; i < 2; ++i) {
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    const ssize_t n = fd < 0 ? -1 : ::read(fd, buf, sizeof buf - 1);
+    if (fd >= 0) ::close(fd);
+    if (n <= 0) return true;
+    buf[n] = 0;
+    const char* state = strstr(buf, "\nState:\t");
+    const char* own = strstr(buf, "\nSigPnd:\t");
+    const char* shared = strstr(buf, "\nShdPnd:\t");
+    if (!state || !own || !shared || state[8] == 'T') return true;
+    if ((strtoull(own + 9, nullptr, 16) | strtoull(shared + 9, nullptr, 16)) & kStops) return true;
+  }
+  return false;
+}
+
 // Records the host pid of the new child `p`, in its parent. A stop of the group (Ctrl-Z) can find
 // both between the host's fork and this: the child then missed the group's SIGCONT, and gets it
-// now. Table lock held.
+// now. A child that is not stopped was forked after that SIGCONT, or had no need of it. Table
+// lock held.
 static void record_host_pid(Proc& p, pid_t host) {
   p.host_pid = host;
-  if (p.cont_owed) ::kill(host, SIGCONT);
+  if (p.cont_owed && host_stopped(host)) shm::continue_process(host);
   p.cont_owed = false;
+}
+
+// Sends a guest's signal (never SIGKILL: sigkill_from) to a host process.
+static int send_signal(pid_t host, int sig) {
+  return sig == SIGCONT ? shm::continue_process(host) : ::kill(host, sig);
 }
 
 // A new host child publishes itself in its reserved slot. pid 1 retires a reservation
@@ -5008,7 +5036,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     int last_err = 0;
     for (int i = 0; i < ntargets; ++i) {
       const int r = sig == SIGKILL ? sigkill_from(target_gpids[i], targets[i], self().pid)
-                                   : ::kill(targets[i], sig);
+                                   : send_signal(targets[i], sig);
       if (r == 0) {
         ++sent;
         // As wake_after_kill, without waiting for each one: the observer looks again soon.
@@ -5048,7 +5076,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
     return trap::Sys::ok();
   }
-  if ((sig == SIGKILL ? sigkill_from(gpid, hpid, self().pid) : ::kill(hpid, sig)) != 0)
+  if ((sig == SIGKILL ? sigkill_from(gpid, hpid, self().pid) : send_signal(hpid, sig)) != 0)
     return trap::Sys::fail(d::err(errno));
   if (sig == SIGKILL) wake_after_kill(gpid, hpid);
   return trap::Sys::ok();
