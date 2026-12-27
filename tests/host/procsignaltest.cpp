@@ -405,24 +405,29 @@ int main() {
     const auto dirty_before = child.dirty;
     const auto memstat_before = child.memstat;
     const int64_t start = 1000000 * kSec;
-    auto host_memory = [&](long avail_pct) {  // 8 GB, 50% of it in swap
+    auto host_memory = [&](long avail_pct, long swap_free_kb = 4677402) {  // 8 GB, 50% of it in swap
       snprintf(fake_meminfo, sizeof fake_meminfo,
-               "MemTotal: 7422412 kB\nMemAvailable: %ld kB\nSwapTotal: 8388608 kB\nSwapFree: 4677402 kB\n",
-               7422412 * avail_pct / 100 + 1);
+               "MemTotal: 7422412 kB\nMemAvailable: %ld kB\nSwapTotal: 8388608 kB\nSwapFree: %ld kB\n",
+               7422412 * avail_pct / 100 + 1, swap_free_kb);
     };
-    auto started = [&](int64_t at) {  // the daemon runs, and is idle from `at` on
+    // The daemon starts at `at`, works for `busy` s and is idle from then on.
+    auto started = [&](int64_t at, int busy = 0) {
       child.killed_by = 0;
       child.dirty = {};
       child.dirty.track(D::kTracked | D::kIdleExit, at);
+      if (busy) {
+        child.dirty.set(true, true, at);
+        child.dirty.set(true, false, at + busy * kSec);
+      }
     };
     // Seconds [from, to): the daemon comes back `back` s after each kill. Returns the kills.
-    auto run = [&](int from, int to, int back) {
+    auto run = [&](int from, int to, int back, int busy = 0) {
       calls = 0;
       for (int s = from; s < to; ++s) {
         fake_now = start + s * kSec;
         const int before = calls;
         p::shed_under_pressure();
-        if (calls != before) started(fake_now + back * kSec);
+        if (calls != before) started(fake_now + back * kSec, busy);
       }
       return calls;
     };
@@ -443,6 +448,32 @@ int main() {
     snprintf(child.path, sizeof child.path, "/usr/libexec/dmd");
     started(start + 1330 * kSec);
     const int later = run(1350, 1750, 310);
+    // One that comes straight back is in use even if its first work takes more than five minutes.
+    snprintf(child.path, sizeof child.path, "/usr/libexec/searchpartyd");
+    started(start + 1750 * kSec);
+    const int busy = run(1770, 2770, 5, 305);
+    // Idle-exit and the shedding for swap use share what they know. With more than 80 processes
+    // idle-exit runs too: what it ended and what came straight back is not shed for swap use,
+    for (int i = 100; i < 190; ++i) {
+      table.procs[i].used = true;
+      table.procs[i].pid = table.procs[i].host_pid = 100000 + i;
+    }
+    host_memory(40, 8388608);
+    snprintf(child.path, sizeof child.path, "/usr/libexec/routined");
+    started(start + 2770 * kSec);
+    const int idle_exit = run(2771, 2900, 5);
+    host_memory(18);
+    const int then_swap = run(2900, 3300, 5);
+    // and the other way round.
+    snprintf(child.path, sizeof child.path, "/usr/libexec/duetexpertd");
+    started(start + 3300 * kSec);
+    const int swap = run(3301, 3315, 5);
+    host_memory(40, 8388608);
+    const int then_idle_exit = run(3315, 3900, 5);
+    for (int i = 100; i < 190; ++i) {
+      table.procs[i].used = false;
+      table.procs[i].pid = table.procs[i].host_pid = 0;
+    }
     fake_now = 0;
     child.dirty = dirty_before;
     child.memstat = memstat_before;
@@ -455,6 +486,12 @@ int main() {
       return 1;
     }
     puts("ok jetsam sheds a daemon that comes straight back only once for high swap use");
+    if (busy != 1 || idle_exit != 1 || then_swap || swap != 1 || then_idle_exit) {
+      fprintf(stderr, "in use: %d kills of one that is busy at first, %d by idle-exit and %d for swap use after it, %d for swap use and %d by idle-exit after it\n",
+              busy, idle_exit, then_swap, swap, then_idle_exit);
+      return 1;
+    }
+    puts("ok jetsam knows such a daemon by its start, and idle-exit and swap use spare the same ones");
   }
 
   // pid_suspend holds a running process once (XNU refuses a second), and pid_resume ends the

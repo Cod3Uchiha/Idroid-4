@@ -2267,18 +2267,18 @@ uint64_t IdleExitHistory::hash(const char* path) {
   return h ? h : 1;
 }
 
-bool IdleExitHistory::may_reap(const char* path, int64_t clean_at_ns) {
-  if (!path || !*path || clean_at_ns <= 0) return false;
+bool IdleExitHistory::may_reap(const char* path, int64_t back_ns) {
+  if (!path || !*path || back_ns <= 0) return false;
   const uint64_t h = hash(path);
   for (Entry& e : entries_) {
     if (e.hash != h) continue;
     if (e.pinned) return false;
-    // A pre-existing sibling instance of the same binary went clean before the reap and is
+    // A pre-existing sibling instance of the same binary was there before the reap and is
     // not a respawn; allow reaping it without false-pinning the path.
-    if (clean_at_ns <= e.last_reap_ns) return true;
-    // Reappeared and went clean again quickly after reaping: held by an auto-reconnecting
-    // live client. Pin it out of proactive idle-exit to avoid respawn storms.
-    if ((clean_at_ns - e.last_reap_ns) < kFastRespawnNs) {
+    if (back_ns <= e.last_reap_ns) return true;
+    // Reappeared quickly after reaping: held by an auto-reconnecting live client. Pin it
+    // out of proactive idle-exit to avoid respawn storms.
+    if ((back_ns - e.last_reap_ns) < kFastRespawnNs) {
       e.pinned = true;
       return false;
     }
@@ -2593,7 +2593,7 @@ void shed_under_pressure() {
     int32_t host;
     int tier;
     bool from_swap_policy;
-    int64_t stamp_ns;  // held_since_ns (susp_apps) or clean_at_ns (idle_cands, swap victims)
+    int64_t stamp_ns;  // held_since_ns (susp_apps), clean_at_ns (idle_cands), tracked_at_ns (swap)
     char path[256];
   };
   static thread_local Victim victims[kMaxProcs];
@@ -2644,7 +2644,7 @@ void shed_under_pressure() {
         victims[n].host = p.host_pid;
         victims[n].tier = tier;
         victims[n].from_swap_policy = from_swap_policy;
-        victims[n].stamp_ns = from_swap_policy ? p.dirty.clean_at_ns : 0;
+        victims[n].stamp_ns = from_swap_policy ? p.dirty.tracked_at_ns : 0;
         snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
         ++n;
       }
@@ -5186,7 +5186,7 @@ int DirtyState::track(uint32_t want, int64_t now_ns) {
   if (!(want & kTracked) && (want & (kIdleExit | kLaunching))) return d::EINVAL_;
   if ((want & kDefer) && (want & kDeferAlways)) return d::EINVAL_;
   if ((want & (kDefer | kDeferAlways)) && !(want & kIdleExit)) return d::EINVAL_;
-  if ((want & kTracked) && !(flags & kTracked)) clean_at_ns = now_ns;
+  if ((want & kTracked) && !(flags & kTracked)) clean_at_ns = tracked_at_ns = now_ns;
   flags |= want;  // cumulative: a later call takes nothing back
   return 0;
 }
