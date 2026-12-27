@@ -142,6 +142,15 @@ int main() {
         good &= sent(to, 0) == 0;
       }
     }
+    // A finished aio request's signal, by the same rule.
+    for (int32_t pid : {40, 1}) {
+      me.pid = pid;
+      for (int sig : {15, 30, 11}) {
+        calls = 0;
+        p::signal_self(sig);
+        good &= calls == (pid != 1 && sig != 11);
+      }
+    }
     // The rest of the group first: the caller is gone once it has its own.
     me.pid = 40;
     p::Proc& member = table.procs[9];

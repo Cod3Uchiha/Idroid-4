@@ -5203,16 +5203,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           copy_in,
           vm::range_in_guest,
           memobj::prepare_write,
-          [](int dsig) {
-            int lsig = proc::darwin_signal_to_linux(dsig);
-            if (lsig <= 0) return;
-            proc::post_signal(proc::self_pid(), dsig);
-            if (!guest_signal_for_host(dsig)) {
-              ILOG(kMissing, "aio signal %d: not sent", dsig);
-              return;
-            }
-            ::kill(getpid(), lsig);
-          },
+          proc::signal_self,
           kLogFd,
       };
       if (bsd_aio::call(n, a, &r, kAioOps)) return r;

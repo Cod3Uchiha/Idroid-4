@@ -4945,11 +4945,24 @@ int terminate_process(int32_t gpid) {
   return 0;
 }
 
-// Whether kill() of the calling process itself is not handed to the host. pid 1 is left alone by
-// a signal it does not catch: its end would be the system's.
+// Whether a signal this process causes itself is handed to the host. pid 1 is left alone by a
+// signal it does not catch: its end would be the system's.
+static bool host_takes_own(int dsig) {
+  return self().pid == 1 ? guest_signal_is_caught(dsig) : guest_signal_for_host(dsig);
+}
+
+// Whether kill() of the calling process itself is not handed to the host.
 static bool keep_from_self(int sig, int dsig) {
   if (sig == SIGKILL || sig == SIGSTOP || sig == SIGCONT) return false;
-  return self().pid == 1 ? !guest_signal_is_caught(dsig) : !guest_signal_for_host(dsig);
+  return !host_takes_own(dsig);
+}
+
+void signal_self(int dsig) {
+  const int sig = darwin_signal_to_linux(dsig);
+  if (sig <= 0) return;
+  post_signal(self().pid, dsig);
+  if (host_takes_own(dsig)) ::kill(getpid(), sig);
+  else ILOG(kMissing, "signal %d to itself: not sent", dsig);
 }
 
 // kill(pid, signum, posix)
