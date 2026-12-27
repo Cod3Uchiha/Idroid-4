@@ -129,6 +129,7 @@ EXPECTED_HOST_ORDER = [
     "sandboxtest",
     "owncontainertest",
     "keventactivetest",
+    "keventvnodetest",
     "fseventsidtest",
     "vmfixedclaimtest",
     "qosnicetest",
