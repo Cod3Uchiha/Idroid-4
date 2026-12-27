@@ -13,7 +13,7 @@ import (
 
 func readOwnerXattr(t *testing.T, path string) (uint32, uint32, bool) {
 	t.Helper()
-	var buf [8]byte
+	var buf [16]byte
 	n, err := unix.Lgetxattr(path, ownerXattrName, buf[:])
 	if err != nil {
 		return 0, 0, false
@@ -27,58 +27,106 @@ func readOwnerXattr(t *testing.T, path string) (uint32, uint32, bool) {
 func TestRepairPermissions(t *testing.T) {
 	root := t.TempDir()
 
-	// Seed a guest /etc/passwd with canonical entries plus a custom UID to prove passwd is honored.
 	etcDir := filepath.Join(root, "private/etc")
 	if err := os.MkdirAll(etcDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	passwd := "mobile:*:501:501:Mobile:/var/mobile:/bin/sh\n" +
 		"_securityd:*:64:64:securityd:/var/empty:/usr/bin/false\n" +
-		"_trustd:*:282:282:trustd:/var/empty:/usr/bin/false\n" +
-		"_installd:*:33:33:installd:/var/installd:/usr/bin/false\n"
+		"_trustd:*:282:282:trustd:/var/empty:/usr/bin/false\n"
 	if err := os.WriteFile(filepath.Join(etcDir, "passwd"), []byte(passwd), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Create Keychains, trustd, installd, tmp, keybags, and mobile with missing/wrong xattrs & modes.
 	kcDir := filepath.Join(root, "private/var/Keychains")
-	trustDir := filepath.Join(root, "private/var/protected/trustd/private")
+	kcAnalytics := filepath.Join(kcDir, "Analytics")
+	trustDir := filepath.Join(root, "private/var/protected/trustd")
+	trustPriv := filepath.Join(trustDir, "private")
 	tmpDir := filepath.Join(root, "private/var/tmp")
 	keybagsDir := filepath.Join(root, "private/var/keybags")
-	mobileDir := filepath.Join(root, "private/var/mobile/Library")
-	for _, d := range []string{kcDir, trustDir, tmpDir, keybagsDir, mobileDir} {
+	for _, d := range []string{kcDir, kcAnalytics, trustDir, trustPriv, tmpDir, keybagsDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 
+	// Probe xattr support on this temp filesystem.
+	probe := filepath.Join(kcDir, ".probe")
+	if err := os.WriteFile(probe, []byte("p"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	z := encodeOwnerXattr(64, 64)
+	if err := unix.Setxattr(probe, ownerXattrName, z[:], unix.XATTR_CREATE); err != nil {
+		t.Skipf("filesystem does not support user.* xattrs: %v", err)
+	}
+	os.Remove(probe)
+
+	// Verified Keychain & trustd files with missing user.idroid.owner.
 	kcDB := filepath.Join(kcDir, "keychain-2.db")
+	kcWal := filepath.Join(kcDir, "keychain-2.db-wal")
 	kcShm := filepath.Join(kcDir, "keychain-2.db-shm")
-	trustDB := filepath.Join(trustDir, "TrustStore.sqlite3")
-	mobileFile := filepath.Join(mobileDir, "prefs.plist")
-	for _, f := range []string{kcDB, kcShm, trustDB, mobileFile} {
+	kcLocal := filepath.Join(kcAnalytics, "localkeychain.db")
+	trustValid := filepath.Join(trustDir, "valid.sqlite3")
+	trustStore := filepath.Join(trustPriv, "TrustStore.sqlite3")
+	for _, f := range []string{kcDB, kcWal, kcShm, kcLocal, trustValid, trustStore} {
 		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// Strip write permission on a file and set a symlink that must be skipped without error.
-	if err := os.Chmod(kcShm, 0o400); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("/nonexistent/outside", filepath.Join(kcDir, "dangling-link")); err != nil {
-		t.Fatal(err)
-	}
-	// Put a bogus root:wheel owner xattr on /private/var/mobile itself and read-only mode on mobileFile.
-	zeroOwner := encodeOwnerXattr(0, 0)
-	if err := unix.Setxattr(filepath.Join(root, "private/var/mobile"), ownerXattrName, zeroOwner[:], 0); err != nil {
-		t.Skipf("filesystem does not support user.* xattrs: %v", err)
-	}
-	if err := os.Chmod(mobileFile, 0o400); err != nil {
+	// 1. Healthy unrelated root-owned file in Keychains must stay untouched (no owner xattr added).
+	unrelated := filepath.Join(kcDir, "unrelated-root.dat")
+	if err := os.WriteFile(unrelated, []byte("r"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// First run repairs all missing xattrs and broken modes.
+	// 2. Existing explicit non-default owner must be preserved (never overwritten).
+	mixedFile := filepath.Join(trustPriv, "CTExceptions.plist")
+	if err := os.WriteFile(mixedFile, []byte("m"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	otherOwner := encodeOwnerXattr(501, 501)
+	if err := unix.Setxattr(mixedFile, ownerXattrName, otherOwner[:], 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Malformed owner xattr must be preserved (not overwritten).
+	malformedFile := filepath.Join(trustPriv, "CARevocation.plist")
+	if err := os.WriteFile(malformedFile, []byte("bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setxattr(malformedFile, ownerXattrName, []byte{1, 2, 3, 4}, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. File with a guest mode override (user.idroid.mode) must be skipped/preserved.
+	modeOverrideFile := filepath.Join(trustDir, "pinningrules.sqlite3")
+	if err := os.WriteFile(modeOverrideFile, []byte("mo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setxattr(modeOverrideFile, modeXattrName, []byte{0x80, 0x01}, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Hard-linked target file (nlink > 1) must be skipped.
+	hardlinkTarget := filepath.Join(trustPriv, "ocspcache.sqlite3")
+	if err := os.WriteFile(hardlinkTarget, []byte("hl"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(hardlinkTarget, filepath.Join(trustPriv, "ocspcache.hardlink")); err != nil {
+		t.Logf("hardlink unsupported on test fs: %v", err)
+	}
+
+	// 6. Symlink target must be skipped without error or following outside root.
+	outside := filepath.Join(t.TempDir(), "outside.sqlite3")
+	if err := os.WriteFile(outside, []byte("out"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(trustPriv, "TransparentConnectionPins.plist")); err != nil {
+		t.Fatal(err)
+	}
+
+	// First run repairs missing xattrs on verified targets + tmp/keybags modes.
 	n, err := repairPermissions(root)
 	if err != nil {
 		t.Fatalf("repairPermissions: %v", err)
@@ -87,18 +135,21 @@ func TestRepairPermissions(t *testing.T) {
 		t.Fatal("repairPermissions repaired 0 items, expected > 0")
 	}
 
-	// Verify ownership xattrs.
+	// Verified targets got exact canonical ownership.
 	for _, tc := range []struct {
 		path string
 		uid  uint32
 		gid  uint32
 	}{
-		{kcDir, 64, 64},
 		{kcDB, 64, 64},
+		{kcWal, 64, 64},
 		{kcShm, 64, 64},
-		{filepath.Join(root, "private/var/protected/trustd"), 282, 282},
+		{kcAnalytics, 64, 64},
+		{kcLocal, 64, 64},
 		{trustDir, 282, 282},
-		{trustDB, 282, 282},
+		{trustValid, 282, 282},
+		{trustPriv, 282, 282},
+		{trustStore, 282, 282},
 	} {
 		uid, gid, ok := readOwnerXattr(t, tc.path)
 		if !ok || uid != tc.uid || gid != tc.gid {
@@ -106,21 +157,44 @@ func TestRepairPermissions(t *testing.T) {
 		}
 	}
 
-	// Verify host mode repairs.
-	if fi, err := os.Stat(kcShm); err != nil || fi.Mode().Perm()&0o600 != 0o600 {
-		t.Errorf("kcShm mode = %o, want >= 0600", fi.Mode().Perm())
+	// Preservation invariants:
+	// - private/var/Keychains dir itself stays without owner xattr (root-owned on firmware).
+	if _, _, ok := readOwnerXattr(t, kcDir); ok {
+		t.Error("private/var/Keychains dir should not have owner xattr added")
 	}
-	if fi, err := os.Stat(mobileFile); err != nil || fi.Mode().Perm()&0o600 != 0o600 {
-		t.Errorf("mobileFile mode = %o, want >= 0600", fi.Mode().Perm())
+	// - Healthy root-owned unrelated file untouched.
+	if _, _, ok := readOwnerXattr(t, unrelated); ok {
+		t.Error("unrelated root-owned file should not have owner xattr added")
 	}
+	// - Conflicting existing owner preserved.
+	if uid, gid, ok := readOwnerXattr(t, mixedFile); !ok || uid != 501 || gid != 501 {
+		t.Errorf("existing owner overwritten: got (%d:%d, ok=%v), want (501:501, true)", uid, gid, ok)
+	}
+	// - Malformed owner xattr preserved untouched.
+	var malBuf [16]byte
+	if mn, merr := unix.Lgetxattr(malformedFile, ownerXattrName, malBuf[:]); merr != nil || mn != 4 {
+		t.Errorf("malformed owner xattr changed: n=%d err=%v, want n=4", mn, merr)
+	}
+	// - File with guest mode override skipped.
+	if _, _, ok := readOwnerXattr(t, modeOverrideFile); ok {
+		t.Error("file with user.idroid.mode override should be skipped")
+	}
+	// - Hard-linked file skipped (when hard links succeeded).
+	if fi, err := os.Stat(filepath.Join(trustPriv, "ocspcache.hardlink")); err == nil && fi != nil {
+		if _, _, ok := readOwnerXattr(t, hardlinkTarget); ok {
+			t.Error("hard-linked file should be skipped")
+		}
+	}
+	// - Symlink outside root untouched.
+	if _, _, ok := readOwnerXattr(t, outside); ok {
+		t.Error("symlink target outside root was modified")
+	}
+	// - Standard directory modes fixed.
 	if fi, err := os.Stat(tmpDir); err != nil || fi.Mode()&(os.ModePerm|os.ModeSticky) != (0o777|os.ModeSticky) {
 		t.Errorf("tmp mode = %v, want 01777", fi.Mode())
 	}
 	if fi, err := os.Stat(keybagsDir); err != nil || fi.Mode().Perm() != 0o700 {
 		t.Errorf("keybags mode = %o, want 0700", fi.Mode().Perm())
-	}
-	if _, _, ok := readOwnerXattr(t, filepath.Join(root, "private/var/mobile")); ok {
-		t.Error("bogus 0:0 owner xattr on /private/var/mobile was not removed")
 	}
 
 	// Second run must be completely idempotent.

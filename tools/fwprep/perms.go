@@ -17,30 +17,71 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const ownerXattrName = "user.idroid.owner"
+const (
+	ownerXattrName = "user.idroid.owner"
+	modeXattrName  = "user.idroid.mode"
+)
 
-type ownerSpec struct {
-	rel  string
-	user string
-	uid  uint32
-	gid  uint32
+type verifiedFileSpec struct {
+	dir          string
+	names        []string
+	user         string
+	uid          uint32
+	gid          uint32
+	repairDirOwn bool // also restore missing owner on dir itself
+	require0600  bool // require host mode == 0600 (matches PR #5225 Keychain guard)
 }
 
-// Embedded Darwin service directories under /private/var whose files are owned by non-root
-// system users. ikernel stores non-root guest ownership in the user.idroid.owner xattr; if
-// those xattrs are lost (e.g. after a backup/restore or copy that strips xattrs), files fall
-// back to root:wheel and mode-0600 databases such as Keychain and trustd fail with EACCES.
-var embeddedServiceOwnerTrees = []ownerSpec{
-	{"private/var/Keychains", "_securityd", 64, 64},
-	{"private/var/protected/trustd", "_trustd", 282, 282},
-	{"private/var/installd", "_installd", 33, 33},
-	{"private/var/networkd", "_networkd", 24, 24},
-	{"private/var/wireless", "_wireless", 25, 25},
-	{"private/var/db/analyticsd", "_analyticsd", 263, 263},
-	{"private/var/db/fpsd", "_fpsd", 265, 265},
-	{"private/var/db/diagnostics", "_logd", 272, 272},
-	{"private/var/db/uuidtext", "_logd", 272, 272},
-	{"private/var/db/com.apple.countryd", "mobile", 501, 501},
+// Verified iOS/iPadOS daemon databases under /private/var whose missing user.idroid.owner
+// xattrs cause EACCES / SQLite shm deadlocks (e.g. securityd on keychain-2.db-shm, trustd on
+// TrustStore/valid/ocspcache/pinningrules). Only named files and directories are touched,
+// using symlink-safe openat + create-only Fsetxattr(XATTR_CREATE) so healthy root-owned
+// files, explicit non-default owners, malformed xattrs, and guest mode overrides are never
+// overwritten.
+var verifiedOwnerSpecs = []verifiedFileSpec{
+	{
+		dir:  "private/var/Keychains",
+		user: "_securityd", uid: 64, gid: 64,
+		require0600: true,
+		names: []string{
+			"keychain-2.db",
+			"keychain-2.db-wal",
+			"keychain-2.db-shm",
+		},
+	},
+	{
+		dir:  "private/var/Keychains/Analytics",
+		user: "_securityd", uid: 64, gid: 64,
+		repairDirOwn: true,
+		names: []string{
+			"localkeychain.db", "localkeychain.db-wal", "localkeychain.db-shm",
+			"ckks_analytics.db", "ckks_analytics.db-wal", "ckks_analytics.db-shm",
+			"trust_analytics.db", "trust_analytics.db-wal", "trust_analytics.db-shm",
+			"networking_analytics.db", "networking_analytics.db-wal", "networking_analytics.db-shm",
+		},
+	},
+	{
+		dir:  "private/var/protected/trustd",
+		user: "_trustd", uid: 282, gid: 282,
+		repairDirOwn: true,
+		names: []string{
+			"valid.sqlite3", "valid.sqlite3-wal", "valid.sqlite3-shm",
+			"pinningrules.sqlite3", "pinningrules.sqlite3-wal", "pinningrules.sqlite3-shm",
+		},
+	},
+	{
+		dir:  "private/var/protected/trustd/private",
+		user: "_trustd", uid: 282, gid: 282,
+		repairDirOwn: true,
+		names: []string{
+			"TrustStore.sqlite3", "TrustStore.sqlite3-wal", "TrustStore.sqlite3-shm",
+			"ocspcache.sqlite3", "ocspcache.sqlite3-wal", "ocspcache.sqlite3-shm",
+			"CTExceptions.plist",
+			"CARevocation.plist",
+			"TransparentConnectionPins.plist",
+			"com.apple.security.exception_reset_counter.plist",
+		},
+	},
 }
 
 func repairPermsCmd(args []string) error {
@@ -63,7 +104,7 @@ type uidgid struct {
 	gid uint32
 }
 
-// readPasswdOwners parses <root>/etc/passwd (or private/etc/passwd) to resolve canonical
+// readPasswdOwners parses <root>/private/etc/passwd (or etc/passwd) to resolve canonical
 // guest UID/GID pairs, falling back to the built-in defaults when absent.
 func readPasswdOwners(root string) map[string]uidgid {
 	out := map[string]uidgid{}
@@ -104,40 +145,69 @@ func encodeOwnerXattr(uid, gid uint32) [8]byte {
 	return b
 }
 
-// ensureHostAccessible makes sure the host Android app UID can read/write regular files and
-// traverse/write directories (matching kernel/darwin.cpp set_guest_mode).
-func ensureHostAccessible(path string, mode fs.FileMode) (bool, error) {
-	perm := mode.Perm()
-	want := perm | 0o600
-	if mode.IsDir() {
-		want = perm | 0o700
-	}
-	if perm == want {
-		return false, nil
-	}
-	if err := os.Chmod(path, want); err != nil {
-		return false, err
-	}
-	return true, nil
+func isXattrMissing(err error) bool {
+	return errors.Is(err, noXattr)
 }
 
-// ensureOwnerXattr sets user.idroid.owner to uid:gid if it is absent or mismatched.
-func ensureOwnerXattr(path string, uid, gid uint32) (bool, error) {
+// openDirNoFollow walks each component of rel below root with O_NOFOLLOW | O_DIRECTORY so
+// symlinks along the path are never followed. Returns (-1, os.ErrNotExist) when absent.
+func openDirNoFollow(root, rel string) (int, error) {
+	cur, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		next, err := unix.Openat(cur, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		unix.Close(cur)
+		if err != nil {
+			return -1, err
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+// hasAnyXattr returns true if attr exists on fd (even with malformed/zero length).
+func hasAnyXattr(fd int, attr string) (bool, error) {
+	_, err := unix.Fgetxattr(fd, attr, nil)
+	if err == nil {
+		return true, nil
+	}
+	if isXattrMissing(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+// createMissingOwner writes user.idroid.owner with XATTR_CREATE only when neither
+// user.idroid.owner nor user.idroid.mode is already present on fd.
+func createMissingOwner(fd int, uid, gid uint32) (bool, error) {
+	if hasMode, err := hasAnyXattr(fd, modeXattrName); err != nil {
+		return false, err
+	} else if hasMode {
+		return false, nil
+	}
+	if hasOwn, err := hasAnyXattr(fd, ownerXattrName); err != nil {
+		return false, err
+	} else if hasOwn {
+		return false, nil
+	}
 	want := encodeOwnerXattr(uid, gid)
-	var cur [8]byte
-	n, err := unix.Lgetxattr(path, ownerXattrName, cur[:])
-	if err == nil && n == len(want) && cur == want {
-		return false, nil
-	}
-	if err := unix.Setxattr(path, ownerXattrName, want[:], 0); err != nil {
+	if err := unix.Fsetxattr(fd, ownerXattrName, want[:], unix.XATTR_CREATE); err != nil {
+		if errors.Is(err, unix.EEXIST) {
+			return false, nil
+		}
 		return false, err
 	}
 	return true, nil
 }
 
-// repairPermissions restores guest ownership xattrs on known embedded Darwin service trees,
-// fixes standard /private/var directory modes, and ensures host read/write/traverse bits so
-// daemons (notably securityd/Keychain and trustd) and mobile user data remain accessible.
+// repairPermissions restores missing user.idroid.owner xattrs on verified Keychain and
+// trustd database files (without ever overwriting existing/conflicting ownership or guest
+// mode overrides) and ensures standard /private/var/tmp and /private/var/keybags directory modes.
 func repairPermissions(root string) (int, error) {
 	st, err := os.Stat(root)
 	if err != nil {
@@ -151,131 +221,88 @@ func repairPermissions(root string) (int, error) {
 	repaired := 0
 	var errs []error
 
-	for _, spec := range embeddedServiceOwnerTrees {
-		dir := filepath.Join(root, spec.rel)
-		info, err := os.Lstat(dir)
+	for _, spec := range verifiedOwnerSpecs {
+		dirFD, err := openDirNoFollow(root, spec.dir)
 		if err != nil {
-			if os.IsNotExist(err) {
+			if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
 				continue
 			}
-			errs = append(errs, err)
-			continue
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			errs = append(errs, fmt.Errorf("%s: %w", spec.dir, err))
 			continue
 		}
 		uid, gid := spec.uid, spec.gid
 		if pw, ok := passwd[spec.user]; ok {
 			uid, gid = pw.uid, pw.gid
 		}
-		err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				// A directory missing owner traverse bits fails to read until chmodded.
-				if os.IsPermission(walkErr) {
-					if fi, lerr := os.Lstat(p); lerr == nil && fi.IsDir() {
-						if changed, cerr := ensureHostAccessible(p, fi.Mode()); cerr == nil && changed {
-							repaired++
-						}
-					}
-				}
-				errs = append(errs, walkErr)
-				return nil
-			}
-			if d.Type()&os.ModeSymlink != 0 {
-				return nil
-			}
-			fi, err := d.Info()
-			if err != nil {
-				errs = append(errs, err)
-				return nil
-			}
-			mode := fi.Mode()
-			if !mode.IsDir() && !mode.IsRegular() {
-				return nil
-			}
-			changed := false
-			if c, err := ensureHostAccessible(p, mode); err != nil {
-				errs = append(errs, fmt.Errorf("%s: chmod: %w", p, err))
-				return nil
-			} else if c {
-				changed = true
-			}
-			if c, err := ensureOwnerXattr(p, uid, gid); err != nil {
-				errs = append(errs, fmt.Errorf("%s: setxattr: %w", p, err))
-				return nil
-			} else if c {
-				changed = true
-			}
-			if changed {
+		if spec.repairDirOwn {
+			if changed, err := createMissingOwner(dirFD, uid, gid); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", spec.dir, err))
+			} else if changed {
 				repaired++
 			}
-			return nil
-		})
-		if err != nil {
-			errs = append(errs, err)
 		}
+		for _, name := range spec.names {
+			fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			if err != nil {
+				if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) {
+					continue
+				}
+				errs = append(errs, fmt.Errorf("%s/%s: %w", spec.dir, name, err))
+				continue
+			}
+			var fst unix.Stat_t
+			if err := unix.Fstat(fd, &fst); err != nil {
+				unix.Close(fd)
+				errs = append(errs, fmt.Errorf("%s/%s: fstat: %w", spec.dir, name, err))
+				continue
+			}
+			// Require singly linked regular files.
+			if fst.Mode&unix.S_IFMT != unix.S_IFREG || uint64(fst.Nlink) != 1 {
+				unix.Close(fd)
+				continue
+			}
+			perm := fs.FileMode(fst.Mode) & fs.ModePerm
+			if spec.require0600 && perm != 0o600 {
+				unix.Close(fd)
+				continue
+			}
+			if changed, err := createMissingOwner(fd, uid, gid); err != nil {
+				errs = append(errs, fmt.Errorf("%s/%s: %w", spec.dir, name, err))
+			} else if changed {
+				repaired++
+			}
+			unix.Close(fd)
+		}
+		unix.Close(dirFD)
 	}
 
 	// Standard /private/var directory modes expected by iOS services (matching data.go).
 	for _, dm := range []struct {
 		rel  string
-		mode fs.FileMode
+		mode uint32
 	}{
-		{"private/var/tmp", 0o777 | os.ModeSticky},
+		{"private/var/tmp", 0o1777},
 		{"private/var/keybags", 0o700},
 	} {
-		p := filepath.Join(root, dm.rel)
-		fi, err := os.Lstat(p)
-		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		fd, err := openDirNoFollow(root, dm.rel)
+		if err != nil {
+			if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("%s: %w", dm.rel, err))
 			continue
 		}
-		if fi.Mode()&(fs.ModePerm|os.ModeSticky) != dm.mode {
-			if err := os.Chmod(p, dm.mode); err != nil {
-				errs = append(errs, fmt.Errorf("%s: chmod: %w", p, err))
-			} else {
-				repaired++
-			}
-		}
-	}
-
-	// Ensure /private/var/mobile itself does not carry a bogus root (0:0) owner xattr and
-	// that files under it retain host read/write/traverse bits.
-	mobileDir := filepath.Join(root, "private/var/mobile")
-	if fi, err := os.Lstat(mobileDir); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
-		var cur [8]byte
-		if n, xerr := unix.Lgetxattr(mobileDir, ownerXattrName, cur[:]); xerr == nil && n == 8 {
-			if binary.LittleEndian.Uint32(cur[0:4]) == 0 && binary.LittleEndian.Uint32(cur[4:8]) == 0 {
-				if rerr := unix.Removexattr(mobileDir, ownerXattrName); rerr == nil {
-					repaired++
+		var fst unix.Stat_t
+		if err := unix.Fstat(fd, &fst); err == nil {
+			if uint32(fst.Mode)&0o7777 != dm.mode {
+				if err := unix.Fchmod(fd, dm.mode); err != nil {
+					errs = append(errs, fmt.Errorf("%s: fchmod: %w", dm.rel, err))
 				} else {
-					errs = append(errs, fmt.Errorf("%s: removexattr: %w", mobileDir, rerr))
+					repaired++
 				}
 			}
 		}
-		_ = filepath.WalkDir(mobileDir, func(p string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				errs = append(errs, walkErr)
-				return nil
-			}
-			if d.Type()&os.ModeSymlink != 0 {
-				return nil
-			}
-			info, err := d.Info()
-			if err != nil {
-				errs = append(errs, err)
-				return nil
-			}
-			mode := info.Mode()
-			if !mode.IsDir() && !mode.IsRegular() {
-				return nil
-			}
-			if c, err := ensureHostAccessible(p, mode); err != nil {
-				errs = append(errs, fmt.Errorf("%s: chmod: %w", p, err))
-			} else if c {
-				repaired++
-			}
-			return nil
-		})
+		unix.Close(fd)
 	}
 
 	return repaired, errors.Join(errs...)

@@ -1401,11 +1401,11 @@ public final class SettingsActivity extends Activity {
             indexSetting(R.string.net_check,
                     "network check connectivity 网络 检查 联网", Page.SUPPORT,
                     R.drawable.ic_ui_home_diagnostics, cyan);
-        }
-        if (current != Device.MAC && current.installed(this)) {
-            indexSetting(R.string.repair_perms,
-                    "repair permissions fix owner keychain trustd signin xattr 修复 权限 钥匙串 登录", Page.SUPPORT,
-                    R.drawable.ic_ui_home_diagnostics, cyan);
+            if (current.installed(this)) {
+                indexSetting(R.string.repair_perms,
+                        "repair permissions fix owner keychain trustd signin xattr 修复 权限 钥匙串 登录", Page.SUPPORT,
+                        R.drawable.ic_ui_home_diagnostics, cyan);
+            }
         }
         indexSetting(R.string.diag_title,
                 "diagnostics boot stats 诊断 启动 统计", Page.SUPPORT,
@@ -2508,10 +2508,10 @@ public final class SettingsActivity extends Activity {
             rebuildIcons = ui.switchRow(g, getString(R.string.rebuild_icons), getString(R.string.rebuild_icons_detail),
                     prefs.getBoolean(key, false),
                     (button, checked) -> prefs.edit().putBoolean(key, checked).apply());
-        }
-        if (current != Device.MAC && current.installed(this)) {
-            row(g, getString(R.string.repair_perms), getString(R.string.repair_perms_detail),
-                    v -> confirmRepairPermissions(current));
+            if (current.installed(this)) {
+                row(g, getString(R.string.repair_perms), getString(R.string.repair_perms_detail),
+                        v -> confirmRepairPermissions(current));
+            }
         }
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
@@ -3836,29 +3836,38 @@ public final class SettingsActivity extends Activity {
             try {
                 if (!fwprep.exists()) throw new IOException("libfwprep.so missing");
                 if (!root.isDirectory()) throw new IOException("root directory missing");
-                Kernel.switchTo(app, current);
-                java.io.File logFile = new java.io.File(home, "fwprep-perms.log");
-                Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "repair-perms", "-root", root.getPath()))
-                        .redirectError(logFile)
-                        .start();
-                String lastError = null;
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        if (line.startsWith("repaired ")) {
-                            try {
-                                repaired = Integer.parseInt(line.substring("repaired ".length()).trim());
-                            } catch (NumberFormatException ignored) { }
-                        } else if (line.startsWith("error ")) {
-                            lastError = line.substring("error ".length()).trim();
+                if (DownloadService.running()) throw new IOException(getString(R.string.settings_device_busy));
+                if (Installer.busy()) throw new IOException(getString(Installer.busyMessage()));
+                final int[] parsed = {-1};
+                final String[] procErr = {null};
+                Kernel.runOfflineMaintenance(app, current, () -> {
+                    java.io.File logFile = new java.io.File(home, "fwprep-perms.log");
+                    Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "repair-perms", "-root", root.getPath()))
+                            .redirectError(logFile)
+                            .start();
+                    String lastError = null;
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            if (line.startsWith("repaired ")) {
+                                try {
+                                    parsed[0] = Integer.parseInt(line.substring("repaired ".length()).trim());
+                                } catch (NumberFormatException ignored) { }
+                            } else if (line.startsWith("error ")) {
+                                lastError = line.substring("error ".length()).trim();
+                            }
                         }
                     }
-                }
-                int exit = p.waitFor();
-                if (exit != 0) {
-                    error = lastError != null ? lastError : ("fwprep exited with " + exit);
-                } else if (repaired < 0) {
-                    repaired = 0;
+                    int exit = p.waitFor();
+                    if (exit != 0) {
+                        procErr[0] = lastError != null ? lastError : ("fwprep exited with " + exit);
+                    }
+                    return null;
+                });
+                if (procErr[0] != null) {
+                    error = procErr[0];
+                } else {
+                    repaired = Math.max(0, parsed[0]);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
