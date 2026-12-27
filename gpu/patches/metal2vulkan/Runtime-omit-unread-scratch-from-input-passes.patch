@@ -96,7 +96,7 @@ index afc16c23288250b128b8b3d2efad97d805d29413..91b9f925c9ab89667e3ca0e3383d7503
              segment_ends: std::sync::atomic::AtomicU64::new(0),
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 8d664d4e57d829a79a978dc9d0d07cdc28fe02a9..45f4c5b971d40873ad7ac608017714faafcc542c 100644
+index 62d76281d5bbc6563659b1d7ba16c98b2aeb4c79..2c5e4f98447fb773c9e66b9eadecb219115d5430 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -751,6 +751,9 @@ pub(crate) struct RenderCompiled {
@@ -124,7 +124,7 @@ index 8d664d4e57d829a79a978dc9d0d07cdc28fe02a9..45f4c5b971d40873ad7ac608017714fa
  impl Cells {
      /// Every `VkPipeline` made: a cell no call or draw made, or whose make failed, holds none.
      fn made(&mut self) -> Vec<vk::Pipeline> {
-@@ -3392,6 +3403,7 @@ impl RenderCompiled {
+@@ -3405,6 +3416,7 @@ impl RenderCompiled {
              stages,
              fixed,
              following: OnceLock::new(),
@@ -132,7 +132,7 @@ index 8d664d4e57d829a79a978dc9d0d07cdc28fe02a9..45f4c5b971d40873ad7ac608017714fa
              cells: Cells::default(),
              parts: Parts::default(),
              named,
-@@ -3645,19 +3657,8 @@ impl RenderCompiled {
+@@ -3658,19 +3670,8 @@ impl RenderCompiled {
          words: bool,
          inputs: bool,
      ) -> Result<vk::Pipeline, Error> {
@@ -153,7 +153,7 @@ index 8d664d4e57d829a79a978dc9d0d07cdc28fe02a9..45f4c5b971d40873ad7ac608017714fa
          let inputs = inputs || self.bare.is_none();
          let (cells, word_cells) = self.cells_of(inputs);
          let plain = self.found(cells, (class, raster), || {
-@@ -3671,31 +3672,67 @@ impl RenderCompiled {
+@@ -3684,31 +3685,67 @@ impl RenderCompiled {
          }
      }
  
@@ -230,7 +230,7 @@ index 8d664d4e57d829a79a978dc9d0d07cdc28fe02a9..45f4c5b971d40873ad7ac608017714fa
                  vk::GraphicsPipelineLibraryFlagsEXT::empty(),
              )
          })
-@@ -4033,7 +4070,7 @@ impl RenderCompiled {
+@@ -4046,7 +4083,7 @@ impl RenderCompiled {
          use vk::GraphicsPipelineLibraryFlagsEXT as L;
          let stages = self.stages_of(inputs, words);
          if !self.core.pipeline_libraries {
@@ -239,7 +239,7 @@ index 8d664d4e57d829a79a978dc9d0d07cdc28fe02a9..45f4c5b971d40873ad7ac608017714fa
          }
          let fragment = self.fragment();
          let front = Part::Front {
-@@ -4114,7 +4151,7 @@ impl RenderCompiled {
+@@ -4127,7 +4164,7 @@ impl RenderCompiled {
          };
          let stages = self.stages_of(inputs, words);
          let began = host_time();
@@ -248,7 +248,7 @@ index 8d664d4e57d829a79a978dc9d0d07cdc28fe02a9..45f4c5b971d40873ad7ac608017714fa
          let counters = &self.core.counters;
          counters.library_made(part.counted(), host_time().saturating_sub(began));
          counters.count(Metric::LibrariesMade);
-@@ -4189,7 +4226,7 @@ impl RenderCompiled {
+@@ -4202,7 +4239,7 @@ impl RenderCompiled {
      /// A patch list takes the translator's control points per patch.
      fn create(
          &self,
@@ -257,7 +257,7 @@ index 8d664d4e57d829a79a978dc9d0d07cdc28fe02a9..45f4c5b971d40873ad7ac608017714fa
          stages: &[Module],
          topology: vk::PrimitiveTopology,
          raster: Raster,
-@@ -4339,7 +4376,7 @@ impl RenderCompiled {
+@@ -4352,7 +4389,7 @@ impl RenderCompiled {
          // Against the render pass object of its formats where the device renders through them, else
          // for dynamic rendering of its formats.
          let (pass, reads_inputs) = self.form(inputs);
@@ -266,7 +266,7 @@ index 8d664d4e57d829a79a978dc9d0d07cdc28fe02a9..45f4c5b971d40873ad7ac608017714fa
              Some(pass) => {
                  // A pipeline that reads input attachments, in a subpass that orders their reads
                  // within a draw (`render_pass::Object::ordered`), takes the blend flag that orders
-@@ -5268,6 +5305,16 @@ impl Drop for RenderCompiled {
+@@ -5281,6 +5318,16 @@ impl Drop for RenderCompiled {
          // it retired.
          self.core.counters.fall(Gauge::RenderContents);
          // Only what was made: a main pipeline no call or draw made, or whose make failed, is none.

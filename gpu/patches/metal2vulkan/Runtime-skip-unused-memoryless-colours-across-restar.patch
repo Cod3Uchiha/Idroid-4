@@ -75,10 +75,10 @@ index e2c88a88fe928a17ae7af80419b1467776b5269d..db1d2a11dbb45c502d4008cde81a61db
              let mut has_target = false;
              let mut safe = !self.resolving;
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 22a10890da37d3ad486eab984e3c58b1ef607e0f..03e78232d5fa5050c4b6ca7cae5aa52c04ae2b08 100644
+index 310dfff12d194ee20dc9c0580a989c56ee83794a..abf0e9189d37fc4ad2d8ab601662c18bc81abab6 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -5080,6 +5080,19 @@ impl RenderPipelineState {
+@@ -5093,6 +5093,19 @@ impl RenderPipelineState {
              || !draws.in_place_colors.is_empty()
      }
  
