@@ -33,6 +33,12 @@ public final class WatchSettings extends ContentProvider {
                 : c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(key, fallback);
     }
 
+    /** Whether a choice was ever saved under this key, whatever its value. */
+    static boolean has(Context c, String key) {
+        return WatchActivity.companion ? panel.containsKey(key)
+                : c.getSharedPreferences("panel", Context.MODE_PRIVATE).contains(key);
+    }
+
     static boolean flag(Context c, String key, boolean fallback) {
         return WatchActivity.companion ? panel.getBoolean(key, fallback)
                 : c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(key, fallback);

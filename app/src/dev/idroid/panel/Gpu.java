@@ -832,7 +832,7 @@ final class Gpu {
         // paces its frames at the limit and PanelView asks the panel for its reported rate.
         // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
         float allowed = allowedRate(c, device, a.small);
-        int limit = RefreshMode.current(c).hz;
+        int limit = RefreshMode.current(c, device).hz;
         if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
@@ -863,8 +863,21 @@ final class Gpu {
         }
 
         static RefreshMode current(Context c) {
+            return current(c, Device.current(c));
+        }
+
+        static RefreshMode current(Context c, Device device) {
             String saved = WatchSettings.string(c, PREF, null);
-            if (saved == null) return HZ60;
+            if (saved == null) {
+                // An explicitly set legacy switch still wins, on or off: only a
+                // person who never chose gets the new default.
+                if (WatchSettings.has(c, LEGACY_CAP_60))
+                    return WatchSettings.flag(c, LEGACY_CAP_60, false) ? HZ60 : AUTO;
+                // The iPhone guest's display is 60 Hz, so pacing it at a
+                // high-refresh panel's peak only doubles frame work. Other
+                // guests keep Auto as their default.
+                return device == Device.PHONE ? HZ60 : AUTO;
+            }
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
         }
