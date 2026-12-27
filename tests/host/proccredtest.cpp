@@ -310,6 +310,174 @@ int main() {
           "an egid among the groups is listed once, and room goes to the next");
   }
 
+  // adopt_posix_cred: applies GID, GROUPS (updating egid to groups[0] or 0 when empty, as
+  // XNU's cr_gid == cr_groups[0]), then UID; treats kAuthIdNone as no-op; preserves sugid;
+  // and updates egid + groups[] atomically under groups_seq for lock-free readers.
+  {
+    auto reset_root_with_groups = [&](bool tainted = false) {
+      proc::cred() = {0, 0, 0, 0, 0, 0, tainted};
+      const uint32_t root_groups[] = {0, 1, 2, 80};
+      proc::set_groups(root_groups, 4);
+    };
+
+    reset_root_with_groups(false);
+    cred::SpawnPosixCred uid_only{};
+    uid_only.flags = cred::kSpawnCredUid;
+    uid_only.uid = 501;
+    proc::adopt_posix_cred(proc::cred(), uid_only);
+    check(proc::cred().ruid == 501 && proc::cred().euid == 501 && proc::cred().svuid == 501 &&
+              proc::cred().rgid == 0 && proc::cred().egid == 0 && proc::cred().svgid == 0 &&
+              !proc::cred().sugid && groups_are(proc::cred(), {0, 1, 2, 80}),
+          "adopt_posix_cred with UID updates all three UIDs, preserves sugid=false");
+
+    reset_root_with_groups(true);
+    cred::SpawnPosixCred gid_only{};
+    gid_only.flags = cred::kSpawnCredGid;
+    gid_only.gid = 501;
+    proc::adopt_posix_cred(proc::cred(), gid_only);
+    check(proc::cred().ruid == 0 && proc::cred().euid == 0 && proc::cred().svuid == 0 &&
+              proc::cred().rgid == 501 && proc::cred().egid == 501 && proc::cred().svgid == 501 &&
+              proc::cred().sugid && groups_are(proc::cred(), {0, 1, 2, 80}),
+          "adopt_posix_cred with GID updates all three GIDs, preserves sugid=true");
+
+    // GROUPS alone sets egid = groups[0] so parent wheel (gid 0) is not retained.
+    reset_root_with_groups();
+    cred::SpawnPosixCred groups_only{};
+    groups_only.flags = cred::kSpawnCredGroups;
+    groups_only.ngroups = 2;
+    groups_only.groups[0] = 20;
+    groups_only.groups[1] = 80;
+    proc::adopt_posix_cred(proc::cred(), groups_only);
+    uint32_t list[16];
+    uint32_t n = proc::group_list(proc::cred(), list);
+    check(proc::cred().rgid == 0 && proc::cred().egid == 20 && proc::cred().svgid == 0 &&
+              n == 2 && list[0] == 20 && list[1] == 80 && !proc::in_group(proc::cred(), 0, 20),
+          "adopt_posix_cred with GROUPS alone sets egid=groups[0] and drops parent gid 0");
+
+    // GID + GROUPS where groups[0] != gid: rgid/svgid follow GID while egid follows groups[0].
+    reset_root_with_groups();
+    cred::SpawnPosixCred gid_and_diff_groups{};
+    gid_and_diff_groups.flags = cred::kSpawnCredGid | cred::kSpawnCredGroups;
+    gid_and_diff_groups.gid = 501;
+    gid_and_diff_groups.ngroups = 3;
+    gid_and_diff_groups.groups[0] = 20;
+    gid_and_diff_groups.groups[1] = 80;
+    gid_and_diff_groups.groups[2] = 12;
+    proc::adopt_posix_cred(proc::cred(), gid_and_diff_groups);
+    n = proc::group_list(proc::cred(), list);
+    check(proc::cred().rgid == 501 && proc::cred().egid == 20 && proc::cred().svgid == 501 &&
+              n == 3 && list[0] == 20 && list[1] == 80 && list[2] == 12 &&
+              !proc::in_group(proc::cred(), 501, 20),
+          "adopt_posix_cred with GID != groups[0] sets rgid/svgid=gid and egid=groups[0]");
+
+    // 16 distinct groups preserve all 16 entries without evicting the last one.
+    reset_root_with_groups();
+    cred::SpawnPosixCred full16{};
+    full16.flags = cred::kSpawnCredGid | cred::kSpawnCredGroups;
+    full16.gid = 501;
+    full16.ngroups = 16;
+    for (uint32_t i = 0; i < 16; ++i) full16.groups[i] = 100 + i;
+    proc::adopt_posix_cred(proc::cred(), full16);
+    n = proc::group_list(proc::cred(), list);
+    check(proc::cred().egid == 100 && n == 16 && list[0] == 100 && list[15] == 115 &&
+              proc::in_group(proc::cred(), 115, 100),
+          "adopt_posix_cred keeps all 16 groups when egid follows groups[0]");
+
+    // UID + GID + GROUPS together deduplicates groups and drops root cleanly.
+    reset_root_with_groups();
+    cred::SpawnPosixCred all{};
+    all.flags = cred::kSpawnCredUid | cred::kSpawnCredGid | cred::kSpawnCredGroups;
+    all.uid = 501;
+    all.gid = 20;
+    all.ngroups = 4;
+    all.groups[0] = 20;
+    all.groups[1] = 80;
+    all.groups[2] = 20;
+    all.groups[3] = 12;
+    proc::adopt_posix_cred(proc::cred(), all);
+    n = proc::group_list(proc::cred(), list);
+    check(proc::cred().ruid == 501 && proc::cred().euid == 501 && proc::cred().svuid == 501 &&
+              proc::cred().rgid == 20 && proc::cred().egid == 20 && proc::cred().svgid == 20 &&
+              groups_are(proc::cred(), {20, 80, 12}) && n == 3 && list[0] == 20 &&
+              list[1] == 80 && list[2] == 12 && !proc::in_group(proc::cred(), 0, 20),
+          "adopt_posix_cred with UID+GID+GROUPS drops root and replaces groups cleanly");
+
+    // ngroups == 0 sets egid = 0 and clears supplementary groups (XNU setgroups_internal).
+    cred::SpawnPosixCred clear_groups{};
+    clear_groups.flags = cred::kSpawnCredGid | cred::kSpawnCredGroups;
+    clear_groups.gid = 501;
+    clear_groups.ngroups = 0;
+    proc::adopt_posix_cred(proc::cred(), clear_groups);
+    n = proc::group_list(proc::cred(), list);
+    check(proc::cred().rgid == 501 && proc::cred().egid == 0 && proc::cred().svgid == 501 &&
+              groups_are(proc::cred(), {}) && n == 1 && list[0] == 0 &&
+              !proc::in_group(proc::cred(), 80, 0),
+          "adopt_posix_cred with zero groups sets egid=0 and clears supplementary groups");
+
+    // KAUTH_UID_NONE / KAUTH_GID_NONE leave their axis unchanged; UINT32_MAX applies literally.
+    reset_root_with_groups();
+    cred::SpawnPosixCred none_ids{};
+    none_ids.flags = cred::kSpawnCredUid | cred::kSpawnCredGid;
+    none_ids.uid = proc::kAuthIdNone;
+    none_ids.gid = proc::kAuthIdNone;
+    proc::adopt_posix_cred(proc::cred(), none_ids);
+    check(proc::cred().euid == 0 && proc::cred().egid == 0,
+          "adopt_posix_cred treats KAUTH_UID_NONE and KAUTH_GID_NONE as no-op");
+
+    cred::SpawnPosixCred max_ids{};
+    max_ids.flags = cred::kSpawnCredUid | cred::kSpawnCredGid;
+    max_ids.uid = UINT32_MAX;
+    max_ids.gid = UINT32_MAX;
+    proc::adopt_posix_cred(proc::cred(), max_ids);
+    check(proc::cred().ruid == UINT32_MAX && proc::cred().euid == UINT32_MAX &&
+              proc::cred().rgid == UINT32_MAX && proc::cred().egid == UINT32_MAX,
+          "adopt_posix_cred writes UINT32_MAX literally as XNU setuid/setgid does");
+
+    // kSpawnCredLogin-only and zero-flags leave credentials unchanged.
+    reset_root_with_groups();
+    cred::SpawnPosixCred login_only{};
+    login_only.flags = cred::kSpawnCredLogin;
+    login_only.uid = 999;
+    login_only.gid = 999;
+    proc::adopt_posix_cred(proc::cred(), login_only);
+    check(proc::cred().euid == 0 && proc::cred().egid == 0 &&
+              groups_are(proc::cred(), {0, 1, 2, 80}),
+          "adopt_posix_cred with login-only flag leaves uid/gid/groups unchanged");
+
+    // Concurrent lock-free group_list reads during adopt_posix_cred must never observe a
+    // torn (egid, groups[]) combination.
+    {
+      reset_root_with_groups();
+      cred::SpawnPosixCred set_a{};
+      set_a.flags = cred::kSpawnCredGroups;
+      set_a.ngroups = 2;
+      set_a.groups[0] = 20;
+      set_a.groups[1] = 80;
+      cred::SpawnPosixCred set_b{};
+      set_b.flags = cred::kSpawnCredGroups;
+      set_b.ngroups = 2;
+      set_b.groups[0] = 501;
+      set_b.groups[1] = 502;
+      proc::adopt_posix_cred(proc::cred(), set_a);
+      std::atomic<bool> stop{false};
+      std::thread writer([&] {
+        for (int i = 0; i < 200000; ++i)
+          proc::adopt_posix_cred(proc::cred(), (i & 1) ? set_b : set_a);
+        stop.store(true, std::memory_order_release);
+      });
+      bool torn = false;
+      while (!stop.load(std::memory_order_acquire)) {
+        uint32_t snap[16];
+        const uint32_t cnt = proc::group_list(proc::cred(), snap);
+        const bool is_a = cnt == 2 && snap[0] == 20 && snap[1] == 80;
+        const bool is_b = cnt == 2 && snap[0] == 501 && snap[1] == 502;
+        torn |= !(is_a || is_b);
+      }
+      writer.join();
+      check(!torn, "concurrent group_list during adopt_posix_cred never sees torn egid/groups");
+    }
+  }
+
   printf("proccredtest: %s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;
 }

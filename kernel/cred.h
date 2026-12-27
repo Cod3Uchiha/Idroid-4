@@ -33,4 +33,42 @@ bool set_ids(Ids& ids, Which which, uint32_t a, uint32_t b, bool privileged);
 // real id stays. Bits not set leave the effective id unchanged, but saved still follows it.
 void exec_setid(Ids& ids, uint32_t file_id, bool setid_bit);
 
+// POSIX credential overrides passed in struct _posix_spawn_args_desc
+// (XNU bsd/sys/spawn_internal.h: struct _posix_spawn_posix_cred_info, 340 bytes)
+// for posix_spawnattr_set_{uid,gid,groups,login}_np.
+inline constexpr uint32_t kSpawnCredUid = 0x00010000u;     // POSIX_SPAWN_POSIX_CRED_UID
+inline constexpr uint32_t kSpawnCredGid = 0x00020000u;     // POSIX_SPAWN_POSIX_CRED_GID
+inline constexpr uint32_t kSpawnCredGroups = 0x00040000u;  // POSIX_SPAWN_POSIX_CRED_GROUPS
+inline constexpr uint32_t kSpawnCredLogin = 0x00080000u;   // POSIX_SPAWN_POSIX_CRED_LOGIN
+inline constexpr uint32_t kMaxGroups = 16;                 // Darwin NGROUPS / NGROUPS_MAX
+
+struct SpawnPosixCred {
+  uint32_t flags;
+  uint32_t uid;
+  uint32_t gid;
+  uint32_t ngroups;
+  uint32_t groups[kMaxGroups];
+  uint32_t gmuid;
+  char login[256];
+};
+static_assert(sizeof(SpawnPosixCred) == 340);
+
+// Copies up to kMaxGroups unique GIDs from gids[0..n) into out, preserving first-seen order
+// and zeroing trailing slots. Returns the count written.
+inline uint32_t dedup_groups(const uint32_t* gids, uint32_t n, uint32_t out[kMaxGroups]) {
+  uint32_t k = 0;
+  for (uint32_t i = 0; i < n && i < kMaxGroups; ++i) {
+    bool dup = false;
+    for (uint32_t j = 0; j < k; ++j) dup |= out[j] == gids[i];
+    if (!dup) out[k++] = gids[i];
+  }
+  for (uint32_t i = k; i < kMaxGroups; ++i) out[i] = 0;
+  return k;
+}
+
+// Whether a copied-in _posix_spawn_posix_cred_info block has valid field bounds.
+inline bool valid_spawn_cred(const SpawnPosixCred& info) {
+  return !(info.flags & kSpawnCredGroups) || info.ngroups <= kMaxGroups;
+}
+
 }  // namespace idroid::cred
