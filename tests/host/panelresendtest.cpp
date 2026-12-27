@@ -4,6 +4,7 @@
 // link's next one must come although it is the same: a paused video put together by the CPU,
 // before and after Control Center was drawn over it by the GPU.
 // Build with kernel/hostlink.cpp and -ffunction-sections -fdata-sections -Wl,--gc-sections.
+#include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -48,6 +49,22 @@ static bool lock_picture(Picture* out) {
 }
 static void unlock_picture() {}
 
+// Android can let the shell make files in a directory but no pathname sockets. Tried apart from the
+// panel link, whose own failure to listen still fails the test.
+static bool can_bind(const std::string& path) {
+  sockaddr_un at{};
+  at.sun_family = AF_UNIX;
+  check(path.size() < sizeof at.sun_path, "socket path length");
+  strcpy(at.sun_path, path.c_str());
+  const int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  check(probe >= 0, "probe socket");
+  const bool bound = bind(probe, reinterpret_cast<sockaddr*>(&at), sizeof at) == 0;
+  check(bound || errno == EACCES || errno == EPERM, "probe bind");
+  close(probe);
+  check(!bound || unlink(path.c_str()) == 0, "remove probe socket");
+  return bound;
+}
+
 static int connect_client(const char* path, bool pictures_of_host) {
   sockaddr_un at{};
   at.sun_family = AF_UNIX;
@@ -86,7 +103,15 @@ static bool frame_within(int fd, int ms) {
 
 int main() {
   const char* tmp = getenv("TMPDIR");
-  const std::string path = std::string(tmp ? tmp : access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp") + "/panelresend." + std::to_string(getpid());
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  std::string dir = std::string(tmp) + "/panelresend-XXXXXX";
+  check(mkdtemp(dir.data()) != nullptr, "private directory");
+  const std::string path = dir + "/panel.sock";
+  if (!can_bind(path)) {
+    check(rmdir(dir.c_str()) == 0, "probe cleanup");
+    puts("panelresendtest: skipped, pathname sockets denied in the test directory");
+    return 0;
+  }
   g_port = 0;
   g_panel_socket = path.c_str();
   memset(pixels, 0x40, sizeof pixels);
@@ -113,8 +138,7 @@ int main() {
   pixels[0] = 1;
   changed();
   check(frame_within(app, 3000) && frame_within(tool, 3000), "a new picture");
-  unlink(path.c_str());
-  unlink((path + ".lock").c_str());
+  check(unlink(path.c_str()) == 0 && unlink((path + ".lock").c_str()) == 0 && rmdir(dir.c_str()) == 0, "cleanup");
   puts("panelresendtest: ok");
   return 0;
 }
