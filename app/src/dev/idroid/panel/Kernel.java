@@ -981,8 +981,10 @@ final class Kernel {
         }
         boolean restart = end == End.RESTART;
         Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
-        shutdown(app);
-        if (restart) awaitPanelGone(app);  // both boots below look for a running system first
+        if (restart) {
+            powerOff(app, true);  // the service stays: in the background Android would refuse the next one
+            awaitPanelGone(app);  // both boots below look for a running system first
+        } else shutdown(app);
         EndListener listener = onEnd;
         if (listener != null) listener.onEnd(restart);
         else if (restart) boot(app);
