@@ -18,6 +18,9 @@ import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
 /** Device test for MotionLink heading/headingError initialization, stop reset, and non-finite guards. */
 public final class MotionLinkTest {
     private static void check(boolean cond, String msg) {
@@ -55,21 +58,18 @@ public final class MotionLinkTest {
         Field wf = MotionLink.class.getDeclaredField("worker");
         wf.setAccessible(true);
         Handler h = (Handler) wf.get(ml);
-        Object done = new Object();
+        CountDownLatch done = new CountDownLatch(1);
         final Throwable[] err = new Throwable[1];
-        synchronized (done) {
-            h.post(() -> {
-                try {
-                    onSensorChanged.invoke(ml, ev);
-                } catch (Throwable t) {
-                    err[0] = t;
-                }
-                synchronized (done) {
-                    done.notifyAll();
-                }
-            });
-            done.wait(3000);
-        }
+        h.post(() -> {
+            try {
+                onSensorChanged.invoke(ml, ev);
+            } catch (Throwable t) {
+                err[0] = t;
+            } finally {
+                done.countDown();
+            }
+        });
+        check(done.await(3, TimeUnit.SECONDS), "timed out waiting for worker sensor delivery");
         if (err[0] != null) throw new RuntimeException(err[0]);
     }
 
@@ -105,10 +105,15 @@ public final class MotionLinkTest {
         check(initial.getFloat(140) == -1f, "initial heading expected -1, got " + initial.getFloat(140));
         check(initial.getFloat(144) == -1f, "initial headingError expected -1, got " + initial.getFloat(144));
 
-        // 2. Allow real hardware TYPE_ROTATION_VECTOR samples to arrive.
-        Thread.sleep(250);
-        ByteBuffer live = sampleOf(ml, sample);
-        check((live.getInt(0) & (1 << 5)) != 0, "expected live rotation-vector bit 5");
+        // 2. Poll until a real hardware TYPE_ROTATION_VECTOR sample arrives (up to 3s).
+        long deadline = SystemClock.uptimeMillis() + 3000L;
+        ByteBuffer live;
+        do {
+            live = sampleOf(ml, sample);
+            if ((live.getInt(0) & (1 << 5)) != 0) break;
+            Thread.sleep(20);
+        } while (SystemClock.uptimeMillis() < deadline);
+        check((live.getInt(0) & (1 << 5)) != 0, "expected live rotation-vector bit 5 within 3000ms");
         System.out.println("LIVE_HW sensor=\"" + rot.getName() + "\" vendor=\"" + rot.getVendor()
                 + "\" mask=0x" + Integer.toHexString(live.getInt(0))
                 + " heading=" + live.getFloat(140)
@@ -135,15 +140,28 @@ public final class MotionLinkTest {
         check(restarted.getFloat(140) == -1f, "restarted heading expected -1, got " + restarted.getFloat(140));
         check(restarted.getFloat(144) == -1f, "restarted headingError expected -1, got " + restarted.getFloat(144));
 
-        // 5. Non-finite (+Infinity and NaN) accuracy estimates normalize to -1.
+        // 5. Non-finite (+Infinity and NaN) accuracy estimates normalize to -1
+        // while still processing the rotation event and preserving a valid heading.
+        long infTs = baseTs + 1_000_000_000L;
         deliverOnWorker(ml, onSensorChanged,
-                makeEvent(rot, baseTs + 1_000_000_000L, SensorManager.SENSOR_STATUS_ACCURACY_HIGH,
+                makeEvent(rot, infTs, SensorManager.SENSOR_STATUS_ACCURACY_HIGH,
                         new float[]{0f, 0f, 0.5f, 0.8660254f, Float.POSITIVE_INFINITY}));
-        check(sampleOf(ml, sample).getFloat(144) == -1f, "+Infinity headingError should normalize to -1");
+        ByteBuffer infSample = sampleOf(ml, sample);
+        check(infSample.getLong(56) == infTs,
+                "+Infinity event was not processed: expected ts=" + infTs + ", got " + infSample.getLong(56));
+        check(infSample.getFloat(140) >= 0f && infSample.getFloat(140) < 360f,
+                "+Infinity heading should remain valid, got " + infSample.getFloat(140));
+        check(infSample.getFloat(144) == -1f, "+Infinity headingError should normalize to -1");
+        long nanTs = baseTs + 2_000_000_000L;
         deliverOnWorker(ml, onSensorChanged,
-                makeEvent(rot, baseTs + 2_000_000_000L, SensorManager.SENSOR_STATUS_ACCURACY_HIGH,
+                makeEvent(rot, nanTs, SensorManager.SENSOR_STATUS_ACCURACY_HIGH,
                         new float[]{0f, 0f, 0.5f, 0.8660254f, Float.NaN}));
-        check(sampleOf(ml, sample).getFloat(144) == -1f, "NaN headingError should normalize to -1");
+        ByteBuffer nanSample = sampleOf(ml, sample);
+        check(nanSample.getLong(56) == nanTs,
+                "NaN event was not processed: expected ts=" + nanTs + ", got " + nanSample.getLong(56));
+        check(nanSample.getFloat(140) >= 0f && nanSample.getFloat(140) < 360f,
+                "NaN heading should remain valid, got " + nanSample.getFloat(140));
+        check(nanSample.getFloat(144) == -1f, "NaN headingError should normalize to -1");
 
         synchronized (ml) {
             stop.invoke(ml);
