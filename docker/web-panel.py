@@ -48,6 +48,8 @@ HTML_PAGE = """<!doctype html>
   #screen {
     display: block; max-height: 86vh; max-width: 92vw; width: auto; height: auto;
     touch-action: none; cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-touch-callout: none;
   }
   #screen:not([src]) { width: min(39vh, 92vw); aspect-ratio: 9 / 19.5; }
   #status {
