@@ -434,6 +434,7 @@
     <string name="settings_bootstrap_layout_roothide_recommended">RootHide（推荐）</string>
     <string name="settings_bootstrap_layout_rootless">Rootless</string>
     <string name="settings_bootstrap_layout_rootless_deprecated">Rootless（已弃用）</string>
+    <string name="settings_bootstrap_rootless_warning">Rootless 引导环境对新系统的适配不够完善，可能存在问题，强烈建议安装 RootHide。</string>
     <string name="settings_bootstrap_install">安装引导环境…</string>
     <string name="settings_bootstrap_install_detail">安装 Irisin 并选择 RootHide 或 Rootless 软件包环境</string>
     <string name="settings_bootstrap_install_detail_tv">安装适用于 RootHide 的 Irisin 软件包环境</string>

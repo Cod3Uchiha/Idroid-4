@@ -1687,6 +1687,19 @@ public final class SettingsActivity extends Activity {
         group.check(idRootHide);
         content.addView(group);
 
+        if (!tvos) {
+            TextView rootlessWarning = ui.label(content,
+                    getString(R.string.settings_bootstrap_rootless_warning), 12.5f, ui.warn);
+            LinearLayout.LayoutParams warnLp = (LinearLayout.LayoutParams) rootlessWarning.getLayoutParams();
+            warnLp.topMargin = dp(4);
+            warnLp.leftMargin = dp(8);
+            warnLp.rightMargin = dp(4);
+            rootlessWarning.setLayoutParams(warnLp);
+            rootlessWarning.setVisibility(View.GONE);
+            group.setOnCheckedChangeListener((g, checkedId) ->
+                    rootlessWarning.setVisibility(checkedId == idRootless ? View.VISIBLE : View.GONE));
+        }
+
         final android.widget.CheckBox ownGoalBox;
         if (!tvos) {
             ownGoalBox = new android.widget.CheckBox(this);

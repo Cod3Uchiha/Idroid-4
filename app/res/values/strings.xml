@@ -439,6 +439,7 @@
     <string name="settings_bootstrap_layout_roothide_recommended">RootHide (Recommended)</string>
     <string name="settings_bootstrap_layout_rootless">Rootless</string>
     <string name="settings_bootstrap_layout_rootless_deprecated">Rootless (Deprecated)</string>
+    <string name="settings_bootstrap_rootless_warning">The Rootless bootstrap has incomplete compatibility with newer iOS versions and may cause issues. Installing RootHide is strongly recommended.</string>
     <string name="settings_bootstrap_install">Install Bootstrap…</string>
     <string name="settings_bootstrap_install_detail">Install Irisin and choose a RootHide or Rootless package environment</string>
     <string name="settings_bootstrap_install_detail_tv">Install Irisin with the RootHide package environment</string>
