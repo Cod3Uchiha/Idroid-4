@@ -90,6 +90,26 @@ final class Kernel {
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
         if (shuttingDown) return State.FAILED;
+        return keptRunning(c, () -> startOrReconnect(c));
+    }
+
+    /**
+     * A boot, with the service that keeps iOS running in the background asked for before it: its
+     * preparation can take long, and Android refuses the service to an app that has left the
+     * screen meanwhile. A boot that fails ends the service.
+     */
+    private static State keptRunning(Context c, java.util.function.Supplier<State> boot) {
+        State state = State.FAILED;
+        BackgroundService.start(c);
+        try {
+            state = boot.get();
+        } finally {
+            if (state != State.RUNNING) BackgroundService.stop();
+        }
+        return state;
+    }
+
+    private static State startOrReconnect(Context c) {
         if (WatchActivity.companion) {
             return WatchActivity.locked(c, () -> {
                 if (!WatchActivity.available(c) || !panelAnswers(new File(c.getFilesDir(), "panel.sock")))
@@ -132,7 +152,7 @@ final class Kernel {
                         : probe == Gpu.Probe.REFUSED ? R.string.gpu_required : probe.message(Device.PHONE, false)));
         }
         offline(c);
-        return boot(c, true);
+        return keptRunning(c, () -> boot(c, true));
     }
 
     private static State boot(Context c, boolean safe) {

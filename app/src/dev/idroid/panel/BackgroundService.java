@@ -23,9 +23,9 @@ import android.util.Log;
  * Keeps the app's process, and with it iOS, running while the app is not on the screen: a
  * foreground service with a quiet notification. Without it the system ended the process
  * soon after the user went elsewhere (seen on the Galaxy S24 Ultra), so iOS's timers and
- * notifications stopped, and the next visit booted iOS again. Started once a boot has the
- * system running, while the app is in the foreground (a background start is refused), and
- * stopped when the system ends: a failed boot, its end, a shut down or a device switch.
+ * notifications stopped, and the next visit booted iOS again. Kernel starts it as a boot
+ * begins, while the app is in the foreground (a background start is refused), and stops it
+ * when the system ends: a failed boot, its end, a shut down or a device switch.
  *
  * With BACKGROUND_AUDIO on, it also holds the panel's speaker link while no panel is on the
  * screen, so that iOS is still heard, and once something plays there the notification has the
@@ -200,8 +200,8 @@ public class BackgroundService extends Service {
             else stopSelf(startId);  // a control of a notification that has gone since
             return START_NOT_STICKY;
         }
-        running = this;
         show();  // a foreground start must reach startForeground, even one that ends at once
+        running = this;  // not before: Android ends the app if stop() comes ahead of startForeground
         if (!wanted) stopSelf();
         // Not restarted by the system: a new process has no system running until a boot.
         return START_NOT_STICKY;
