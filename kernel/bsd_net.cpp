@@ -2035,10 +2035,14 @@ int lo_route(int fd, Address& dst, bool binding, bool* done) {
     // client asks again on the same socket); any other port is the host's.
     if (!port || port >= kLoPrivileged || !inet_udp(fd)) return 0;
     // A socket already bound keeps its port where it can, for the answers.
-    sockaddr_in self{};
-    socklen_t self_len = sizeof self;
-    uint32_t keep = getsockname(fd, reinterpret_cast<sockaddr*>(&self), &self_len) == 0 &&
-                    self.sin_family == AF_INET ? ntohs(self.sin_port) : 0;
+    uint32_t keep = 0;
+    {
+      shm::Hold hold(lo_lock());  // a disconnect (dissolve) takes the port away for a moment
+      sockaddr_in self{};
+      socklen_t self_len = sizeof self;
+      if (getsockname(fd, reinterpret_cast<sockaddr*>(&self), &self_len) == 0 && self.sin_family == AF_INET)
+        keep = ntohs(self.sin_port);
+    }
     int e = lo_convert(fd, keep);
     if (e && keep) e = lo_convert(fd, 0);
     if (e) return e;
@@ -3512,8 +3516,9 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
 int dissolve(int fd) {
   sockaddr_storage none{};
   none.ss_family = AF_UNSPEC;
+  // Whoever else holds the socket, in this process or another, finds it with its port (lo_route).
+  shm::Hold hold(lo_lock());
   if (const int own = g_has_loopback ? lo_bound_port(fd) : -1; own >= 0) {
-    shm::Hold hold(lo_lock());
     if (!lo_shared().peers[own].exchange(0)) return d::err(ENOTCONN);
     return connect(fd, reinterpret_cast<const sockaddr*>(&none), sizeof(sockaddr_in)) == 0 ? 0 : d::err(errno);
   }
@@ -3536,11 +3541,8 @@ int dissolve(int fd) {
     if (self.ss_family == AF_INET) reinterpret_cast<sockaddr_in&>(any).sin_addr.s_addr = INADDR_ANY;
     else reinterpret_cast<sockaddr_in6&>(any).sin6_addr = in6addr_any;
     if (bind(fd, reinterpret_cast<const sockaddr*>(&any), self_len) != 0 &&
-        bind(fd, reinterpret_cast<const sockaddr*>(&self), self_len) != 0) {
-      const int error = errno;
-      // Another holder of the socket that dissolves it too may have bound it again already.
-      if (!kept()) return d::err(error);  // the association is gone, and the port with it
-    }
+        bind(fd, reinterpret_cast<const sockaddr*>(&self), self_len) != 0)
+      return d::err(errno);  // the association is gone, and the port with it
   }
   return 0;
 }

@@ -133,26 +133,53 @@ void overlapping(uint64_t mem, int fd) {
   close(gate[1]);
 }
 
+// The port the guest sees.
+int guest_port(int fd, uint64_t at) {
+  const uint32_t size = 16;
+  memcpy(reinterpret_cast<void*>(at + 16), &size, sizeof size);
+  if (result(call(B_getsockname, fd, at, at + 16))) return -1;
+  const uint8_t* p = reinterpret_cast<uint8_t*>(at);
+  return p[2] << 8 | p[3];
+}
+
 // A connect to the private port at `mem`, which puts another socket in the descriptor's place,
-// while another thread disconnects it: the disconnect is of the first one.
+// while the socket is in a disconnect that has cost it its port for the moment: by the same
+// descriptor, by a duplicate, and in another process. The new socket has the port all the same.
 void converted(uint64_t mem) {
-  const int fd = udp_socket();
-  ipv4(mem + 64, 9999);
-  expect("connect", result(call(B_connect, fd, mem + 64, 16)), 0);
-  int gate[2];
-  expect("socketpair", socketpair(AF_UNIX, SOCK_STREAM, 0, gate), 0);
-  long long connected = -1;
-  std::thread other([&] {
-    char c;
-    (void)!read(gate[1], &c, 1);
-    connected = result(call(B_connect, fd, mem, 16));
-    (void)!write(gate[1], "x", 1);
-  });
-  g_gate = gate[0];
-  expect("disconnectx during a connect", result(call(B_disconnectx, fd, 0, 0)), 0);
-  other.join();
-  expect("the connect", connected, 0);
-  for (int s : {fd, gate[0], gate[1]}) close(s);
+  enum { same, duplicate, process };
+  for (int how : {same, duplicate, process}) {
+    const int fd = udp_socket();
+    ipv4(mem + 64, 9999);
+    expect("connect", result(call(B_connect, fd, mem + 64, 16)), 0);
+    const int port = guest_port(fd, mem + 128);
+    const int from = how == duplicate ? static_cast<int>(result(call(B_dup, fd))) : fd;
+    int gate[2];
+    expect("socketpair", socketpair(AF_UNIX, SOCK_STREAM, 0, gate), 0);
+    // 0, or what went wrong.
+    auto connects = [&] {
+      pollfd reached{gate[1], POLLIN, 0};
+      char c;
+      if (poll(&reached, 1, 5000) != 1 || read(gate[1], &c, 1) != 1) return 1;
+      const bool failed = result(call(B_connect, fd, mem, 16)) != 0;
+      (void)!send(gate[1], "x", 1, MSG_NOSIGNAL);
+      return failed ? 2 : guest_port(fd, mem + 192) != port ? 3 : 0;
+    };
+    int other = -1;
+    std::thread thread;
+    pid_t child = -1;
+    if (how != process) thread = std::thread([&] { other = connects(); });
+    else if (!(child = fork())) _exit(connects());
+    g_gate = gate[0];
+    expect("disconnectx during a connect", result(call(B_disconnectx, from, 0, 0)), 0);
+    expect("disconnectx came to the host's connect", g_gate.exchange(-1), -1);
+    if (how != process) thread.join();
+    else if (waitpid(child, &other, 0) == child && WIFEXITED(other)) other = WEXITSTATUS(other);
+    expect("the connect (1: not begun, 2: failed, 3: another port)", other, 0);
+    expect("the port after both", guest_port(from, mem + 128), port);
+    close(fd);
+    if (from != fd) close(from);
+    for (int s : gate) close(s);
+  }
 }
 
 // A private loopback port's socket, held by a child too: what one of them dissolves, the
