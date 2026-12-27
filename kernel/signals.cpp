@@ -2274,7 +2274,15 @@ void install_signal_handlers() {
   sigemptyset(&sa.sa_mask);
   for (int s : {SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE})
     if (sigaction(s, &sa, nullptr) != 0) fatal("sigaction %d", s);
-  if (sigaction(kTerminateSignal, &sa, nullptr) != 0) fatal("sigaction %d", kTerminateSignal);
+  // thread_suspend, thread_terminate and exec send these again every 2 ms until the thread
+  // stops, and real-time signals queue: a thread that waits for memory in a page fault, or gets
+  // no CPU, finds them all at once. Without SA_NODEFER they run one after another; nested,
+  // 53 frames fill the alternate stack and the next ones overwrite it.
+  struct sigaction one = sa;
+  one.sa_flags &= ~SA_NODEFER;
+  if (sigaction(kTerminateSignal, &one, nullptr) != 0) fatal("sigaction %d", kTerminateSignal);
+  one.sa_flags |= SA_RESTART;
+  if (sigaction(kSuspendSignal, &one, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
   if (sigaction(kCancelSignal, &sa, nullptr) != 0) fatal("sigaction %d", kCancelSignal);
   pthread_cancel::g_cancel_syscall = idroid_cancel_syscall;
   pthread_cancel::g_wait_cancel_wake = wait_cancel_wake;
@@ -2282,7 +2290,6 @@ void install_signal_handlers() {
   pthread_cancel::g_drain_cancel_signal = drain_cancel_signal;
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
-  if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
   dump_signal_mask(SIG_BLOCK);
 }
 
