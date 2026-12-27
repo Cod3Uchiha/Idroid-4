@@ -939,10 +939,12 @@ trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   }
   if (gettid() == getpid()) {
     // The main thread (dispatch_main): a host leader that exits turns the process into
-    // a zombie in /proc while its threads run on. Park it instead.
+    // a zombie in /proc while its threads run on. Park it instead. It is no thread of the
+    // program's any more: it takes none of its signals, for which the host would choose it first.
+    guest_signals_set_mask(c.th, ~0u);
     while (true) {
       end_if_terminating();
-      pause();
+      shm::wait_for_signal();
     }
   }
   if (t_worker && t_worker->constrained) {

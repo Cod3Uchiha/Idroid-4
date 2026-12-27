@@ -6,6 +6,7 @@
 #include "../../kernel/threads.cpp"
 
 #include <sys/mman.h>
+#include <sys/wait.h>
 
 #include <cstdio>
 
@@ -16,7 +17,13 @@ namespace idroid {
 static thread_local ThreadHost* t_host;
 ThreadHost* thread_prepare() { return t_host = new ThreadHost{}; }
 ThreadHost* current_thread() { return t_host; }
-void guest_signals_set_mask(ThreadHost* th, uint32_t mask) { th->guest_sigmask = mask; }
+void guest_signals_set_mask(ThreadHost* th, uint32_t mask) {
+  if (th) th->guest_sigmask = mask;
+  sigset_t term;  // the one signal that is sent here
+  sigemptyset(&term);
+  sigaddset(&term, SIGTERM);
+  pthread_sigmask(mask & (1u << 14) ? SIG_BLOCK : SIG_UNBLOCK, &term, nullptr);
+}
 
 // What threads.cpp calls besides, with nothing to do here.
 unsigned g_log_mask = 0;
@@ -28,6 +35,7 @@ int create_guest_thread(pthread_t* t, const pthread_attr_t*, void* (*f)(void*), 
 ThreadHost* self_thread() { return t_host; }
 void end_if_terminating() {}
 void thread_mark_started(ThreadHost*) {}
+void thread_retire() {}
 bool thread_registered(const ThreadHost*) { return true; }
 void thread_startup_enter(ThreadHost*) {}
 void thread_startup_leave(ThreadHost*) {}
@@ -35,9 +43,11 @@ void wait_task_hold() {}
 namespace ipc {
 uint32_t kobject_copyout_send(uint64_t, mig::Kobj) { return 1; }
 void kobject_destroy(uint32_t) {}
+void kobject_destroy_key(uint64_t) {}
 uint64_t kobject_key(uint32_t, mig::Kobj) { return 1; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 1; }
 int port_deallocate(uint32_t) { return 0; }
+uint64_t semaphore_signal(uint32_t, bool) { return 0; }
 int thread_set_voucher_by_key(uint64_t, uint32_t) { return 0; }
 }  // namespace ipc
 namespace kevent {
@@ -77,6 +87,33 @@ extern "C" void idroid_enter_guest_regs(const uint64_t*) {
   }
 }
 
+// A main thread that ended (pthread_exit) with SIGTERM open, the rest of the program blocking it:
+// the signal waits, as nobody is left to take it.
+static bool ended_main_takes_nothing() {
+  const pid_t pid = fork();
+  if (pid == 0) {
+    using namespace idroid;
+    guest_signals_set_mask(nullptr, 1u << 14);
+    pthread_t t;
+    pthread_create(&t, nullptr, [](void*) -> void* {
+      usleep(200000);
+      kill(getpid(), SIGTERM);
+      usleep(200000);
+      _exit(57);
+    }, nullptr);
+    guest_signals_set_mask(nullptr, 0);
+    ucontext_t uc{};
+    trap::Ctx c{&uc, nullptr};
+    const uint64_t none[8] = {};
+    threads::bsdthread_terminate(c, none);
+  }
+  int status = 0;
+  waitpid(pid, &status, 0);
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 57) return true;
+  fprintf(stderr, "SIGTERM to a process whose main thread ended: status %#x\n", status);
+  return false;
+}
+
 int main() {
   using namespace idroid;
   constexpr auto bit = [](int dsig) { return 1u << (dsig - 1); };
@@ -102,6 +139,7 @@ int main() {
   shm::init();
   threads::g_reg.pthread_size = 0x4000;  // room for the TSD
   alarm(20);
+  const bool parked = ended_main_takes_nothing();
   bool ok = request(1) && g_masks[0] == kBlocked;
   if (!ok) fprintf(stderr, "a new worker's mask %#x, expected %#x\n", g_masks[0].load(), kBlocked);
   if (!request(2) || g_masks[1] != kBlocked) {
@@ -115,5 +153,6 @@ int main() {
     ok = false;
   }
   puts(ok ? "ok a workqueue thread's signal mask" : "FAIL a workqueue thread's signal mask");
-  return !ok;
+  puts(parked ? "ok a main thread that ended takes no signal" : "FAIL a main thread that ended takes no signal");
+  return !(ok && parked);
 }

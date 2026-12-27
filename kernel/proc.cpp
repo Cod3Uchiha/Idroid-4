@@ -1770,7 +1770,7 @@ bool ending() { return g_ending.load(std::memory_order_acquire) != 0; }
 void stay_if_ending() {
   const int by = g_ending.load(std::memory_order_acquire);
   if (by == 0 || by == gettid()) return;
-  while (true) pause();  // (until the host ends the process)
+  while (true) shm::wait_for_signal();  // (until the host ends the process)
 }
 
 void note_tweak_culprit(const char* dylib_name, bool from_backtrace) {
