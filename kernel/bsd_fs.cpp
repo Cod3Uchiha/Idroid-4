@@ -464,6 +464,52 @@ struct CloneScratch {
   char names[4096], value[8192];
 };
 
+// The data of `in` for a clone the file system cannot make (on Android it never may). A clone takes no
+// room of its own: what the source has as holes stays holes, or a copy of a disk image that is mostly
+// empty would fill the device.
+int copy_data(int in, int out, const struct stat& st, CloneScratch& scratch) {
+  const off_t size = st.st_size;
+  const bool sparse = size >= 1 << 16 && st.st_blocks < size / 512;
+  bool by_kernel = true;
+  for (off_t at = 0; at < size;) {
+    off_t end = size;
+    if (sparse) {
+      const off_t data = lseek(in, at, SEEK_DATA);
+      if (data < 0 && errno == ENXIO) break;  // nothing but a hole to the end
+      if (data >= 0) {
+        at = data;
+        const off_t hole = lseek(in, at, SEEK_HOLE);
+        if (hole > at && hole < size) end = hole;
+      }
+    }
+    while (at < end) {
+      loff_t from = at, to = at;
+      ssize_t n = -1;
+      if (by_kernel) {
+        n = syscall(SYS_copy_file_range, in, &from, out, &to, static_cast<size_t>(end - at), 0);
+        if (n < 0 && errno != EINTR) {
+          by_kernel = false;  // not across these file systems, or not this kernel
+          continue;
+        }
+      } else {
+        const size_t want = static_cast<size_t>(std::min<off_t>(end - at, sizeof scratch.data));
+        n = pread(in, scratch.data, want, at);
+        for (ssize_t done = 0; done < n;) {
+          const ssize_t w = pwrite(out, scratch.data + done, static_cast<size_t>(n - done), at + done);
+          if (w < 0 && errno == EINTR) continue;
+          if (w <= 0) return w < 0 ? d::err(errno) : d::EIO_;
+          done += w;
+        }
+      }
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0) return d::err(errno);
+      if (n == 0) return 0;  // cut short meanwhile
+      at += n;
+    }
+  }
+  return sparse && ftruncate(out, size) != 0 ? d::err(errno) : 0;
+}
+
 int clone_entry(char* src, char* dst, bool own, bool copy_acl, CloneScratch& scratch, int depth) {
   struct stat st;
   if (lstat(src, &st) != 0) return d::err(errno);
@@ -541,40 +587,7 @@ int clone_entry(char* src, char* dst, bool own, bool copy_acl, CloneScratch& scr
         g_ficlone_unsupported.store(true, std::memory_order_relaxed);
     }
     if (!cloned) {
-      off_t left = st.st_size;
-      while (left > 0 && !e) {
-        ssize_t k = syscall(SYS_copy_file_range, in, nullptr, out, nullptr, static_cast<size_t>(left), 0);
-        if (k > 0) { left -= k; continue; }
-        if (k == 0) break;
-        if (errno == EINTR) continue;
-        // (not across these file systems, or not this kernel): by hand
-        auto& buf = scratch.data;
-        ssize_t r;
-        while (!e) {
-          r = read(in, buf, sizeof buf);
-          if (r < 0) {
-            if (errno == EINTR) continue;
-            e = d::err(errno);
-            break;
-          }
-          if (r == 0) break;
-          size_t off = 0;
-          while (off < static_cast<size_t>(r)) {
-            ssize_t w = write(out, buf + off, static_cast<size_t>(r) - off);
-            if (w < 0) {
-              if (errno == EINTR) continue;
-              e = d::err(errno);
-              break;
-            }
-            if (w == 0) {
-              e = d::EIO_;
-              break;
-            }
-            off += static_cast<size_t>(w);
-          }
-        }
-        break;
-      }
+      e = copy_data(in, out, st, scratch);
     }
     // APFS clones keep a regular file's access and modification times. Use the
     // snapshot from before the fallback copy read the source and wrote the clone.
