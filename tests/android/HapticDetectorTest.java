@@ -90,12 +90,22 @@ public final class HapticDetectorTest implements HapticDetector.Sink {
         }
         detector.feed(record, record.length);
         detector.end();
+        HapticDetectorTest ref = new HapticDetectorTest();
+        ref.separate = separate;
+        HapticDetector refDetector = new HapticDetector(48000, ref);
+        byte[] terminated = new byte[record.length + 2]; // same waveform followed by one zero sample
+        System.arraycopy(record, 0, terminated, 0, record.length);
+        refDetector.feed(terminated, terminated.length);
+        refDetector.end();
         if (detector.active()) throw new AssertionError("still active after end");
         if (sink.taps != 1 || sink.updates != 0 || sink.ends != 0)
             throw new AssertionError("unfinished first lobe separate=" + separate
                     + " amp=" + amplitude + " taps=" + sink.taps);
-        if (sink.pitch < 60f || sink.pitch > 400f)
+        if (sink.pitch != ref.pitch)
             throw new AssertionError("unfinished first lobe pitch=" + sink.pitch
+                    + " ref=" + ref.pitch + " separate=" + separate + " amp=" + amplitude);
+        if (sink.pitch <= 60f || sink.pitch >= 400f)
+            throw new AssertionError("unfinished first lobe pitch pinned=" + sink.pitch
                     + " separate=" + separate + " amp=" + amplitude);
         float expected = Math.min(1f, amplitude / 24000f);
         if (Math.abs(sink.strength - expected) > 0.005f)
