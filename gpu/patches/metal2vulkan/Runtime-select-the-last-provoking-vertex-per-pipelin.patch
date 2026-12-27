@@ -7,7 +7,7 @@ GL encoders can change the flat shading convention between draws.
 Enable VK_EXT_provoking_vertex only when both last-vertex selection
 and per-pipeline mode are supported. Keep the mode in the raster
 key, including pre-rasterization libraries, and test first/last/first
-in a single pass. Bump RUNTIME_VERSION to 2718 for the new draw state.
+in a single pass. Bump RUNTIME_VERSION to 2719 for the new draw state.
 
 Upstream-Status: Pending
 Signed-off-by: Lancy <i@lancy.me>
@@ -52,7 +52,7 @@ index 87bda7da2f0eed9528a864a737990e26849c8345..deeee6e57ca87c7ad9bf68eaec285910
  
  Where the device lists `VK_EXT_border_color_swizzle` and reports `borderColorSwizzleFromImage`,
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 23e45e040530da2ff4a548ecf863768db74cc83e..6224c731f30e69e9e145098c210e53ad08182fed 100644
+index 915bfbc9795b0eb15e0ac984d9deff1acaaf339d..4051973a9f9f1bac950785995f2ac05b03e7b41c 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -1069,6 +1069,7 @@ impl Device {
@@ -498,15 +498,15 @@ index 192218778fc22c54759a0e4021a2cc06d8a85e45..922eea52095bcdd07b2ddeaa8dd8245f
              features = features.push_next(&mut border_swizzle);
          }
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index ea157c169faf6c3ea61ee4613ac9788d04843482..0043d530c4c9cce444d78f2e888492f77833940a 100644
+index 0043d530c4c9cce444d78f2e888492f77833940a..508f2f3a3d68cd3b18ab2af3106f7ebc58419999 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2717;
-+pub const RUNTIME_VERSION: u32 = 2718;
+-pub const RUNTIME_VERSION: u32 = 2718;
++pub const RUNTIME_VERSION: u32 = 2719;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
