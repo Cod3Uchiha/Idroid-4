@@ -20,13 +20,21 @@
 extern char** environ;
 static char* program;
 
-static int child_hold(void) {
+static int child_hold(int check_masked) {
   // Wait on stdin (fd 0) until parent closes the write end, so the child cannot exit
   // before the parent probes getsid(child)/getpgid(child).
   char b = 0;
   ssize_t n;
   do { n = read(STDIN_FILENO, &b, 1); } while (n < 0 && errno == EINTR);
   pid_t pid = getpid();
+  if (check_masked) {
+    sigset_t cur, pend;
+    sigprocmask(SIG_SETMASK, NULL, &cur);
+    sigpending(&pend);
+    int masked = sigismember(&cur, SIGTERM) == 1;
+    int pending = sigismember(&pend, SIGTERM) == 1;
+    return (getsid(0) == pid && getpgrp() == pid && masked && pending) ? 44 : 45;
+  }
   return (getsid(0) == pid && getpgrp() == pid) ? 42 : 43;
 }
 
@@ -35,7 +43,23 @@ static int child_check(void) {
   return (getsid(0) == pid && getpgrp() == pid) ? 42 : 43;
 }
 
-static int spawn_hold(pid_t* pid, int* write_fd, short flags, int with_pgroup, pid_t pgroup) {
+static int wait_bounded(pid_t child, int* st, int timeout_ms) {
+  for (int ms = 0; ms < timeout_ms; ms += 5) {
+    pid_t r = waitpid(child, st, WNOHANG);
+    if (r == child) return 1;
+    if (r < 0 && errno != EINTR) return 0;
+    usleep(5000);
+  }
+  return 0;
+}
+
+static void reap_child(pid_t child, int* st) {
+  while (waitpid(child, st, 0) < 0 && errno == EINTR) {}
+}
+
+static int spawn_hold_ext(pid_t* pid, int* write_fd, short flags, int with_pgroup, pid_t pgroup,
+                          const sigset_t* sigdefault, const sigset_t* sigmask,
+                          const char* extra_arg) {
   int pfd[2];
   if (pipe(pfd) != 0) return errno;
   posix_spawn_file_actions_t fa;
@@ -47,9 +71,11 @@ static int spawn_hold(pid_t* pid, int* write_fd, short flags, int with_pgroup, p
   posix_spawnattr_t attr;
   posix_spawnattr_init(&attr);
   if (with_pgroup) posix_spawnattr_setpgroup(&attr, pgroup);
+  if (sigdefault) posix_spawnattr_setsigdefault(&attr, sigdefault);
+  if (sigmask) posix_spawnattr_setsigmask(&attr, sigmask);
   posix_spawnattr_setflags(&attr, flags);
 
-  char* args[] = {program, "--hold", NULL};
+  char* args[] = {program, "--hold", (char*)extra_arg, NULL};
   int err = posix_spawn(pid, program, &fa, &attr, args, environ);
   posix_spawnattr_destroy(&attr);
   posix_spawn_file_actions_destroy(&fa);
@@ -61,6 +87,10 @@ static int spawn_hold(pid_t* pid, int* write_fd, short flags, int with_pgroup, p
     *write_fd = pfd[1];
   }
   return err;
+}
+
+static int spawn_hold(pid_t* pid, int* write_fd, short flags, int with_pgroup, pid_t pgroup) {
+  return spawn_hold_ext(pid, write_fd, flags, with_pgroup, pgroup, NULL, NULL, NULL);
 }
 
 static int do_setexec(const char* path, short flags, int with_pgroup, pid_t pgroup) {
@@ -125,7 +155,8 @@ static void setexec_zombie_in_pgrp(void) {
 }
 
 int main(int argc, char** argv) {
-  if (argc > 1 && !strcmp(argv[1], "--hold")) return child_hold();
+  if (argc > 1 && !strcmp(argv[1], "--hold"))
+    return child_hold(argc > 2 && !strcmp(argv[2], "--check-masked"));
   if (argc > 1 && !strcmp(argv[1], "--check")) return child_check();
   if (geteuid() == 0 && (setgid(501) != 0 || setuid(501) != 0)) return 1;
   program = argv[0];
@@ -164,13 +195,87 @@ int main(int argc, char** argv) {
       if (err == 0 && child > 0) {
         int kr = kill(-child, SIGTERM);
         if (kr == 0) ok_kr++;
-        int st = 0;
-        if (waitpid(child, &st, 0) == child && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM)
-          ok_term++;
         close(wfd);
+        if (kr != 0) kill(child, SIGKILL);
+        int st = 0;
+        int reaped = wait_bounded(child, &st, 5000);
+        if (!reaped) {
+          kill(child, SIGKILL);
+          reap_child(child, &st);
+          reaped = 1;
+        }
+        if (kr == 0 && reaped && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM) ok_term++;
       }
     }
     REC("immediate kill -child", "kr=%d/5 term=%d/5", ok_kr, ok_term);
+  }
+
+  // 2b. Inherited SIG_IGN on SIGTERM + POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF:
+  //     SETSIGDEF must take effect before posix_spawn() returns so immediate kill(-child, SIGTERM)
+  //     terminates the child rather than being ignored.
+  {
+    struct sigaction old_sa, ign_sa;
+    memset(&ign_sa, 0, sizeof ign_sa);
+    ign_sa.sa_handler = SIG_IGN;
+    sigaction(SIGTERM, &ign_sa, &old_sa);
+
+    sigset_t sigdef;
+    sigemptyset(&sigdef);
+    sigaddset(&sigdef, SIGTERM);
+
+    int ok_kr = 0, ok_term = 0;
+    for (int i = 0; i < 5; ++i) {
+      pid_t child = -1;
+      int wfd = -1;
+      int err = spawn_hold_ext(&child, &wfd, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF, 0, 0,
+                               &sigdef, NULL, NULL);
+      if (err == 0 && child > 0) {
+        int kr = kill(-child, SIGTERM);
+        if (kr == 0) ok_kr++;
+        close(wfd);
+        if (kr != 0) kill(child, SIGKILL);
+        int st = 0;
+        int reaped = wait_bounded(child, &st, 5000);
+        if (!reaped) {
+          kill(child, SIGKILL);
+          reap_child(child, &st);
+          reaped = 1;
+        }
+        if (kr == 0 && reaped && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM) ok_term++;
+      }
+    }
+    sigaction(SIGTERM, &old_sa, NULL);
+    REC("setsid+setsigdef kill -child", "kr=%d/5 term=%d/5", ok_kr, ok_term);
+  }
+
+  // 2c. POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK:
+  //     SETSIGMASK must take effect before posix_spawn() returns so immediate kill(-child, SIGTERM)
+  //     is held pending instead of terminating the child.
+  {
+    sigset_t sigmask;
+    sigemptyset(&sigmask);
+    sigaddset(&sigmask, SIGTERM);
+
+    int ok_kr = 0, ok_masked = 0;
+    for (int i = 0; i < 5; ++i) {
+      pid_t child = -1;
+      int wfd = -1;
+      int err = spawn_hold_ext(&child, &wfd, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK, 0, 0,
+                               NULL, &sigmask, "--check-masked");
+      if (err == 0 && child > 0) {
+        int kr = kill(-child, SIGTERM);
+        if (kr == 0) ok_kr++;
+        close(wfd);
+        int st = 0;
+        if (!wait_bounded(child, &st, 5000)) {
+          kill(child, SIGKILL);
+          reap_child(child, &st);
+        } else if (WIFEXITED(st) && WEXITSTATUS(st) == 44) {
+          ok_masked++;
+        }
+      }
+    }
+    REC("setsid+setsigmask kill -child", "kr=%d/5 masked=%d/5", ok_kr, ok_masked);
   }
 
   // 3. POSIX_SPAWN_SETSID | POSIX_SPAWN_SETPGROUP combinations (normal spawn).
@@ -240,7 +345,13 @@ int main(int argc, char** argv) {
       cont_ok = kill(-child, SIGCONT) == 0;
       close(wfd);
       int st = 0;
-      if (waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 42) child_ok = 1;
+      if (cont_ok && wait_bounded(child, &st, 5000)) {
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 42) child_ok = 1;
+      } else {
+        kill(child, SIGKILL);
+        kill(child, SIGCONT);
+        reap_child(child, &st);
+      }
     }
     REC("start suspended", "err=%d sid=%d pgid=%d probe=%d cont=%d child=%d",
         err, sid_ok, pgid_ok, probe_ok, cont_ok, child_ok);

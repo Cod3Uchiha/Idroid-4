@@ -19,11 +19,19 @@
 
 extern char** environ;
 
-static int child_hold(void) {
+static int child_hold(int check_masked) {
   char b = 0;
   ssize_t n;
   do { n = read(STDIN_FILENO, &b, 1); } while (n < 0 && errno == EINTR);
   pid_t pid = getpid();
+  if (check_masked) {
+    sigset_t cur, pend;
+    sigprocmask(SIG_SETMASK, NULL, &cur);
+    sigpending(&pend);
+    int masked = sigismember(&cur, SIGTERM) == 1;
+    int pending = sigismember(&pend, SIGTERM) == 1;
+    return (getsid(0) == pid && getpgrp() == pid && masked && pending) ? 44 : 45;
+  }
   return (getsid(0) == pid && getpgrp() == pid) ? 42 : 43;
 }
 
@@ -32,8 +40,9 @@ static int child_check(void) {
   return (getsid(0) == pid && getpgrp() == pid) ? 42 : 43;
 }
 
-static int spawn_hold(const char* prog, pid_t* pid, int* write_fd, short flags,
-                      int with_pgroup, pid_t pgroup) {
+static int spawn_hold_ext(const char* prog, pid_t* pid, int* write_fd, short flags,
+                          int with_pgroup, pid_t pgroup, const sigset_t* sigdefault,
+                          const sigset_t* sigmask, const char* extra_arg) {
   int pfd[2];
   assert(pipe(pfd) == 0);
   posix_spawn_file_actions_t fa;
@@ -45,9 +54,11 @@ static int spawn_hold(const char* prog, pid_t* pid, int* write_fd, short flags,
   posix_spawnattr_t attr;
   assert(posix_spawnattr_init(&attr) == 0);
   if (with_pgroup) assert(posix_spawnattr_setpgroup(&attr, pgroup) == 0);
+  if (sigdefault) assert(posix_spawnattr_setsigdefault(&attr, sigdefault) == 0);
+  if (sigmask) assert(posix_spawnattr_setsigmask(&attr, sigmask) == 0);
   assert(posix_spawnattr_setflags(&attr, flags) == 0);
 
-  char* args[] = {(char*)prog, "--hold", NULL};
+  char* args[] = {(char*)prog, "--hold", (char*)extra_arg, NULL};
   int err = posix_spawn(pid, prog, &fa, &attr, args, environ);
   posix_spawnattr_destroy(&attr);
   posix_spawn_file_actions_destroy(&fa);
@@ -61,8 +72,14 @@ static int spawn_hold(const char* prog, pid_t* pid, int* write_fd, short flags,
   return err;
 }
 
+static int spawn_hold(const char* prog, pid_t* pid, int* write_fd, short flags,
+                      int with_pgroup, pid_t pgroup) {
+  return spawn_hold_ext(prog, pid, write_fd, flags, with_pgroup, pgroup, NULL, NULL, NULL);
+}
+
 int main(int argc, char** argv) {
-  if (argc > 1 && !strcmp(argv[1], "--hold")) return child_hold();
+  if (argc > 1 && !strcmp(argv[1], "--hold"))
+    return child_hold(argc > 2 && !strcmp(argv[2], "--check-masked"));
   if (argc > 1 && !strcmp(argv[1], "--check")) return child_check();
 
   const char* prog = argv[0];
@@ -92,9 +109,57 @@ int main(int argc, char** argv) {
     int err = spawn_hold(prog, &child, &wfd, POSIX_SPAWN_SETSID, 0, 0);
     assert(err == 0 && child > 0);
     assert(kill(-child, SIGTERM) == 0);
+    close(wfd);
     int st = 0;
     assert(waitpid(child, &st, 0) == child && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
-    close(wfd);
+  }
+
+  // 2b. Inherited SIG_IGN on SIGTERM + POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF:
+  //     SETSIGDEF must be effective before posix_spawn() returns so immediate kill(-child, SIGTERM)
+  //     terminates the child instead of being ignored.
+  {
+    struct sigaction old_sa, ign_sa;
+    memset(&ign_sa, 0, sizeof ign_sa);
+    ign_sa.sa_handler = SIG_IGN;
+    assert(sigaction(SIGTERM, &ign_sa, &old_sa) == 0);
+
+    sigset_t sigdef;
+    sigemptyset(&sigdef);
+    sigaddset(&sigdef, SIGTERM);
+
+    for (int i = 0; i < 10; ++i) {
+      pid_t child = -1;
+      int wfd = -1;
+      int err = spawn_hold_ext(prog, &child, &wfd, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF, 0,
+                               0, &sigdef, NULL, NULL);
+      assert(err == 0 && child > 0);
+      assert(kill(-child, SIGTERM) == 0);
+      close(wfd);
+      int st = 0;
+      assert(waitpid(child, &st, 0) == child && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
+    }
+    assert(sigaction(SIGTERM, &old_sa, NULL) == 0);
+  }
+
+  // 2c. POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK:
+  //     SETSIGMASK must be effective before posix_spawn() returns so immediate kill(-child, SIGTERM)
+  //     stays pending instead of terminating the child.
+  {
+    sigset_t sigmask;
+    sigemptyset(&sigmask);
+    sigaddset(&sigmask, SIGTERM);
+
+    for (int i = 0; i < 10; ++i) {
+      pid_t child = -1;
+      int wfd = -1;
+      int err = spawn_hold_ext(prog, &child, &wfd, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK, 0,
+                               0, NULL, &sigmask, "--check-masked");
+      assert(err == 0 && child > 0);
+      assert(kill(-child, SIGTERM) == 0);
+      close(wfd);
+      int st = 0;
+      assert(waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 44);
+    }
   }
 
   // 3. POSIX_SPAWN_SETSID | POSIX_SPAWN_START_SUSPENDED: session active while suspended,
