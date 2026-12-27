@@ -111,3 +111,4 @@ Runtime-order-input-reads-after-unflagged-writes-on-.patch
 Tests-check-both-input-attachments-when-a-linear-tex.patch
 Runtime-retain-fetch-buffers-across-shorter-recordin.patch
 Runtime-omit-unread-scratch-from-input-passes.patch
+Record-the-public-shared-buffer-methods-in-the-API-t.patch
