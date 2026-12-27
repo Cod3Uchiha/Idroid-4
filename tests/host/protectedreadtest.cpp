@@ -7,6 +7,8 @@
 //   scripts/test-host.sh
 #include <sys/uio.h>
 
+#include "../../kernel/pthread_cancel.h"
+#include "../../kernel/signals.h"
 #include "syscalls.h"
 
 // Whether the host lets the page be written, or -1.
@@ -51,8 +53,14 @@ int main() {
     uint32_t control_len, flags;
   }* message = reinterpret_cast<Message*>(scratch + 512);
   *message = {0, 0, 0, args + 256, 1, 0, 0, 0, 0};
+  // Each call twice: as a cancellation point, which a guest thread's is unless it is a _nocancel
+  // one, it reaches the host another way (pthread_cancel.h).
+  pthread_cancel::g_cancel_syscall = idroid_cancel_syscall;
+  uint32_t flags = pthread_cancel::kInitialFlags;
   const char* names[] = {"read a datagram", "recvfrom a datagram", "recvmsg a datagram", "readv a datagram"};
-  for (int how = 0; how < 4; ++how) {
+  for (int i = 0; i < 8; ++i) {
+    const int how = i % 4;
+    pthread_cancel::CancelPointGuard point(i < 4 ? nullptr : &flags);
     memcpy(scratch + 64, "hello", 5);
     expect("send", result(call(B_write, pair[1], args + 64, 5)), 5);
     protect(buf, 128 * kKiB);
@@ -73,7 +81,9 @@ int main() {
   expect("pread a file", result(call(B_pread, fd, buf, kSize, 0)), kSize);
   protect(buf + 64 * kKiB, 64 * kKiB);
   expect("preadv a file", result(call(B_preadv, fd, args + 256, 1, 0)), kSize);
-  for (bool vector : {false, true}) {
+  for (int i = 0; i < 4; ++i) {
+    const bool vector = i % 2;
+    pthread_cancel::CancelPointGuard point(i < 2 ? nullptr : &flags);
     expect("rewind", result(call(B_lseek, fd, 0, 0)), 0);
     protect(buf + 64 * kKiB, 64 * kKiB);
     expect(vector ? "readv a file" : "read a file",
