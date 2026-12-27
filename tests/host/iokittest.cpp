@@ -4041,9 +4041,10 @@ int main() {
 
       // L: The host copied 172. Lose one texture with more frames queued.
       // The first replacement must release the old front before its wait.
-      // The next can resume presentation, but only once per loss.
+      // Several missing textures may follow. Only a successful host copy
+      // can start a new recovery window when its successor is lost.
       {
-        constexpr uint32_t kLost = 173, kTwice = 180, kHidden = 187, kQueued = 195;
+        constexpr uint32_t kLost = 173, kTwice = 180, kHidden = 187, kQueued = 195, kExpired = 202;
         static std::atomic<uint32_t> declined{0};
         static std::atomic<bool> released{false}, notified{false};
         static int missed_at = -1;  // both hooks run on the display thread
@@ -4067,18 +4068,20 @@ int main() {
           return true;
         };
         g_present_surface_hook = [](uint32_t surface, bool* copied) {
-          if (surface == kLost + 2) notified = missed_at >= 0 && g_changed_calls > missed_at;
+          if (surface == kLost + 1) notified = missed_at >= 0 && g_changed_calls > missed_at;
           if (surface == kQueued - 1) hostlink::g_changed_hook();  // hold the previous copy
-          if (surface == kHidden) std::this_thread::sleep_for(std::chrono::milliseconds(120));
-          const bool accepts = surface != declined.load() && surface != kTwice + 2;
+          if (surface == kHidden || surface == kExpired + 1)
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+          const bool accepts = surface != declined.load() && surface != kTwice + 1 && surface != kTwice + 2 &&
+                               surface != kExpired + 1;
           if (copied) *copied = accepts;
           return accepts;
         };
         g_combined_swaps = true;
-        for (uint32_t first : {kLost, kTwice, kHidden, kQueued}) {
+        for (uint32_t first : {kLost, kTwice, kHidden, kQueued, kExpired}) {
           declined = first;
           released = false;
-          // In the last case the delay precedes the refusal, unlike a hidden display.
+          // For kQueued the delay precedes the refusal, unlike a hidden display.
           const uint32_t block = first == kQueued ? first - 1 : first;
           arm_block(block);
           check_child("enqueue blocker", sendFrame(block, block, 0x3008, 600 + block, 0x3009, block) == 0);
@@ -4097,11 +4100,11 @@ int main() {
               if (id >= first) attempts.push_back(id - first);
             if (first == kHidden)
               check_child("no retry after hidden wait", attempts == std::vector<uint32_t>{0, 6});
-            else if (first == kTwice)
-              check_child("second decline drains the burst", attempts == std::vector<uint32_t>{0, 2, 6});
+            else if (first == kExpired)
+              check_child("a later refusal cannot extend recovery", attempts == std::vector<uint32_t>{0, 1, 6});
             else
-              check_child(first == kQueued ? "slow previous copy permits retry" : "first retry resumes the host",
-                          attempts == std::vector<uint32_t>{0, 2, 3, 4, 5, 6});
+              check_child(first == kQueued ? "slow previous copy permits recovery" : "try consecutive replacements",
+                          attempts == std::vector<uint32_t>{0, 1, 2, 3, 4, 5, 6});
             if (first == kLost) check_child("missed scan notified before retry", notified);
             check_child("release before replacement wait", released);
             std::vector<uint64_t> actual, expected;

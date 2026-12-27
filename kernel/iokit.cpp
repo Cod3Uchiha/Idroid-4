@@ -3207,7 +3207,7 @@ void* show_swaps(void*) {
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
   uint64_t last_present_ms = 0;
-  bool retry_host = false;
+  uint64_t recover_until_ms = 0;
   for (;;) {
     Swap swap;
     bool superseded_evented = false;
@@ -3228,13 +3228,8 @@ void* show_swaps(void*) {
       }
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
-      // An earlier copy can outlive the next frame's texture even on a
-      // visible display. Drain any pending release first, then try one
-      // ordinary frame before skipping the rest of the burst.
-      const bool retry = retry_host && shown.empty() && swap.presentable &&
-                         swap.waits.size() == 1 && swap.signals.size() == 1 && !Composer::composes(swap);
       superseded_evented =
-          !g_front_on_host.load() && !retry && last_present_ms != 0 &&
+          !g_front_on_host.load() && last_present_ms != 0 &&
           (frames_now_ms() - last_present_ms) < kHiddenRetryIntervalMs &&
           !swap.blank && !is_eventless_swap(swap) &&
           !g_swaps.empty() && !g_swaps.front().blank && !is_eventless_swap(g_swaps.front()) &&
@@ -3244,29 +3239,33 @@ void* show_swaps(void*) {
       // The GPU's host shows the surface no longer, so the compositor may let go of it
       // and any pending release signals from the previous swap can fire immediately.
       last_present_ms = 0;
-      retry_host = false;
+      recover_until_ms = 0;
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
       continue;
     }
     if (superseded_evented) {
-      // A newer valid evented swap is already queued behind this one while presentation
-      // is off the host display. Release any pending signals from the previous uncopied
-      // front BEFORE waiting on this swap's producer events so a two-surface compositor
-      // reusing that buffer cannot deadlock against its own release, then retire this
-      // swap's signals immediately without calling present().
+      // A valid replacement is queued. Retire the uncopied front before waiting for
+      // this swap's producer, even during recovery. A two-surface compositor can be
+      // waiting for this release to reuse the buffer.
       if (!shown.empty()) {
         retire_front();
         for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
         shown.clear();
       }
-      for (const SwapEvent& e : swap.waits)
-        if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
-      for (const SwapEvent& e : swap.signals) gpu::event_signal(e.name, e.value);
-      if (swap.held) iosurface::unhold(swap.surface);
-      frame_info_tell(swap.id, 0, 0);
-      continue;
+      // A visible host can lose several textures in a row while a previous
+      // picture is copied. For one bounded interval let ordinary frames try
+      // the host again, keeping the separate producer wait and panel notice.
+      if (frames_now_ms() >= recover_until_ms || !swap.presentable || swap.waits.size() != 1 ||
+          swap.signals.size() != 1 || Composer::composes(swap)) {
+        for (const SwapEvent& e : swap.waits)
+          if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
+        for (const SwapEvent& e : swap.signals) gpu::event_signal(e.name, e.value);
+        if (swap.held) iosurface::unhold(swap.surface);
+        frame_info_tell(swap.id, 0, 0);
+        continue;
+      }
     }
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
@@ -3305,12 +3304,15 @@ void* show_swaps(void*) {
       // notified before a potentially blocking host present.
       copied = present(swap.id, swap.surface, &swap, shown.empty() && was_showing, not_before_ns);
     }
-    // A hidden display already waited a full interval. Do not charge
-    // time queued behind the previous present to this attempt. Another
-    // refusal cannot rearm the retry until the host shows a frame again.
+    // A full hidden-display wait gets no recovery window. Exclude time
+    // queued behind the previous copy. Further refusals cannot extend it.
     const uint64_t now_ms = frames_now_ms();
-    retry_host = was_showing && !copied && swap.presentable && !g_front_on_host.load() &&
-                 now_ms - std::max(last_present_ms, swap.queued_ns / 1000000) < kHiddenRetryIntervalMs;
+    if (g_front_on_host.load()) {
+      recover_until_ms = 0;
+    } else if (was_showing && !copied && swap.presentable &&
+               now_ms - std::max(last_present_ms, swap.queued_ns / 1000000) < kHiddenRetryIntervalMs) {
+      recover_until_ms = now_ms + kHiddenRetryIntervalMs;
+    }
     last_present_ms = now_ms;
     if (asked_ns && copied) {
       const uint64_t replied_ns = frames_now_ns();
