@@ -7,11 +7,13 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cstdarg>
@@ -479,7 +481,71 @@ static void full_relay(bool caught_up) {
   shm::free(key);
 }
 
-// Without the relay a parent can still take its child's files, also under Yama.
+// A bind can put another socket under a socket's descriptors, the ports' own among them
+// (lo_convert in bsd_net.cpp). A receiver gets that one, from a sender that lives or is gone.
+static void socket_replaced(bool alive) {
+  struct Shared {
+    uint64_t keys[2];
+    ino_t ino;
+    std::atomic<bool> ready;
+  };
+  auto* s = shm::make<Shared>();
+  pid_t child = child_process();
+  if (!child) {
+    int before = socket(AF_INET, SOCK_DGRAM, 0), after = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct stat old, now, st;
+    assert(before >= 0 && after >= 0 && !fstat(before, &old) && !fstat(after, &now));
+    for (auto& key : s->keys) {
+      key = keep(before);
+      assert(key);
+    }
+    int ports = 0;
+    for (int fd = fileport::kPrivate; fd < fileport::kPrivate + 1000; ++fd) {
+      if (fstat(fd, &st) || st.st_dev != old.st_dev || st.st_ino != old.st_ino) continue;
+      assert(dup3(after, fd, O_CLOEXEC) == fd);
+      fileport::replaced(fd);
+      ++ports;
+    }
+    assert(ports == 2);
+    s->ino = now.st_ino;
+    s->ready = true;
+    if (alive) pause();
+    _exit(0);
+  }
+  if (!alive) reap(child);
+  while (!s->ready) usleep(1000);
+  for (auto key : s->keys) {
+    int fd = fileport::copy(key);
+    struct stat st;
+    assert(fd >= 0 && !fstat(fd, &st));
+    assert(st.st_ino == s->ino);
+    close(fd);
+    fileport::port_gone(key);
+  }
+  if (alive) {
+    kill(child, SIGKILL);
+    assert(waitpid(child, nullptr, 0) == child);
+  }
+  shm::free(s);
+}
+
+// Whether this process may take a descriptor from a child. (From itself it always may, also
+// where Yama's ptrace_scope is 2 or 3.)
+static bool takes_from_child() {
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    pause();
+    _exit(0);
+  }
+  int fd = pidfd::duplicate(child, kLogFd);
+  if (fd >= 0) close(fd);
+  kill(child, SIGKILL);
+  assert(waitpid(child, nullptr, 0) == child);
+  return fd >= 0;
+}
+
+// Without the relay a parent can still take its child's files, also under Yama's ptrace_scope 1.
 static void no_relay() {
   int pair[2];
   assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
@@ -651,6 +717,8 @@ int main() {
     ends_before_share(false);
     ends_before_drop();
     late_share();
+    socket_replaced(true);
+    socket_replaced(false);
     if (has_pidfd) {
       full_relay(false);
       full_relay(true);
@@ -658,7 +726,7 @@ int main() {
     _exit(0);
   }
   reap(child);
-  if (has_pidfd) {
+  if (takes_from_child()) {
     child = fork();
     assert(child >= 0);
     if (!child) {
@@ -667,6 +735,7 @@ int main() {
       fileport::init(false);
       no_threads = false;
       no_relay();
+      socket_replaced(true);
       _exit(0);
     }
     reap(child);
@@ -681,6 +750,8 @@ int main() {
   ends_before_share(false);
   ends_before_drop();
   late_share();
+  socket_replaced(true);
+  socket_replaced(false);
   record_lock(true);
 
   // A long-lived port must survive more creations than the table has slots.

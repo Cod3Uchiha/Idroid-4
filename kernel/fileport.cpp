@@ -308,6 +308,15 @@ int request(uint64_t key, Op op, int fd = -1) {
   return result;
 }
 
+// Gives the relay the reference to hold for a port of this process. Under local_lock.
+bool pass_on(uint64_t key, int fd) {
+  if (client < 0) return true;
+  if (!direct) return request(key, Op::Store, fd) == 0;
+  // Nobody has to hear that it is held: the owner answers while it lives.
+  send_packet(client, {key, Op::Keep, 0}, fd);
+  return true;
+}
+
 bool can_duplicate() {
   if (!pidfd::allowed(31) || prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 1) return false;
   // On Linux a self-dup can succeed even when Yama denies a child access
@@ -499,11 +508,25 @@ uint64_t keep(int fd) {
 bool share(uint64_t key) {
   std::lock_guard<std::mutex> lock(local_lock);
   auto it = owned.find(key);
-  if (client < 0 || it == owned.end()) return true;  // in an inherited queue: every task has it
-  if (!direct) return request(key, Op::Store, it->second) == 0;
-  // Nobody has to hear that it is held: the owner answers while it lives.
-  send_packet(client, {key, Op::Keep, 0}, it->second);
-  return true;
+  return it == owned.end() || pass_on(key, it->second);  // else in an inherited queue: every task has it
+}
+
+void replaced(int fd) {
+  if (fd < kPrivate) return;
+  std::lock_guard<std::mutex> lock(local_lock);
+  for (auto [key, copy] : owned) {
+    if (copy != fd) continue;
+    struct stat st;
+    if (fstat(fd, &st) < 0) return;
+    // The relay first: until the entry names the new file, a receiver that finds it here asks there.
+    if (!pass_on(key, fd)) logf("fileport: the relay keeps the old file of fd %d: errno %d", fd, errno);
+    shm::Hold hold(table->lock);
+    if (!in_use_locked(key)) return;
+    auto& e = table->entries[key % kSlots];
+    e.dev = st.st_dev;
+    e.ino = st.st_ino;
+    return;
+  }
 }
 
 int copy(uint64_t key, bool* duplicated, int exec_slot) {

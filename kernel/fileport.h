@@ -31,6 +31,8 @@ void collect();
 // one killed later leaves a port, whose end is port_gone. If share fails (errno set), end the port.
 uint64_t keep(int fd);
 bool share(uint64_t key);
+// Another file has taken this descriptor's place (dup3). If it is a port's, the port has that file now.
+void replaced(int fd);
 // During single-threaded SETEXEC, receive queued regular files directly
 // into the already vacated slot to preserve POSIX record locks.
 int copy(uint64_t key, bool* duplicated = nullptr, int exec_slot = -1);

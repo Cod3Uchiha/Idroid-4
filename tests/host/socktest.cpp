@@ -228,6 +228,10 @@ void socket_connecting(int) {}
 void fd_replaced(int) {}
 void prepare_poll_fd(int) {}
 }  // namespace kevent
+namespace fileport {
+static std::vector<int> g_replaced;
+void replaced(int fd) { g_replaced.push_back(fd); }
+}  // namespace fileport
 namespace fsevents {
 void fd_received(int) {}
 }  // namespace fsevents
@@ -1305,6 +1309,7 @@ static void loopback_handoff() {
         struct stat before{};
         check("lo_convert fstat before bind", fstat(srv, &before) == 0);
         trap::g_replaced_slots.clear();
+        fileport::g_replaced.clear();
         darwin_in(kAddr, htons(856), htonl(INADDR_LOOPBACK));
         auto bound = call(B_bind, {uint64_t(srv), G(kAddr), 16});
         check("lo_convert bind 127.0.0.1:856", !bound.err);
@@ -1330,6 +1335,9 @@ static void loopback_handoff() {
         };
         check("lo_convert called replace_matching_slot for primary and aliases",
               saw(srv, true) && saw(clo_alias, true) && saw(plain_alias, false));
+        auto told = [](int fd) { return std::ranges::count(fileport::g_replaced, fd) == 1; };
+        check("lo_convert tells fileport of primary and aliases",
+              told(srv) && told(clo_alias) && told(plain_alias));
         int lo = trap::net_lo_closing(srv);
         trap::net_fd_closed(plain_alias);
         close(plain_alias);
