@@ -700,30 +700,23 @@ final class FirmwareDownload {
     private void fetchChunk(Member m, int i, long[] got, FileChannel out, FileOutputStream log, ByteBuffer buf,
                             AtomicReference<IOException> failure) throws IOException {
         long start = got[i];
-        long from = i * CHUNK, to = Math.min(m.compressedSize, from + CHUNK), at = from + start;
-        if (at >= to) return;
+        long from = i * CHUNK, to = Math.min(m.compressedSize, from + CHUNK);
+        long[] cursor = {from + start};
+        if (cursor[0] >= to) return;
         // No request once the download has stopped or another chunk failed.
         if (stopped) throw new Stopped();
         if (failure.get() != null) return;
         Exception ended = null;  // what ended the fetch, if anything did
         try {
-            HttpURLConnection c = open(m.data + at, m.data + to - 1);
+            HttpURLConnection c = open(m.data + cursor[0], m.data + to - 1);
             try (InputStream in = c.getInputStream()) {
-                byte[] bytes = buf.array();
-                for (int n; at < to && (n = in.read(bytes, 0, (int) Math.min(bytes.length, to - at))) > 0; ) {
-                    if (stopped) throw new Stopped();
-                    if (failure.get() != null) return;  // another chunk failed: this one goes on later
-                    buf.clear();
-                    buf.limit(n);
-                    while (buf.hasRemaining()) at += out.write(buf, at);
-                    addDone(n);
-                }
+                copyChunk(in, out, buf, cursor, to, failure);
             } finally {
                 connections.remove(c);
                 c.disconnect();
             }
             if (stopped) throw new Stopped();
-            if (failure.get() == null && at < to) throw new IOException("the connection ended early");
+            if (failure.get() == null && cursor[0] < to) throw new IOException("the connection ended early");
         } catch (IOException | RuntimeException e) {
             ended = e;
             throw e;
@@ -731,6 +724,7 @@ final class FirmwareDownload {
             // What got onto the storage, on the list. `got` follows the list only: a chunk whose
             // line could not be written is fetched again from where the list has it. A failure
             // here goes with what ended the fetch, if anything did; else it is the failure.
+            long at = cursor[0];
             if (at > from + start) {
                 try {
                     out.force(false);
@@ -748,15 +742,38 @@ final class FirmwareDownload {
         }
     }
 
+    void copyChunk(InputStream in, FileChannel out, ByteBuffer buf, long[] cursor, long to,
+                   AtomicReference<IOException> failure) throws IOException {
+        byte[] bytes = buf.array();
+        long at = cursor[0];
+        for (int n; at < to && (n = in.read(bytes, 0, (int) Math.min(bytes.length, to - at))) != -1; ) {
+            if (stopped) throw new Stopped();
+            if (failure.get() != null) return;  // another chunk failed: this one goes on later
+            if (n == 0) continue;
+            buf.clear();
+            buf.limit(n);
+            while (buf.hasRemaining()) {
+                at += out.write(buf, at);
+                cursor[0] = at;
+            }
+            addDone(n);
+        }
+    }
+
     private long crc(File f) throws IOException {
+        try (InputStream in = new FileInputStream(f)) {
+            return crc(in);
+        }
+    }
+
+    long crc(InputStream in) throws IOException {
         CRC32 crc = new CRC32();
         byte[] buf = new byte[4 << 20];
-        try (InputStream in = new FileInputStream(f)) {
-            for (int n; (n = in.read(buf)) > 0; ) {
-                if (stopped) throw new Stopped();
-                checkDeadline();
-                crc.update(buf, 0, n);
-            }
+        for (int n; (n = in.read(buf)) != -1; ) {
+            if (stopped) throw new Stopped();
+            checkDeadline();
+            if (n == 0) continue;
+            crc.update(buf, 0, n);
         }
         return crc.getValue();
     }
@@ -767,24 +784,29 @@ final class FirmwareDownload {
     }
 
     private long inflateToFile(File src, File dst, long size) throws IOException {
-        CRC32 crc = new CRC32();
         Inflater inf = new Inflater(true);
-        long total = 0;
-        byte[] buf = new byte[65536];
         try (InputStream in = new InflaterInputStream(new FileInputStream(src), inf, 65536);
              OutputStream out = new FileOutputStream(dst)) {
-            for (int n; (n = in.read(buf)) > 0; ) {
-                if (stopped) throw new Stopped();
-                checkDeadline();
-                total += n;
-                if (total > size) throw new Failed("deflated member larger than expected", false);
-                crc.update(buf, 0, n);
-                out.write(buf, 0, n);
-            }
+            return inflateStream(in, out, size);
         } catch (ZipException | EOFException e) {
             throw new Failed("bad deflated member", false);
         } finally {
             inf.end();
+        }
+    }
+
+    long inflateStream(InputStream in, OutputStream out, long size) throws IOException {
+        CRC32 crc = new CRC32();
+        long total = 0;
+        byte[] buf = new byte[65536];
+        for (int n; (n = in.read(buf)) != -1; ) {
+            if (stopped) throw new Stopped();
+            checkDeadline();
+            if (n == 0) continue;
+            total += n;
+            if (total > size) throw new Failed("deflated member larger than expected", false);
+            crc.update(buf, 0, n);
+            out.write(buf, 0, n);
         }
         if (total != size) throw new Failed("short deflated member", false);
         return crc.getValue();
@@ -796,10 +818,13 @@ final class FirmwareDownload {
         }
     }
 
-    private static byte[] readAll(InputStream in) throws IOException {
+    static byte[] readAll(InputStream in) throws IOException {
         ByteArrayOutputStream all = new ByteArrayOutputStream();
         byte[] buf = new byte[65536];
-        for (int n; (n = in.read(buf)) > 0; ) all.write(buf, 0, n);
+        for (int n; (n = in.read(buf)) != -1; ) {
+            if (n == 0) continue;
+            all.write(buf, 0, n);
+        }
         return all.toByteArray();
     }
 
