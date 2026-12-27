@@ -2914,6 +2914,33 @@ int32_t volume_dev(int fd) {
   return volume_dev(host_path);
 }
 
+// chown/lchown/fchown/fchownat ownership rules and set-ID clearing (XNU chown1 / vnode_authattr).
+// An id of -1 (0xffffffff) leaves that field unchanged. Only root may change uid; a non-root
+// owner may keep the existing gid or change it to one of its own groups (egid or supplementary).
+// Passing a uid or gid other than -1 clears S_ISUID and S_ISGID on non-symlinks, matching XNU.
+int chown_fd_or_path(const char* hp, int fd, uint32_t uid, uint32_t gid, bool follow) {
+  struct stat st;
+  int r = fd >= 0 ? fstat(fd, &st) : follow ? stat(hp, &st) : lstat(hp, &st);
+  if (r != 0) return d::err(errno);
+  AttrHold attr_hold(st);
+  d::apply_guest_mode(st, fd >= 0 ? nullptr : hp, fd, follow);
+  const proc::Cred& cr = proc::cred();
+  if (cr.euid != 0 &&
+      (st.st_uid != cr.euid || (uid != 0xffffffffu && uid != st.st_uid) ||
+       (gid != 0xffffffffu && gid != st.st_gid && !proc::in_group(cr, gid, cr.egid)))) {
+    return d::EPERM_;
+  }
+  int err_own = d::set_owner(fd >= 0 ? nullptr : hp, fd, uid == 0xffffffffu ? st.st_uid : uid,
+                             gid == 0xffffffffu ? st.st_gid : gid, follow);
+  if (!err_own && (uid != 0xffffffffu || gid != 0xffffffffu) && !S_ISLNK(st.st_mode) &&
+      (st.st_mode & (S_ISUID | S_ISGID))) {
+    err_own = d::set_guest_mode(fd >= 0 ? nullptr : hp, fd,
+                                st.st_mode & 07777u & ~static_cast<uint32_t>(S_ISUID | S_ISGID),
+                                follow);
+  }
+  return err_own;
+}
+
 // fchmod_extended(fd, uid, gid, mode, xsecurity): the owner, the mode and the ACL of a
 // descriptor in one call, as chmod_extended() does for a path. An id of -1 or of kAuthIdNone
 // (libSystem's "no id"), or a mode of -1, leaves it alone, and so does an `acl` of null (a
@@ -3328,7 +3355,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_chown: case B_lchown: case B_fchown: case B_fchownat: {
       // (path|fd, uid, gid) / fchownat(dirfd, path, uid, gid, flag); -1 keeps a value
-      struct stat st;
       if (n == B_fchownat && (static_cast<uint32_t>(a[4]) & ~d::AT_ATTR_FLAGS_)) { *out = Sys::fail(d::EINVAL_); return true; }
       const bool no_links = n == B_fchownat && (a[4] & d::AT_SYMLINK_NOFOLLOW_ANY_);
       int fd = n == B_fchown ? static_cast<int>(a[0]) : -1;
@@ -3350,17 +3376,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
-      int r = fd >= 0 ? fstat(fd, &st) : follow ? stat(hp, &st) : lstat(hp, &st);
-      if (r != 0) { *out = Sys::fail(d::err(errno)); return true; }
-      d::apply_guest_mode(st, fd >= 0 ? nullptr : hp, fd, follow);
       int k = n == B_fchownat ? 2 : 1;
       uint32_t uid = static_cast<uint32_t>(a[k]), gid = static_cast<uint32_t>(a[k + 1]);
-      if (proc::cred().euid != 0 && ((uid != 0xffffffffu && uid != st.st_uid) || st.st_uid != proc::cred().euid)) {
-        *out = Sys::fail(d::EPERM_);
-        return true;
-      }
-      int err_own = d::set_owner(fd >= 0 ? nullptr : hp, fd, uid == 0xffffffffu ? st.st_uid : uid,
-                                 gid == 0xffffffffu ? st.st_gid : gid, follow);
+      int err_own = chown_fd_or_path(fd >= 0 ? nullptr : hp, fd, uid, gid, follow);
       *out = err_own ? Sys::fail(err_own) : Sys::ok();
       return true;
     }
