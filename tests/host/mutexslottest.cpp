@@ -5,8 +5,6 @@
 // before its waiter or after, or wakes a thread that is being ended. A process that execs in
 // place uses the entries of the old image again.
 //   scripts/test-host.sh
-#include <setjmp.h>
-
 #include <atomic>
 #include <new>
 #include <thread>
@@ -26,12 +24,13 @@ void* operator new(size_t n, const std::nothrow_t&) noexcept {
 }
 
 // An exec has reset the process and looks at the new image (-Wl,--wrap in
-// scripts/test-host.sh): there is none, and the test goes on as if it were it.
-static jmp_buf g_new_image;
+// scripts/test-host.sh): there is none, and the test's next one runs here in its place. As an
+// exec does not come back, neither does that one: it execs again from here, or ends the process.
+[[noreturn]] static void run_image();
 extern "C" bool __wrap__ZN6idroid9diskimage9plan_execEPKcPKS2_RNS0_11ExecRequestE(const char*, const char* const*,
                                                                                   diskimage::ExecRequest&) {
   trap::end_open_exec();
-  longjmp(g_new_image, 1);
+  run_image();
 }
 
 // Waits for n to come to want, a minute at most: with a handoff lost it never does. The
@@ -56,50 +55,58 @@ static void await_sleep(int tid) {
   expect("a waiter's state", state, 'S');
 }
 
-// Images that each leave handoffs nobody took and a thread in a wait, and exec the next one.
-// The thread waits at a mutex the image before left a handoff for, which is not its own.
-static void test_exec(uint64_t base) {
+// Images that each leave handoffs nobody took and a thread in a wait, and exec the next one,
+// by execve and by posix_spawn in turn. The thread waits at a mutex the image before left a
+// handoff for, which is not its own.
+static uint64_t g_base, g_program;  // the mutexes; the program's path, posix_spawn's desc and attributes
+static void run_image() {
   constexpr int kImages = 6, kMutexes = 3000;
-  install_signal_handlers();
-  thread_prepare();
-  const uint64_t page = guest_pages(16384);
-  const uint64_t program = put_text(page, "/program");
-  char host[path::kMax];
-  expect("the program's path", path::resolve("/program", true, host), 0);
-  close(open(host, O_CREAT | O_WRONLY, 0755));
-  auto* attr = reinterpret_cast<uint16_t*>(page + 512);
-  *attr = 0x40;  // POSIX_SPAWN_SETEXEC
-  auto* desc = reinterpret_cast<uint64_t*>(page + 1024);
-  desc[0] = 256, desc[1] = page + 512;
-  static int image, made[kImages];
-  for (image = 0; image < kImages; ++image) {
-    const int before = g_made;
-    int errors = 0;
-    std::atomic<int> tid{0}, out{0};
-    std::thread waiter([&] {
-      static thread_local ucontext_t uc;
-      ThreadHost* self = thread_prepare();
-      tid = gettid();
-      call(B_psynch_mutexwait, base + 64ull * image);
-      ++out;
-      stop_if_suspended(self, &uc);  // as a call returns: the exec ends the thread here
-    });
-    for (int i = 0; i < kMutexes; ++i)
-      if (i != image) errors += call(B_psynch_mutexdrop, base + 64ull * i).err != 0;
-    while (!tid) usleep(1000);
-    await_sleep(tid);
-    expect("drops that failed", errors, 0);
-    expect("waits an old image's handoff ended", out, 0);
-    made[image] = g_made - before;
-    if (!setjmp(g_new_image)) {
-      const auto r = image % 2 ? call(B_execve, program) : call(B_posix_spawn, 0, program, page + 1024);
-      printf("FAIL exec: %d\n", r.err);
-      exit(1);
-    }
+  static int image, made;
+  static std::atomic<int> tid, out;
+  static std::thread waiter;
+  if (image) {
     expect("the old image's thread ended its wait", out, 1);
     waiter.join();
   }
-  for (int i = 1; i < kImages; ++i) expect("entries made after an exec", made[i], 0);
+  if (image == kImages) exit(finish());
+  tid = out = 0;
+  made = g_made;
+  int errors = 0;
+  waiter = std::thread([] {
+    static thread_local ucontext_t uc;
+    ThreadHost* self = thread_prepare();
+    tid = gettid();
+    call(B_psynch_mutexwait, g_base + 64ull * image);
+    ++out;
+    stop_if_suspended(self, &uc);  // as a call returns: the exec ends the thread here
+  });
+  for (int i = 0; i < kMutexes; ++i)
+    if (i != image) errors += call(B_psynch_mutexdrop, g_base + 64ull * i).err != 0;
+  while (!tid) usleep(1000);
+  await_sleep(tid);
+  expect("drops that failed", errors, 0);
+  expect("waits an old image's handoff ended", out, 0);
+  if (image) expect("entries made after an exec", g_made - made, 0);
+  const auto r = image++ % 2 ? call(B_execve, g_program) : call(B_posix_spawn, 0, g_program, g_program + 1024);
+  printf("FAIL exec: %d\n", r.err);
+  waiter.detach();  // it may still wait, and exit destroys the object
+  exit(1);
+}
+
+[[noreturn]] static void test_exec(uint64_t base) {
+  g_base = base;
+  install_signal_handlers();
+  thread_prepare();
+  g_program = guest_pages(16384);
+  put_text(g_program, "/program");
+  char host[path::kMax];
+  expect("the program's path", path::resolve("/program", true, host), 0);
+  close(open(host, O_CREAT | O_WRONLY, 0755));
+  auto* attr = reinterpret_cast<uint16_t*>(g_program + 512);
+  *attr = 0x40;  // POSIX_SPAWN_SETEXEC
+  auto* desc = reinterpret_cast<uint64_t*>(g_program + 1024);
+  desc[0] = 256, desc[1] = g_program + 512;
+  run_image();
 }
 
 int main() {
@@ -171,6 +178,5 @@ int main() {
   threads::g_blocking_enter = enter;
   threads::g_blocking_leave = leave;
 
-  test_exec(base);
-  return finish();
+  test_exec(base);  // ends the test
 }
