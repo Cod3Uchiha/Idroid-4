@@ -24,6 +24,9 @@ raw marked poll vs nocancel: poll=-4 nocancel=1
 raw marked ulock cancel_pt vs plain: cancel_pt=-4 plain=0
 raw disabled read then re-enabled: dis=0 read=1 en=0 read=-4 ack=0 after=1
 raw marked semwait_signal precedence: bad=-22 empty_mut=-4 mut_sig=1 ready=0 left=0
+raw marked ulock_wait errno vs no_errno: errno=(4,c=1) no_errno=(4,c=1)
+raw marked ulock_wait2 errno vs no_errno: errno=(4,c=1) no_errno=(4,c=1)
+raw blocked ulock_wait no_errno: x0=-4 c=0
 child thread inherits disable: 0
 fork clears UT_CANCELDISABLE: exit=0
 fork clears UT_CANCEL: exit=0
@@ -34,4 +37,7 @@ cancel blocked pipe read: cancel=0 join=0 canceled=yes
 cancel blocked cond_wait cleanup: cancel=0 join=0 cleanup=1 unlocked=1 canceled=yes
 cancel blocked pthread_join: cancel=0 join=0 canceled=yes sleeper_join=0 sleeper_val=1
 self cancel cleanup: join=0 cleanup=1 canceled=yes
+cancel blocked open O_EXLOCK: cancel=0 join=0 canceled=yes
+cancel blocked fifo open: mkfifo=0 cancel=0 join=0 canceled=yes
+cancel cleanup blocking read_nocancel: ok=16/16
 end: reached

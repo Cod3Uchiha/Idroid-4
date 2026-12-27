@@ -6,26 +6,38 @@
 // pthread_join behavior on sleeping and blocked threads.
 
 #include <errno.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "abi.h"
 
+#ifndef SYS_ulock_wait2
+#define SYS_ulock_wait2 544
+#endif
+
 extern int __pthread_markcancel(int thread_port);
 extern int __pthread_canceled(int action);
 
-// Raw arm64 Darwin BSD syscall so libc's cancelable wrappers do not exit the thread
-// when probing kernel-level __pthread_testcancel(1) vs _nocancel behavior directly.
-static int64_t raw_bsd(int num, uint64_t a0, uint64_t a1, uint64_t a2,
-                       uint64_t a3, uint64_t a4, uint64_t a5) {
+struct RawRes {
+  int64_t x0;
+  int carry;
+};
+
+// Raw arm64 Darwin BSD syscall returning x0 and carry separately so tests can distinguish
+// errno-in-carry (carry=1, x0=+errno) from ULF_NO_ERRNO (carry=0, x0=-errno).
+static struct RawRes raw_bsd_full(int num, uint64_t a0, uint64_t a1, uint64_t a2,
+                                  uint64_t a3, uint64_t a4, uint64_t a5) {
   register uint64_t x0 __asm__("x0") = a0;
   register uint64_t x1 __asm__("x1") = a1;
   register uint64_t x2 __asm__("x2") = a2;
@@ -40,7 +52,16 @@ static int64_t raw_bsd(int num, uint64_t a0, uint64_t a1, uint64_t a2,
       : "+r"(x0), "+r"(x1), [c] "=r"(carry)
       : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x16)
       : "memory", "cc");
-  return carry ? -(int64_t)x0 : (int64_t)x0;
+  struct RawRes r = { (int64_t)x0, (int)carry };
+  return r;
+}
+
+// Raw arm64 Darwin BSD syscall so libc's cancelable wrappers do not exit the thread
+// when probing kernel-level __pthread_testcancel(1) vs _nocancel behavior directly.
+static int64_t raw_bsd(int num, uint64_t a0, uint64_t a1, uint64_t a2,
+                       uint64_t a3, uint64_t a4, uint64_t a5) {
+  struct RawRes r = raw_bsd_full(num, a0, a1, a2, a3, a4, a5);
+  return r.carry ? -r.x0 : r.x0;
 }
 
 static int call_markcancel(int port) {
@@ -155,6 +176,96 @@ static void* semwait_precedence_worker(void* arg) {
   semaphore_destroy(mach_task_self(), mutex);
   mach_port_deallocate(mach_task_self(), self);
   return NULL;
+}
+
+// 3c. ulock_wait / ulock_wait2 with ULF_WAIT_CANCEL_POINT and ULF_NO_ERRNO:
+// record x0 and carry separately for both pending-at-entry and mid-wait cancellation.
+struct UlockNoErrnoEntryRes {
+  struct RawRes wait_errno;
+  struct RawRes wait_no_errno;
+  struct RawRes wait2_errno;
+  struct RawRes wait2_no_errno;
+};
+
+static void* ulock_no_errno_entry_worker(void* arg) {
+  struct UlockNoErrnoEntryRes* out = (struct UlockNoErrnoEntryRes*)arg;
+  uint32_t self = mach_thread_self();
+  uint32_t uword = 1;
+  const uint32_t kCancelPt = 0x00020000u;
+  const uint32_t kNoErrno = 0x01000000u;
+  (void)raw_bsd(SYS___pthread_markcancel, self, 0, 0, 0, 0, 0);
+  out->wait_errno = raw_bsd_full(SYS_ulock_wait, 1u | kCancelPt, (uint64_t)&uword, 999, 1000, 0, 0);
+  out->wait_no_errno =
+      raw_bsd_full(SYS_ulock_wait, 1u | kCancelPt | kNoErrno, (uint64_t)&uword, 999, 1000, 0, 0);
+  out->wait2_errno =
+      raw_bsd_full(SYS_ulock_wait2, 1u | kCancelPt, (uint64_t)&uword, 999, 1000000, 0, 0);
+  out->wait2_no_errno = raw_bsd_full(SYS_ulock_wait2, 1u | kCancelPt | kNoErrno, (uint64_t)&uword,
+                                     999, 1000000, 0, 0);
+  (void)raw_bsd(SYS___pthread_canceled, 0, 0, 0, 0, 0, 0);
+  mach_port_deallocate(mach_task_self(), self);
+  return NULL;
+}
+
+struct UlockNoErrnoBlockedCtx {
+  _Atomic uint32_t port;
+  uint32_t uword;
+  struct RawRes res;
+};
+
+static void* ulock_no_errno_blocked_worker(void* arg) {
+  struct UlockNoErrnoBlockedCtx* c = (struct UlockNoErrnoBlockedCtx*)arg;
+  uint32_t self = mach_thread_self();
+  const uint32_t kCancelPt = 0x00020000u;
+  const uint32_t kNoErrno = 0x01000000u;
+  atomic_store_explicit(&c->port, self, memory_order_release);
+  c->res = raw_bsd_full(SYS_ulock_wait, 1u | kCancelPt | kNoErrno, (uint64_t)&c->uword, 1,
+                        5000000u, 0, 0);
+  (void)raw_bsd(SYS___pthread_canceled, 0, 0, 0, 0, 0, 0);
+  mach_port_deallocate(mach_task_self(), self);
+  return NULL;
+}
+
+// 5h. Thread blocked in open(..., O_EXLOCK) while another descriptor holds the lock.
+struct OpenCancelCtx {
+  const char* path;
+  int flags;
+  _Atomic int started;
+};
+
+static void* open_cancel_worker(void* arg) {
+  struct OpenCancelCtx* c = (struct OpenCancelCtx*)arg;
+  atomic_store_explicit(&c->started, 1, memory_order_release);
+  int fd = open(c->path, c->flags);
+  if (fd >= 0) close(fd);
+  pthread_testcancel();
+  return (void*)0xbad;
+}
+
+// 5i. Cleanup handler performing a blocking non-cancelable read after cancellation.
+struct CleanupReadCtx {
+  int block_fd;
+  int cleanup_fd;
+  _Atomic int started;
+  _Atomic int in_cleanup;
+  int64_t read_ret;
+  char got;
+};
+
+static void cleanup_blocking_read(void* arg) {
+  struct CleanupReadCtx* c = (struct CleanupReadCtx*)arg;
+  atomic_store_explicit(&c->in_cleanup, 1, memory_order_release);
+  c->read_ret = raw_bsd(SYS_read_nocancel, (uint64_t)c->cleanup_fd, (uint64_t)&c->got, 1, 0, 0, 0);
+}
+
+static void* cleanup_read_worker(void* arg) {
+  struct CleanupReadCtx* c = (struct CleanupReadCtx*)arg;
+  pthread_cleanup_push(cleanup_blocking_read, c);
+  atomic_store_explicit(&c->started, 1, memory_order_release);
+  char ch = 0;
+  (void)read(c->block_fd, &ch, 1);
+  pthread_testcancel();
+  pthread_cleanup_pop(0);
+  return (void*)0xbad;
 }
 
 static void* dead_port_worker(void* arg) {
@@ -383,6 +494,29 @@ int main(void) {
   REC("raw marked semwait_signal precedence", "bad=%lld empty_mut=%lld mut_sig=%lld ready=%lld left=%lld",
       (long long)sw[0], (long long)sw[1], (long long)sw[2], (long long)sw[3], (long long)sw[4]);
 
+  struct UlockNoErrnoEntryRes ul = {0};
+  pthread_create(&t, NULL, ulock_no_errno_entry_worker, &ul);
+  pthread_join(t, NULL);
+  REC("raw marked ulock_wait errno vs no_errno",
+      "errno=(%lld,c=%d) no_errno=(%lld,c=%d)",
+      (long long)ul.wait_errno.x0, ul.wait_errno.carry,
+      (long long)ul.wait_no_errno.x0, ul.wait_no_errno.carry);
+  REC("raw marked ulock_wait2 errno vs no_errno",
+      "errno=(%lld,c=%d) no_errno=(%lld,c=%d)",
+      (long long)ul.wait2_errno.x0, ul.wait2_errno.carry,
+      (long long)ul.wait2_no_errno.x0, ul.wait2_no_errno.carry);
+  {
+    struct UlockNoErrnoBlockedCtx uctx = { 0, 1, {0, 0} };
+    pthread_create(&t, NULL, ulock_no_errno_blocked_worker, &uctx);
+    uint32_t port = 0;
+    while ((port = atomic_load_explicit(&uctx.port, memory_order_acquire)) == 0) sched_yield();
+    usleep(20000);
+    (void)call_markcancel((int)port);
+    pthread_join(t, NULL);
+    REC("raw blocked ulock_wait no_errno", "x0=%lld c=%d",
+        (long long)uctx.res.x0, uctx.res.carry);
+  }
+
   // 5. New thread does not inherit UT_CANCELDISABLE.
   (void)call_canceled(2);
   int child_res = 99;
@@ -539,6 +673,71 @@ int main(void) {
     int jr = pthread_join(t, &ret);
     REC("self cancel cleanup", "join=%d cleanup=%d canceled=%s",
         jr, ran, ret == PTHREAD_CANCELED ? "yes" : "no");
+  }
+
+  // 7h. Blocked in open(..., O_EXLOCK) while another descriptor holds the lock.
+  {
+    char path[128];
+    snprintf(path, sizeof path, "/tmp/idroid_abi_pc_exlock_%d", (int)getpid());
+    unlink(path);
+    int holder = open(path, O_RDWR | O_CREAT | O_TRUNC | O_EXLOCK, 0600);
+    struct OpenCancelCtx ctx = { path, O_RDONLY | O_EXLOCK, 0 };
+    pthread_create(&t, NULL, open_cancel_worker, &ctx);
+    while (!atomic_load_explicit(&ctx.started, memory_order_acquire)) sched_yield();
+    usleep(20000);
+    int cr = pthread_cancel(t);
+    ret = NULL;
+    int jr = pthread_join(t, &ret);
+    if (holder >= 0) close(holder);
+    unlink(path);
+    REC("cancel blocked open O_EXLOCK", "cancel=%d join=%d canceled=%s",
+        cr, jr, ret == PTHREAD_CANCELED ? "yes" : "no");
+  }
+
+  // 7i. Blocked in open(fifo, O_RDONLY) on a FIFO with no writer.
+  {
+    char path[128];
+    snprintf(path, sizeof path, "/tmp/idroid_abi_pc_fifo_%d", (int)getpid());
+    unlink(path);
+    int mf = mkfifo(path, 0600);
+    struct OpenCancelCtx ctx = { path, O_RDONLY, 0 };
+    pthread_create(&t, NULL, open_cancel_worker, &ctx);
+    while (!atomic_load_explicit(&ctx.started, memory_order_acquire)) sched_yield();
+    usleep(20000);
+    int cr = pthread_cancel(t);
+    ret = NULL;
+    int jr = pthread_join(t, &ret);
+    unlink(path);
+    REC("cancel blocked fifo open", "mkfifo=%d cancel=%d join=%d canceled=%s",
+        mf, cr, jr, ret == PTHREAD_CANCELED ? "yes" : "no");
+  }
+
+  // 7j. Cleanup handler performing a blocking read_nocancel right after cancellation.
+  {
+    const int kRounds = 16;
+    int ok = 0;
+    for (int i = 0; i < kRounds; ++i) {
+      int bp[2], cp[2];
+      if (pipe(bp) != 0 || pipe(cp) != 0) break;
+      struct CleanupReadCtx ctx = { bp[0], cp[0], 0, 0, -99, 0 };
+      pthread_create(&t, NULL, cleanup_read_worker, &ctx);
+      while (!atomic_load_explicit(&ctx.started, memory_order_acquire)) sched_yield();
+      usleep(i == 0 ? 10000 : 1000);
+      int cr = pthread_cancel(t);
+      while (!atomic_load_explicit(&ctx.in_cleanup, memory_order_acquire)) sched_yield();
+      usleep(2000);
+      char msg = 'K';
+      (void)write(cp[1], &msg, 1);
+      ret = NULL;
+      int jr = pthread_join(t, &ret);
+      close(bp[0]);
+      close(bp[1]);
+      close(cp[0]);
+      close(cp[1]);
+      if (cr == 0 && jr == 0 && ret == PTHREAD_CANCELED && ctx.read_ret == 1 && ctx.got == 'K')
+        ++ok;
+    }
+    REC("cancel cleanup blocking read_nocancel", "ok=%d/%d", ok, kRounds);
   }
 
   ABI_END();

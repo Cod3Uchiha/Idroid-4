@@ -883,11 +883,42 @@ int thread_resume_port(uint32_t port) {
   return thread_resume_locked(th);
 }
 
+static void wait_cancel_wake(uint32_t* cancel_flags, uint32_t expected) {
+  const int saved = errno;
+  syscall(SYS_futex, cancel_flags, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+  errno = saved;
+}
+
+static void notify_cancel_wake(uint32_t* cancel_flags) {
+  const int saved = errno;
+  syscall(SYS_futex, cancel_flags, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+  errno = saved;
+}
+
+static void drain_cancel_signal() {
+  const int saved = errno;
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, kCancelSignal);
+  const timespec zero{0, 0};
+  for (;;) {
+    const int r = sigtimedwait(&set, nullptr, &zero);
+    if (r == kCancelSignal) continue;
+    if (r < 0 && errno == EINTR) continue;
+    break;
+  }
+  errno = saved;
+}
+
 bool thread_markcancel_port(uint32_t port) {
   return thread_with_port(
       port,
       [](ThreadHost* th, void*) {
         if (!pthread_cancel::mark_cancel(&th->cancel_flags)) return;
+        struct WakeDone {
+          uint32_t* flags;
+          ~WakeDone() { pthread_cancel::finish_cancel_wake(flags); }
+        } wake_done{&th->cancel_flags};
         // Pair seq_cst load of location_wait with the waiter's seq_cst store before checking
         // cancel_flags so no futex wait can miss the cancellation wake.
         if (auto* word = __atomic_load_n(&th->location_wait, __ATOMIC_SEQ_CST)) {
@@ -2246,6 +2277,9 @@ void install_signal_handlers() {
   if (sigaction(kTerminateSignal, &sa, nullptr) != 0) fatal("sigaction %d", kTerminateSignal);
   if (sigaction(kCancelSignal, &sa, nullptr) != 0) fatal("sigaction %d", kCancelSignal);
   pthread_cancel::g_cancel_syscall = idroid_cancel_syscall;
+  pthread_cancel::g_wait_cancel_wake = wait_cancel_wake;
+  pthread_cancel::g_notify_cancel_wake = notify_cancel_wake;
+  pthread_cancel::g_drain_cancel_signal = drain_cancel_signal;
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);

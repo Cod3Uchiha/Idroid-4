@@ -606,22 +606,33 @@ int reopen_last_slot(int path, int flags) {
   return result;
 }
 
+// Issues a potentially blocking open via the zero-window cancelable syscall helper when
+// inside an active CancelPointGuard (open/openat), keeping nonblocking and _nocancel
+// opens on ordinary libc open().
+int cancelable_open(const char* name, int flags, mode_t mode = 0) {
+  if (!(flags & (O_NONBLOCK | O_PATH | O_DIRECTORY)) && pthread_cancel::use_cancel_syscall()) {
+    return static_cast<int>(pthread_cancel::raw_or_cancel(
+        SYS_openat, AT_FDCWD, reinterpret_cast<long>(name), flags, static_cast<long>(mode)));
+  }
+  return open(name, flags, mode);
+}
+
 // open(), telling an FSEvents watcher whether it made the file, which a look beforehand cannot:
 // another process may make or remove it in between. created is the caller's guess, tried first and
 // kept where nobody watches or only the host could tell.
 int open_telling(const char* name, int flags, mode_t mode, bool& created) {
   if (!(flags & O_CREAT) || (flags & (O_PATH | O_DIRECTORY)) || !fsevents::wanted(fsevents::kCreateFile) ||
       !strncmp(name, "/dev/", 5))
-    return open(name, flags, mode);
+    return cancelable_open(name, flags, mode);
   bool make = created || (flags & O_EXCL);
   for (int i = 0; i < 32; ++i, make = !make) {
     if (make) {
-      const int fd = open(name, flags | O_EXCL, mode);
+      const int fd = cancelable_open(name, flags | O_EXCL, mode);
       if (fd >= 0) created = true;
       if (fd >= 0 || errno != EEXIST || (flags & O_EXCL)) return fd;
       continue;
     }
-    const int fd = open(name, flags & ~O_CREAT);
+    const int fd = cancelable_open(name, flags & ~O_CREAT);
     if (fd < 0) {
       if (errno == ENOENT) continue;  // none, removed meanwhile, or a link to nothing
       return -1;
@@ -634,7 +645,7 @@ int open_telling(const char* name, int flags, mode_t mode, bool& created) {
     errno = EISDIR;
     return -1;
   }
-  return open(name, flags, mode);  // a link to nothing, which O_EXCL does not follow
+  return cancelable_open(name, flags, mode);  // a link to nothing, which O_EXCL does not follow
 }
 
 // For an ordinary destructive open, pin the inode before checking the
@@ -730,7 +741,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
   int fd;
   {
     threads::BlockingGuard bg(!(reopen & (O_NONBLOCK | O_PATH | O_DIRECTORY)));
-    fd = open(link, reopen);
+    fd = cancelable_open(link, reopen);
   }
   int error = errno;
   Hold hold(g_open_lock);
@@ -841,13 +852,20 @@ int wait_open(ThreadHost* th, int child, int receiver) {
     int result = proc::wait_helper(child, &status, true);
     if (result == child) return WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
     if (result < 0 && errno != EINTR) return errno;
-    if (guest_signal_has_pending(th)) {
+    if (guest_signal_has_pending(th) ||
+        (th && pthread_cancel::should_cancel_active(&th->cancel_flags))) {
       kill(child, SIGKILL);
       while (proc::wait_helper(child, &status) < 0 && errno == EINTR) {}
       return EINTR;
     }
-    // Bound the gap if the signal arrived just before entering poll.
-    poll(&event, 1, 20);
+    // Bound the gap if a guest signal arrived just before entering poll.
+    if (pthread_cancel::use_cancel_syscall()) {
+      timespec ts{0, 20000000L};
+      pthread_cancel::raw_or_cancel(SYS_ppoll, reinterpret_cast<long>(&event), 1,
+                                    reinterpret_cast<long>(&ts), 0, 0);
+    } else {
+      poll(&event, 1, 20);
+    }
   }
 }
 
@@ -1017,7 +1035,7 @@ Sys do_open_impl(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode
       return Sys::fail(d::EACCES_);
     threads::BlockingGuard bg(!(lflags & O_NONBLOCK));
     forced_cloexec = true;
-    return host(open(fifo, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
+    return host(cancelable_open(fifo, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
   }
   // Android creates a fresh report for one confirmed check. Never open a guest-provided
   // path, create the file here, or allow later writes to follow a replacement.

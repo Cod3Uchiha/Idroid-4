@@ -811,7 +811,13 @@ ssize_t icmp_recv_packet(int fd, uint8_t* dst_buf, size_t dst_cap, int flags,
   msg.msg_control = cbuf;
   msg.msg_controllen = sizeof cbuf;
 
-  ssize_t r = recvmsg(fd, &msg, flags | MSG_TRUNC);
+  auto do_recvmsg = [&] {
+    return pthread_cancel::use_cancel_syscall()
+               ? static_cast<ssize_t>(pthread_cancel::raw_or_cancel(
+                     SYS_recvmsg, fd, reinterpret_cast<long>(&msg), flags | MSG_TRUNC))
+               : recvmsg(fd, &msg, flags | MSG_TRUNC);
+  };
+  ssize_t r = do_recvmsg();
   int saved_err = r < 0 ? errno : 0;
   // When IP_RECVERR is enabled, an intermediate router's ICMP Time Exceeded sits in MSG_ERRQUEUE
   // and may also leave a pending socket error on normal recvmsg; check MSG_ERRQUEUE first.
@@ -887,7 +893,7 @@ ssize_t icmp_recv_packet(int fd, uint8_t* dst_buf, size_t dst_cap, int flags,
         saved_err == ECONNREFUSED || saved_err == EPROTO) {
       msg.msg_namelen = sizeof src_sa;
       msg.msg_controllen = sizeof cbuf;
-      r = recvmsg(fd, &msg, flags | MSG_TRUNC);
+      r = do_recvmsg();
       if (r < 0) saved_err = errno;
     }
     if (r < 0) {

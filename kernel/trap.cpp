@@ -180,6 +180,9 @@ static void call(ucontext_t* uc) {
   Sys r;
   if (__builtin_expect(cancelable, 0)) {
     pthread_cancel::CancelPointGuard cancel_guard(&c.th->cancel_flags);
+    // XNU's __pthread_testcancel(1) calls unix_syscall_return(EINTR) directly (carry=1, x0=EINTR)
+    // even for ulock_wait/ulock_wait2 with ULF_NO_ERRNO, while mid-wait interruption goes through
+    // ulock_result (carry=0, x0=-EINTR); verified against XNU in tests/abi/expected/pthread_cancel.txt.
     r = cancel_guard.should_cancel_now() ? Sys::fail(darwin::EINTR_) : bsd(c, n, a);
   } else {
     r = bsd(c, n, a);
