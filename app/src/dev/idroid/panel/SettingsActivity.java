@@ -3803,7 +3803,7 @@ public final class SettingsActivity extends Activity {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
-        if (Installer.busy() || new InstallJobs(current.home(this)).guestBusy()) {
+        if (Installer.busy()) {
             android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
             return;
         }

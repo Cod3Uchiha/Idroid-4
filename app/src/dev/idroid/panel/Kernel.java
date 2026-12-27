@@ -640,7 +640,11 @@ final class Kernel {
         final IOException[] ioErr = new IOException[1];
         final InterruptedException[] intErr = new InterruptedException[1];
         WatchActivity.locked(c, () -> {
-            if (new InstallJobs(d.home(c)).guestBusy()) {
+            // Only refuse repair for a pending guest IPA transaction while the guest is
+            // actually running; if the guest is already offline it cannot drain inbox/txn
+            // directories and may need permission repair before booting again.
+            final boolean running = (stats != null || panelAnswers(c));
+            if (running && new InstallJobs(d.home(c)).guestBusy()) {
                 ioErr[0] = new IOException(c.getString(R.string.settings_delete_system_installing));
                 return null;
             }
