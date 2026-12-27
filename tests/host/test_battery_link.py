@@ -69,8 +69,11 @@ STUBS = {
         public LocalSocketAddress(String name, Namespace ns) {}
     """,
     "android.net.LocalSocket": """
+        public static final Object gate = new Object();
         public static int connectAttempts;
         public static boolean failConnect;
+        public static boolean holdConnect;
+        public static boolean parkedInConnect;
         public static final java.util.List<byte[]> writes =
                 java.util.Collections.synchronizedList(new java.util.ArrayList<>());
         private volatile boolean closed;
@@ -89,9 +92,23 @@ STUBS = {
                 return -1;
             }
         };
-        public synchronized void connect(LocalSocketAddress addr) throws java.io.IOException {
-            ++connectAttempts;
-            if (failConnect) throw new java.io.IOException("not ready");
+        public void connect(LocalSocketAddress addr) throws java.io.IOException {
+            synchronized (gate) {
+                ++connectAttempts;
+                parkedInConnect = true;
+                gate.notifyAll();
+                try {
+                    while (holdConnect) {
+                        try { gate.wait(); } catch (InterruptedException e) {
+                            throw new java.io.IOException("interrupted", e);
+                        }
+                    }
+                    if (failConnect) throw new java.io.IOException("not ready");
+                } finally {
+                    parkedInConnect = false;
+                    gate.notifyAll();
+                }
+            }
         }
         public Credentials getPeerCredentials() { return new Credentials(1000); }
         public java.io.OutputStream getOutputStream() { return out; }
@@ -107,30 +124,17 @@ STUBS = {
         public static int w(String tag, String msg, Throwable t) { return 0; }
     """,
     "dev.idroid.panel.Device": """
-        public enum Device {
-            PHONE(true), WATCH(false), MAC(false);
-            static volatile Device active = PHONE;
-            private final boolean isIos;
-            Device(boolean isIos) { this.isIos = isIos; }
-            boolean ios() { return isIos; }
-            static Device current(android.content.Context c) { return active; }
-            java.io.File home(android.content.Context c) { return c.getFilesDir(); }
-        }
-    """.replace("public enum Device {", "PHONE(true), WATCH(false), MAC(false);\n").replace(
-        "PHONE(true), WATCH(false), MAC(false);\n\n            static", "PHONE(true), WATCH(false), MAC(false);\n            static"
-    ),
+        PHONE(true), WATCH(false), MAC(false);
+        static volatile Device active = PHONE;
+        private final boolean isIos;
+        Device(boolean isIos) { this.isIos = isIos; }
+        boolean ios() { return isIos; }
+        static Device current(android.content.Context c) { return active; }
+        java.io.File home(android.content.Context c) { return c.getFilesDir(); }
+    """,
     "dev.idroid.panel.LocationLink": "static final int MAGIC = 0x434c4449;",
     "dev.idroid.panel.BootWait": "static long retryDelayMs(int attempt, long base) { return 50; }",
 }
-STUBS["dev.idroid.panel.Device"] = """
-    PHONE(true), WATCH(false), MAC(false);
-    static volatile Device active = PHONE;
-    private final boolean isIos;
-    Device(boolean isIos) { this.isIos = isIos; }
-    boolean ios() { return isIos; }
-    static Device current(android.content.Context c) { return active; }
-    java.io.File home(android.content.Context c) { return c.getFilesDir(); }
-"""
 
 DRIVER = """package dev.idroid.panel;
 import android.content.Context;
@@ -196,23 +200,41 @@ public class BatteryLinkReplay {
                         + LocalSocket.connectAttempts + ")");
 
         // 2. Now switch to iOS and deliver battery AFTER location was inserted into `last`.
-        // Reconnect must send the battery record (40 bytes, IDBT) before location (16 bytes, IDLC).
+        // Hold the first connect attempt in LocalSocket.connect() so battery is guaranteed to be
+        // inserted after location was popped and before reconnect runs (no timing race).
         Device.active = Device.PHONE;
-        LocalSocket.failConnect = false;
-        // Post a fresh location first so both magics are fresh when the first connection opens.
-        LocalSocket.failConnect = true;
+        synchronized (LocalSocket.gate) {
+            LocalSocket.failConnect = true;
+            LocalSocket.holdConnect = true;
+        }
         BatteryLink.post(app, locationRecord(31.3));
-        Thread.sleep(80);
-        int beforeAttempts = LocalSocket.connectAttempts;
-        check(beforeAttempts >= 1, "iOS location should attempt connection");
-        // Insert battery record into `last` AFTER location, then let reconnect succeed.
-        LocalSocket.failConnect = false;
+        synchronized (LocalSocket.gate) {
+            long deadline = System.currentTimeMillis() + 5000;
+            while (!LocalSocket.parkedInConnect || LocalSocket.connectAttempts < 1) {
+                long left = deadline - System.currentTimeMillis();
+                check(left > 0, "timed out waiting for first iOS connect attempt");
+                LocalSocket.gate.wait(left);
+            }
+        }
         java.lang.reflect.Method pub = BatteryLink.class.getDeclaredMethod("publish", Intent.class);
         pub.setAccessible(true);
         java.lang.reflect.Field instField = BatteryLink.class.getDeclaredField("instance");
         instField.setAccessible(true);
         BatteryLink inst = (BatteryLink) instField.get(null);
+        // Insert battery record into `last` while attempt #1 is parked, then fail attempt #1 so
+        // lost(null) re-marks both cached records fresh for reconnect attempt #2.
         pub.invoke(inst, batteryIntent(77));
+        synchronized (LocalSocket.gate) {
+            LocalSocket.holdConnect = false;
+            LocalSocket.gate.notifyAll();
+            long deadline = System.currentTimeMillis() + 5000;
+            while (LocalSocket.parkedInConnect) {
+                long left = deadline - System.currentTimeMillis();
+                check(left > 0, "timed out waiting for first connect attempt to fail");
+                LocalSocket.gate.wait(left);
+            }
+            LocalSocket.failConnect = false;
+        }
         BatteryLink.poke();
 
         byte[] first = waitForWrite(1);
