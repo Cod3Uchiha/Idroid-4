@@ -295,6 +295,22 @@ enum GuestIrisinInstaller {
         progress["downloaded_bytes"] = received
         if total > 0 {
             progress["total_bytes"] = total
+            progress["progress_permille"] = Int(min(1000, max(0, (received * 1000) / total)))
+        }
+        progressLock.unlock()
+    }
+
+    static func updatePackageProgress(detail: String?, progressPermille: Int?) {
+        progressLock.lock()
+        if let detail, !detail.isEmpty {
+            progress["detail"] = detail
+        }
+        if let progressPermille {
+            let clamped = min(1000, max(0, progressPermille))
+            let prev = progress["progress_permille"] as? Int ?? -1
+            if clamped >= prev {
+                progress["progress_permille"] = clamped
+            }
         }
         progressLock.unlock()
     }

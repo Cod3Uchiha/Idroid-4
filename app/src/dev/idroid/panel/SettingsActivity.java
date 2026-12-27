@@ -1731,6 +1731,13 @@ public final class SettingsActivity extends Activity {
                 getString(R.string.settings_bootstrap_phase_preparing), 14, ui.textPrimary);
         android.widget.ProgressBar bar = ui.progress(progressView, dp(12));
         bar.setIndeterminate(true);
+        TextView detailLabel = ui.label(progressView, "", 12, ui.textSecondary);
+        detailLabel.setMaxLines(2);
+        detailLabel.setEllipsize(TextUtils.TruncateAt.END);
+        detailLabel.setVisibility(View.GONE);
+        LinearLayout.LayoutParams detailLp = (LinearLayout.LayoutParams) detailLabel.getLayoutParams();
+        detailLp.topMargin = dp(8);
+        detailLabel.setLayoutParams(detailLp);
 
         Dialogs.Modal progress = Dialogs.builder(this)
                 .setTitle(R.string.settings_bootstrap_install_title)
@@ -1760,7 +1767,7 @@ public final class SettingsActivity extends Activity {
                         DaemonClient.BootstrapStatus status = client.bootstrapStatus(DaemonClient.PROBE_TIMEOUT_MS);
                         runOnUiThread(() -> {
                             if (!isFinishing() && !isDestroyed() && progress.isShowing()) {
-                                updateBootstrapProgressUi(status, statusLabel, bar);
+                                updateBootstrapProgressUi(status, statusLabel, detailLabel, bar);
                             }
                         });
                     } catch (IOException ignored) {
@@ -1780,7 +1787,7 @@ public final class SettingsActivity extends Activity {
             try {
                 result = client.installBootstrap(layout, alsoOwnGoal, null, status -> runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed() && progress.isShowing()) {
-                        updateBootstrapProgressUi(status, statusLabel, bar);
+                        updateBootstrapProgressUi(status, statusLabel, detailLabel, bar);
                     }
                 }));
             } catch (IOException e) {
@@ -1821,8 +1828,10 @@ public final class SettingsActivity extends Activity {
     }
 
     private void updateBootstrapProgressUi(DaemonClient.BootstrapStatus status,
-                                           TextView statusLabel, android.widget.ProgressBar bar) {
+                                           TextView statusLabel, TextView detailLabel,
+                                           android.widget.ProgressBar bar) {
         if (status == null) return;
+        String detail = status.detail;
         switch (status.phase) {
             case "preparing":
                 bar.setIndeterminate(true);
@@ -1834,33 +1843,51 @@ public final class SettingsActivity extends Activity {
                     int permille = (int) Math.max(0L, Math.min(1000L,
                             (status.downloadedBytes * 1000L) / status.totalBytes));
                     bar.setProgress(permille);
+                    int pct = permille / 10;
                     String currentBytes = android.text.format.Formatter.formatShortFileSize(this, status.downloadedBytes);
                     String totalBytes = android.text.format.Formatter.formatShortFileSize(this, status.totalBytes);
                     statusLabel.setText(getString(R.string.settings_bootstrap_phase_downloading_progress,
-                            currentBytes, totalBytes));
+                            currentBytes, totalBytes) + " (" + pct + "%)");
                 } else {
                     bar.setIndeterminate(true);
                     statusLabel.setText(R.string.settings_bootstrap_phase_downloading);
                 }
                 break;
             case "extracting":
-                bar.setIndeterminate(true);
+                bar.setIndeterminate(false);
+                bar.setProgress(700);
                 statusLabel.setText(R.string.settings_bootstrap_phase_extracting);
                 break;
             case "installing":
-                bar.setIndeterminate(true);
+                bar.setIndeterminate(false);
+                bar.setProgress(850);
                 statusLabel.setText(R.string.settings_bootstrap_phase_installing);
                 break;
             case "firmware":
-                bar.setIndeterminate(true);
+                bar.setIndeterminate(false);
+                bar.setProgress(950);
                 statusLabel.setText(R.string.settings_bootstrap_phase_firmware);
                 break;
             case "packages":
-                bar.setIndeterminate(true);
-                statusLabel.setText(R.string.settings_bootstrap_phase_packages);
+                if (status.progressPermille >= 0) {
+                    bar.setIndeterminate(false);
+                    int permille = Math.max(0, Math.min(1000, status.progressPermille));
+                    bar.setProgress(permille);
+                    int pct = permille / 10;
+                    statusLabel.setText(getString(R.string.settings_bootstrap_phase_packages) + " (" + pct + "%)");
+                } else {
+                    bar.setIndeterminate(true);
+                    statusLabel.setText(R.string.settings_bootstrap_phase_packages);
+                }
                 break;
             default:
                 break;
+        }
+        if (detail != null && !detail.isEmpty()) {
+            detailLabel.setText(detail);
+            detailLabel.setVisibility(View.VISIBLE);
+        } else {
+            detailLabel.setVisibility(View.GONE);
         }
     }
 

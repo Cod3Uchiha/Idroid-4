@@ -109,11 +109,45 @@ static double vp_now(void) {
 /// itself without racing the child it is still waiting for, and an eval that
 /// timed out would otherwise leave the worker one descriptor short each time
 /// until it could no longer accept a connection.
-static int vp_pump(int input_fd, const char *input, int output_fd, struct vp_buffer *output,
-                   int errors_fd, struct vp_buffer *errors, double timeout) {
+struct vp_line_feeder {
+    char buf[1024];
+    size_t len;
+    bool is_stderr;
+    vp_line_callback_t callback;
+    void *context;
+};
+
+static void vp_line_feeder_push(struct vp_line_feeder *f, const char *data, size_t count) {
+    if (!f || !f->callback) return;
+    for (size_t i = 0; i < count; i++) {
+        char c = data[i];
+        if (c == '\n' || c == '\r') {
+            if (f->len > 0) {
+                f->buf[f->len] = '\0';
+                f->callback(f->buf, f->is_stderr, f->context);
+                f->len = 0;
+            }
+        } else if (f->len + 1 < sizeof(f->buf)) {
+            f->buf[f->len++] = c;
+        }
+    }
+}
+
+static void vp_line_feeder_flush(struct vp_line_feeder *f) {
+    if (!f || !f->callback || f->len == 0) return;
+    f->buf[f->len] = '\0';
+    f->callback(f->buf, f->is_stderr, f->context);
+    f->len = 0;
+}
+
+static int vp_pump_lines(int input_fd, const char *input, int output_fd, struct vp_buffer *output,
+                         int errors_fd, struct vp_buffer *errors, double timeout,
+                         vp_line_callback_t on_line, void *context) {
     int result = 0;
     size_t written = 0;
     size_t remaining = input ? strlen(input) : 0;
+    struct vp_line_feeder out_feeder = {.is_stderr = false, .callback = on_line, .context = context};
+    struct vp_line_feeder err_feeder = {.is_stderr = true, .callback = on_line, .context = context};
     if (input_fd >= 0 && remaining == 0) {
         close(input_fd);
         input_fd = -1;
@@ -178,9 +212,11 @@ static int vp_pump(int input_fd, const char *input, int output_fd, struct vp_buf
             }
             int *source = slots[index] == 1 ? &output_fd : &errors_fd;
             struct vp_buffer *sink = slots[index] == 1 ? output : errors;
+            struct vp_line_feeder *feeder = slots[index] == 1 ? &out_feeder : &err_feeder;
             char bytes[16384];
             ssize_t read_count = read(*source, bytes, sizeof(bytes));
             if (read_count > 0) {
+                if (on_line) vp_line_feeder_push(feeder, bytes, (size_t)read_count);
                 if (sink->length < VP_COLLECT_LIMIT) {
                     if (!vp_buffer_append(sink, bytes, (size_t)read_count)) {
                         result = ENOMEM;
@@ -190,15 +226,25 @@ static int vp_pump(int input_fd, const char *input, int output_fd, struct vp_buf
                 continue;
             }
             if (read_count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (on_line) vp_line_feeder_flush(feeder);
             close(*source);
             *source = -1;
         }
     }
 done:
+    if (on_line) {
+        vp_line_feeder_flush(&out_feeder);
+        vp_line_feeder_flush(&err_feeder);
+    }
     if (input_fd >= 0) close(input_fd);
     if (output_fd >= 0) close(output_fd);
     if (errors_fd >= 0) close(errors_fd);
     return result;
+}
+
+static int vp_pump(int input_fd, const char *input, int output_fd, struct vp_buffer *output,
+                   int errors_fd, struct vp_buffer *errors, double timeout) {
+    return vp_pump_lines(input_fd, input, output_fd, output, errors_fd, errors, timeout, NULL, NULL);
 }
 
 static void vp_reap(pid_t pid, int *status) {
@@ -209,8 +255,9 @@ static void vp_reap(pid_t pid, int *status) {
 
 // MARK: - Running One Program
 
-int vp_spawn_collect(const char *path, const char *const *argv, const char *input,
-                     int *status, char **output, char **errors) {
+int vp_spawn_collect_lines(const char *path, const char *const *argv, const char *input,
+                           int *status, char **output, char **errors,
+                           vp_line_callback_t on_line, void *context) {
     vp_prepare_spawning();
     if (output) *output = NULL;
     if (errors) *errors = NULL;
@@ -260,13 +307,19 @@ int vp_spawn_collect(const char *path, const char *const *argv, const char *inpu
 
     struct vp_buffer collected = {0};
     struct vp_buffer problems = {0};
-    int pumped = vp_pump(in[1], input, out[0], &collected, err[0], &problems, 0);
+    int pumped = vp_pump_lines(in[1], input, out[0], &collected, err[0], &problems, 0,
+                               on_line, context);
     vp_reap(child, status);
     if (output) *output = vp_buffer_finish(&collected);
     else free(collected.data);
     if (errors) *errors = vp_buffer_finish(&problems);
     else free(problems.data);
     return pumped == ETIMEDOUT ? 0 : pumped;
+}
+
+int vp_spawn_collect(const char *path, const char *const *argv, const char *input,
+                     int *status, char **output, char **errors) {
+    return vp_spawn_collect_lines(path, argv, input, status, output, errors, NULL, NULL);
 }
 
 // MARK: - Session Processes

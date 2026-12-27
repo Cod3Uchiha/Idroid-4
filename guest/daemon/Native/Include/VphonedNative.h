@@ -70,6 +70,19 @@ int vp_spawn_collect(const char * _Nonnull path, const char * _Nullable const * 
                      const char * _Nullable input, int * _Nonnull status,
                      char * _Nullable * _Nonnull output, char * _Nullable * _Nonnull errors);
 
+/// Callback invoked for each complete line written to stdout or stderr by
+/// `vp_spawn_collect_lines`.
+typedef void (*vp_line_callback_t)(const char * _Nonnull line, bool is_stderr,
+                                   void * _Nullable context);
+
+/// Same as `vp_spawn_collect`, streaming each complete stdout/stderr line to
+/// `on_line` as it arrives so long-running package operations can publish live
+/// progress.
+int vp_spawn_collect_lines(const char * _Nonnull path, const char * _Nullable const * _Nonnull argv,
+                           const char * _Nullable input, int * _Nonnull status,
+                           char * _Nullable * _Nonnull output, char * _Nullable * _Nonnull errors,
+                           vp_line_callback_t _Nullable on_line, void * _Nullable context);
+
 /// Start a session process on a pseudo-terminal, as a session leader with the
 /// terminal as its controlling one, so job control and ^C work. `program` is
 /// NULL for the built-in REPL or an absolute path to run instead. Returns the

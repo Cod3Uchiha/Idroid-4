@@ -145,12 +145,21 @@ final class DaemonClient {
         final String jbroot;
         final String tag;
         final String message;
+        final String detail;
+        final int progressPermille;
         /** Non-null only when the status belongs to {@code bootstrap.packages}. */
         final List<String> packages;
 
         BootstrapStatus(String phase, String layout, long downloadedBytes, long totalBytes,
                         String version, String jbroot, String tag, String message,
                         List<String> packages) {
+            this(phase, layout, downloadedBytes, totalBytes, version, jbroot, tag, message,
+                    null, -1, packages);
+        }
+
+        BootstrapStatus(String phase, String layout, long downloadedBytes, long totalBytes,
+                        String version, String jbroot, String tag, String message,
+                        String detail, int progressPermille, List<String> packages) {
             this.phase = phase == null ? "idle" : phase;
             this.layout = emptyToNull(layout);
             this.downloadedBytes = downloadedBytes;
@@ -159,6 +168,8 @@ final class DaemonClient {
             this.jbroot = emptyToNull(jbroot);
             this.tag = emptyToNull(tag);
             this.message = emptyToNull(message);
+            this.detail = emptyToNull(detail);
+            this.progressPermille = progressPermille;
             this.packages = packages == null
                     ? null
                     : Collections.unmodifiableList(new ArrayList<>(packages));
@@ -299,10 +310,13 @@ final class DaemonClient {
         String tag = asString(result.get("tag"));
         String message = asString(result.get("message"));
         if (message == null || message.isEmpty()) message = asString(result.get("error"));
+        String detail = asString(result.get("detail"));
+        int progressPermille = (int) asLong(result.get("progress_permille"), -1L);
         List<String> packages = result.containsKey("packages") && result.get("packages") instanceof List
                 ? asStringList(result.get("packages"))
                 : null;
-        return new BootstrapStatus(phase, layout, downloaded, total, version, jbroot, tag, message, packages);
+        return new BootstrapStatus(phase, layout, downloaded, total, version, jbroot, tag,
+                message, detail, progressPermille, packages);
     }
 
     /**
