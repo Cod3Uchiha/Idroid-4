@@ -869,14 +869,13 @@ final class Gpu {
         static RefreshMode current(Context c, Device device) {
             String saved = WatchSettings.string(c, PREF, null);
             if (saved == null) {
-                // An explicitly set legacy switch still wins, on or off: only a
-                // person who never chose gets the new default.
-                if (WatchSettings.has(c, LEGACY_CAP_60))
-                    return WatchSettings.flag(c, LEGACY_CAP_60, false) ? HZ60 : AUTO;
-                // The iPhone guest's display is 60 Hz, so pacing it at a
-                // high-refresh panel's peak only doubles frame work. Other
-                // guests keep Auto as their default.
-                return device == Device.PHONE ? HZ60 : AUTO;
+                // An explicitly set legacy switch still wins, on or off. With no
+                // choice saved, the fallback is the new default: the iPhone
+                // guest's display is 60 Hz, so pacing it at a high-refresh
+                // panel's peak only doubles frame work, while other guests
+                // keep Auto.
+                return WatchSettings.flag(c, LEGACY_CAP_60, device == Device.PHONE)
+                        ? HZ60 : AUTO;
             }
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
