@@ -842,12 +842,14 @@ uint32_t vnode_link_notes(Knote& k) {
   return links ? NOTE_LINK : NOTE_DELETE | NOTE_LINK;
 }
 
-void arm_vnode_watch(int i, int fd) {
+// `counted`: the watch already there told of every change of the link count.
+void arm_vnode_watch(int i, int fd, bool counted = false) {
   Knote& k = g_knotes[i];
   struct stat st{};
   const bool known = fstat(fd, &st) == 0;
-  // Before the watch, so that no change is missed. A watch already there has its count.
-  if (known && k.vnode_wd < 0) k.vnode_links = static_cast<uint32_t>(st.st_nlink);
+  // Before the watch, so that no change is missed. A count kept up so far stays: a change of
+  // it may still be queued.
+  if (known && (k.vnode_wd < 0 || !counted)) k.vnode_links = static_cast<uint32_t>(st.st_nlink);
   if (known && st.st_nlink == 0) {
     uint32_t matched = (NOTE_DELETE | NOTE_LINK) & k.kev.fflags;
     if (matched) {
@@ -1751,8 +1753,9 @@ int apply(int kq, const Kev& c) {
       timer_set(i);
     }
     if (c.filter == EVFILT_VNODE && k.kev.fflags != c.fflags) {
+      const bool counted = inotify_mask_for_vnode(k.kev.fflags) & IN_ATTRIB;
       k.kev.fflags = c.fflags;
-      arm_vnode_watch(i, static_cast<int>(c.ident));
+      arm_vnode_watch(i, static_cast<int>(c.ident), counted);
     }
     // A descriptor knote re-added with EV_ADD is watched again if it is still enabled
     // and inactive (epoll_arm is a no-op if already armed or edge-watched).

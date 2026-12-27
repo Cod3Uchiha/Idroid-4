@@ -148,6 +148,21 @@ bool test_vnode() {
     { KevHold hold; w.change(kDatabase); }
     ok &= check("other notes asked for later", (chmod(w.path.c_str(), 0600), w.notes()), 0);
   }
+  {
+    Watch w(NOTE_RENAME);
+    if (!link(w.path.c_str(), (w.path + ".2").c_str())) {
+      { KevHold hold; w.change(kDatabase); }
+      ok &= check("chmod, linked before links were asked for", (chmod(w.path.c_str(), 0600), w.notes()), 0);
+      ok &= check("that link removed", (unlink((w.path + ".2").c_str()), w.notes()), NOTE_LINK);
+    }
+  }
+  {
+    Watch w(NOTE_LINK);
+    if (!link(w.path.c_str(), (w.path + ".2").c_str())) {  // its event is still queued
+      { KevHold hold; w.change(kDatabase); }
+      ok &= check("linked just before a change of the watch", w.notes(), NOTE_LINK);
+    }
+  }
   return ok;
 }
 }  // namespace kevent
