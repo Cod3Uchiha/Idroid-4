@@ -26,7 +26,7 @@ Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
  6 files changed, 430 insertions(+), 103 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 23e45e040530da2ff4a548ecf863768db74cc83e..e7e93e815614aff6bdae0c5bd93b9368f1f0f208 100644
+index 915bfbc9795b0eb15e0ac984d9deff1acaaf339d..afc16c23288250b128b8b3d2efad97d805d29413 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -459,6 +459,9 @@ pub(crate) struct Core {
@@ -39,7 +39,7 @@ index 23e45e040530da2ff4a548ecf863768db74cc83e..e7e93e815614aff6bdae0c5bd93b9368
      /// For the device tests: the segments' command buffers whose commands ended
      /// (`command::Building::close`).
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -1604,6 +1607,8 @@ impl Device {
+@@ -1616,6 +1619,8 @@ impl Device {
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
              fail_secondary_ends: std::sync::atomic::AtomicU32::new(0),
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -49,7 +49,7 @@ index 23e45e040530da2ff4a548ecf863768db74cc83e..e7e93e815614aff6bdae0c5bd93b9368
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
              fail_wakes: std::sync::atomic::AtomicU32::new(0),
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index dd75e44f5ebf11d6e1593186e3fc080f3e6cc712..4df414baaa258a82b06e628c5ff79570fa1d8eac 100644
+index 03e78232d5fa5050c4b6ca7cae5aa52c04ae2b08..8d664d4e57d829a79a978dc9d0d07cdc28fe02a9 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -748,6 +748,9 @@ pub(crate) struct RenderCompiled {
@@ -62,7 +62,7 @@ index dd75e44f5ebf11d6e1593186e3fc080f3e6cc712..4df414baaa258a82b06e628c5ff79570
      /// The graphics pipeline libraries every `VkPipeline` of the content links, its words twin's
      /// and its no inputs form's included, on a device with them (`Core::pipeline_libraries`);
      /// none elsewhere.
-@@ -3370,6 +3373,7 @@ impl RenderCompiled {
+@@ -3388,6 +3391,7 @@ impl RenderCompiled {
              pass,
              stages,
              fixed,
@@ -70,7 +70,7 @@ index dd75e44f5ebf11d6e1593186e3fc080f3e6cc712..4df414baaa258a82b06e628c5ff79570
              cells: Cells::default(),
              parts: Parts::default(),
              named,
-@@ -3564,6 +3568,22 @@ impl RenderCompiled {
+@@ -3601,6 +3605,22 @@ impl RenderCompiled {
          self.fixed.written
      }
  
@@ -93,7 +93,7 @@ index dd75e44f5ebf11d6e1593186e3fc080f3e6cc712..4df414baaa258a82b06e628c5ff79570
      /// The `VkPipeline` of the content for draws of `topology`'s class, a point, line or triangle
      /// one, or for a post-tessellation vertex function's content the patch one, which the encoder
      /// draws alone with it, under `raster`, whose fill mode a line or point class does not take:
-@@ -3588,19 +3608,12 @@ impl RenderCompiled {
+@@ -3625,19 +3645,12 @@ impl RenderCompiled {
          words: bool,
          inputs: bool,
      ) -> Result<vk::Pipeline, Error> {
@@ -114,7 +114,7 @@ index dd75e44f5ebf11d6e1593186e3fc080f3e6cc712..4df414baaa258a82b06e628c5ff79570
          // A pass with no input attachments cannot run a shader reading the alpha plane
          // through one. Both direct and indirect draws select their pipeline here.
          if !inputs && self.needs_inputs() {
-@@ -3621,6 +3634,41 @@ impl RenderCompiled {
+@@ -3658,6 +3671,41 @@ impl RenderCompiled {
          }
      }
  
@@ -156,7 +156,7 @@ index dd75e44f5ebf11d6e1593186e3fc080f3e6cc712..4df414baaa258a82b06e628c5ff79570
      /// The cells of the content's `VkPipeline`s of the own inputs form where `inputs`, else of
      /// the no inputs form ([`Bare`]), and of its words twin's of the form, where it has a twin.
      fn cells_of(&self, inputs: bool) -> (&Cells, Option<&Cells>) {
-@@ -3911,7 +3959,7 @@ impl RenderCompiled {
+@@ -3985,7 +4033,7 @@ impl RenderCompiled {
          use vk::GraphicsPipelineLibraryFlagsEXT as L;
          let stages = self.stages_of(inputs, words);
          if !self.core.pipeline_libraries {
@@ -165,7 +165,7 @@ index dd75e44f5ebf11d6e1593186e3fc080f3e6cc712..4df414baaa258a82b06e628c5ff79570
          }
          let fragment = self.fragment();
          let front = Part::Front {
-@@ -3992,7 +4040,7 @@ impl RenderCompiled {
+@@ -4066,7 +4114,7 @@ impl RenderCompiled {
          };
          let stages = self.stages_of(inputs, words);
          let began = host_time();
@@ -174,7 +174,7 @@ index dd75e44f5ebf11d6e1593186e3fc080f3e6cc712..4df414baaa258a82b06e628c5ff79570
          let counters = &self.core.counters;
          counters.library_made(part.counted(), host_time().saturating_sub(began));
          counters.count(Metric::LibrariesMade);
-@@ -4067,6 +4115,7 @@ impl RenderCompiled {
+@@ -4141,6 +4189,7 @@ impl RenderCompiled {
      /// A patch list takes the translator's control points per patch.
      fn create(
          &self,
@@ -182,7 +182,7 @@ index dd75e44f5ebf11d6e1593186e3fc080f3e6cc712..4df414baaa258a82b06e628c5ff79570
          stages: &[Module],
          topology: vk::PrimitiveTopology,
          raster: Raster,
-@@ -4237,7 +4286,7 @@ impl RenderCompiled {
+@@ -4311,7 +4360,7 @@ impl RenderCompiled {
                          vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
                      );
                  }
@@ -191,7 +191,7 @@ index dd75e44f5ebf11d6e1593186e3fc080f3e6cc712..4df414baaa258a82b06e628c5ff79570
              }
              None => info.push_next(&mut rendering),
          };
-@@ -5145,6 +5194,11 @@ impl Drop for RenderCompiled {
+@@ -5219,6 +5268,11 @@ impl Drop for RenderCompiled {
          // it retired.
          self.core.counters.fall(Gauge::RenderContents);
          // Only what was made: a main pipeline no call or draw made, or whose make failed, is none.
