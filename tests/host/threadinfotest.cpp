@@ -25,6 +25,7 @@
 
 #include "../../kernel/ipc.h"
 #include "../../kernel/iokit.h"
+#include "../../kernel/kcdata.h"
 #include "../../kernel/memobj.h"
 #include "../../kernel/mig.h"
 #include "../../kernel/proc.h"
@@ -348,6 +349,11 @@ bool region(uint64_t addr, Region* out) {
 }
 bool region_from_maps_fd(int, uint64_t, Region*) { return false; }
 }  // namespace memobj
+
+namespace kcdata {
+int map_into_self(uint64_t, uint64_t*, uint64_t*) { return 4; }
+bool report_crash(const CrashInfo&) { return false; }
+}  // namespace kcdata
 
 namespace identity {
 static bool g_mac = false;
