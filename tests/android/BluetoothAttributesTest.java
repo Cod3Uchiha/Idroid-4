@@ -73,6 +73,47 @@ public final class BluetoothAttributesTest {
         check(att.request(bytes(18,3,0,9)) == null && att.pending().target == second);
     }
 
+    // Read a value the way an ATT client does: a full response asks for the next part.
+    private static void longRead(UUID service, UUID id) {
+        for (int size : new int[]{0, 21, 22, 23, 43, 44, 45, 512}) {
+            BluetoothAttributes<Object> att = new BluetoothAttributes<>(new BluetoothAttributes.Declarations());
+            Object io = new Object(), other = new Object();
+            att.service(service);
+            att.characteristic(id, 10, io);
+            att.characteristic(new UUID(5, 6), 2, other);
+            check(att.request(bytes(8,1,0,5,0,3,40))[0] == 9);
+            check(att.request(bytes(8,4,0,5,0,3,40))[0] == 9);
+            byte[] value = new byte[size], got = new byte[size];
+            for (int i = 0; i < size; i++) value[i] = (byte) (i * 7 + 1);
+            check(att.request(bytes(10,3,0)) == null && att.pending().target == io);
+            byte[] part = att.complete(true, value.clone());
+            int at = 0;
+            for (int op = 11; ; op = 13) {
+                check(part[0] == op && part.length <= 23 && at + part.length - 1 <= size);
+                System.arraycopy(part, 1, got, at, part.length - 1);
+                at += part.length - 1;
+                if (part.length < 23) break;
+                part = att.request(bytes(12,3,0,at,at >> 8));
+                check(part != null && att.pending() == null);  // no second read of the peripheral
+            }
+            check(Arrays.equals(got, value));
+            if (size < 23) continue;
+            expect(att.request(bytes(12,3,0,size + 1,(size + 1) >> 8)), 1,12,3,0,7);
+            // Another characteristic never gets this value, and a write makes it stale.
+            check(att.request(bytes(12,5,0,1,0)) == null && att.pending().target == other);
+            expect(att.complete(true, bytes(8, 9)), 13,9);
+            check(att.request(bytes(10,3,0)) == null);
+            check(att.complete(true, value)[0] == 11);
+            check(att.request(bytes(18,3,0,1)) == null);
+            expect(att.complete(true, null), 19);
+            check(att.request(bytes(12,3,0,22,0)) == null && att.pending().target == io);
+            expect(att.complete(true, bytes(1)), 1,12,3,0,7);
+            check(att.request(bytes(12,3,0,0,0)) == null);
+            expect(att.complete(false, null), 1,12,3,0,14);
+            expect(att.request(bytes(12,3,0)), 1,12,0,0,4);
+        }
+    }
+
     public static void main(String[] args) {
         BluetoothAttributes.Declarations cache = new BluetoothAttributes.Declarations();
         BluetoothAttributes<Object> att = new BluetoothAttributes<>(cache);
@@ -80,6 +121,7 @@ public final class BluetoothAttributesTest {
         UUID service = UUID.fromString("0f0e0d0c-0b0a-0908-0706-050403020100");
         UUID characteristic = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb");
         reconnect(service, characteristic);
+        longRead(service, characteristic);
         check(BluetoothAttributes.custom(service));
         check(!BluetoothAttributes.custom(characteristic));
         check(!BluetoothAttributes.custom(UUID.fromString("12345678-0000-1000-8000-00805f9b34fb")));
