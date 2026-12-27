@@ -212,8 +212,10 @@ void shared(uint64_t mem) {
   waitpid(child, &status, 0);
   expect("the child's send", status, 0);
   overlapping(mem, fd);
+  // Its port is one that the host could give a socket of the next test.
+  expect("close", result(call(B_close, fd)), 0);
   converted(mem);
-  for (int s : {server, fd, go[0], go[1]}) close(s);
+  for (int s : {server, go[0], go[1]}) close(s);
 }
 
 }  // namespace
