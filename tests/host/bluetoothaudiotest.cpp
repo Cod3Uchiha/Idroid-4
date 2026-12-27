@@ -40,6 +40,9 @@ void fd_duplicated(int, int) {}
 void fd_gone(int) {}
 }
 namespace iosurface { void port_gone(uint32_t) {} }
+namespace proc {
+int32_t self_pid() { return 10; }
+}
 namespace trap {
 struct RecordedCloexec {
   int fd;
@@ -58,6 +61,10 @@ void record_exec_cloexec(int fd) {
 }
 void necp_duplicated(int, int, bool, bool) {}
 void net_fd_closed(int fd) { bluetooth::audio::closed(fd); }
+void net_fd_export_ref(int, NetFdRef* out) {
+  if (out) *out = {};
+}
+void net_fd_received(int, const NetFdRef*) {}
 bool copy_in(void* to, uint64_t from, size_t size) {
   if (!from) return false;
   memcpy(to, reinterpret_cast<void*>(from), size);

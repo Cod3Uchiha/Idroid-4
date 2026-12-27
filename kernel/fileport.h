@@ -27,7 +27,8 @@ void collect();
 
 // Keep an open file description for a Mach fileport, or return 0 with errno set.
 uint64_t keep(int fd);
-int copy(uint64_t key, bool* duplicated = nullptr);
+int copy(uint64_t key, int32_t copier_pid = 0, bool* handled = nullptr);
 void port_gone(uint64_t key);
+void release_process(int32_t guest_pid);
 
 }  // namespace idroid::fileport

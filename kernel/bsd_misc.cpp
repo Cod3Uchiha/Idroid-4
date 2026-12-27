@@ -230,14 +230,14 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
 Sys fileport_makefd(uint32_t name) {
   uint64_t key;
   if (ipc::kobject_of(name, &key) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
-  bool duplicated = false;
-  int fd = fileport::copy(key, &duplicated);
+  bool handled = false;
+  int fd = fileport::copy(key, proc::self_pid(), &handled);
   if (fd < 0) {
     int error = errno;
     ILOG(kMissing, "fileport_makefd: %s", strerror(error));
     return Sys::fail(d::err(error));
   }
-  if (!duplicated) net_fd_received(fd);
+  if (!handled) net_fd_received(fd);
   fsevents::fd_received(fd);
   return Sys::ok(static_cast<uint64_t>(fd));
 }

@@ -90,7 +90,7 @@ enum : uint32_t { kIdle, kStarting, kStarted };
 std::atomic<uint32_t> g_reaper{kIdle};
 bool g_frame_thread_sent = false;
 
-pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
+pid_t fork_guest(int32_t inherit_shm_child_pid = 0, int32_t child_guest_pid = 0) {
   loader::stop_cache_prefetch();
   mig::before_fork();
   battery::before_fork();
@@ -101,14 +101,14 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   wifi::before_fork();
   hostlink::wifi_before_fork();
   fileport::before_fork();
-  trap::necp_before_fork();
+  trap::necp_before_fork(child_guest_pid);
   // IOSurface attach acquires its local lock before the GPU RAM lock.
   iosurface::before_fork();
   sysv_shm::before_fork();
   if (inherit_shm_child_pid > 0 && !sysv_shm::inherit_locked(self_pid(), inherit_shm_child_pid)) {
     sysv_shm::after_fork(false);
     iosurface::after_fork(false);
-    trap::necp_after_fork();
+    trap::necp_after_fork(false, false);
     fileport::after_fork(false);
     hostlink::wifi_after_fork(false);
     wifi::after_fork(false);
@@ -160,7 +160,7 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   if (child < 0 && inherit_shm_child_pid > 0) sysv_shm::release(inherit_shm_child_pid);
   sysv_shm::after_fork(child == 0);
   iosurface::after_fork(child == 0);
-  trap::necp_after_fork();
+  trap::necp_after_fork(child >= 0, child == 0);
   fileport::after_fork(child == 0);
   hostlink::wifi_after_fork(child == 0);
   wifi::after_fork(child == 0);
@@ -190,6 +190,7 @@ struct Proc {
   bool readers_stopped;          // local kevent users can no longer read shared watches
   bool defer_release;            // teardown began before host death was confirmed
   bool exit_ready;               // on_exit can hand off to a surviving process
+  bool exit_confirmed;           // waitid observed terminal host status (including WNOWAIT)
   bool exit_reported;             // on_exit ran; host death is confirmed separately by the parent
   int32_t killed_by;              // who sent the SIGKILL ending it: a guest pid, kKilledByJetsam, 0 none
   int32_t pid;
@@ -433,6 +434,8 @@ void release_process_state(int32_t pid) {
   sysv_sem::release(pid);
   sysv_shm::release(pid);
   iokit::release_process(pid);
+  trap::unix_peer_release_process(pid);
+  fileport::release_process(pid);
 }
 
 void finish_cleanup(int slot, int task, int32_t pid) {
@@ -825,7 +828,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "audit", "loopback", "ptys", "necp-offers", "fsevents"};
+const char* const kSlotNames[8] = {"personas", "audit", "loopback", "ptys", "necp-offers", "fsevents", "unix-peers"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -906,6 +909,7 @@ void init_first(int32_t pid) {
   shared_slot("loopback", sizeof(shm::Lock));
   shared_slot("ptys", sizeof(uint32_t) * kMaxPtys);
   shared_slot("necp-offers", 72 * 1024);
+  shared_slot("unix-peers", 6 * 1024 * 1024);
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;
@@ -3679,7 +3683,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   std::vector<SpawnPortAction>().swap(staged_pa);
 
   auto finish = [&](trap::Sys result) { return result; };
-  pid_t host = setexec ? 0 : fork_guest();
+  pid_t host = setexec ? 0 : fork_guest(0, pid);
   if (host < 0) {
     int e = errno;
     discard_child(pslot, slot, pid);
@@ -3961,7 +3965,7 @@ trap::Sys fork() {
     fork_wakes.bump();
   }
   fork_wakes.send();
-  pid_t host = fork_guest(pid);
+  pid_t host = fork_guest(pid, pid);
   if (host < 0) {
     int e = errno;
     discard_child(pslot, slot, pid);
@@ -4313,6 +4317,23 @@ bool cred_of_pid(int32_t pid, Cred* out) {
   if (!p) return false;
   *out = p->cred;
   return true;
+}
+
+PeerLookup peer_identity_of_host_pid(int32_t host_pid, PeerIdentity* out) {
+  if (!g || host_pid <= 0 || !out) return PeerLookup::kNotGuest;
+  shm::Hold h(g->lock);
+  bool saw_exited = false;
+  for (const auto& p : g->procs) {
+    if (!p.used || p.host_pid != host_pid) continue;
+    if (p.exited || p.exit_confirmed || p.exit_ready) {
+      saw_exited = true;
+      continue;
+    }
+    out->pid = p.pid;
+    out->cred = p.cred;
+    return PeerLookup::kLiveGuest;
+  }
+  return saw_exited ? PeerLookup::kExitedGuest : PeerLookup::kNotGuest;
 }
 
 int host_pids(int32_t* out, int cap) {
@@ -4810,6 +4831,8 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
             if (selector > 0) wait_host = p.host_pid;
             continue;
           }
+          if (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED)
+            p.exit_confirmed = true;
           if (report) {
             report->terminal = info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED;
             if (!report->terminal || !report->autoreap) {

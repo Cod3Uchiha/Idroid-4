@@ -29,17 +29,29 @@ namespace {
 // A port carries a generation as well as a slot. Never recycle a live port
 // just because another process has made a few thousand fileports since.
 constexpr unsigned kSlots = 4096;
+constexpr unsigned kMaxCopiers = 512;
 struct Entry {
   uint64_t key;
   pid_t owner;  // zero for a queue inherited by all tasks
   int fd;
   int task;
   bool queued;
+  bool gone;
+  uint32_t copying;
+  trap::NetFdRef peer_ref;
+};
+struct Copier {
+  uint64_t key;
+  uint64_t gen;
+  int32_t pid;
+  int32_t pad;
 };
 struct Table {
   shm::Lock lock;
   uint64_t next;
+  uint64_t next_copy_gen;
   Entry entries[kSlots];
+  Copier copiers[kMaxCopiers];
 };
 Table* table;
 
@@ -381,7 +393,7 @@ uint64_t keep(int fd) {
       uint64_t key = ++table->next * kSlots + i;
       // Reserve before enqueueing. A sender killed during sendmsg must
       // never leave a message at the head of a reusable queue.
-      e = {key, 0, shared[i].receive, -1, true};
+      e = {key, 0, shared[i].receive, -1, true, false, 0, {}};
       if (!send_packet(shared[i].send, {key, Op::Store, 0}, fd, -1, MSG_DONTWAIT)) {
         e = {};
         return 0;
@@ -397,6 +409,8 @@ uint64_t keep(int fd) {
   std::lock_guard<std::mutex> lock(local_lock);
   int copy = queued ? queue_file(fd) : fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);
   if (copy < 0) return 0;
+  trap::NetFdRef peer_ref{};
+  if (!queued) trap::net_fd_export_ref(fd, &peer_ref);
   uint64_t key = 0;
   {
     shm::Hold hold(table->lock);
@@ -406,7 +420,7 @@ uint64_t keep(int fd) {
       auto& e = table->entries[slot];
       if (e.key) continue;
       key = next * kSlots + slot;
-      e = {key, getpid(), copy, task, queued};
+      e = {key, getpid(), copy, task, queued, false, 0, peer_ref};
       break;
     }
   }
@@ -429,8 +443,8 @@ uint64_t keep(int fd) {
   return key;
 }
 
-int copy(uint64_t key, bool* duplicated) {
-  if (duplicated) *duplicated = false;
+int copy(uint64_t key, int32_t copier_pid, bool* handled) {
+  if (handled) *handled = false;
   std::lock_guard<std::mutex> lock(local_lock);
   auto finish = [](int fd) {
     if (fd >= 0 && trap::record_exec_cloexec) trap::record_exec_cloexec(fd);
@@ -439,20 +453,73 @@ int copy(uint64_t key, bool* duplicated) {
   Entry e;
   int remote = -1;
   int shared_fd = -1;
+  bool track_copy = false;
+  int copier_idx = -1;
+  uint64_t copy_gen = 0;
   {
     shm::Hold hold(table->lock);
-    e = table->entries[key % kSlots];
-    if (!key || e.key != key) {
+    auto& slot = table->entries[key % kSlots];
+    if (!key || slot.key != key || slot.gone) {
       errno = EBADF;
       return -1;
     }
-    if (!e.owner) shared_fd = peek_file(e.fd);
-    // Keep the owner from recycling e.fd until the host has taken a reference.
-    else if (e.owner != getpid() && client < 0) remote = pidfd::duplicate(e.owner, e.fd);
+    e = slot;
+    if (!e.owner) {
+      shared_fd = peek_file(e.fd);
+    } else if (e.owner != getpid()) {
+      // Keep the owner from recycling e.fd or dropping its UnixPeerTable ref until
+      // both the descriptor duplication and trap::net_fd_received() complete.
+      // Drop table->lock before calling pidfd::duplicate() or relay request().
+      if (copier_pid > 0) {
+        for (unsigned i = 0; i < kMaxCopiers; ++i) {
+          if (!table->copiers[i].key) {
+            copy_gen = ++table->next_copy_gen;
+            table->copiers[i] = {key, copy_gen, copier_pid, 0};
+            copier_idx = static_cast<int>(i);
+            break;
+          }
+        }
+        if (copier_idx < 0) {
+          errno = EAGAIN;
+          return -1;
+        }
+      }
+      ++slot.copying;
+      track_copy = true;
+    }
   }
   if (!e.owner) return finish(shared_fd);
-  if (e.owner != getpid()) {
-    if (client >= 0) remote = request(key, Op::Copy);
+  if (track_copy) {
+    remote = client < 0 ? pidfd::duplicate(e.owner, e.fd) : request(key, Op::Copy);
+    if (remote >= 0 && !e.queued) {
+      trap::net_fd_received(remote, &e.peer_ref);
+      if (handled) *handled = true;
+    }
+    bool release_gone = false;
+    {
+      shm::Hold hold(table->lock);
+      bool still_tracked = true;
+      if (copier_idx >= 0) {
+        auto& c = table->copiers[copier_idx];
+        if (c.key == key && c.gen == copy_gen && c.pid == copier_pid) {
+          c = {};
+        } else {
+          still_tracked = false;
+        }
+      }
+      auto& slot = table->entries[key % kSlots];
+      if (still_tracked && slot.key == key && slot.copying > 0) {
+        --slot.copying;
+        if (slot.copying == 0 && slot.gone) {
+          release_gone = true;
+          slot = {};
+        }
+      }
+    }
+    if (release_gone) {
+      if (client >= 0) send_packet(client, {key, Op::Drop, 0});
+      ipc::notify_fileport_drop(e.task);
+    }
     if (remote < 0 || !e.queued) return finish(remote);
     int fd = peek_file(remote);
     int error = errno;
@@ -465,9 +532,40 @@ int copy(uint64_t key, bool* duplicated) {
   if (fd >= 0) {
     kevent::fd_duplicated(e.fd, fd);
     trap::necp_duplicated(e.fd, fd);
-    if (duplicated) *duplicated = true;
+    if (handled) *handled = true;
   }
   return finish(fd);
+}
+
+void release_process(int32_t guest_pid) {
+  if (!table || guest_pid <= 0) return;
+  struct PendingDrop {
+    uint64_t key;
+    int task;
+  };
+  PendingDrop drops[kMaxCopiers];
+  unsigned ndrops = 0;
+  {
+    shm::Hold hold(table->lock);
+    for (unsigned i = 0; i < kMaxCopiers; ++i) {
+      auto& c = table->copiers[i];
+      if (!c.key || c.pid != guest_pid) continue;
+      const uint64_t key = c.key;
+      c = {};
+      auto& slot = table->entries[key % kSlots];
+      if (slot.key == key && slot.copying > 0) {
+        --slot.copying;
+        if (slot.copying == 0 && slot.gone) {
+          drops[ndrops++] = {key, slot.task};
+          slot = {};
+        }
+      }
+    }
+  }
+  for (unsigned i = 0; i < ndrops; ++i) {
+    if (client >= 0) send_packet(client, {drops[i].key, Op::Drop, 0});
+    ipc::notify_fileport_drop(drops[i].task);
+  }
 }
 
 void port_gone(uint64_t key) {
@@ -484,6 +582,10 @@ void port_gone(uint64_t key) {
       ssize_t n;
       do n = recv(e.fd, &packet, sizeof packet, MSG_DONTWAIT); while (n < 0 && errno == EINTR);
       if (n == sizeof packet) slot = {};
+      return;
+    }
+    if (slot.copying > 0) {
+      slot.gone = true;
       return;
     }
     slot = {};

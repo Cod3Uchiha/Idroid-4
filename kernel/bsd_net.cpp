@@ -13,6 +13,7 @@
 #include <linux/filter.h>
 #include <linux/tcp.h>
 #include <net/if.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
@@ -22,7 +23,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -237,6 +240,36 @@ bool is_tcp_unconnected_bit(int fd) {
          (g_tcp_unconnected[fd >> 6].load(std::memory_order_acquire) & (1ull << (fd & 63))) != 0;
 }
 
+// 1-bit per fd tracking AF_UNIX socket descriptors (including dup aliases created
+// before bind/connect) so blocking read/readv/recvfrom/recvmsg always receive SCM_RIGHTS.
+std::atomic<uint64_t> g_unix_carrier_bits[kInertBits / 64];
+
+bool unix_carrier_bit(int fd) {
+  if (fd < 0 || fd >= kInertBits) return false;
+  return (g_unix_carrier_bits[fd >> 6].load(std::memory_order_acquire) &
+          (1ull << (fd & 63))) != 0;
+}
+
+void set_unix_carrier(int fd, bool v) {
+  if (fd < 0 || fd >= kInertBits) return;
+  const uint64_t bit = 1ull << (fd & 63);
+  auto& word = g_unix_carrier_bits[fd >> 6];
+  if (v) word.fetch_or(bit, std::memory_order_release);
+  else word.fetch_and(~bit, std::memory_order_release);
+}
+
+struct StatusLockGuard {
+  shm::Lock* lock = g_status_lock;
+  StatusLockGuard() {
+    if (lock) lock->lock();
+  }
+  ~StatusLockGuard() {
+    if (lock) lock->unlock();
+  }
+  StatusLockGuard(const StatusLockGuard&) = delete;
+  StatusLockGuard& operator=(const StatusLockGuard&) = delete;
+};
+
 struct IcmpProbe {
   uint64_t order = 0;
   uint16_t guest_id = 0;       // network byte order as sent by guest
@@ -278,6 +311,17 @@ struct SocketMeta {
   // finish_socket_epipe() distinguishes never-connected TCP sockets (XNU ENOTCONN) from
   // broken established or refused TCP sockets (EPIPE + SIGPIPE).
   std::atomic<bool> connect_attempted{false};
+  // Emulated Darwin PF_SYSTEM (SYSPROTO_EVENT / SYSPROTO_CONTROL) backed by host AF_UNIX.
+  std::atomic<bool> is_pf_system{false};
+  // Guest AF_UNIX peer-identity lifecycle markers (checked on close / shutdown / fork / SCM_RIGHTS).
+  // Non-zero unix_bound_seq / unix_conn_seq means this SocketMeta owns 1 shared ref in UnixPeerTable.
+  std::atomic<uint64_t> unix_sock_dev{0};
+  std::atomic<uint64_t> unix_sock_ino{0};
+  std::atomic<uint32_t> unix_bound_idx{0};
+  std::atomic<uint64_t> unix_bound_seq{0};
+  std::atomic<uint32_t> unix_conn_idx{0};
+  std::atomic<uint64_t> unix_conn_seq{0};
+  std::atomic<bool> self_shutdown_wr{false};
   std::atomic<uint64_t> carplay{0};  // bound (epoch, peer) for the sender's dedicated sockets
   std::atomic<bool> carplay_callback{false};  // an ephemeral port bound on the scoped address
   // SO_SNDBUF, SO_RCVBUF as the guest set them (0: never set; socket_buffer).
@@ -291,11 +335,16 @@ struct SocketMeta {
 std::mutex g_meta_lock;
 std::vector<std::shared_ptr<SocketMeta>> g_fd_meta;
 std::atomic<bool> g_has_meta{false};
+// Private FD_CLOEXEC duplicates held by fileport::owned across in-place guest execve().
+// Guarded by g_meta_lock (never call fileport::* while holding g_meta_lock).
+std::vector<int> g_fileport_owned_fds;
+// Temporary pinned duplicates created by UnixRightsGuard while sendmsg() is in flight,
+// so a concurrent fork's child closes them immediately in necp_after_fork().
+// Guarded by g_meta_lock.
+std::vector<int> g_pinned_rights_fds;
 
-std::shared_ptr<SocketMeta> socket_meta(int fd, bool create) {
+std::shared_ptr<SocketMeta> socket_meta_locked(int fd, bool create) {
   if (fd < 0 || fd >= kInertBits) return nullptr;
-  if (!create && !g_has_meta.load(std::memory_order_acquire)) return nullptr;
-  std::lock_guard<std::mutex> hold(g_meta_lock);
   if (static_cast<size_t>(fd) >= g_fd_meta.size()) {
     if (!create) return nullptr;
     g_fd_meta.resize(static_cast<size_t>(fd) + 1);
@@ -305,6 +354,13 @@ std::shared_ptr<SocketMeta> socket_meta(int fd, bool create) {
     g_has_meta.store(true, std::memory_order_release);
   }
   return g_fd_meta[fd];
+}
+
+std::shared_ptr<SocketMeta> socket_meta(int fd, bool create) {
+  if (fd < 0 || fd >= kInertBits) return nullptr;
+  if (!create && !g_has_meta.load(std::memory_order_acquire)) return nullptr;
+  std::lock_guard<std::mutex> hold(g_meta_lock);
+  return socket_meta_locked(fd, create);
 }
 
 std::shared_ptr<SocketMeta> meta_install_fresh(int fd, bool create) {
@@ -319,10 +375,12 @@ std::shared_ptr<SocketMeta> meta_install_fresh(int fd, bool create) {
   if (create) {
     auto m = std::make_shared<SocketMeta>();
     g_fd_meta[fd] = m;
+    set_unix_carrier(fd, false);
     g_has_meta.store(true, std::memory_order_release);
     return m;
   }
   g_fd_meta[fd].reset();
+  set_unix_carrier(fd, false);
   return nullptr;
 }
 
@@ -330,6 +388,7 @@ void meta_close(int fd) {
   set_tcp_unconnected(fd, false);
   if (!g_has_meta.load(std::memory_order_acquire) || fd < 0) return;
   std::lock_guard<std::mutex> hold(g_meta_lock);
+  set_unix_carrier(fd, false);
   if (static_cast<size_t>(fd) < g_fd_meta.size()) g_fd_meta[fd].reset();
 }
 
@@ -342,6 +401,11 @@ void meta_duplicate(int from, int to) {
     g_fd_meta[from] = std::make_shared<SocketMeta>();
   }
   g_fd_meta[to] = g_fd_meta[from];
+  const bool carrier =
+      unix_carrier_bit(from) ||
+      g_fd_meta[to]->unix_bound_seq.load(std::memory_order_acquire) != 0 ||
+      g_fd_meta[to]->unix_conn_seq.load(std::memory_order_acquire) != 0;
+  set_unix_carrier(to, carrier);
   g_has_meta.store(true, std::memory_order_release);
 }
 
@@ -358,6 +422,11 @@ bool is_icmp_v6_fd(int fd) {
 bool is_multipath_fd(int fd) {
   auto m = socket_meta(fd, false);
   return m && m->multipath.load(std::memory_order_acquire);
+}
+
+bool is_pf_system_fd(int fd) {
+  auto m = socket_meta(fd, false);
+  return m && m->is_pf_system.load(std::memory_order_acquire);
 }
 
 void icmp_set_hdrincl(int fd, bool on) {
@@ -2181,6 +2250,2073 @@ Sys lo_connected(int fd, const Address& dst, Sys r) {
   return r;
 }
 
+// Darwin AF_UNIX SOL_LOCAL (level 0) peer identity options (XNU bsd/sys/un.h) and
+// struct xucred layout (XNU bsd/sys/ucred.h).
+constexpr int kLocalPeerCred = 1;       // LOCAL_PEERCRED -> struct xucred (76 bytes)
+constexpr int kLocalPeerPid = 2;        // LOCAL_PEERPID  -> pid_t (int32_t, 4 bytes)
+constexpr int kLocalPeerEpid = 3;       // LOCAL_PEEREPID -> pid_t (int32_t, 4 bytes)
+constexpr int kLocalPeerToken = 6;      // LOCAL_PEERTOKEN -> audit_token_t (32 bytes)
+constexpr uint32_t kXucredVersion = 0;  // XUCRED_VERSION
+
+struct DarwinXucred {
+  uint32_t cr_version;
+  uint32_t cr_uid;
+  int16_t cr_ngroups;
+  int16_t pad;
+  uint32_t cr_groups[16];
+};
+static_assert(sizeof(DarwinXucred) == 76);
+static_assert(offsetof(DarwinXucred, cr_version) == 0);
+static_assert(offsetof(DarwinXucred, cr_uid) == 4);
+static_assert(offsetof(DarwinXucred, cr_ngroups) == 8);
+static_assert(offsetof(DarwinXucred, cr_groups) == 12);
+
+DarwinXucred make_darwin_xucred(const proc::Cred& cr) {
+  DarwinXucred xu{};
+  xu.cr_version = kXucredVersion;
+  xu.cr_uid = cr.euid;
+  uint32_t groups[16] = {};
+  const uint32_t ng = proc::group_list(cr, groups);
+  xu.cr_ngroups = static_cast<int16_t>(ng);
+  for (uint32_t i = 0; i < ng; ++i) xu.cr_groups[i] = groups[i];
+  return xu;
+}
+
+// Shared-memory AF_UNIX peer identity table (proc::shared_slot("unix-peers")).
+// Captures connection-time xucred (immutable across peer privilege drops, closes, and exits
+// as XNU's UNP_HAVEPC/unp_peercred), distinguishes guest peers from external host peers
+// (preserving ESRCH for Android panel connections to guest/panel/mac-input.c), and records
+// bound pathname SOCK_DGRAM targets (which Linux does not populate in SO_PEERCRED).
+// Reference-counted per Linux open file description AND per owning monotonic guest PID (so
+// process exit or SIGKILL reclaims every unclosed ref cleanly), plus pooled doubly-linked
+// InFlightRef records tying queued SCM_RIGHTS messages to both target and receiving carrier.
+// Live snapshots are never silently evicted.
+// Lock order: g_meta_lock -> tbl->lock. Never call proc::* or blocking syscalls while holding lock.
+struct UnixPeerTable {
+  shm::Lock lock;
+  uint64_t next_seq;
+  std::atomic<uint64_t> in_flight_rights_count;
+
+  static constexpr size_t kMaxBound = 2048;
+  static constexpr size_t kBoundHashMask = kMaxBound - 1;
+  static constexpr size_t kMaxPending = 1024;
+  static constexpr size_t kMaxConn = 16384;
+  static constexpr size_t kConnHashMask = kMaxConn - 1;
+  static constexpr size_t kMaxOwners = 1024;
+  static constexpr size_t kOwnerHashMask = kMaxOwners - 1;
+  static constexpr size_t kMaxRefNodes = 32768;
+  static constexpr size_t kRefHashMask = kMaxRefNodes - 1;
+  static constexpr size_t kMaxInFlightRefs = 8192;
+
+  static constexpr uint8_t kCarrierConn = 0;
+  static constexpr uint8_t kCarrierBound = 1;
+  static constexpr uint8_t kCarrierPending = 2;
+  static constexpr uint8_t kCarrierDetached = 0xff;
+
+  uint32_t bound_free_head;
+  uint32_t bound_high_water;
+  uint32_t bound_count;
+  uint32_t pending_free_head;
+  uint32_t pending_high_water;
+  uint32_t pending_count;
+  uint32_t conn_free_head;
+  uint32_t conn_high_water;
+  uint32_t conn_count;
+  uint32_t owner_free_head;
+  uint32_t owner_high_water;
+  uint32_t owner_count;
+  uint32_t ref_free_head;
+  uint32_t ref_high_water;
+  uint32_t ref_count;
+  uint32_t inflight_free_head;
+  uint32_t inflight_high_water;
+  uint32_t inflight_count;
+  uint32_t pad0;
+
+  struct Bound {
+    uint64_t seq;  // 0 = free
+    uint64_t path_dev;
+    uint64_t path_ino;
+    uint64_t sock_dev;
+    uint64_t sock_ino;
+    uint32_t refs;
+    uint32_t in_flight_refs;
+    uint32_t sock_hash_next;  // index + 1 (also free-list link)
+    uint32_t path_hash_next;  // index + 1
+    uint32_t pending_head;    // index + 1 (0 = empty)
+    uint32_t pending_tail;    // index + 1 (0 = empty)
+    uint32_t in_flight_head;  // index + 1 in inflight_nodes (0 = empty)
+    uint32_t queued_head;     // index + 1 in inflight_nodes (0 = empty)
+    int32_t host_pid;
+    uint8_t is_dgram;
+    uint8_t closed;
+    uint8_t unhashed;
+    uint8_t pad0;
+    DarwinXucred xucred;
+  };
+
+  struct PendingConn {
+    uint64_t seq;  // 0 = free
+    uint64_t srv_bound_seq;
+    uint64_t path_dev;
+    uint64_t path_ino;
+    uint64_t cli_dev;
+    uint64_t cli_ino;
+    uint64_t cli_conn_seq;
+    uint32_t cli_conn_idx;  // index + 1 (0 = none)
+    uint32_t next;          // index + 1 in Bound pending list (also free-list link)
+    uint32_t prev;          // index + 1 in Bound pending list
+    uint32_t queued_head;   // index + 1 in inflight_nodes (0 = empty)
+    int32_t host_pid;
+    uint8_t cli_closed;
+    uint8_t cli_shut_rdwr;
+    uint16_t pad;
+    DarwinXucred xucred;
+  };
+
+  struct Conn {
+    uint64_t seq;  // 0 = free
+    uint64_t sock_dev;
+    uint64_t sock_ino;
+    uint64_t peer_dev;
+    uint64_t peer_ino;
+    uint64_t peer_bound_seq;
+    uint64_t peer_conn_seq;
+    uint64_t pending_seq;
+    uint32_t peer_idx;        // index + 1 (0 = unlinked)
+    uint32_t pending_idx;     // index + 1 (0 = none)
+    uint32_t hash_next;       // index + 1 (also free-list link)
+    uint32_t refs;
+    uint32_t in_flight_refs;
+    uint32_t in_flight_head;  // index + 1 in inflight_nodes (0 = empty)
+    uint32_t queued_head;     // index + 1 in inflight_nodes (0 = empty)
+    int32_t peer_host_pid;
+    uint8_t has_xucred;
+    uint8_t has_dgram_peer;
+    uint8_t peer_is_guest;
+    uint8_t peer_closed;
+    uint8_t self_shut_rdwr;
+    uint8_t peer_shut_rdwr;
+    uint8_t unhashed;
+    uint8_t pad0;
+    DarwinXucred xucred;
+  };
+
+  struct Owner {
+    int32_t owner_pid;   // 0 = free; monotonic guest PID (or negative staging key during fork)
+    uint32_t head;       // index + 1 in ref_nodes (0 = empty)
+    uint32_t hash_next;  // index + 1 in owner_hash (also free-list link)
+    uint32_t pad;
+  };
+
+  struct RefNode {
+    uint64_t target_seq;  // 0 = free
+    int32_t owner_pid;
+    uint32_t target_idx;  // index + 1 in bound[] or conn[]
+    uint32_t refs;
+    uint32_t is_bound;    // 1 = bound, 0 = conn
+    uint32_t proc_next;   // index + 1 in owner list (also free-list link)
+    uint32_t proc_prev;   // index + 1 in owner list
+    uint32_t hash_next;   // index + 1 in ref_hash
+    uint32_t pad;
+  };
+
+  struct InFlightRef {
+    uint64_t seq;          // 0 = free
+    uint64_t target_seq;
+    uint64_t carrier_seq;
+    uint32_t target_idx;   // index + 1 in bound[] or conn[]
+    uint32_t carrier_idx;  // index + 1 in conn[], bound[], or pending[]
+    uint32_t target_next;  // index + 1 (also free-list link)
+    uint32_t target_prev;
+    uint32_t carrier_next;
+    uint32_t carrier_prev;
+    uint8_t is_bound;      // 1 = bound, 0 = conn
+    uint8_t carrier_kind;  // kCarrierConn / kCarrierBound / kCarrierPending / kCarrierDetached
+    uint16_t pad;
+  };
+
+  static constexpr size_t kDgramConnectLocks = 256;
+
+  uint32_t bound_sock_hash[kMaxBound];
+  uint32_t bound_path_hash[kMaxBound];
+  uint32_t conn_hash[kMaxConn];
+  uint32_t owner_hash[kMaxOwners];
+  uint32_t ref_hash[kMaxRefNodes];
+  // Separate lock arrays keep Bound/Conn trivially assignable for slot clearing.
+  // Lock order: bound_accept_locks / dgram_connect_locks -> g_meta_lock -> tbl->lock.
+  shm::Lock bound_accept_locks[kMaxBound];
+  shm::Lock dgram_connect_locks[kDgramConnectLocks];
+  Bound bound[kMaxBound];
+  PendingConn pending[kMaxPending];
+  Conn conn[kMaxConn];
+  Owner owners[kMaxOwners];
+  RefNode ref_nodes[kMaxRefNodes];
+  InFlightRef inflight_nodes[kMaxInFlightRefs];
+};
+static_assert(sizeof(UnixPeerTable) <= 6 * 1024 * 1024);
+
+// Lock-free cache (avoid function-local static __cxa_guard_acquire across fork).
+std::atomic<UnixPeerTable*> g_unix_peers{nullptr};
+
+UnixPeerTable* unix_peers() {
+  UnixPeerTable* tbl = g_unix_peers.load(std::memory_order_acquire);
+  if (!tbl) {
+    tbl = static_cast<UnixPeerTable*>(proc::shared_slot("unix-peers", sizeof(UnixPeerTable)));
+    if (tbl) g_unix_peers.store(tbl, std::memory_order_release);
+  }
+  return tbl;
+}
+
+// Per-process, per-listener connect-ordering gate using futex (no std::condition_variable,
+// avoiding POSIX UB across fork()). Honors O_NONBLOCK (EAGAIN) and signal interruption (EINTR).
+// Never hold mu across connect() or acquire tbl->lock while holding mu.
+struct ConnOrderState {
+  std::mutex mu;
+  std::atomic<uint32_t> wait_seq{0};
+  pid_t owner_pid = 0;
+  std::vector<uint64_t> active_bound_seqs;
+};
+ConnOrderState g_conn_order;
+
+struct ConnOrderGuard {
+  uint64_t bound_seq = 0;
+  bool acquired = false;
+  int error = 0;
+
+  ConnOrderGuard(int fd, uint64_t seq) : bound_seq(seq) {
+    if (!bound_seq) return;
+    const bool nonblock = (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0;
+    const pid_t pid = getpid();
+    for (;;) {
+      uint32_t cur_seq = 0;
+      {
+        std::lock_guard<std::mutex> lock(g_conn_order.mu);
+        if (g_conn_order.owner_pid != pid) {
+          g_conn_order.active_bound_seqs.clear();
+          g_conn_order.owner_pid = pid;
+        }
+        if (std::find(g_conn_order.active_bound_seqs.begin(),
+                      g_conn_order.active_bound_seqs.end(), bound_seq) ==
+            g_conn_order.active_bound_seqs.end()) {
+          g_conn_order.active_bound_seqs.push_back(bound_seq);
+          acquired = true;
+          return;
+        }
+        if (nonblock) {
+          error = d::EAGAIN_;
+          return;
+        }
+        cur_seq = g_conn_order.wait_seq.load(std::memory_order_acquire);
+      }
+      bool interrupted = false;
+      threads::BlockingGuard bg(true);
+      shm::wait(&g_conn_order.wait_seq, cur_seq, -1, &interrupted);
+      if (interrupted) {
+        error = d::EINTR_;
+        return;
+      }
+    }
+  }
+  ~ConnOrderGuard() {
+    if (!acquired) return;
+    {
+      std::lock_guard<std::mutex> lock(g_conn_order.mu);
+      if (g_conn_order.owner_pid == getpid()) {
+        auto& v = g_conn_order.active_bound_seqs;
+        auto it = std::find(v.begin(), v.end(), bound_seq);
+        if (it != v.end()) v.erase(it);
+        g_conn_order.wait_seq.fetch_add(1, std::memory_order_release);
+      }
+    }
+    shm::futex_wake_all(&g_conn_order.wait_seq);
+  }
+  ConnOrderGuard(const ConnOrderGuard&) = delete;
+  ConnOrderGuard& operator=(const ConnOrderGuard&) = delete;
+};
+
+struct UnixRefToken {
+  uint64_t dev = 0;
+  uint64_t ino = 0;
+  uint32_t bound_idx = 0;
+  uint64_t bound_seq = 0;
+  uint32_t conn_idx = 0;
+  uint64_t conn_seq = 0;
+};
+struct ForkBumpedRef {
+  SocketMeta* meta = nullptr;
+  UnixRefToken tok{};
+};
+struct ForkFailedMeta {
+  SocketMeta* meta = nullptr;
+  bool is_bound = false;
+};
+// Guarded by g_meta_lock across necp_before_fork() -> fork() -> necp_after_fork().
+std::vector<ForkBumpedRef> g_fork_bumped_refs;
+std::vector<ForkFailedMeta> g_fork_failed_meta;
+int32_t g_fork_parent_pid = 0;
+int32_t g_fork_child_pid = 0;
+
+size_t unix_hash_id(uint64_t dev, uint64_t ino) {
+  uint64_t x = dev * 0x9e3779b97f4a7c15ull ^ (ino + 0xbf58476d1ce4e5b9ull);
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ull;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebull;
+  x ^= x >> 31;
+  return static_cast<size_t>(x);
+}
+
+size_t unix_hash_ref(int32_t owner_pid, uint32_t is_bound, uint32_t target_idx, uint64_t target_seq) {
+  uint64_t a = (static_cast<uint64_t>(static_cast<uint32_t>(owner_pid)) << 32) ^
+               (static_cast<uint64_t>(target_idx) << 1) ^ (is_bound ? 1ull : 0ull);
+  return unix_hash_id(a, target_seq);
+}
+
+bool sock_id(int fd, uint64_t* dev, uint64_t* ino) {
+  struct stat st{};
+  if (fd < 0 || fstat(fd, &st) != 0) return false;
+  *dev = static_cast<uint64_t>(st.st_dev);
+  *ino = static_cast<uint64_t>(st.st_ino);
+  return true;
+}
+
+void meta_cache_unix_id(SocketMeta& m, uint64_t dev, uint64_t ino) {
+  m.unix_sock_dev.store(dev, std::memory_order_relaxed);
+  m.unix_sock_ino.store(ino, std::memory_order_release);
+}
+
+bool unix_path_id(const Address& addr, uint64_t* dev, uint64_t* ino) {
+  if (addr.storage.ss_family != AF_UNIX || lo_routed(addr)) return false;
+  if (addr.len <= offsetof(sockaddr_un, sun_path)) return false;
+  const auto& un = reinterpret_cast<const sockaddr_un&>(addr.storage);
+  if (!un.sun_path[0]) return false;
+  char path_buf[sizeof(un.sun_path) + 1] = {};
+  size_t max_n = std::min<size_t>(addr.len - offsetof(sockaddr_un, sun_path), sizeof un.sun_path);
+  memcpy(path_buf, un.sun_path, max_n);
+  struct stat st{};
+  if (stat(path_buf, &st) != 0) return false;
+  *dev = static_cast<uint64_t>(st.st_dev);
+  *ino = static_cast<uint64_t>(st.st_ino);
+  return true;
+}
+
+uint32_t unix_find_bound_sock_locked(UnixPeerTable& t, uint64_t dev, uint64_t ino) {
+  uint32_t cur = t.bound_sock_hash[unix_hash_id(dev, ino) & UnixPeerTable::kBoundHashMask];
+  while (cur) {
+    auto& b = t.bound[cur - 1];
+    if (b.seq && b.sock_dev == dev && b.sock_ino == ino) return cur;
+    cur = b.sock_hash_next;
+  }
+  return 0;
+}
+
+uint32_t unix_find_bound_path_locked(UnixPeerTable& t, uint64_t pdev, uint64_t pino,
+                                     int want_dgram = -1) {
+  uint32_t best = 0;
+  uint32_t cur = t.bound_path_hash[unix_hash_id(pdev, pino) & UnixPeerTable::kBoundHashMask];
+  while (cur) {
+    auto& b = t.bound[cur - 1];
+    if (b.seq && b.path_dev == pdev && b.path_ino == pino &&
+        (want_dgram < 0 || b.is_dgram == want_dgram)) {
+      if (!best) {
+        best = cur;
+      } else {
+        const auto& prev = t.bound[best - 1];
+        if ((prev.closed && !b.closed) || (prev.closed == b.closed && b.seq > prev.seq)) best = cur;
+      }
+    }
+    cur = b.path_hash_next;
+  }
+  return best;
+}
+
+uint32_t unix_find_conn_sock_locked(UnixPeerTable& t, uint64_t dev, uint64_t ino) {
+  uint32_t cur = t.conn_hash[unix_hash_id(dev, ino) & UnixPeerTable::kConnHashMask];
+  while (cur) {
+    auto& c = t.conn[cur - 1];
+    if (c.seq && c.sock_dev == dev && c.sock_ino == ino) return cur;
+    cur = c.hash_next;
+  }
+  return 0;
+}
+
+void unix_hash_insert_bound_locked(UnixPeerTable& t, uint32_t idx) {
+  auto& b = t.bound[idx - 1];
+  uint32_t& sb = t.bound_sock_hash[unix_hash_id(b.sock_dev, b.sock_ino) & UnixPeerTable::kBoundHashMask];
+  b.sock_hash_next = sb;
+  sb = idx;
+  uint32_t& pb = t.bound_path_hash[unix_hash_id(b.path_dev, b.path_ino) & UnixPeerTable::kBoundHashMask];
+  b.path_hash_next = pb;
+  pb = idx;
+  b.unhashed = 0;
+}
+
+void unix_hash_remove_bound_locked(UnixPeerTable& t, uint32_t idx) {
+  auto& b = t.bound[idx - 1];
+  if (b.unhashed) return;
+  uint32_t* sp = &t.bound_sock_hash[unix_hash_id(b.sock_dev, b.sock_ino) & UnixPeerTable::kBoundHashMask];
+  while (*sp) {
+    if (*sp == idx) { *sp = b.sock_hash_next; break; }
+    sp = &t.bound[*sp - 1].sock_hash_next;
+  }
+  uint32_t* pp = &t.bound_path_hash[unix_hash_id(b.path_dev, b.path_ino) & UnixPeerTable::kBoundHashMask];
+  while (*pp) {
+    if (*pp == idx) { *pp = b.path_hash_next; break; }
+    pp = &t.bound[*pp - 1].path_hash_next;
+  }
+  b.sock_hash_next = 0;
+  b.path_hash_next = 0;
+  b.unhashed = 1;
+}
+
+void unix_hash_insert_conn_locked(UnixPeerTable& t, uint32_t idx) {
+  auto& c = t.conn[idx - 1];
+  uint32_t& hb = t.conn_hash[unix_hash_id(c.sock_dev, c.sock_ino) & UnixPeerTable::kConnHashMask];
+  c.hash_next = hb;
+  hb = idx;
+  c.unhashed = 0;
+}
+
+void unix_hash_remove_conn_locked(UnixPeerTable& t, uint32_t idx) {
+  auto& c = t.conn[idx - 1];
+  if (c.unhashed) return;
+  uint32_t* hp = &t.conn_hash[unix_hash_id(c.sock_dev, c.sock_ino) & UnixPeerTable::kConnHashMask];
+  while (*hp) {
+    if (*hp == idx) { *hp = c.hash_next; break; }
+    hp = &t.conn[*hp - 1].hash_next;
+  }
+  c.hash_next = 0;
+  c.unhashed = 1;
+}
+
+void unix_unhash_stale_conn_locked(UnixPeerTable& t, uint64_t dev, uint64_t ino) {
+  while (uint32_t old = unix_find_conn_sock_locked(t, dev, ino))
+    unix_hash_remove_conn_locked(t, old);
+}
+
+void unix_unhash_stale_bound_locked(UnixPeerTable& t, uint64_t dev, uint64_t ino) {
+  while (uint32_t old = unix_find_bound_sock_locked(t, dev, ino))
+    unix_hash_remove_bound_locked(t, old);
+}
+
+uint32_t unix_alloc_bound_locked(UnixPeerTable& t) {
+  uint32_t idx = 0;
+  if (t.bound_free_head) {
+    idx = t.bound_free_head;
+    t.bound_free_head = t.bound[idx - 1].sock_hash_next;
+  } else if (t.bound_high_water < UnixPeerTable::kMaxBound) {
+    idx = ++t.bound_high_water;
+  }
+  if (idx) {
+    t.bound[idx - 1] = {};
+    ++t.bound_count;
+  }
+  return idx;
+}
+
+void unix_return_bound_slot_locked(UnixPeerTable& t, uint32_t idx) {
+  auto& b = t.bound[idx - 1];
+  b = {};
+  b.sock_hash_next = t.bound_free_head;
+  t.bound_free_head = idx;
+  if (t.bound_count) --t.bound_count;
+}
+
+uint32_t unix_alloc_pending_locked(UnixPeerTable& t) {
+  uint32_t idx = 0;
+  if (t.pending_free_head) {
+    idx = t.pending_free_head;
+    t.pending_free_head = t.pending[idx - 1].next;
+  } else if (t.pending_high_water < UnixPeerTable::kMaxPending) {
+    idx = ++t.pending_high_water;
+  }
+  if (idx) {
+    t.pending[idx - 1] = {};
+    ++t.pending_count;
+  }
+  return idx;
+}
+
+void unix_drain_inflight_list_locked(UnixPeerTable& t, uint32_t head);
+
+void unix_free_pending_locked(UnixPeerTable& t, uint32_t idx) {
+  auto& p = t.pending[idx - 1];
+  const uint32_t q = p.queued_head;
+  p = {};
+  p.next = t.pending_free_head;
+  t.pending_free_head = idx;
+  if (t.pending_count) --t.pending_count;
+  if (q) unix_drain_inflight_list_locked(t, q);
+}
+
+void unix_pending_push_tail_locked(UnixPeerTable& t, UnixPeerTable::Bound& b, uint32_t idx) {
+  auto& p = t.pending[idx - 1];
+  p.prev = b.pending_tail;
+  p.next = 0;
+  if (b.pending_tail) t.pending[b.pending_tail - 1].next = idx;
+  else b.pending_head = idx;
+  b.pending_tail = idx;
+}
+
+void unix_pending_unlink_locked(UnixPeerTable& t, UnixPeerTable::Bound& b, uint32_t idx) {
+  auto& p = t.pending[idx - 1];
+  if (p.prev) t.pending[p.prev - 1].next = p.next;
+  else b.pending_head = p.next;
+  if (p.next) t.pending[p.next - 1].prev = p.prev;
+  else b.pending_tail = p.prev;
+  p.prev = 0;
+  p.next = 0;
+}
+
+uint32_t unix_alloc_conn_locked(UnixPeerTable& t) {
+  uint32_t idx = 0;
+  if (t.conn_free_head) {
+    idx = t.conn_free_head;
+    t.conn_free_head = t.conn[idx - 1].hash_next;
+  } else if (t.conn_high_water < UnixPeerTable::kMaxConn) {
+    idx = ++t.conn_high_water;
+  }
+  if (idx) {
+    t.conn[idx - 1] = {};
+    ++t.conn_count;
+  }
+  return idx;
+}
+
+void unix_return_conn_slot_locked(UnixPeerTable& t, uint32_t idx) {
+  auto& c = t.conn[idx - 1];
+  c = {};
+  c.hash_next = t.conn_free_head;
+  t.conn_free_head = idx;
+  if (t.conn_count) --t.conn_count;
+}
+
+uint32_t unix_find_owner_locked(UnixPeerTable& t, int32_t owner_pid) {
+  uint32_t cur = t.owner_hash[unix_hash_id(static_cast<uint32_t>(owner_pid), 0) & UnixPeerTable::kOwnerHashMask];
+  while (cur) {
+    if (t.owners[cur - 1].owner_pid == owner_pid) return cur;
+    cur = t.owners[cur - 1].hash_next;
+  }
+  return 0;
+}
+
+uint32_t unix_get_or_alloc_owner_locked(UnixPeerTable& t, int32_t owner_pid, bool* created) {
+  *created = false;
+  if (uint32_t idx = unix_find_owner_locked(t, owner_pid)) return idx;
+  uint32_t idx = 0;
+  if (t.owner_free_head) {
+    idx = t.owner_free_head;
+    t.owner_free_head = t.owners[idx - 1].hash_next;
+  } else if (t.owner_high_water < UnixPeerTable::kMaxOwners) {
+    idx = ++t.owner_high_water;
+  }
+  if (!idx) return 0;
+  auto& o = t.owners[idx - 1];
+  o = {};
+  o.owner_pid = owner_pid;
+  uint32_t& hb = t.owner_hash[unix_hash_id(static_cast<uint32_t>(owner_pid), 0) & UnixPeerTable::kOwnerHashMask];
+  o.hash_next = hb;
+  hb = idx;
+  ++t.owner_count;
+  *created = true;
+  return idx;
+}
+
+void unix_free_owner_locked(UnixPeerTable& t, uint32_t idx) {
+  auto& o = t.owners[idx - 1];
+  uint32_t* hp = &t.owner_hash[unix_hash_id(static_cast<uint32_t>(o.owner_pid), 0) & UnixPeerTable::kOwnerHashMask];
+  while (*hp) {
+    if (*hp == idx) { *hp = o.hash_next; break; }
+    hp = &t.owners[*hp - 1].hash_next;
+  }
+  o = {};
+  o.hash_next = t.owner_free_head;
+  t.owner_free_head = idx;
+  if (t.owner_count) --t.owner_count;
+}
+
+uint32_t unix_find_refnode_locked(UnixPeerTable& t, int32_t owner_pid, uint32_t is_bound,
+                                  uint32_t target_idx, uint64_t target_seq) {
+  uint32_t cur = t.ref_hash[unix_hash_ref(owner_pid, is_bound, target_idx, target_seq) & UnixPeerTable::kRefHashMask];
+  while (cur) {
+    auto& rn = t.ref_nodes[cur - 1];
+    if (rn.target_seq == target_seq && rn.owner_pid == owner_pid &&
+        rn.target_idx == target_idx && rn.is_bound == is_bound)
+      return cur;
+    cur = rn.hash_next;
+  }
+  return 0;
+}
+
+void unix_remove_refnode_hash_locked(UnixPeerTable& t, uint32_t idx) {
+  auto& rn = t.ref_nodes[idx - 1];
+  uint32_t* hp = &t.ref_hash[unix_hash_ref(rn.owner_pid, rn.is_bound, rn.target_idx, rn.target_seq) & UnixPeerTable::kRefHashMask];
+  while (*hp) {
+    if (*hp == idx) { *hp = rn.hash_next; break; }
+    hp = &t.ref_nodes[*hp - 1].hash_next;
+  }
+  rn.hash_next = 0;
+}
+
+void unix_free_refnode_slot_locked(UnixPeerTable& t, uint32_t idx) {
+  auto& rn = t.ref_nodes[idx - 1];
+  rn = {};
+  rn.proc_next = t.ref_free_head;
+  t.ref_free_head = idx;
+  if (t.ref_count) --t.ref_count;
+}
+
+bool unix_add_owner_ref_locked(UnixPeerTable& t, int32_t owner_pid, bool is_bound,
+                               uint32_t target_idx, uint64_t target_seq) {
+  if (owner_pid == 0 || !target_idx || !target_seq) return false;
+  const uint32_t bflag = is_bound ? 1u : 0u;
+  if (is_bound) {
+    if (t.bound[target_idx - 1].seq != target_seq) return false;
+  } else {
+    if (t.conn[target_idx - 1].seq != target_seq) return false;
+  }
+  if (uint32_t rn_idx = unix_find_refnode_locked(t, owner_pid, bflag, target_idx, target_seq)) {
+    ++t.ref_nodes[rn_idx - 1].refs;
+    if (is_bound) ++t.bound[target_idx - 1].refs;
+    else ++t.conn[target_idx - 1].refs;
+    return true;
+  }
+  bool owner_created = false;
+  uint32_t oidx = unix_get_or_alloc_owner_locked(t, owner_pid, &owner_created);
+  if (!oidx) return false;
+  uint32_t rn_idx = 0;
+  if (t.ref_free_head) {
+    rn_idx = t.ref_free_head;
+    t.ref_free_head = t.ref_nodes[rn_idx - 1].proc_next;
+  } else if (t.ref_high_water < UnixPeerTable::kMaxRefNodes) {
+    rn_idx = ++t.ref_high_water;
+  }
+  if (!rn_idx) {
+    if (owner_created) unix_free_owner_locked(t, oidx);
+    return false;
+  }
+  ++t.ref_count;
+  auto& rn = t.ref_nodes[rn_idx - 1];
+  rn = {};
+  rn.target_seq = target_seq;
+  rn.owner_pid = owner_pid;
+  rn.target_idx = target_idx;
+  rn.refs = 1;
+  rn.is_bound = bflag;
+  auto& o = t.owners[oidx - 1];
+  rn.proc_next = o.head;
+  if (o.head) t.ref_nodes[o.head - 1].proc_prev = rn_idx;
+  o.head = rn_idx;
+  uint32_t& hb = t.ref_hash[unix_hash_ref(owner_pid, bflag, target_idx, target_seq) & UnixPeerTable::kRefHashMask];
+  rn.hash_next = hb;
+  hb = rn_idx;
+  if (is_bound) ++t.bound[target_idx - 1].refs;
+  else ++t.conn[target_idx - 1].refs;
+  return true;
+}
+
+void unix_free_bound_locked(UnixPeerTable& t, uint32_t idx) {
+  auto& b = t.bound[idx - 1];
+  const uint32_t q = b.queued_head;
+  b.queued_head = 0;
+  uint32_t pidx = b.pending_head;
+  b.pending_head = 0;
+  b.pending_tail = 0;
+  while (pidx) {
+    auto& p = t.pending[pidx - 1];
+    uint32_t next = p.next;
+    if (p.cli_conn_idx && p.cli_conn_seq) {
+      auto& cli = t.conn[p.cli_conn_idx - 1];
+      if (cli.seq == p.cli_conn_seq && cli.pending_idx == pidx && cli.pending_seq == p.seq) {
+        cli.pending_idx = 0;
+        cli.pending_seq = 0;
+      }
+    }
+    unix_free_pending_locked(t, pidx);
+    pidx = next;
+  }
+  unix_hash_remove_bound_locked(t, idx);
+  unix_return_bound_slot_locked(t, idx);
+  if (q) unix_drain_inflight_list_locked(t, q);
+}
+
+void unix_free_conn_locked(UnixPeerTable& t, uint32_t idx) {
+  auto& c = t.conn[idx - 1];
+  const uint32_t q = c.queued_head;
+  c.queued_head = 0;
+  if (c.peer_idx && c.peer_conn_seq) {
+    auto& peer = t.conn[c.peer_idx - 1];
+    if (peer.seq == c.peer_conn_seq) {
+      peer.peer_closed = 1;
+      peer.peer_idx = 0;
+      peer.peer_conn_seq = 0;
+      peer.peer_dev = 0;
+      peer.peer_ino = 0;
+    }
+  }
+  if (c.pending_idx && c.pending_seq) {
+    auto& p = t.pending[c.pending_idx - 1];
+    if (p.seq == c.pending_seq) {
+      p.cli_closed = 1;
+      p.cli_shut_rdwr |= c.self_shut_rdwr;
+      p.cli_conn_idx = 0;
+      p.cli_conn_seq = 0;
+    }
+  }
+  unix_hash_remove_conn_locked(t, idx);
+  unix_return_conn_slot_locked(t, idx);
+  if (q) unix_drain_inflight_list_locked(t, q);
+}
+
+void unix_dec_target_refs_locked(UnixPeerTable& t, bool is_bound, uint32_t target_idx,
+                                 uint64_t target_seq, uint32_t amount) {
+  if (!target_idx || !target_seq || !amount) return;
+  if (is_bound) {
+    auto& b = t.bound[target_idx - 1];
+    if (b.seq != target_seq) return;
+    b.refs = (b.refs > amount) ? (b.refs - amount) : 0;
+    if (b.refs == 0) {
+      b.closed = 1;
+      unix_free_bound_locked(t, target_idx);
+    }
+    return;
+  }
+  auto& c = t.conn[target_idx - 1];
+  if (c.seq != target_seq) return;
+  c.refs = (c.refs > amount) ? (c.refs - amount) : 0;
+  if (c.refs == 0) unix_free_conn_locked(t, target_idx);
+}
+
+void unix_dec_owner_ref_locked(UnixPeerTable& t, int32_t owner_pid, bool is_bound,
+                               uint32_t target_idx, uint64_t target_seq) {
+  if (owner_pid == 0 || !target_idx || !target_seq) return;
+  const uint32_t bflag = is_bound ? 1u : 0u;
+  uint32_t rn_idx = unix_find_refnode_locked(t, owner_pid, bflag, target_idx, target_seq);
+  if (!rn_idx) return;
+  auto& rn = t.ref_nodes[rn_idx - 1];
+  if (rn.refs > 1) {
+    --rn.refs;
+  } else {
+    uint32_t oidx = unix_find_owner_locked(t, owner_pid);
+    if (oidx) {
+      auto& o = t.owners[oidx - 1];
+      if (rn.proc_prev) t.ref_nodes[rn.proc_prev - 1].proc_next = rn.proc_next;
+      else o.head = rn.proc_next;
+      if (rn.proc_next) t.ref_nodes[rn.proc_next - 1].proc_prev = rn.proc_prev;
+      if (!o.head) unix_free_owner_locked(t, oidx);
+    }
+    unix_remove_refnode_hash_locked(t, rn_idx);
+    unix_free_refnode_slot_locked(t, rn_idx);
+  }
+  unix_dec_target_refs_locked(t, is_bound, target_idx, target_seq, 1);
+}
+
+struct InFlightToken {
+  uint32_t idx = 0;
+  uint64_t seq = 0;
+};
+
+uint32_t* unix_target_inflight_head_locked(UnixPeerTable& t, bool is_bound, uint32_t idx,
+                                           uint64_t seq) {
+  if (!idx || !seq) return nullptr;
+  if (is_bound) {
+    if (idx > UnixPeerTable::kMaxBound) return nullptr;
+    auto& b = t.bound[idx - 1];
+    return b.seq == seq ? &b.in_flight_head : nullptr;
+  }
+  if (idx > UnixPeerTable::kMaxConn) return nullptr;
+  auto& c = t.conn[idx - 1];
+  return c.seq == seq ? &c.in_flight_head : nullptr;
+}
+
+uint32_t* unix_carrier_queued_head_locked(UnixPeerTable& t, uint8_t kind, uint32_t idx,
+                                          uint64_t seq) {
+  if (!idx || !seq) return nullptr;
+  if (kind == UnixPeerTable::kCarrierConn) {
+    if (idx > UnixPeerTable::kMaxConn) return nullptr;
+    auto& c = t.conn[idx - 1];
+    return c.seq == seq ? &c.queued_head : nullptr;
+  }
+  if (kind == UnixPeerTable::kCarrierBound) {
+    if (idx > UnixPeerTable::kMaxBound) return nullptr;
+    auto& b = t.bound[idx - 1];
+    return b.seq == seq ? &b.queued_head : nullptr;
+  }
+  if (kind == UnixPeerTable::kCarrierPending) {
+    if (idx > UnixPeerTable::kMaxPending) return nullptr;
+    auto& p = t.pending[idx - 1];
+    return p.seq == seq ? &p.queued_head : nullptr;
+  }
+  return nullptr;
+}
+
+InFlightToken unix_attach_inflight_ref_locked(UnixPeerTable& t, bool is_bound, uint32_t target_idx,
+                                              uint64_t target_seq, uint8_t carrier_kind,
+                                              uint32_t carrier_idx, uint64_t carrier_seq) {
+  uint32_t* thead = unix_target_inflight_head_locked(t, is_bound, target_idx, target_seq);
+  uint32_t* chead = unix_carrier_queued_head_locked(t, carrier_kind, carrier_idx, carrier_seq);
+  if (!thead || !chead) return {};
+  uint32_t nidx = 0;
+  if (t.inflight_free_head) {
+    nidx = t.inflight_free_head;
+    t.inflight_free_head = t.inflight_nodes[nidx - 1].target_next;
+  } else if (t.inflight_high_water < UnixPeerTable::kMaxInFlightRefs) {
+    nidx = ++t.inflight_high_water;
+  }
+  if (!nidx) return {};
+  const uint64_t nseq = ++t.next_seq;
+  auto& n = t.inflight_nodes[nidx - 1];
+  n = {};
+  n.seq = nseq;
+  n.target_seq = target_seq;
+  n.carrier_seq = carrier_seq;
+  n.target_idx = target_idx;
+  n.carrier_idx = carrier_idx;
+  n.target_next = *thead;
+  if (*thead) t.inflight_nodes[*thead - 1].target_prev = nidx;
+  *thead = nidx;
+  n.carrier_next = *chead;
+  if (*chead) t.inflight_nodes[*chead - 1].carrier_prev = nidx;
+  *chead = nidx;
+  n.is_bound = is_bound ? 1 : 0;
+  n.carrier_kind = carrier_kind;
+  ++t.inflight_count;
+  if (is_bound) {
+    ++t.bound[target_idx - 1].in_flight_refs;
+    ++t.bound[target_idx - 1].refs;
+  } else {
+    ++t.conn[target_idx - 1].in_flight_refs;
+    ++t.conn[target_idx - 1].refs;
+  }
+  t.in_flight_rights_count.fetch_add(1, std::memory_order_release);
+  return {nidx, nseq};
+}
+
+void unix_detach_inflight_node_locked(UnixPeerTable& t, uint32_t nidx, uint64_t nseq) {
+  if (!nidx || nidx > UnixPeerTable::kMaxInFlightRefs || !nseq) return;
+  auto& n = t.inflight_nodes[nidx - 1];
+  if (n.seq != nseq) return;
+  const bool is_bound = (n.is_bound != 0);
+  const uint32_t target_idx = n.target_idx;
+  const uint64_t target_seq = n.target_seq;
+  const uint32_t target_prev = n.target_prev;
+  const uint32_t target_next = n.target_next;
+  const uint8_t carrier_kind = n.carrier_kind;
+  const uint32_t carrier_idx = n.carrier_idx;
+  const uint64_t carrier_seq = n.carrier_seq;
+  const uint32_t carrier_prev = n.carrier_prev;
+  const uint32_t carrier_next = n.carrier_next;
+
+  if (uint32_t* thead = unix_target_inflight_head_locked(t, is_bound, target_idx, target_seq)) {
+    if (target_prev) t.inflight_nodes[target_prev - 1].target_next = target_next;
+    else if (*thead == nidx) *thead = target_next;
+    if (target_next) t.inflight_nodes[target_next - 1].target_prev = target_prev;
+  }
+  if (carrier_kind != UnixPeerTable::kCarrierDetached) {
+    if (uint32_t* chead = unix_carrier_queued_head_locked(t, carrier_kind, carrier_idx, carrier_seq)) {
+      if (carrier_prev) t.inflight_nodes[carrier_prev - 1].carrier_next = carrier_next;
+      else if (*chead == nidx) *chead = carrier_next;
+      if (carrier_next) t.inflight_nodes[carrier_next - 1].carrier_prev = carrier_prev;
+    }
+  }
+  n = {};
+  n.target_next = t.inflight_free_head;
+  t.inflight_free_head = nidx;
+  if (t.inflight_count) --t.inflight_count;
+
+  bool dec = false;
+  if (is_bound) {
+    auto& b = t.bound[target_idx - 1];
+    if (b.seq == target_seq && b.in_flight_refs) {
+      --b.in_flight_refs;
+      dec = true;
+    }
+  } else {
+    auto& c = t.conn[target_idx - 1];
+    if (c.seq == target_seq && c.in_flight_refs) {
+      --c.in_flight_refs;
+      dec = true;
+    }
+  }
+  if (dec) {
+    t.in_flight_rights_count.fetch_sub(1, std::memory_order_release);
+    unix_dec_target_refs_locked(t, is_bound, target_idx, target_seq, 1);
+  }
+}
+
+void unix_drain_inflight_list_locked(UnixPeerTable& t, uint32_t head) {
+  uint32_t cur = head;
+  while (cur) {
+    auto& n = t.inflight_nodes[cur - 1];
+    const uint32_t next = n.carrier_next;
+    const uint64_t nseq = n.seq;
+    n.carrier_kind = UnixPeerTable::kCarrierDetached;
+    n.carrier_prev = 0;
+    n.carrier_next = 0;
+    unix_detach_inflight_node_locked(t, cur, nseq);
+    cur = next;
+  }
+}
+
+uint32_t unix_find_inflight_on_list_locked(UnixPeerTable& t, uint32_t head, bool want_bound,
+                                           uint64_t dev, uint64_t ino) {
+  uint32_t cur = head;
+  while (cur) {
+    const auto& n = t.inflight_nodes[cur - 1];
+    if (n.seq && (n.is_bound != 0) == want_bound) {
+      if (want_bound) {
+        const auto& b = t.bound[n.target_idx - 1];
+        if (b.seq == n.target_seq && b.sock_dev == dev && b.sock_ino == ino && b.refs > 0)
+          return cur;
+      } else {
+        const auto& c = t.conn[n.target_idx - 1];
+        if (c.seq == n.target_seq && c.sock_dev == dev && c.sock_ino == ino && c.refs > 0)
+          return cur;
+      }
+    }
+    cur = n.carrier_next;
+  }
+  return 0;
+}
+
+uint32_t unix_find_inflight_on_carrier_locked(UnixPeerTable& t, uint32_t cidx, uint64_t cseq,
+                                              uint32_t bidx, uint64_t bseq, bool want_bound,
+                                              uint64_t dev, uint64_t ino) {
+  if (cidx && cseq && cidx <= UnixPeerTable::kMaxConn && t.conn[cidx - 1].seq == cseq) {
+    if (uint32_t hit = unix_find_inflight_on_list_locked(
+            t, t.conn[cidx - 1].queued_head, want_bound, dev, ino))
+      return hit;
+  }
+  if (bidx && bseq && bidx <= UnixPeerTable::kMaxBound && t.bound[bidx - 1].seq == bseq) {
+    if (uint32_t hit = unix_find_inflight_on_list_locked(
+            t, t.bound[bidx - 1].queued_head, want_bound, dev, ino))
+      return hit;
+  }
+  return 0;
+}
+
+void unix_peer_release_raw_fd(int fd, int carrier_fd) {
+  auto* tbl = unix_peers();
+  uint64_t dev = 0, ino = 0;
+  if (!tbl || carrier_fd < 0 || !sock_id(fd, &dev, &ino)) return;
+  auto cm = socket_meta(carrier_fd, false);
+  if (!cm) return;
+  const uint32_t ccidx = cm->unix_conn_idx.load(std::memory_order_relaxed);
+  const uint64_t ccseq = cm->unix_conn_seq.load(std::memory_order_acquire);
+  const uint32_t cbidx = cm->unix_bound_idx.load(std::memory_order_relaxed);
+  const uint64_t cbseq = cm->unix_bound_seq.load(std::memory_order_acquire);
+  if (!ccseq && !cbseq) return;
+  shm::Hold hold(tbl->lock);
+  if (uint32_t nidx = unix_find_inflight_on_carrier_locked(*tbl, ccidx, ccseq, cbidx, cbseq, true,
+                                                           dev, ino)) {
+    const uint64_t nseq = tbl->inflight_nodes[nidx - 1].seq;
+    unix_detach_inflight_node_locked(*tbl, nidx, nseq);
+  }
+  if (uint32_t nidx = unix_find_inflight_on_carrier_locked(*tbl, ccidx, ccseq, cbidx, cbseq, false,
+                                                           dev, ino)) {
+    const uint64_t nseq = tbl->inflight_nodes[nidx - 1].seq;
+    unix_detach_inflight_node_locked(*tbl, nidx, nseq);
+  }
+}
+
+void unix_peer_adopt_received(int fd, bool take_new_ref, int carrier_fd = -1,
+                              const NetFdRef* exact_ref = nullptr) {
+  if (fd < 0 || fd >= kInertBits) {
+    if (!take_new_ref && !exact_ref) unix_peer_release_raw_fd(fd, carrier_fd);
+    return;
+  }
+  auto* tbl = unix_peers();
+  uint64_t dev = 0, ino = 0;
+  if (!tbl || !sock_id(fd, &dev, &ino)) {
+    meta_install_fresh(fd, false);
+    return;
+  }
+  const int32_t owner_pid = proc::self_pid();
+  std::lock_guard<std::mutex> meta_hold(g_meta_lock);
+  uint32_t ccidx = 0, cbidx = 0;
+  uint64_t ccseq = 0, cbseq = 0;
+  if (!exact_ref && carrier_fd >= 0 && static_cast<size_t>(carrier_fd) < g_fd_meta.size() &&
+      g_fd_meta[carrier_fd]) {
+    const auto& cm = *g_fd_meta[carrier_fd];
+    ccidx = cm.unix_conn_idx.load(std::memory_order_relaxed);
+    ccseq = cm.unix_conn_seq.load(std::memory_order_acquire);
+    cbidx = cm.unix_bound_idx.load(std::memory_order_relaxed);
+    cbseq = cm.unix_bound_seq.load(std::memory_order_acquire);
+  }
+  if (static_cast<size_t>(fd) < g_fd_meta.size()) g_fd_meta[fd].reset();
+  set_unix_carrier(fd, false);
+  if (exact_ref) {
+    if ((!exact_ref->bound_seq && !exact_ref->conn_seq) ||
+        dev != exact_ref->dev || ino != exact_ref->ino)
+      return;
+  } else if (!ccseq && !cbseq) {
+    return;
+  }
+  uint32_t bidx = 0, cidx = 0;
+  uint64_t bseq = 0, cseq = 0;
+  {
+    shm::Hold hold(tbl->lock);
+    if (exact_ref) {
+      if (exact_ref->bound_idx && exact_ref->bound_idx <= UnixPeerTable::kMaxBound &&
+          exact_ref->bound_seq) {
+        const auto& b = tbl->bound[exact_ref->bound_idx - 1];
+        if (b.seq == exact_ref->bound_seq && b.sock_dev == dev && b.sock_ino == ino &&
+            b.refs > 0 &&
+            unix_add_owner_ref_locked(*tbl, owner_pid, true, exact_ref->bound_idx, b.seq)) {
+          bidx = exact_ref->bound_idx;
+          bseq = b.seq;
+        }
+      }
+      if (exact_ref->conn_idx && exact_ref->conn_idx <= UnixPeerTable::kMaxConn &&
+          exact_ref->conn_seq) {
+        const auto& c = tbl->conn[exact_ref->conn_idx - 1];
+        if (c.seq == exact_ref->conn_seq && c.sock_dev == dev && c.sock_ino == ino &&
+            c.refs > 0 &&
+            unix_add_owner_ref_locked(*tbl, owner_pid, false, exact_ref->conn_idx, c.seq)) {
+          cidx = exact_ref->conn_idx;
+          cseq = c.seq;
+        }
+      }
+    } else {
+      if (uint32_t nidx = unix_find_inflight_on_carrier_locked(*tbl, ccidx, ccseq, cbidx, cbseq,
+                                                               true, dev, ino)) {
+        const auto& n = tbl->inflight_nodes[nidx - 1];
+        const uint64_t nseq = n.seq;
+        const uint32_t tidx = n.target_idx;
+        const uint64_t tseq = n.target_seq;
+        if (unix_add_owner_ref_locked(*tbl, owner_pid, true, tidx, tseq)) {
+          bidx = tidx;
+          bseq = tseq;
+        }
+        if (!take_new_ref) unix_detach_inflight_node_locked(*tbl, nidx, nseq);
+      }
+      if (uint32_t nidx = unix_find_inflight_on_carrier_locked(*tbl, ccidx, ccseq, cbidx, cbseq,
+                                                               false, dev, ino)) {
+        const auto& n = tbl->inflight_nodes[nidx - 1];
+        const uint64_t nseq = n.seq;
+        const uint32_t tidx = n.target_idx;
+        const uint64_t tseq = n.target_seq;
+        if (unix_add_owner_ref_locked(*tbl, owner_pid, false, tidx, tseq)) {
+          cidx = tidx;
+          cseq = tseq;
+        }
+        if (!take_new_ref) unix_detach_inflight_node_locked(*tbl, nidx, nseq);
+      }
+    }
+  }
+  if (!bseq && !cseq) return;
+  if (auto m = socket_meta_locked(fd, true)) {
+    meta_cache_unix_id(*m, dev, ino);
+    if (bseq) {
+      m->unix_bound_idx.store(bidx, std::memory_order_relaxed);
+      m->unix_bound_seq.store(bseq, std::memory_order_release);
+    }
+    if (cseq) {
+      m->unix_conn_idx.store(cidx, std::memory_order_relaxed);
+      m->unix_conn_seq.store(cseq, std::memory_order_release);
+    }
+    set_unix_carrier(fd, true);
+  }
+}
+
+void unix_peer_clear_conn(int fd) {
+  auto m = socket_meta(fd, false);
+  if (!m) return;
+  const uint32_t cidx = m->unix_conn_idx.load(std::memory_order_relaxed);
+  const uint64_t cseq = m->unix_conn_seq.load(std::memory_order_acquire);
+  if (!cidx || !cseq) return;
+  auto* tbl = unix_peers();
+  if (!tbl) return;
+  shm::Hold hold(tbl->lock);
+  auto& c = tbl->conn[cidx - 1];
+  if (c.seq != cseq) return;
+  // Clear peer fields in place, keeping c.seq and c.refs intact for any sibling fds.
+  c.peer_dev = 0;
+  c.peer_ino = 0;
+  c.peer_bound_seq = 0;
+  c.peer_idx = 0;
+  c.peer_conn_seq = 0;
+  c.peer_host_pid = 0;
+  c.has_xucred = 0;
+  c.has_dgram_peer = 0;
+  c.peer_is_guest = 0;
+  c.peer_closed = 1;
+}
+
+void unix_peer_note_socketpair(int fd0, int fd1, int stype) {
+  auto* tbl = unix_peers();
+  uint64_t d0 = 0, i0 = 0, d1 = 0, i1 = 0;
+  if (!tbl || !sock_id(fd0, &d0, &i0) || !sock_id(fd1, &d1, &i1)) return;
+  if (fd0 < 0 || fd0 >= kInertBits || fd1 < 0 || fd1 >= kInertBits) return;
+  const DarwinXucred xu = make_darwin_xucred(proc::cred());
+  const int32_t hpid = getpid();
+  const int32_t owner_pid = proc::self_pid();
+  const uint8_t is_stream = (stype == SOCK_STREAM) ? 1 : 0;
+  std::lock_guard<std::mutex> meta_hold(g_meta_lock);
+  auto m0 = socket_meta_locked(fd0, true);
+  auto m1 = socket_meta_locked(fd1, true);
+  if (!m0 || !m1) return;
+  shm::Hold hold(tbl->lock);
+  unix_unhash_stale_conn_locked(*tbl, d0, i0);
+  unix_unhash_stale_conn_locked(*tbl, d1, i1);
+  uint32_t idx0 = unix_alloc_conn_locked(*tbl);
+  uint32_t idx1 = idx0 ? unix_alloc_conn_locked(*tbl) : 0;
+  if (!idx0 || !idx1) {
+    if (idx0) unix_return_conn_slot_locked(*tbl, idx0);
+    return;
+  }
+  const uint64_t seq0 = ++tbl->next_seq;
+  const uint64_t seq1 = ++tbl->next_seq;
+  auto fill = [&](uint32_t idx, uint64_t seq, uint64_t sd, uint64_t si,
+                  uint32_t pidx, uint64_t pseq, uint64_t pd, uint64_t pi) {
+    auto& c = tbl->conn[idx - 1];
+    c.seq = seq;
+    c.sock_dev = sd;
+    c.sock_ino = si;
+    c.peer_dev = pd;
+    c.peer_ino = pi;
+    c.peer_idx = pidx;
+    c.peer_conn_seq = pseq;
+    c.peer_host_pid = hpid;
+    c.has_xucred = is_stream;
+    c.peer_is_guest = 1;
+    if (is_stream) c.xucred = xu;
+    unix_hash_insert_conn_locked(*tbl, idx);
+  };
+  fill(idx0, seq0, d0, i0, idx1, seq1, d1, i1);
+  fill(idx1, seq1, d1, i1, idx0, seq0, d0, i0);
+  if (!unix_add_owner_ref_locked(*tbl, owner_pid, false, idx0, seq0)) {
+    unix_hash_remove_conn_locked(*tbl, idx0);
+    unix_hash_remove_conn_locked(*tbl, idx1);
+    unix_return_conn_slot_locked(*tbl, idx0);
+    unix_return_conn_slot_locked(*tbl, idx1);
+    return;
+  }
+  if (!unix_add_owner_ref_locked(*tbl, owner_pid, false, idx1, seq1)) {
+    unix_dec_owner_ref_locked(*tbl, owner_pid, false, idx0, seq0);
+    unix_hash_remove_conn_locked(*tbl, idx1);
+    unix_return_conn_slot_locked(*tbl, idx1);
+    return;
+  }
+  meta_cache_unix_id(*m0, d0, i0);
+  m0->unix_conn_idx.store(idx0, std::memory_order_relaxed);
+  m0->unix_conn_seq.store(seq0, std::memory_order_release);
+  set_unix_carrier(fd0, true);
+  meta_cache_unix_id(*m1, d1, i1);
+  m1->unix_conn_idx.store(idx1, std::memory_order_relaxed);
+  m1->unix_conn_seq.store(seq1, std::memory_order_release);
+  set_unix_carrier(fd1, true);
+}
+
+void unix_peer_note_bind(int fd, const Address& addr) {
+  auto* tbl = unix_peers();
+  if (!tbl || fd < 0 || fd >= kInertBits || is_pf_system_fd(fd) || net_route_fd(fd) ||
+      lo_bound_port(fd) >= 0)
+    return;
+  uint64_t sdev = 0, sino = 0, pdev = 0, pino = 0;
+  if (!sock_id(fd, &sdev, &sino) || !unix_path_id(addr, &pdev, &pino)) return;
+  int stype = 0;
+  socklen_t slen = sizeof stype;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) < 0) return;
+  const DarwinXucred xu = make_darwin_xucred(proc::cred());
+  const int32_t hpid = getpid();
+  const int32_t owner_pid = proc::self_pid();
+  std::lock_guard<std::mutex> meta_hold(g_meta_lock);
+  auto m = socket_meta_locked(fd, true);
+  if (!m) return;
+  const uint32_t cur_bidx = m->unix_bound_idx.load(std::memory_order_relaxed);
+  const uint64_t cur_bseq = m->unix_bound_seq.load(std::memory_order_acquire);
+  shm::Hold hold(tbl->lock);
+  if (cur_bidx && cur_bseq && tbl->bound[cur_bidx - 1].seq == cur_bseq) {
+    auto& b = tbl->bound[cur_bidx - 1];
+    unix_hash_remove_bound_locked(*tbl, cur_bidx);
+    b.path_dev = pdev;
+    b.path_ino = pino;
+    b.host_pid = hpid;
+    b.is_dgram = (stype == SOCK_DGRAM) ? 1 : 0;
+    b.closed = 0;
+    b.xucred = xu;
+    unix_hash_insert_bound_locked(*tbl, cur_bidx);
+    return;
+  }
+  unix_unhash_stale_bound_locked(*tbl, sdev, sino);
+  uint32_t idx = unix_alloc_bound_locked(*tbl);
+  if (!idx) return;
+  const uint64_t bseq = ++tbl->next_seq;
+  auto& b = tbl->bound[idx - 1];
+  b.seq = bseq;
+  b.path_dev = pdev;
+  b.path_ino = pino;
+  b.sock_dev = sdev;
+  b.sock_ino = sino;
+  b.host_pid = hpid;
+  b.is_dgram = (stype == SOCK_DGRAM) ? 1 : 0;
+  b.closed = 0;
+  b.xucred = xu;
+  unix_hash_insert_bound_locked(*tbl, idx);
+  if (!unix_add_owner_ref_locked(*tbl, owner_pid, true, idx, bseq)) {
+    unix_hash_remove_bound_locked(*tbl, idx);
+    unix_return_bound_slot_locked(*tbl, idx);
+    return;
+  }
+  meta_cache_unix_id(*m, sdev, sino);
+  m->unix_bound_idx.store(idx, std::memory_order_relaxed);
+  m->unix_bound_seq.store(bseq, std::memory_order_release);
+  set_unix_carrier(fd, true);
+}
+
+// XNU unp_listen() snapshots the listener's credentials at listen() time.
+void unix_peer_note_listen(int fd) {
+  auto m = socket_meta(fd, false);
+  if (!m) return;
+  const uint32_t bidx = m->unix_bound_idx.load(std::memory_order_relaxed);
+  const uint64_t bseq = m->unix_bound_seq.load(std::memory_order_acquire);
+  if (!bidx || !bseq) return;
+  auto* tbl = unix_peers();
+  if (!tbl) return;
+  const DarwinXucred xu = make_darwin_xucred(proc::cred());
+  shm::Hold hold(tbl->lock);
+  auto& b = tbl->bound[bidx - 1];
+  if (b.seq == bseq) b.xucred = xu;
+}
+
+struct StreamTarget {
+  uint64_t path_dev = 0;
+  uint64_t path_ino = 0;
+  uint64_t bound_seq = 0;
+  uint32_t bound_idx = 0;
+  int32_t host_pid = 0;
+  DarwinXucred xucred{};
+};
+
+StreamTarget unix_peer_lookup_stream_target(int fd, const Address& dst) {
+  StreamTarget target{};
+  auto* tbl = unix_peers();
+  if (!tbl) return target;
+  if (auto m = socket_meta(fd, false); m && m->unix_conn_seq.load(std::memory_order_acquire))
+    return target;
+  if (!unix_path_id(dst, &target.path_dev, &target.path_ino)) return target;
+  shm::Hold hold(tbl->lock);
+  uint32_t idx = unix_find_bound_path_locked(*tbl, target.path_dev, target.path_ino, 0);
+  if (!idx) return {};
+  const auto& b = tbl->bound[idx - 1];
+  target.bound_idx = idx;
+  target.bound_seq = b.seq;
+  target.host_pid = b.host_pid;
+  target.xucred = b.xucred;
+  return target;
+}
+
+struct PendingStreamTag {
+  uint64_t seq = 0;
+  uint32_t pending_idx = 0;
+  uint64_t srv_bound_seq = 0;
+  uint32_t srv_bound_idx = 0;
+  uint64_t path_dev = 0;
+  uint64_t path_ino = 0;
+  uint64_t cli_dev = 0;
+  uint64_t cli_ino = 0;
+  uint64_t cli_conn_seq = 0;
+  uint32_t cli_conn_idx = 0;
+  int32_t srv_host_pid = 0;
+  bool created_cli_conn = false;
+  DarwinXucred srv_xucred{};
+};
+
+PendingStreamTag unix_peer_begin_stream_connect(int fd, const StreamTarget& target) {
+  PendingStreamTag tag{};
+  auto* tbl = unix_peers();
+  if (!tbl || !target.bound_seq || fd < 0 || fd >= kInertBits) return tag;
+  if (!sock_id(fd, &tag.cli_dev, &tag.cli_ino)) return {};
+  const DarwinXucred xu = make_darwin_xucred(proc::cred());
+  const int32_t hpid = getpid();
+  const int32_t owner_pid = proc::self_pid();
+  std::lock_guard<std::mutex> meta_hold(g_meta_lock);
+  auto m = socket_meta_locked(fd, true);
+  if (!m || m->unix_conn_seq.load(std::memory_order_acquire)) return {};
+  shm::Hold hold(tbl->lock);
+  auto& srv = tbl->bound[target.bound_idx - 1];
+  if (srv.seq != target.bound_seq || srv.closed || srv.is_dgram) return {};
+  unix_unhash_stale_conn_locked(*tbl, tag.cli_dev, tag.cli_ino);
+  uint32_t cidx = unix_alloc_conn_locked(*tbl);
+  if (!cidx) return {};
+  uint32_t pidx = unix_alloc_pending_locked(*tbl);
+  if (!pidx) {
+    unix_return_conn_slot_locked(*tbl, cidx);
+    return {};
+  }
+  const uint64_t cseq = ++tbl->next_seq;
+  const uint64_t pseq = ++tbl->next_seq;
+  auto& cli = tbl->conn[cidx - 1];
+  cli.seq = cseq;
+  cli.sock_dev = tag.cli_dev;
+  cli.sock_ino = tag.cli_ino;
+  cli.pending_idx = pidx;
+  cli.pending_seq = pseq;
+  unix_hash_insert_conn_locked(*tbl, cidx);
+  if (!unix_add_owner_ref_locked(*tbl, owner_pid, false, cidx, cseq)) {
+    unix_hash_remove_conn_locked(*tbl, cidx);
+    unix_return_conn_slot_locked(*tbl, cidx);
+    unix_free_pending_locked(*tbl, pidx);
+    return {};
+  }
+
+  auto& p = tbl->pending[pidx - 1];
+  p.seq = pseq;
+  p.srv_bound_seq = srv.seq;
+  p.path_dev = target.path_dev;
+  p.path_ino = target.path_ino;
+  p.cli_dev = tag.cli_dev;
+  p.cli_ino = tag.cli_ino;
+  p.cli_conn_idx = cidx;
+  p.cli_conn_seq = cseq;
+  p.host_pid = hpid;
+  p.xucred = xu;
+  unix_pending_push_tail_locked(*tbl, srv, pidx);
+
+  tag.seq = pseq;
+  tag.pending_idx = pidx;
+  tag.srv_bound_seq = srv.seq;
+  tag.srv_bound_idx = target.bound_idx;
+  tag.path_dev = target.path_dev;
+  tag.path_ino = target.path_ino;
+  tag.cli_conn_idx = cidx;
+  tag.cli_conn_seq = cseq;
+  tag.srv_host_pid = srv.host_pid;
+  tag.srv_xucred = srv.xucred;
+  tag.created_cli_conn = true;
+
+  meta_cache_unix_id(*m, tag.cli_dev, tag.cli_ino);
+  m->unix_conn_idx.store(cidx, std::memory_order_relaxed);
+  m->unix_conn_seq.store(cseq, std::memory_order_release);
+  set_unix_carrier(fd, true);
+  return tag;
+}
+
+void unix_peer_finish_stream_connect(int fd, const Address& dst, const PendingStreamTag& tag,
+                                     bool ok) {
+  auto* tbl = unix_peers();
+  if (!tbl || !tag.seq) return;
+  const int32_t owner_pid = proc::self_pid();
+  uint64_t after_pdev = 0, after_pino = 0;
+  const bool after_ok = ok && unix_path_id(dst, &after_pdev, &after_pino);
+  std::lock_guard<std::mutex> meta_hold(g_meta_lock);
+  shm::Hold hold(tbl->lock);
+  auto& cli = tbl->conn[tag.cli_conn_idx - 1];
+  const bool cli_live = (cli.seq == tag.cli_conn_seq);
+  bool clear_meta = false;
+  auto rollback_pending_and_cli = [&](bool unlink_peer) {
+    auto& p = tbl->pending[tag.pending_idx - 1];
+    if (p.seq == tag.seq) {
+      auto& srv = tbl->bound[tag.srv_bound_idx - 1];
+      if (srv.seq == tag.srv_bound_seq) unix_pending_unlink_locked(*tbl, srv, tag.pending_idx);
+      unix_free_pending_locked(*tbl, tag.pending_idx);
+    }
+    if (cli_live) {
+      if (cli.pending_idx == tag.pending_idx && cli.pending_seq == tag.seq) {
+        cli.pending_idx = 0;
+        cli.pending_seq = 0;
+      }
+      if (unlink_peer && cli.peer_idx && cli.peer_conn_seq) {
+        auto& acc = tbl->conn[cli.peer_idx - 1];
+        if (acc.seq == cli.peer_conn_seq) {
+          acc.peer_idx = 0;
+          acc.peer_conn_seq = 0;
+          acc.peer_dev = 0;
+          acc.peer_ino = 0;
+          acc.peer_host_pid = 0;
+          acc.has_xucred = 0;
+          acc.peer_is_guest = 0;
+          acc.peer_closed = 0;
+        }
+        cli.peer_idx = 0;
+        cli.peer_conn_seq = 0;
+        cli.peer_dev = 0;
+        cli.peer_ino = 0;
+      }
+      cli.has_xucred = 0;
+      cli.peer_is_guest = 0;
+      cli.peer_host_pid = 0;
+      if (tag.created_cli_conn && !cli.peer_idx && cli.refs == 1) {
+        unix_dec_owner_ref_locked(*tbl, owner_pid, false, tag.cli_conn_idx, tag.cli_conn_seq);
+        clear_meta = true;
+      }
+    }
+  };
+  if (!ok) {
+    rollback_pending_and_cli(false);
+  } else {
+    const bool accepted = cli_live &&
+                          ((cli.peer_idx && cli.peer_conn_seq) || cli.peer_closed);
+    if (accepted) {
+      // accept() already matched this pending record and linked the endpoints;
+      // preserve saved credentials and links even if the listener subsequently
+      // closed or its pathname was unlinked/replaced.
+      if (!cli.has_xucred && cli.peer_idx && cli.peer_conn_seq) {
+        cli.peer_host_pid = tag.srv_host_pid;
+        cli.has_xucred = 1;
+        cli.peer_is_guest = 1;
+        cli.xucred = tag.srv_xucred;
+      }
+    } else {
+      uint32_t abidx = after_ok ? unix_find_bound_path_locked(*tbl, after_pdev, after_pino, 0) : 0;
+      const bool matched = after_ok && after_pdev == tag.path_dev && after_pino == tag.path_ino &&
+                           abidx && tbl->bound[abidx - 1].seq == tag.srv_bound_seq;
+      if (!matched) {
+        rollback_pending_and_cli(true);
+      } else if (cli_live && !cli.has_xucred) {
+        cli.peer_host_pid = tag.srv_host_pid;
+        cli.has_xucred = 1;
+        cli.peer_is_guest = 1;
+        cli.xucred = tag.srv_xucred;
+      }
+    }
+  }
+  if (clear_meta) {
+    if (auto m = socket_meta_locked(fd, false)) {
+      uint64_t expect = tag.cli_conn_seq;
+      if (m->unix_conn_seq.compare_exchange_strong(expect, 0, std::memory_order_acq_rel))
+        m->unix_conn_idx.store(0, std::memory_order_relaxed);
+    }
+  }
+}
+
+struct DgramConnectGuard {
+  shm::Lock* lock = nullptr;
+  explicit DgramConnectGuard(int fd) {
+    if (fd < 0) return;
+    auto* tbl = unix_peers();
+    uint64_t dev = 0, ino = 0;
+    if (!tbl || !sock_id(fd, &dev, &ino)) return;
+    lock = &tbl->dgram_connect_locks[unix_hash_id(dev, ino) &
+                                     (UnixPeerTable::kDgramConnectLocks - 1)];
+    lock->lock();
+  }
+  ~DgramConnectGuard() {
+    if (lock) lock->unlock();
+  }
+  DgramConnectGuard(const DgramConnectGuard&) = delete;
+  DgramConnectGuard& operator=(const DgramConnectGuard&) = delete;
+};
+
+void unix_peer_disconnect_dgram_host_locked(int fd) {
+  sockaddr unspec{};
+  unspec.sa_family = AF_UNSPEC;
+  (void)connect(fd, &unspec, sizeof unspec);
+  unix_peer_clear_conn(fd);
+}
+
+void unix_peer_disconnect_dgram_host(int fd) {
+  DgramConnectGuard guard(fd);
+  unix_peer_disconnect_dgram_host_locked(fd);
+}
+
+struct DgramBefore {
+  bool ok = false;
+  uint64_t path_dev = 0;
+  uint64_t path_ino = 0;
+  uint64_t bound_seq = 0;
+  uint64_t srv_dev = 0;
+  uint64_t srv_ino = 0;
+  int32_t srv_host_pid = 0;
+};
+
+DgramBefore unix_peer_begin_dgram_connect(const Address& dst) {
+  DgramBefore before{};
+  auto* tbl = unix_peers();
+  if (!tbl) return before;
+  if (!unix_path_id(dst, &before.path_dev, &before.path_ino)) return {};
+  shm::Hold hold(tbl->lock);
+  uint32_t idx = unix_find_bound_path_locked(*tbl, before.path_dev, before.path_ino, 1);
+  if (!idx) return {};
+  const auto& b = tbl->bound[idx - 1];
+  before.ok = true;
+  before.bound_seq = b.seq;
+  before.srv_dev = b.sock_dev;
+  before.srv_ino = b.sock_ino;
+  before.srv_host_pid = b.host_pid;
+  return before;
+}
+
+void unix_peer_finish_dgram_connect(int fd, const Address& dst, const DgramBefore& before, bool ok) {
+  if (!ok) {
+    unix_peer_disconnect_dgram_host_locked(fd);
+    return;
+  }
+  auto* tbl = unix_peers();
+  uint64_t cdev = 0, cino = 0;
+  if (!tbl || fd < 0 || fd >= kInertBits || !sock_id(fd, &cdev, &cino)) return;
+  uint64_t after_pdev = 0, after_pino = 0;
+  const bool after_ok = unix_path_id(dst, &after_pdev, &after_pino);
+  const int32_t owner_pid = proc::self_pid();
+  std::lock_guard<std::mutex> meta_hold(g_meta_lock);
+  auto m = socket_meta_locked(fd, false);
+  const uint32_t existing_idx = m ? m->unix_conn_idx.load(std::memory_order_relaxed) : 0;
+  const uint64_t existing_seq = m ? m->unix_conn_seq.load(std::memory_order_acquire) : 0;
+  shm::Hold hold(tbl->lock);
+  bool matched = before.ok && after_ok && before.path_dev == after_pdev &&
+                 before.path_ino == after_pino && before.bound_seq != 0;
+  if (matched) {
+    uint32_t abidx = unix_find_bound_path_locked(*tbl, after_pdev, after_pino, 1);
+    if (!abidx || tbl->bound[abidx - 1].seq != before.bound_seq) matched = false;
+  }
+  uint32_t cidx = (existing_idx && existing_seq && tbl->conn[existing_idx - 1].seq == existing_seq)
+                      ? existing_idx
+                      : 0;
+  if (!matched) {
+    if (cidx) {
+      auto& c = tbl->conn[cidx - 1];
+      c.peer_dev = 0;
+      c.peer_ino = 0;
+      c.peer_bound_seq = 0;
+      c.peer_idx = 0;
+      c.peer_conn_seq = 0;
+      c.peer_host_pid = 0;
+      c.has_xucred = 0;
+      c.has_dgram_peer = 0;
+      c.peer_is_guest = 0;
+      c.peer_closed = 1;
+    }
+    return;
+  }
+  bool created = false;
+  if (!cidx) {
+    m = socket_meta_locked(fd, true);
+    if (!m) return;
+    unix_unhash_stale_conn_locked(*tbl, cdev, cino);
+    cidx = unix_alloc_conn_locked(*tbl);
+    if (!cidx) return;
+    auto& c = tbl->conn[cidx - 1];
+    const uint64_t new_seq = ++tbl->next_seq;
+    c.seq = new_seq;
+    c.sock_dev = cdev;
+    c.sock_ino = cino;
+    unix_hash_insert_conn_locked(*tbl, cidx);
+    if (!unix_add_owner_ref_locked(*tbl, owner_pid, false, cidx, new_seq)) {
+      unix_hash_remove_conn_locked(*tbl, cidx);
+      unix_return_conn_slot_locked(*tbl, cidx);
+      return;
+    }
+    created = true;
+  }
+  auto& c = tbl->conn[cidx - 1];
+  c.peer_dev = before.srv_dev;
+  c.peer_ino = before.srv_ino;
+  c.peer_bound_seq = before.bound_seq;
+  c.peer_idx = 0;
+  c.peer_conn_seq = 0;
+  c.peer_host_pid = before.srv_host_pid;
+  c.has_xucred = 0;
+  c.has_dgram_peer = 1;
+  c.peer_is_guest = 1;
+  c.peer_closed = 0;
+  if (created) {
+    meta_cache_unix_id(*m, cdev, cino);
+    m->unix_conn_idx.store(cidx, std::memory_order_relaxed);
+    m->unix_conn_seq.store(c.seq, std::memory_order_release);
+    set_unix_carrier(fd, true);
+  }
+}
+
+void unix_peer_note_accept(int listen_fd, int conn_fd) {
+  auto* tbl = unix_peers();
+  uint64_t adev = 0, aino = 0;
+  if (!tbl || conn_fd < 0 || conn_fd >= kInertBits || !sock_id(conn_fd, &adev, &aino)) return;
+  auto lm = socket_meta(listen_fd, false);
+  const uint32_t lidx = lm ? lm->unix_bound_idx.load(std::memory_order_relaxed) : 0;
+  const uint64_t lbound_seq = lm ? lm->unix_bound_seq.load(std::memory_order_acquire) : 0;
+  if (!lidx || !lbound_seq) return;
+  ucred upeer{};
+  socklen_t ulen = sizeof upeer;
+  const int32_t peer_hpid =
+      (getsockopt(conn_fd, SOL_SOCKET, SO_PEERCRED, &upeer, &ulen) == 0 && upeer.pid > 0)
+          ? upeer.pid
+          : 0;
+  if (peer_hpid <= 0) return;
+  const int32_t owner_pid = proc::self_pid();
+  std::lock_guard<std::mutex> meta_hold(g_meta_lock);
+  auto m = socket_meta_locked(conn_fd, true);
+  if (!m) return;
+  shm::Hold hold(tbl->lock);
+  auto& listener = tbl->bound[lidx - 1];
+  if (listener.seq != lbound_seq) return;
+  uint32_t pidx = listener.pending_head;
+  while (pidx) {
+    if (tbl->pending[pidx - 1].host_pid == peer_hpid) break;
+    pidx = tbl->pending[pidx - 1].next;
+  }
+  if (!pidx) return;
+  auto& p = tbl->pending[pidx - 1];
+  const uint64_t cli_dev = p.cli_dev;
+  const uint64_t cli_ino = p.cli_ino;
+  const uint32_t cli_idx = p.cli_conn_idx;
+  const uint64_t cli_seq = p.cli_conn_seq;
+  const uint8_t cli_closed = p.cli_closed;
+  const uint8_t cli_shut = p.cli_shut_rdwr;
+  const DarwinXucred cli_xu = p.xucred;
+  const uint64_t pseq = p.seq;
+  const uint32_t p_queued_head = p.queued_head;
+  p.queued_head = 0;
+  unix_pending_unlink_locked(*tbl, listener, pidx);
+  unix_free_pending_locked(*tbl, pidx);
+
+  bool cli_live = false;
+  if (!cli_closed && cli_idx && cli_seq) {
+    auto& cli = tbl->conn[cli_idx - 1];
+    if (cli.seq == cli_seq) {
+      cli_live = true;
+      if (cli.pending_idx == pidx && cli.pending_seq == pseq) {
+        cli.pending_idx = 0;
+        cli.pending_seq = 0;
+      }
+    }
+  }
+
+  unix_unhash_stale_conn_locked(*tbl, adev, aino);
+  uint32_t aidx = unix_alloc_conn_locked(*tbl);
+  if (!aidx) {
+    if (p_queued_head) unix_drain_inflight_list_locked(*tbl, p_queued_head);
+    return;
+  }
+  const uint64_t acc_seq = ++tbl->next_seq;
+  auto& acc = tbl->conn[aidx - 1];
+  acc.seq = acc_seq;
+  acc.sock_dev = adev;
+  acc.sock_ino = aino;
+  acc.peer_host_pid = peer_hpid;
+  acc.has_xucred = 1;
+  acc.peer_is_guest = 1;
+  acc.xucred = cli_xu;
+  acc.peer_shut_rdwr = cli_shut;
+  unix_hash_insert_conn_locked(*tbl, aidx);
+  if (!unix_add_owner_ref_locked(*tbl, owner_pid, false, aidx, acc_seq)) {
+    unix_hash_remove_conn_locked(*tbl, aidx);
+    unix_return_conn_slot_locked(*tbl, aidx);
+    if (p_queued_head) unix_drain_inflight_list_locked(*tbl, p_queued_head);
+    return;
+  }
+  if (p_queued_head) {
+    uint32_t cur = p_queued_head;
+    uint32_t tail = 0;
+    while (cur) {
+      auto& n = tbl->inflight_nodes[cur - 1];
+      n.carrier_kind = UnixPeerTable::kCarrierConn;
+      n.carrier_idx = aidx;
+      n.carrier_seq = acc_seq;
+      tail = cur;
+      cur = n.carrier_next;
+    }
+    if (acc.queued_head) {
+      tbl->inflight_nodes[tail - 1].carrier_next = acc.queued_head;
+      tbl->inflight_nodes[acc.queued_head - 1].carrier_prev = tail;
+    }
+    acc.queued_head = p_queued_head;
+  }
+  if (cli_live) {
+    auto& cli = tbl->conn[cli_idx - 1];
+    acc.peer_dev = cli_dev;
+    acc.peer_ino = cli_ino;
+    acc.peer_idx = cli_idx;
+    acc.peer_conn_seq = cli_seq;
+    acc.peer_shut_rdwr |= cli.self_shut_rdwr;
+
+    cli.peer_dev = adev;
+    cli.peer_ino = aino;
+    cli.peer_idx = aidx;
+    cli.peer_conn_seq = acc_seq;
+    if (!cli.has_xucred) {
+      cli.peer_host_pid = listener.host_pid;
+      cli.has_xucred = 1;
+      cli.peer_is_guest = 1;
+      cli.xucred = listener.xucred;
+    }
+  } else {
+    // Client already closed before accept(): keep the snapshot on acc without
+    // recreating a leaked Conn entry for the closed client.
+    acc.peer_closed = 1;
+  }
+  meta_cache_unix_id(*m, adev, aino);
+  m->unix_conn_idx.store(aidx, std::memory_order_relaxed);
+  m->unix_conn_seq.store(acc_seq, std::memory_order_release);
+  set_unix_carrier(conn_fd, true);
+}
+
+void unix_peer_note_shutdown_rdwr(int fd) {
+  auto m = socket_meta(fd, false);
+  if (!m) return;
+  const uint32_t cidx = m->unix_conn_idx.load(std::memory_order_relaxed);
+  const uint64_t cseq = m->unix_conn_seq.load(std::memory_order_acquire);
+  if (!cidx || !cseq) return;
+  auto* tbl = unix_peers();
+  if (!tbl) return;
+  shm::Hold hold(tbl->lock);
+  auto& c = tbl->conn[cidx - 1];
+  if (c.seq != cseq) return;
+  c.self_shut_rdwr = 1;
+  if (c.peer_idx && c.peer_conn_seq) {
+    auto& peer = tbl->conn[c.peer_idx - 1];
+    if (peer.seq == c.peer_conn_seq) peer.peer_shut_rdwr = 1;
+  }
+}
+
+bool unix_peer_lookup_conn(int fd, UnixPeerTable::Conn* out) {
+  auto m = socket_meta(fd, false);
+  if (!m || !out) return false;
+  const uint32_t cidx = m->unix_conn_idx.load(std::memory_order_relaxed);
+  const uint64_t cseq = m->unix_conn_seq.load(std::memory_order_acquire);
+  if (!cidx || !cseq) return false;
+  auto* tbl = unix_peers();
+  if (!tbl) return false;
+  shm::Hold hold(tbl->lock);
+  const auto& c = tbl->conn[cidx - 1];
+  if (c.seq != cseq) return false;
+  *out = c;
+  return true;
+}
+
+bool unix_bound_is_closed(uint64_t srv_dev, uint64_t srv_ino, uint64_t bound_seq) {
+  auto* tbl = unix_peers();
+  if (!tbl || !bound_seq) return false;
+  shm::Hold hold(tbl->lock);
+  uint32_t idx = unix_find_bound_sock_locked(*tbl, srv_dev, srv_ino);
+  if (!idx) return true;
+  const auto& b = tbl->bound[idx - 1];
+  return b.seq != bound_seq || b.closed != 0;
+}
+
+bool extract_unix_ref_token(const SocketMeta& m, UnixRefToken* out) {
+  const uint64_t bseq = m.unix_bound_seq.load(std::memory_order_acquire);
+  const uint64_t cseq = m.unix_conn_seq.load(std::memory_order_acquire);
+  if (!bseq && !cseq) return false;
+  out->dev = m.unix_sock_dev.load(std::memory_order_relaxed);
+  out->ino = m.unix_sock_ino.load(std::memory_order_acquire);
+  out->bound_idx = m.unix_bound_idx.load(std::memory_order_relaxed);
+  out->bound_seq = bseq;
+  out->conn_idx = m.unix_conn_idx.load(std::memory_order_relaxed);
+  out->conn_seq = cseq;
+  return true;
+}
+
+// Called under g_meta_lock in necp_before_fork().
+void unix_peer_before_fork_locked(int32_t child_pid) {
+  g_fork_bumped_refs.clear();
+  g_fork_failed_meta.clear();
+  g_fork_parent_pid = proc::self_pid();
+  g_fork_child_pid = child_pid;
+  if (g_fork_parent_pid <= 0 || !g_has_meta.load(std::memory_order_acquire)) return;
+  auto* tbl = unix_peers();
+  if (!tbl) return;
+  std::vector<int> fp_sorted = g_fileport_owned_fds;
+  std::sort(fp_sorted.begin(), fp_sorted.end());
+  std::vector<std::pair<SocketMeta*, UnixRefToken>> items;
+  for (size_t i = 0; i < g_fd_meta.size(); ++i) {
+    if (!g_fd_meta[i]) continue;
+    // Skip private fileport::owned duplicates: fileport::after_fork(true) closes
+    // them in the child directly, so the child must never retain refs for them.
+    if (!fp_sorted.empty() &&
+        std::binary_search(fp_sorted.begin(), fp_sorted.end(), static_cast<int>(i)))
+      continue;
+    UnixRefToken tok{};
+    if (!extract_unix_ref_token(*g_fd_meta[i], &tok)) continue;
+    items.emplace_back(g_fd_meta[i].get(), tok);
+  }
+  if (items.empty()) return;
+  std::sort(items.begin(), items.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  items.erase(std::unique(items.begin(), items.end(),
+                          [](const auto& a, const auto& b) { return a.first == b.first; }),
+              items.end());
+  // Own child's pre-bumped refs under child's monotonic guest PID (or -parent_pid if no
+  // child PID was supplied), never under g_fork_parent_pid, so parent SIGKILL cannot drop them.
+  const int32_t target_owner = (child_pid > 0) ? child_pid : -g_fork_parent_pid;
+  shm::Hold hold(tbl->lock);
+  for (const auto& item : items) {
+    SocketMeta* meta = item.first;
+    const auto& tok = item.second;
+    UnixRefToken bumped{tok.dev, tok.ino, 0, 0, 0, 0};
+    if (tok.bound_idx && tok.bound_seq) {
+      if (unix_add_owner_ref_locked(*tbl, target_owner, true, tok.bound_idx, tok.bound_seq)) {
+        bumped.bound_idx = tok.bound_idx;
+        bumped.bound_seq = tok.bound_seq;
+      } else {
+        g_fork_failed_meta.push_back({meta, true});
+      }
+    }
+    if (tok.conn_idx && tok.conn_seq) {
+      if (unix_add_owner_ref_locked(*tbl, target_owner, false, tok.conn_idx, tok.conn_seq)) {
+        bumped.conn_idx = tok.conn_idx;
+        bumped.conn_seq = tok.conn_seq;
+      } else {
+        g_fork_failed_meta.push_back({meta, false});
+      }
+    }
+    if (bumped.bound_seq || bumped.conn_seq) g_fork_bumped_refs.push_back({meta, bumped});
+  }
+}
+
+void unix_peer_finish_fork_locked(bool forked, bool is_child) {
+  auto clear_meta_ref = [](SocketMeta* meta, bool is_bound) {
+    if (!meta) return;
+    if (is_bound) {
+      meta->unix_bound_seq.store(0, std::memory_order_release);
+      meta->unix_bound_idx.store(0, std::memory_order_relaxed);
+    } else {
+      meta->unix_conn_seq.store(0, std::memory_order_release);
+      meta->unix_conn_idx.store(0, std::memory_order_relaxed);
+    }
+  };
+  const int32_t target_owner = (g_fork_child_pid > 0) ? g_fork_child_pid : -g_fork_parent_pid;
+  if (!forked) {
+    if (!g_fork_bumped_refs.empty() && target_owner != 0) {
+      if (auto* tbl = unix_peers()) {
+        shm::Hold hold(tbl->lock);
+        for (const auto& item : g_fork_bumped_refs) {
+          if (item.tok.bound_idx && item.tok.bound_seq)
+            unix_dec_owner_ref_locked(*tbl, target_owner, true, item.tok.bound_idx,
+                                      item.tok.bound_seq);
+          if (item.tok.conn_idx && item.tok.conn_seq)
+            unix_dec_owner_ref_locked(*tbl, target_owner, false, item.tok.conn_idx,
+                                      item.tok.conn_seq);
+        }
+      }
+    }
+  } else if (is_child) {
+    if (!g_fileport_owned_fds.empty()) {
+      for (int fp_fd : g_fileport_owned_fds) {
+        if (fp_fd >= 0 && static_cast<size_t>(fp_fd) < g_fd_meta.size())
+          g_fd_meta[fp_fd].reset();
+        set_unix_carrier(fp_fd, false);
+      }
+      g_fileport_owned_fds.clear();
+    }
+    if (!g_pinned_rights_fds.empty()) {
+      for (int pfd : g_pinned_rights_fds) close(pfd);
+      g_pinned_rights_fds.clear();
+    }
+    for (const auto& fail : g_fork_failed_meta) clear_meta_ref(fail.meta, fail.is_bound);
+    if (g_fork_child_pid <= 0 && !g_fork_bumped_refs.empty() && g_fork_parent_pid > 0) {
+      const int32_t cur_pid = proc::self_pid();
+      const int32_t staging_owner = -g_fork_parent_pid;
+      if (auto* tbl = unix_peers()) {
+        shm::Hold hold(tbl->lock);
+        for (const auto& item : g_fork_bumped_refs) {
+          if (item.tok.bound_idx && item.tok.bound_seq) {
+            const bool ok = unix_add_owner_ref_locked(*tbl, cur_pid, true, item.tok.bound_idx,
+                                                      item.tok.bound_seq);
+            unix_dec_owner_ref_locked(*tbl, staging_owner, true, item.tok.bound_idx,
+                                      item.tok.bound_seq);
+            if (!ok) clear_meta_ref(item.meta, true);
+          }
+          if (item.tok.conn_idx && item.tok.conn_seq) {
+            const bool ok = unix_add_owner_ref_locked(*tbl, cur_pid, false, item.tok.conn_idx,
+                                                      item.tok.conn_seq);
+            unix_dec_owner_ref_locked(*tbl, staging_owner, false, item.tok.conn_idx,
+                                      item.tok.conn_seq);
+            if (!ok) clear_meta_ref(item.meta, false);
+          }
+        }
+      }
+    }
+  }
+  g_fork_bumped_refs.clear();
+  g_fork_failed_meta.clear();
+  g_fork_parent_pid = 0;
+  g_fork_child_pid = 0;
+}
+
+struct RightsSlot {
+  int fd = -1;
+  size_t cmsg_offset = 0;
+};
+
+struct UnixRightsGuard {
+  std::vector<int> pinned_fds;
+  std::vector<InFlightToken> attached;
+  int err = 0;
+  bool committed = false;
+
+  UnixRightsGuard() = default;
+  UnixRightsGuard(int carrier_fd, std::vector<uint8_t>& control,
+                  const std::vector<RightsSlot>& slots, bool is_unix_sock, bool is_dgram_sock,
+                  bool has_name, const Address& dst_addr) {
+    if (!is_unix_sock || slots.empty()) return;
+    std::vector<UnixRefToken> want;
+    uint64_t named_pdev = 0, named_pino = 0;
+    const bool have_named_path = has_name && unix_path_id(dst_addr, &named_pdev, &named_pino);
+    {
+      std::lock_guard<std::mutex> hold(g_meta_lock);
+      for (const auto& rs : slots) {
+        // Pin each open file description before reading g_fd_meta[fd] and rewrite the
+        // cmsg payload to send the pinned fd, eliminating concurrent close/reuse TOCTOU.
+        int pfd = fcntl(rs.fd, F_DUPFD_CLOEXEC, 2000 /* fileport::kPrivate */);
+        if (pfd < 0 && (errno == EINVAL || errno == EMFILE))
+          pfd = fcntl(rs.fd, F_DUPFD_CLOEXEC, 0);
+        if (pfd < 0) {
+          err = d::err(errno);
+          return;
+        }
+        pinned_fds.push_back(pfd);
+        g_pinned_rights_fds.push_back(pfd);
+        memcpy(control.data() + rs.cmsg_offset, &pfd, sizeof pfd);
+        if (rs.fd >= 0 && static_cast<size_t>(rs.fd) < g_fd_meta.size() && g_fd_meta[rs.fd]) {
+          UnixRefToken tok{};
+          uint64_t pdev = 0, pino = 0;
+          if (extract_unix_ref_token(*g_fd_meta[rs.fd], &tok) && sock_id(pfd, &pdev, &pino) &&
+              pdev == tok.dev && pino == tok.ino) {
+            want.push_back(tok);
+          }
+        }
+      }
+      if (!want.empty()) {
+        if (auto* tbl = unix_peers()) {
+          uint32_t ccidx = 0;
+          uint64_t ccseq = 0;
+          if (!has_name && carrier_fd >= 0 && static_cast<size_t>(carrier_fd) < g_fd_meta.size() &&
+              g_fd_meta[carrier_fd]) {
+            ccidx = g_fd_meta[carrier_fd]->unix_conn_idx.load(std::memory_order_relaxed);
+            ccseq = g_fd_meta[carrier_fd]->unix_conn_seq.load(std::memory_order_acquire);
+          }
+          shm::Hold tbl_hold(tbl->lock);
+          // Resolve the exact tracked guest receiver before sendmsg(); external host peers and
+          // untracked abstract sockets get no InFlightRef (so they can never leak globally).
+          uint8_t rkind = UnixPeerTable::kCarrierDetached;
+          uint32_t ridx = 0;
+          uint64_t rseq = 0;
+          if (has_name) {
+            if (have_named_path) {
+              uint32_t bidx = unix_find_bound_path_locked(*tbl, named_pdev, named_pino,
+                                                          is_dgram_sock ? 1 : 0);
+              if (bidx && !tbl->bound[bidx - 1].closed) {
+                rkind = UnixPeerTable::kCarrierBound;
+                ridx = bidx;
+                rseq = tbl->bound[bidx - 1].seq;
+              }
+            }
+          } else if (ccidx && ccseq && ccidx <= UnixPeerTable::kMaxConn &&
+                     tbl->conn[ccidx - 1].seq == ccseq) {
+            const auto& c = tbl->conn[ccidx - 1];
+            if (c.peer_idx && c.peer_conn_seq &&
+                tbl->conn[c.peer_idx - 1].seq == c.peer_conn_seq) {
+              rkind = UnixPeerTable::kCarrierConn;
+              ridx = c.peer_idx;
+              rseq = c.peer_conn_seq;
+            } else if (c.pending_idx && c.pending_seq &&
+                       tbl->pending[c.pending_idx - 1].seq == c.pending_seq) {
+              rkind = UnixPeerTable::kCarrierPending;
+              ridx = c.pending_idx;
+              rseq = c.pending_seq;
+            } else if (c.has_dgram_peer && c.peer_bound_seq) {
+              if (uint32_t bidx = unix_find_bound_sock_locked(*tbl, c.peer_dev, c.peer_ino)) {
+                if (tbl->bound[bidx - 1].seq == c.peer_bound_seq && !tbl->bound[bidx - 1].closed) {
+                  rkind = UnixPeerTable::kCarrierBound;
+                  ridx = bidx;
+                  rseq = c.peer_bound_seq;
+                }
+              }
+            }
+          }
+          if (rkind != UnixPeerTable::kCarrierDetached && ridx && rseq) {
+            for (const auto& tok : want) {
+              if (tok.bound_idx && tok.bound_seq) {
+                InFlightToken it = unix_attach_inflight_ref_locked(
+                    *tbl, true, tok.bound_idx, tok.bound_seq, rkind, ridx, rseq);
+                if (it.idx) attached.push_back(it);
+              }
+              if (tok.conn_idx && tok.conn_seq) {
+                InFlightToken it = unix_attach_inflight_ref_locked(
+                    *tbl, false, tok.conn_idx, tok.conn_seq, rkind, ridx, rseq);
+                if (it.idx) attached.push_back(it);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  void commit() { committed = true; }
+  ~UnixRightsGuard() {
+    if (!committed && !attached.empty()) {
+      if (auto* tbl = unix_peers()) {
+        shm::Hold hold(tbl->lock);
+        for (const auto& it : attached) unix_detach_inflight_node_locked(*tbl, it.idx, it.seq);
+      }
+    }
+    if (!pinned_fds.empty()) {
+      std::lock_guard<std::mutex> hold(g_meta_lock);
+      for (int pfd : pinned_fds) {
+        std::erase(g_pinned_rights_fds, pfd);
+        close(pfd);
+      }
+      pinned_fds.clear();
+    }
+  }
+  UnixRightsGuard(const UnixRightsGuard&) = delete;
+  UnixRightsGuard& operator=(const UnixRightsGuard&) = delete;
+};
+
+void meta_close_unix(int fd) {
+  if (!g_has_meta.load(std::memory_order_acquire) || fd < 0) return;
+  UnixRefToken tok{};
+  bool release = false;
+  {
+    std::lock_guard<std::mutex> hold(g_meta_lock);
+    std::erase(g_fileport_owned_fds, fd);
+    set_unix_carrier(fd, false);
+    if (static_cast<size_t>(fd) >= g_fd_meta.size() || !g_fd_meta[fd]) return;
+    auto m = std::move(g_fd_meta[fd]);
+    if (extract_unix_ref_token(*m, &tok)) {
+      bool still_open = false;
+      for (const auto& cur : g_fd_meta) {
+        if (cur == m) { still_open = true; break; }
+      }
+      release = !still_open;
+    }
+  }
+  if (!release) return;
+  if (auto* tbl = unix_peers()) {
+    const int32_t owner_pid = proc::self_pid();
+    shm::Hold hold(tbl->lock);
+    if (tok.bound_idx && tok.bound_seq)
+      unix_dec_owner_ref_locked(*tbl, owner_pid, true, tok.bound_idx, tok.bound_seq);
+    if (tok.conn_idx && tok.conn_seq)
+      unix_dec_owner_ref_locked(*tbl, owner_pid, false, tok.conn_idx, tok.conn_seq);
+  }
+}
+
+bool close_raw_rights_msg(int carrier_fd, msghdr& msg, bool peek) {
+  bool saw = false;
+  for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+      saw = true;
+      size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+      const int* fds = reinterpret_cast<const int*>(CMSG_DATA(c));
+      for (size_t i = 0; i < n; ++i) {
+        if (!peek) unix_peer_release_raw_fd(fds[i], carrier_fd);
+        close(fds[i]);
+      }
+    }
+  }
+  return saw;
+}
+
+ssize_t unix_recv_discard_rights(int fd, iovec* iovs, int count, int flags,
+                                 sockaddr* src = nullptr, socklen_t* src_len = nullptr) {
+  alignas(cmsghdr) uint8_t cbuf[CMSG_SPACE(253 * sizeof(int))];
+  msghdr msg{};
+  msg.msg_name = src;
+  msg.msg_namelen = src_len ? *src_len : 0;
+  msg.msg_iov = iovs;
+  msg.msg_iovlen = count;
+  msg.msg_control = cbuf;
+  msg.msg_controllen = sizeof cbuf;
+  ssize_t r = recvmsg(fd, &msg, flags);
+  if (r < 0) return r;
+  if (src_len) *src_len = msg.msg_namelen;
+  close_raw_rights_msg(fd, msg, (flags & MSG_PEEK) != 0);
+  return r;
+}
+
 // Translate Darwin MSG_* flags (XNU bsd/sys/socket.h) to Linux equivalents.
 int message_flags(uint32_t flags) {
   return ((flags & 0x1) ? MSG_OOB : 0) | ((flags & 2) ? MSG_PEEK : 0) |
@@ -2243,7 +4379,8 @@ ControlFor control_for(int fd) {
 
 // The guest's control messages for a send on `sock` as Linux's, into `out`. Returns 0 or a
 // Darwin errno.
-int control_to_host(int sock, uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
+int control_to_host(int sock, uint64_t addr, uint32_t len, std::vector<uint8_t>& out,
+                    std::vector<RightsSlot>* rights_slots = nullptr) {
   if (len < kDarwinCmsgHeader) return d::EINVAL_;
   if (len > 65536) return d::EINVAL_;
   if (!vm::range_in_guest(addr, len)) return d::EFAULT_;
@@ -2370,6 +4507,11 @@ int control_to_host(int sock, uint64_t addr, uint32_t len, std::vector<uint8_t>&
     c->cmsg_level = SOL_SOCKET;
     c->cmsg_type = SCM_RIGHTS;
     memcpy(CMSG_DATA(c), fds.data(), pay);
+    if (rights_slots) {
+      const size_t base_off = static_cast<size_t>(CMSG_DATA(c) - out.data());
+      for (size_t i = 0; i < fds.size(); ++i)
+        rights_slots->push_back({fds[i], base_off + i * sizeof(int)});
+    }
     cur += CMSG_SPACE(pay);
   }
   for (const auto& hc : items) {
@@ -2386,7 +4528,7 @@ int control_to_host(int sock, uint64_t addr, uint32_t len, std::vector<uint8_t>&
 // Linux's received control messages into the guest's buffer as Darwin's; descriptors
 // that do not fit are closed and the message marked truncated. Returns the bytes written.
 uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool* truncated,
-                          std::vector<int>* received_fds = nullptr) {
+                          std::vector<int>* received_fds = nullptr, bool peek = false) {
   uint32_t at = 0;
   const uint8_t rmask = get_recv_cmsg_mask(fd);
   // Collect IPv4 fields before emitting them in XNU ip_savecontrol order,
@@ -2411,7 +4553,10 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       const int* fds = reinterpret_cast<const int*>(CMSG_DATA(c));
       size_t fit = room >= at + kDarwinCmsgHeader ? (room - at - kDarwinCmsgHeader) / 4 : 0;
       fit = std::min(fit, n);
-      for (size_t i = fit; i < n; ++i) close(fds[i]);
+      for (size_t i = fit; i < n; ++i) {
+        if (!peek) unix_peer_release_raw_fd(fds[i], fd);
+        close(fds[i]);
+      }
       if (fit < n) *truncated = true;
       if (!fit) continue;
       uint32_t clen = static_cast<uint32_t>(kDarwinCmsgHeader + fit * 4);
@@ -2421,7 +4566,14 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       memcpy(dst + at + 8, &type, 4);
       memcpy(dst + at + kDarwinCmsgHeader, fds, fit * 4);
       for (size_t i = 0; i < fit; ++i) {
-        net_fd_received(fds[i]);
+        set_inert_ctl(fds[i], false);
+        set_local_dgram(fds[i], local_dgram_probe(fds[i]));
+        const bool tcp_unconn = tcp_never_connected(fds[i]);
+        unix_peer_adopt_received(fds[i], peek, fd, nullptr);
+        if (tcp_unconn) {
+          socket_meta(fds[i], true);
+          set_tcp_unconnected(fds[i], true);
+        }
         fsevents::fd_received(fds[i]);
         if (received_fds) received_fds->push_back(fds[i]);
       }
@@ -3056,7 +5208,12 @@ bool filter_carplay_peer(int fd, uint32_t peer) {
 
 Sys bind_guest(int fd, Address& addr) {
   const auto link = wifi::carplay_link();
-  auto ordinary = [&] { return host(bind(fd, addr.ptr(), addr.len)); };
+  auto ordinary = [&] {
+    Sys res = host(bind(fd, addr.ptr(), addr.len));
+    if (!res.err && addr.storage.ss_family == AF_UNIX && !lo_routed(addr))
+      unix_peer_note_bind(fd, addr);
+    return res;
+  };
   const bool is_airplay = !strcmp(g_exe_path, "/usr/libexec/airplayd");
   if (!link || (!is_airplay && !is_carplay_media_daemon(g_exe_path))) return ordinary();
   uint16_t req_port_be = 0;
@@ -3236,8 +5393,10 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     bool lo_udp = lo_routed(peer) || (dgram && lo_bound_port(fd) >= 0);
     // Datagram sendmsg() checks the host IPv6 route synchronously; skip the per-packet
     // global_ipv6_unreachable() probe socket so UDP/QUIC sends avoid 4 extra syscalls.
+    std::vector<RightsSlot> rights_slots;
     if (h.control && h.control_len && !lo_udp) {
-      if (int e = control_to_host(fd, h.control, h.control_len, control)) return Sys::fail(e);
+      if (int e = control_to_host(fd, h.control, h.control_len, control, &rights_slots))
+        return Sys::fail(e);
     }
     const SocketSendMode send_mode = prepare_socket_send(fd, flags, dgram);
     size_t size = 0;
@@ -3258,6 +5417,21 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
         return Sys::fail(e);
       }
     }
+    bool is_stream = false;
+    bool is_dgram_sock = false;
+    bool is_unix_sock = false;
+    if (!rights_slots.empty()) {
+      int dom = 0, stype = 0;
+      socklen_t dlen = sizeof dom, slen = sizeof stype;
+      is_unix_sock = (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &dom, &dlen) == 0 && dom == AF_UNIX);
+      if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0) {
+        is_stream = (stype == SOCK_STREAM);
+        is_dgram_sock = (stype == SOCK_DGRAM);
+      }
+    }
+    UnixRightsGuard rights_guard(fd, control, rights_slots, is_unix_sock, is_dgram_sock,
+                                 h.name != 0, peer);
+    if (rights_guard.err) return Sys::fail(rights_guard.err);
     msg.msg_control = control.empty() ? nullptr : control.data();
     msg.msg_controllen = control.size();
     long r;
@@ -3266,6 +5440,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       r = sendmsg(fd, &msg, send_mode.host_flags);
       if (r < 0 && !h.name && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, send_mode.host_flags);
     }
+    if (is_unix_sock && r >= 0 && (r > 0 || !is_stream)) rights_guard.commit();
     finish_socket_epipe(send_mode, r);
     return send_result(fd, peer, h.name != 0, dgram, r, size);
   }
@@ -3306,9 +5481,20 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     return Sys::ok(off);
   }
   uint32_t control_room = h.control ? h.control_len : 0;
+  if (control_room && !vm::range_in_guest(h.control, control_room)) return Sys::fail(d::EFAULT_);
+  // Always supply a full SCM_MAX_FD staging buffer on AF_UNIX sockets (even when control_room
+  // is 0 or small) so Linux never silently drops SCM_RIGHTS descriptors before we can release
+  // their UnixPeerTable in-flight refs.
+  bool unix_rx_ctrl = false;
   if (control_room) {
-    if (!vm::range_in_guest(h.control, control_room)) return Sys::fail(d::EFAULT_);
-    uint32_t fds = std::min(kMaxPassedFds, control_room / 4);
+    int dom = 0;
+    socklen_t dlen = sizeof dom;
+    unix_rx_ctrl = (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &dom, &dlen) == 0 && dom == AF_UNIX);
+  } else {
+    unix_rx_ctrl = unix_fd_can_receive_rights(fd);
+  }
+  if (control_room || unix_rx_ctrl) {
+    uint32_t fds = unix_rx_ctrl ? kMaxPassedFds : std::min(kMaxPassedFds, control_room / 4);
     control.assign(std::max<size_t>(256u, CMSG_SPACE(fds * sizeof(int))), 0);
     msg.msg_control = control.data();
     msg.msg_controllen = control.size();
@@ -3354,15 +5540,8 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       }
     }
   }
-  auto close_raw_rights = [&] {
-    for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-      if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
-        size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        const int* fds = reinterpret_cast<const int*>(CMSG_DATA(c));
-        for (size_t i = 0; i < n; ++i) close(fds[i]);
-      }
-    }
-  };
+  const bool peek = (flags & MSG_PEEK) != 0;
+  auto close_raw_rights = [&] { return close_raw_rights_msg(fd, msg, peek); };
   if (h.name) {
     peer.len = msg.msg_namelen;
     if (!peer.write(h.name, &h.name_len)) {
@@ -3374,20 +5553,22 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   std::vector<int> received_fds;
   auto cleanup_received = [&] {
     for (int rfd : received_fds) {
-      meta_close(rfd);
+      meta_close_unix(rfd);
       close(rfd);
     }
   };
   if (control_room) {
     uint32_t stage_cap = std::min<uint32_t>(control_room, 65536u);
     std::vector<uint8_t> guest_ctrl(stage_cap, 0);
-    uint32_t cwritten = control_to_guest(fd, msg, guest_ctrl.data(), stage_cap, &truncated, &received_fds);
+    uint32_t cwritten =
+        control_to_guest(fd, msg, guest_ctrl.data(), stage_cap, &truncated, &received_fds, peek);
     if (cwritten && !copy_out(h.control, guest_ctrl.data(), cwritten)) {
       cleanup_received();
       return Sys::fail(d::EFAULT_);
     }
     h.control_len = cwritten;
   } else {
+    if (unix_rx_ctrl && close_raw_rights()) truncated = true;
     h.control_len = 0;
   }
   h.flags = ((msg.msg_flags & MSG_OOB) ? 0x1u : 0u) |
@@ -3465,6 +5646,7 @@ Sys open_socket(int domain, int type, int protocol) {
       set_inert_ctl(fd, false);
       set_local_dgram(fd, type == SOCK_DGRAM);
       meta_install_fresh(fd, false);
+      set_unix_carrier(fd, true);
     }
     if (fd >= 0 && type != SOCK_DGRAM) kevent::socket_waiting(fd);
     return host(fd);
@@ -3477,7 +5659,7 @@ Sys open_socket(int domain, int type, int protocol) {
       if (fd >= 0) {
         set_inert_ctl(fd, false);
         set_local_dgram(fd, true);
-        meta_install_fresh(fd, false);
+        if (auto m = meta_install_fresh(fd, true)) m->is_pf_system.store(true, std::memory_order_release);
         return Sys::ok(fd);
       }
     }
@@ -3498,7 +5680,7 @@ Sys open_socket(int domain, int type, int protocol) {
     if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
     set_inert_ctl(pair[0], true);
     set_local_dgram(pair[0], true);
-    meta_install_fresh(pair[0], false);
+    if (auto m = meta_install_fresh(pair[0], true)) m->is_pf_system.store(true, std::memory_order_release);
     ctl_register(pair[0], keep);
     kevent::socket_waiting(pair[0]);
     return Sys::ok(pair[0]);
@@ -3547,7 +5729,9 @@ Sys listen_socket(int fd, int backlog) {
   if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6) &&
       setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) != 0)
     ILOG(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, strerror(errno));
-  return host(listen(fd, backlog));
+  Sys result = host(listen(fd, backlog));
+  if (!result.err) unix_peer_note_listen(fd);
+  return result;
 }
 
 // (fd, sockaddr* peer, socklen_t* len)
@@ -3558,42 +5742,203 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
       return Sys::fail(d::EFAULT_);
   }
   Address peer;
-  int conn = accept(fd, peer.ptr(), &peer.len);
-  if (conn < 0) return Sys::fail(d::err(errno));
+  int conn = -1;
+  bool unix_tracked = false;
+  bool need_nonblock_fixup = true;
+  uint32_t accept_lidx = 0;
+  if (!is_pf_system_fd(fd) && !net_route_fd(fd) && lo_bound_port(fd) < 0) {
+    if (auto lmeta = socket_meta(fd, false)) {
+      const uint32_t bidx = lmeta->unix_bound_idx.load(std::memory_order_relaxed);
+      const uint64_t bseq = lmeta->unix_bound_seq.load(std::memory_order_acquire);
+      if (bidx && bidx <= UnixPeerTable::kMaxBound && bseq) {
+        int listening = 0;
+        socklen_t llen = sizeof listening;
+        if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &llen) == 0 && listening)
+          accept_lidx = bidx;
+      }
+    }
+  }
+  if (accept_lidx) {
+    if (UnixPeerTable* tbl = unix_peers()) {
+      timeval rcv_to{};
+      socklen_t rcv_len = sizeof rcv_to;
+      const bool has_timeout =
+          (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, &rcv_len) == 0 &&
+           (rcv_to.tv_sec > 0 || rcv_to.tv_usec > 0));
+      timespec deadline{};
+      if (has_timeout) {
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_sec += rcv_to.tv_sec;
+        deadline.tv_nsec += static_cast<long>(rcv_to.tv_usec) * 1000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+          deadline.tv_sec += 1;
+          deadline.tv_nsec -= 1000000000L;
+        }
+      }
+      // Preserve FIFO dequeue order from host accept4() through unix_peer_note_accept()
+      // across all threads and processes sharing this listener, without ever holding
+      // bound_accept_locks across a blocking wait or accept4().
+      for (;;) {
+        int lfl = -1;
+        {
+          StatusLockGuard status_hold;
+          lfl = fcntl(fd, F_GETFL);
+        }
+        const bool nonblock = (lfl >= 0 && (lfl & O_NONBLOCK) != 0);
+        if (!nonblock) {
+          int wait_ms = -1;
+          if (has_timeout) {
+            timespec now{};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            const int64_t rem_ns =
+                static_cast<int64_t>(deadline.tv_sec - now.tv_sec) * 1000000000LL +
+                (deadline.tv_nsec - now.tv_nsec);
+            if (rem_ns <= 0) return Sys::fail(d::EAGAIN_);
+            wait_ms = static_cast<int>(
+                std::min<int64_t>((rem_ns + 999999LL) / 1000000LL, INT_MAX));
+          }
+          pollfd pfd{fd, POLLIN, 0};
+          int pr;
+          {
+            threads::BlockingGuard bg(threads::fd_may_block(fd));
+            pr = poll(&pfd, 1, wait_ms);
+          }
+          if (pr < 0) return Sys::fail(d::err(errno));
+          if (pr == 0) return Sys::fail(d::EAGAIN_);
+        }
+        peer.len = sizeof peer.storage;
+        int accept_err = 0;
+        bool last_was_nonblock = nonblock;
+        {
+          shm::Hold accept_hold(tbl->bound_accept_locks[accept_lidx - 1]);
+          bool skip_empty = false;
+          if (!nonblock) {
+            pollfd ready_pfd{fd, POLLIN, 0};
+            if (poll(&ready_pfd, 1, 0) == 0) {
+              StatusLockGuard status_hold;
+              const int cur_fl = fcntl(fd, F_GETFL);
+              if (cur_fl >= 0) last_was_nonblock = (cur_fl & O_NONBLOCK) != 0;
+              accept_err = EAGAIN;
+              skip_empty = true;
+            }
+          }
+          if (!skip_empty) {
+            // SOCK_NONBLOCK in accept4() applies only to conn, not to fd (Linux do_accept
+            // checks fd's O_NONBLOCK). Toggle O_NONBLOCK on fd under g_status_lock so
+            // accept4() can never block while holding bound_accept_locks and concurrent
+            // F_SETFL/FIONBIO/F_GETFL cannot clear or observe the transient flag.
+            int orig_fl = -1;
+            bool toggled_nb = false;
+            bool fl_failed = false;
+            {
+              StatusLockGuard status_hold;
+              orig_fl = fcntl(fd, F_GETFL);
+              if (orig_fl < 0) {
+                accept_err = errno;
+                fl_failed = true;
+              } else {
+                last_was_nonblock = (orig_fl & O_NONBLOCK) != 0;
+                if (!last_was_nonblock) {
+                  if (fcntl(fd, F_SETFL, orig_fl | O_NONBLOCK) < 0) {
+                    accept_err = errno;
+                    fl_failed = true;
+                  } else {
+                    toggled_nb = true;
+                  }
+                }
+              }
+              if (!fl_failed) {
+                conn = accept4(fd, peer.ptr(), &peer.len, SOCK_NONBLOCK);
+                if (conn < 0) accept_err = errno;
+              }
+              if (toggled_nb) (void)fcntl(fd, F_SETFL, orig_fl);
+            }
+            if (conn >= 0) {
+              unix_tracked = true;
+              set_inert_ctl(conn, false);
+              set_local_dgram(conn, false);
+              meta_install_fresh(conn,
+                                 peer.storage.ss_family == AF_INET ||
+                                     peer.storage.ss_family == AF_INET6);
+              if (peer.storage.ss_family == AF_UNIX && !is_pf_system_fd(fd) &&
+                  !net_route_fd(fd) && lo_bound_port(fd) < 0) {
+                set_unix_carrier(conn, true);
+                unix_peer_note_accept(fd, conn);
+              }
+            }
+          }
+        }
+        if (conn < 0) {
+          if ((accept_err == EAGAIN || accept_err == EWOULDBLOCK) && !last_was_nonblock) continue;
+          return Sys::fail(d::err(accept_err));
+        }
+        need_nonblock_fixup = false;
+        int after_lfl = -1;
+        {
+          StatusLockGuard status_hold;
+          after_lfl = fcntl(fd, F_GETFL);
+        }
+        const bool inherit_nonblock =
+            (after_lfl >= 0) ? ((after_lfl & O_NONBLOCK) != 0) : last_was_nonblock;
+        if (!inherit_nonblock) {
+          const int cfl = fcntl(conn, F_GETFL);
+          if (cfl >= 0 && (cfl & O_NONBLOCK)) fcntl(conn, F_SETFL, cfl & ~O_NONBLOCK);
+        }
+        break;
+      }
+    }
+  }
+  if (conn < 0) {
+    conn = accept(fd, peer.ptr(), &peer.len);
+    if (conn < 0) return Sys::fail(d::err(errno));
+  }
   // Through the loopback interface everything is the device's own, whatever address it used.
   char dev[16] = {};
   socklen_t dev_len = sizeof dev;
   bool local = !getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len) && !strcmp(dev, "lo");
   auto meta = socket_meta(fd, false);
-  auto accepted = meta_install_fresh(conn, peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6);
+  auto accepted = unix_tracked
+                      ? socket_meta(conn, false)
+                      : meta_install_fresh(conn, peer.storage.ss_family == AF_INET ||
+                                                     peer.storage.ss_family == AF_INET6);
   if (accepted) accepted->connect_attempted.store(true, std::memory_order_release);
+  auto close_rejected = [&] {
+    if (unix_tracked) meta_close_unix(conn);
+    else meta_close(conn);
+    close(conn);
+  };
   if ((meta && meta->carplay_callback.load()) || (!local && !loopback(peer.storage))) {
     Address here;
     const auto link = wifi::carplay_link();
     if (!accepted || getsockname(conn, here.ptr(), &here.len) ||
         !carplay_callback(fd, link, here.storage, &peer.storage) ||
         !wifi::watch_carplay_socket(conn, link)) {
-      meta_close(conn);
-      close(conn);
+      close_rejected();
       return Sys::fail(d::err(ECONNABORTED));
     }
     // An accepted socket shares the listener's session, not its right to listen.
     accepted->carplay.store(carplay_scope(link), std::memory_order_release);
   }
   if (dst && !peer.write_guest(dst, len)) {
-    meta_close(conn);
-    close(conn);
+    close_rejected();
     return Sys::fail(d::EFAULT_);
   }
-  set_inert_ctl(conn, false);
-  set_local_dgram(conn, false);
+  if (!unix_tracked) {
+    set_inert_ctl(conn, false);
+    set_local_dgram(conn, false);
+    if (peer.storage.ss_family == AF_UNIX && !is_pf_system_fd(fd) && !net_route_fd(fd) &&
+        lo_bound_port(fd) < 0) {
+      set_unix_carrier(conn, true);
+      unix_peer_note_accept(fd, conn);
+    }
+  }
   tcp_endpoints::connected(conn);
   // Darwin's new socket inherits the listener's O_NONBLOCK and SO_NOSIGPIPE (O_NOATIME);
-  // Linux's starts without either. Linux has no per-queued-socket SO_NOSIGPIPE bit to
-  // snapshot at handshake time (XNU sonewconn), so accept() inherits the listener's current
-  // flags on return (documented in tests/abi/deviations.txt).
+  // Linux's starts without either. For tracked AF_UNIX listeners, O_NONBLOCK was already
+  // matched during accept4(); inherit O_NOATIME unconditionally and O_NONBLOCK when needed.
   int flags = fcntl(fd, F_GETFL);
-  const int inherit = flags >= 0 ? (flags & (O_NONBLOCK | O_NOATIME)) : 0;
+  const int mask = (need_nonblock_fixup ? O_NONBLOCK : 0) | O_NOATIME;
+  const int inherit = flags >= 0 ? (flags & mask) : 0;
   if (inherit) {
     int cflags = fcntl(conn, F_GETFL);
     if (cflags >= 0) fcntl(conn, F_SETFL, cflags | inherit);
@@ -3625,6 +5970,16 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
 }
 
 Sys connect_socket(int fd, Address& dst) {
+  const bool guest_unix_dgram =
+      !lo_routed(dst) && local_dgram(fd) && !is_pf_system_fd(fd) && !net_route_fd(fd) &&
+      lo_bound_port(fd) < 0;
+  // XNU unp_connect disconnects an existing SOCK_DGRAM peer and fails with EAFNOSUPPORT
+  // on mismatched address families (Linux returns EINVAL for AF_UNIX + AF_INET).
+  if (guest_unix_dgram && dst.storage.ss_family != AF_UNIX && dst.storage.ss_family != AF_UNSPEC) {
+    unix_peer_disconnect_dgram_host(fd);
+    kevent::socket_ready(fd);
+    return Sys::fail(d::EAFNOSUPPORT_);
+  }
   if (int e = route_carplay(fd, dst)) {
     kevent::socket_ready(fd);
     return Sys::fail(e);
@@ -3633,6 +5988,27 @@ Sys connect_socket(int fd, Address& dst) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
   }
+  const bool guest_unix_stream =
+      !guest_unix_dgram && dst.storage.ss_family == AF_UNIX && !lo_routed(dst) &&
+      !is_pf_system_fd(fd) && !net_route_fd(fd) && lo_bound_port(fd) < 0;
+  int unix_stype = 0;
+  StreamTarget stream_target{};
+  if (guest_unix_stream) {
+    socklen_t slen = sizeof unix_stype;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &unix_stype, &slen) == 0 && unix_stype == SOCK_STREAM)
+      stream_target = unix_peer_lookup_stream_target(fd, dst);
+  }
+  ConnOrderGuard order_guard(fd, stream_target.bound_seq);
+  if (order_guard.error) {
+    kevent::socket_ready(fd);
+    return Sys::fail(order_guard.error);
+  }
+  PendingStreamTag pending_tag{};
+  if (stream_target.bound_seq) pending_tag = unix_peer_begin_stream_connect(fd, stream_target);
+  DgramConnectGuard dgram_guard(guest_unix_dgram ? fd : -1);
+  DgramBefore dgram_before{};
+  if (guest_unix_dgram && dst.storage.ss_family == AF_UNIX)
+    dgram_before = unix_peer_begin_dgram_connect(dst);
   Sys result;
   int connect_err = 0;
   {
@@ -3640,6 +6016,12 @@ Sys connect_socket(int fd, Address& dst) {
     int rc = connect(fd, dst.ptr(), dst.len);
     if (rc < 0) connect_err = errno;
     result = rc < 0 ? Sys::fail(d::err(connect_err)) : Sys::ok();
+  }
+  if (pending_tag.seq) {
+    unix_peer_finish_stream_connect(fd, dst, pending_tag,
+                                    !result.err || result.err == d::EINPROGRESS_);
+  } else if (guest_unix_dgram) {
+    unix_peer_finish_dgram_connect(fd, dst, dgram_before, !result.err);
   }
   const bool inet = dst.storage.ss_family == AF_INET || dst.storage.ss_family == AF_INET6;
   if (!result.err || result.err == d::EINPROGRESS_) {
@@ -4021,6 +6403,107 @@ Sys socket_nosigpipe(int fd, const uint64_t* a, bool get) {
   return set_fd_nosigpipe(fd, val != 0);
 }
 
+// XNU uipc_ctloutput (bsd/kern/uipc_usrreq.c): peer identity options are read-only
+// (setsockopt returns EFAULT for NULL optval with nonzero len, otherwise EOPNOTSUPP),
+// LOCAL_PEERCRED is stream-only (EINVAL on SOCK_DGRAM) and returns connection-time
+// xucred (immutable across peer privilege drops, closes, and exits), listening/unconnected/
+// disconnected/exited guest sockets fail with ENOTCONN (while live external host peers keep
+// ESRCH for guest/panel/mac-input.c), and values copy out via sooptcopyout truncation.
+Sys local_peer_option(int fd, int opt, const uint64_t* a, bool get) {
+  if (!get) {
+    if (!a[3] && static_cast<uint32_t>(a[4]) != 0) return Sys::fail(d::EFAULT_);
+    return Sys::fail(d::EOPNOTSUPP_);
+  }
+  socklen_t cap = 0;
+  if (a[3] && !copy_in(&cap, a[4], sizeof cap)) return Sys::fail(d::EFAULT_);
+  int stype = 0;
+  socklen_t slen = sizeof stype;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) < 0) return Sys::fail(d::err(errno));
+  if (opt == kLocalPeerCred && stype != SOCK_STREAM) return Sys::fail(d::EINVAL_);
+  // Linux unix_listen() populates sk_peer_pid with the listener's own PID so accepted
+  // sockets inherit it; reject listening sockets as XNU does (ENOTCONN).
+  int listening = 0;
+  socklen_t llen = sizeof listening;
+  if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &llen) == 0 && listening)
+    return Sys::fail(d::ENOTCONN_);
+
+  int32_t peer_host_pid = 0;
+  UnixPeerTable::Conn conn{};
+  bool have_conn = false;
+  if (stype == SOCK_DGRAM) {
+    sockaddr_un peer_un{};
+    socklen_t peer_un_len = sizeof peer_un;
+    if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer_un), &peer_un_len) < 0)
+      return Sys::fail(d::ENOTCONN_);
+    have_conn = unix_peer_lookup_conn(fd, &conn);
+    if (have_conn && conn.has_dgram_peer) {
+      if (unix_bound_is_closed(conn.peer_dev, conn.peer_ino, conn.peer_bound_seq))
+        return Sys::fail(d::ENOTCONN_);
+      peer_host_pid = conn.peer_host_pid;
+    } else {
+      if (have_conn && conn.peer_closed) return Sys::fail(d::ENOTCONN_);
+      ucred peer{};
+      socklen_t peer_len = sizeof peer;
+      if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) < 0)
+        return Sys::fail(d::err(errno));
+      if (peer.pid <= 0) return Sys::fail(d::ENOTCONN_);
+      peer_host_pid = peer.pid;
+    }
+  } else {
+    // Check SO_PEERCRED first: on Linux sk_peer_pid is 0 iff the socket was never connected
+    // (and stays populated after peer close/exit/reap), preventing a fresh unconnected socket
+    // whose sockfs inode was recycled from matching any stale table slot.
+    ucred peer{};
+    socklen_t peer_len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) < 0)
+      return Sys::fail(d::err(errno));
+    if (peer.pid <= 0) return Sys::fail(d::ENOTCONN_);
+    peer_host_pid = peer.pid;
+    have_conn = unix_peer_lookup_conn(fd, &conn);
+    if (opt == kLocalPeerCred && have_conn && conn.has_xucred) {
+      return option_result(a, conn.xucred, cap);
+    }
+    // Detect peer socket close on SOCK_STREAM (XNU unp_disconnect sets unp_conn = NULL ->
+    // ENOTCONN for PID/EPID/TOKEN even while the peer process stays alive, whereas
+    // shutdown(SHUT_WR/SHUT_RDWR) on either end keeps unp_conn valid until close()).
+    if (opt != kLocalPeerCred) {
+      if (have_conn && conn.peer_closed) return Sys::fail(d::ENOTCONN_);
+      const bool peer_shut = have_conn && conn.peer_shut_rdwr != 0;
+      auto m = socket_meta(fd, false);
+      const bool local_wr_shut = m && m->self_shutdown_wr.load(std::memory_order_acquire);
+      if (!peer_shut && !local_wr_shut) {
+        pollfd pfd{fd, 0, 0};
+        if (poll(&pfd, 1, 0) >= 0 && (pfd.revents & POLLHUP)) return Sys::fail(d::ENOTCONN_);
+      }
+    }
+  }
+
+  const bool peer_is_guest = have_conn && conn.peer_is_guest != 0;
+  proc::PeerIdentity id{};
+  const proc::PeerLookup lookup = proc::peer_identity_of_host_pid(peer_host_pid, &id);
+  if (lookup == proc::PeerLookup::kExitedGuest) return Sys::fail(d::ENOTCONN_);
+  if (lookup == proc::PeerLookup::kNotGuest || id.pid <= 0) {
+    // Preserve ESRCH for a live external host peer outside the guest process table
+    // (Android panel connecting to guest/panel/mac-input.c). Reaped guest peers return ENOTCONN.
+    if (!peer_is_guest && (::kill(peer_host_pid, 0) == 0 || errno == EPERM))
+      return Sys::fail(d::ESRCH_);
+    return Sys::fail(d::ENOTCONN_);
+  }
+  if (opt == kLocalPeerPid || opt == kLocalPeerEpid) return option_result(a, id.pid, cap);
+  if (opt == kLocalPeerCred) {
+    DarwinXucred xu = make_darwin_xucred(id.cred);
+    return option_result(a, xu, cap);
+  }
+  // LOCAL_PEERTOKEN (6): 32-byte audit_token_t matching TASK_AUDIT_TOKEN (mig.cpp) and
+  // Mach message audit trailers (ipc.cpp):
+  //   {auid, euid, egid, ruid, rgid, pid, asid, pidversion}
+  auto audit = trap::audit_identity_of_pid(id.pid);
+  int32_t tok[8] = {audit.auid, static_cast<int32_t>(id.cred.euid),
+                    static_cast<int32_t>(id.cred.egid), static_cast<int32_t>(id.cred.ruid),
+                    static_cast<int32_t>(id.cred.rgid), id.pid, audit.asid, 1};
+  return option_result(a, tok, cap);
+}
+
 Sys socket_option(int fd, const uint64_t* a, bool get) {
   int level = a[1], opt = a[2];
   int domain;
@@ -4036,22 +6519,15 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
-  // Local (AF_UNIX) peer PID: Darwin SOL_LOCAL (0), LOCAL_PEERPID (2) returns the peer's
-  // guest PID translated from Linux SO_PEERCRED.
-  if (domain == AF_UNIX && get && level == 0 && opt == 2) {
-    if (!a[3] || !a[4]) return Sys::fail(d::EFAULT_);
-    uint32_t cap = 0;
-    if (!copy_in(&cap, a[4], sizeof cap)) return Sys::fail(d::EFAULT_);
-    if (cap < sizeof(int32_t)) return Sys::fail(d::EINVAL_);
-    ucred peer{};
-    socklen_t peer_len = sizeof peer;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) < 0) return Sys::fail(d::err(errno));
-    int32_t gpid = peer.pid > 0 ? proc::guest_pid_of(peer.pid) : -1;
-    if (gpid <= 0) return Sys::fail(d::ESRCH_);
-    uint32_t out_len = sizeof gpid;
-    if (!copy_out(a[3], &gpid, sizeof gpid) || !copy_out(a[4], &out_len, sizeof out_len))
-      return Sys::fail(d::EFAULT_);
-    return Sys::ok();
+  // Local (AF_UNIX) peer identity options: Darwin SOL_LOCAL (0) LOCAL_PEERCRED (1),
+  // LOCAL_PEERPID (2), LOCAL_PEEREPID (3), LOCAL_PEERTOKEN (6). Exclude emulated
+  // AF_ROUTE, PF_SYSTEM (control/event), and lo_convert loopback sockets, which share
+  // AF_UNIX on the host.
+  if (domain == AF_UNIX && level == 0 &&
+      (opt == kLocalPeerCred || opt == kLocalPeerPid || opt == kLocalPeerEpid ||
+       opt == kLocalPeerToken) &&
+      !net_route_fd(fd) && !is_pf_system_fd(fd) && lo_bound_port(fd) < 0) {
+    return local_peer_option(fd, opt, a, get);
   }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
   // SO_TYPE describes the socket itself, even for local socket pairs.  Programs
@@ -5577,20 +8053,12 @@ ssize_t icmp_format_errqueue_packet(int fd, uint8_t ee_type, uint8_t ee_code, ui
 uint32_t net_guest_ifindex_to_host(uint32_t gif) { return guest_ifindex_to_host(gif); }
 uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(hif); }
 
-void net_fd_received(int fd) {
-  set_inert_ctl(fd, false);
-  set_local_dgram(fd, local_dgram_probe(fd));
-  const bool tcp_unconn = tcp_never_connected(fd);
-  meta_install_fresh(fd, tcp_unconn);
-  set_tcp_unconnected(fd, tcp_unconn);
-}
-
 void net_fd_closed(int fd) {
   bluetooth::audio::closed(fd);
   set_inert_ctl(fd, false);
   clear_local_dgram(fd);
   ctl_close(fd);
-  meta_close(fd);
+  meta_close_unix(fd);
   wifi::on_fd_closed(fd);
   if (!g_has_necp) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
@@ -5609,10 +8077,121 @@ void net_fd_closed(int fd) {
   }
 }
 
+bool unix_fd_can_receive_rights(int fd) {
+  return unix_carrier_bit(fd);
+}
+
+bool unix_fd_has_in_flight_rights(int fd) {
+  if (!g_has_meta.load(std::memory_order_acquire) || fd < 0) return false;
+  UnixPeerTable* tbl = g_unix_peers.load(std::memory_order_acquire);
+  if (!tbl || tbl->in_flight_rights_count.load(std::memory_order_acquire) == 0) return false;
+  auto m = socket_meta(fd, false);
+  if (!m) return false;
+  const uint32_t cidx = m->unix_conn_idx.load(std::memory_order_relaxed);
+  const uint64_t cseq = m->unix_conn_seq.load(std::memory_order_acquire);
+  const uint32_t bidx = m->unix_bound_idx.load(std::memory_order_relaxed);
+  const uint64_t bseq = m->unix_bound_seq.load(std::memory_order_acquire);
+  if (!cseq && !bseq) return false;
+  shm::Hold hold(tbl->lock);
+  if (cidx && cseq && cidx <= UnixPeerTable::kMaxConn && tbl->conn[cidx - 1].seq == cseq &&
+      tbl->conn[cidx - 1].queued_head)
+    return true;
+  if (bidx && bseq && bidx <= UnixPeerTable::kMaxBound && tbl->bound[bidx - 1].seq == bseq &&
+      tbl->bound[bidx - 1].queued_head)
+    return true;
+  return false;
+}
+
+ssize_t unix_read_discard_rights(int fd, iovec* iovs, int count) {
+  int dom = 0;
+  socklen_t dlen = sizeof dom;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &dom, &dlen) != 0 || dom != AF_UNIX)
+    return readv(fd, iovs, count);
+  return unix_recv_discard_rights(fd, iovs, count, 0);
+}
+
+void unix_peer_release_process(int32_t guest_pid) {
+  if (guest_pid <= 0) return;
+  auto* tbl = unix_peers();
+  if (!tbl) return;
+  shm::Hold hold(tbl->lock);
+  uint32_t oidx = unix_find_owner_locked(*tbl, guest_pid);
+  if (!oidx) return;
+  auto& o = tbl->owners[oidx - 1];
+  while (o.head) {
+    uint32_t rn_idx = o.head;
+    auto& rn = tbl->ref_nodes[rn_idx - 1];
+    o.head = rn.proc_next;
+    const bool is_bound = (rn.is_bound != 0);
+    const uint32_t target_idx = rn.target_idx;
+    const uint64_t target_seq = rn.target_seq;
+    const uint32_t count = rn.refs;
+    unix_remove_refnode_hash_locked(*tbl, rn_idx);
+    unix_free_refnode_slot_locked(*tbl, rn_idx);
+    unix_dec_target_refs_locked(*tbl, is_bound, target_idx, target_seq, count);
+  }
+  unix_free_owner_locked(*tbl, oidx);
+}
+
+struct UnixPeerDebugStats {
+  uint32_t bound = 0;
+  uint32_t pending = 0;
+  uint32_t conn = 0;
+  uint32_t ref_nodes = 0;
+  uint32_t owners = 0;
+  uint64_t in_flight_rights = 0;
+};
+
+UnixPeerDebugStats unix_peer_debug_stats() {
+  UnixPeerDebugStats s{};
+  auto* tbl = unix_peers();
+  if (!tbl) return s;
+  shm::Hold hold(tbl->lock);
+  s.bound = tbl->bound_count;
+  s.pending = tbl->pending_count;
+  s.conn = tbl->conn_count;
+  s.ref_nodes = tbl->ref_count;
+  s.owners = tbl->owner_count;
+  s.in_flight_rights = tbl->in_flight_rights_count.load(std::memory_order_acquire);
+  return s;
+}
+
+void net_fd_export_ref(int fd, NetFdRef* out) {
+  if (!out) return;
+  *out = {};
+  auto m = socket_meta(fd, false);
+  if (!m) return;
+  UnixRefToken tok{};
+  if (!extract_unix_ref_token(*m, &tok)) return;
+  out->dev = tok.dev;
+  out->ino = tok.ino;
+  out->bound_idx = tok.bound_idx;
+  out->bound_seq = tok.bound_seq;
+  out->conn_idx = tok.conn_idx;
+  out->conn_seq = tok.conn_seq;
+}
+
+void net_fd_received(int fd, const NetFdRef* ref) {
+  set_inert_ctl(fd, false);
+  set_local_dgram(fd, local_dgram_probe(fd));
+  const bool tcp_unconn = tcp_never_connected(fd);
+  unix_peer_adopt_received(fd, /*take_new_ref=*/true, /*carrier_fd=*/-1, ref);
+  if (tcp_unconn) {
+    socket_meta(fd, true);
+    set_tcp_unconnected(fd, true);
+  }
+}
+
 void necp_duplicated(int from, int to, bool clofork, bool fileport) {
   clear_local_dgram(to);
   set_tcp_unconnected(to, is_tcp_unconnected_bit(from));
   meta_duplicate(from, to);
+  if (fileport && to >= 0) {
+    std::lock_guard<std::mutex> hold(g_meta_lock);
+    if (std::find(g_fileport_owned_fds.begin(), g_fileport_owned_fds.end(), to) ==
+        g_fileport_owned_fds.end())
+      g_fileport_owned_fds.push_back(to);
+  }
   if (!g_has_necp || from == to) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork, fileport});
@@ -5632,8 +8211,25 @@ int necp_clofork(int fd, int flags) {
   return 0;
 }
 
-void necp_before_fork() { g_necp_lock.lock(); g_ctl_lock.lock(); g_meta_lock.lock(); }
-void necp_after_fork() { g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.unlock(); }
+void necp_before_fork(int32_t child_pid) {
+  g_necp_lock.lock();
+  g_ctl_lock.lock();
+  g_meta_lock.lock();
+  g_conn_order.mu.lock();
+  unix_peer_before_fork_locked(child_pid);
+}
+void necp_after_fork(bool forked, bool is_child) {
+  unix_peer_finish_fork_locked(forked, is_child);
+  if (g_conn_order.owner_pid != getpid()) {
+    g_conn_order.active_bound_seqs.clear();
+    g_conn_order.wait_seq.store(0, std::memory_order_relaxed);
+    g_conn_order.owner_pid = getpid();
+  }
+  g_conn_order.mu.unlock();
+  g_meta_lock.unlock();
+  g_ctl_lock.unlock();
+  g_necp_lock.unlock();
+}
 
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
@@ -5642,6 +8238,15 @@ void necp_reset(NecpReset how) {
     // Both Fork and Spawn children inherit any parent-thread shared_ptr reference
     // count without that thread; force-close the inherited auxiliary fd immediately.
     reset_carplay_mdns(/*force_close=*/true);
+    {
+      std::lock_guard<std::mutex> lock(g_meta_lock);
+      for (int fp_fd : g_fileport_owned_fds) {
+        if (fp_fd >= 0 && static_cast<size_t>(fp_fd) < g_fd_meta.size())
+          g_fd_meta[fp_fd].reset();
+        set_unix_carrier(fp_fd, false);
+      }
+      g_fileport_owned_fds.clear();
+    }
     for (auto& w : g_local_dgram_state) w.store(0, std::memory_order_relaxed);
   } else {
     // Guest exec replaces the image in the same Linux process (SOCK_CLOEXEC never fires).
@@ -5673,11 +8278,54 @@ void necp_reset(NecpReset how) {
     }
   }
   if (how == NecpReset::Exec && g_has_meta.load(std::memory_order_acquire)) {
-    std::lock_guard<std::mutex> hold(g_meta_lock);
-    for (size_t i = 0; i < g_fd_meta.size(); ++i) {
-      if (!g_fd_meta[i]) continue;
-      int fl = fcntl(static_cast<int>(i), F_GETFD);
-      if (fl < 0 || (fl & FD_CLOEXEC)) g_fd_meta[i].reset();
+    std::vector<std::pair<int, UnixRefToken>> closed_unix;
+    {
+      std::lock_guard<std::mutex> hold(g_meta_lock);
+      std::vector<int> fp_sorted = g_fileport_owned_fds;
+      std::sort(fp_sorted.begin(), fp_sorted.end());
+      std::vector<std::pair<int, std::shared_ptr<SocketMeta>>> dropped;
+      for (size_t i = 0; i < g_fd_meta.size(); ++i) {
+        if (!g_fd_meta[i]) continue;
+        const int fd = static_cast<int>(i);
+        // fileport::owned holds private FD_CLOEXEC duplicates across in-place guest execve().
+        if (std::binary_search(fp_sorted.begin(), fp_sorted.end(), fd)) continue;
+        int fl = fcntl(fd, F_GETFD);
+        if (fl < 0 || (fl & FD_CLOEXEC)) {
+          set_unix_carrier(fd, false);
+          dropped.emplace_back(fd, std::move(g_fd_meta[i]));
+        }
+      }
+      // Deduplicate by SocketMeta* (not sockfs dev/ino) in O(N log N) so distinct SocketMeta
+      // instances created by receiving the same socket multiple times via SCM_RIGHTS each
+      // release 1 ref.
+      std::vector<const SocketMeta*> live_ptrs;
+      live_ptrs.reserve(g_fd_meta.size());
+      for (const auto& cur : g_fd_meta)
+        if (cur) live_ptrs.push_back(cur.get());
+      std::sort(live_ptrs.begin(), live_ptrs.end());
+      std::sort(dropped.begin(), dropped.end(),
+                [](const auto& a, const auto& b) { return a.second.get() < b.second.get(); });
+      const SocketMeta* prev = nullptr;
+      for (const auto& [fd, m] : dropped) {
+        if (m.get() == prev) continue;
+        prev = m.get();
+        if (std::binary_search(live_ptrs.begin(), live_ptrs.end(), m.get())) continue;
+        UnixRefToken tok{};
+        if (extract_unix_ref_token(*m, &tok)) closed_unix.emplace_back(fd, tok);
+      }
+    }
+    if (!closed_unix.empty()) {
+      const int32_t owner_pid = proc::self_pid();
+      if (auto* tbl = unix_peers()) {
+        shm::Hold hold(tbl->lock);
+        for (const auto& [fd, tok] : closed_unix) {
+          (void)fd;
+          if (tok.bound_idx && tok.bound_seq)
+            unix_dec_owner_ref_locked(*tbl, owner_pid, true, tok.bound_idx, tok.bound_seq);
+          if (tok.conn_idx && tok.conn_seq)
+            unix_dec_owner_ref_locked(*tbl, owner_pid, false, tok.conn_idx, tok.conn_seq);
+        }
+      }
     }
   }
   {
@@ -5913,13 +8561,19 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
           *out = Sys::fail(d::EFAULT_);
           return true;
         }
-        bool is_udgram = domain == AF_UNIX && (a[1] & 0xf) == SOCK_DGRAM;
+        int stype = static_cast<int>(a[1]) & 0xf;
+        bool is_udgram = domain == AF_UNIX && stype == SOCK_DGRAM;
         set_inert_ctl(pair[0], false);
         set_inert_ctl(pair[1], false);
         set_local_dgram(pair[0], is_udgram);
         set_local_dgram(pair[1], is_udgram);
         meta_install_fresh(pair[0], false);
         meta_install_fresh(pair[1], false);
+        if (domain == AF_UNIX) {
+          set_unix_carrier(pair[0], true);
+          set_unix_carrier(pair[1], true);
+          unix_peer_note_socketpair(pair[0], pair[1], stype);
+        }
       }
       return true;
     }
@@ -5955,7 +8609,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         if (!e && src.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(src);
         bool done = false;
         if (!e) e = lo_route(fd, src, true, &done);
-        if (!e && !done && bind(fd, src.ptr(), src.len) < 0) e = d::err(errno);
+        if (!e && !done) {
+          if (bind(fd, src.ptr(), src.len) < 0) e = d::err(errno);
+          else if (src.storage.ss_family == AF_UNIX && !lo_routed(src)) unix_peer_note_bind(fd, src);
+        }
       }
       bool done;
       if (!e) e = lo_route(fd, dst, false, &done);
@@ -5973,7 +8630,9 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       Address addr;
       int e = addr.read(a[1], a[2], n == B_bind);
       uint8_t fam = 0;
-      if (e == d::EAFNOSUPPORT_ && n != B_bind && a[2] >= 2 && copy_in(&fam, a[1] + 1, 1) && fam == 32) {
+      const bool have_fam =
+          e == d::EAFNOSUPPORT_ && n != B_bind && a[2] >= 2 && copy_in(&fam, a[1] + 1, 1);
+      if (have_fam && fam == 32) {
         if (a[2] >= 8) {
           uint32_t ctl_id = 0;
           if (!copy_in(&ctl_id, a[1] + 4, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
@@ -5981,8 +8640,19 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         }
         kevent::socket_connecting(fd);
         *out = Sys::ok();  // PF_SYSTEM control socket
-      } else if (e) *out = Sys::fail(e);
-      else {
+      } else if (have_fam && fam == AF_UNSPEC && local_dgram(fd) && !is_pf_system_fd(fd) &&
+                 !net_route_fd(fd) && lo_bound_port(fd) < 0) {
+        unix_peer_disconnect_dgram_host(fd);
+        *out = a[2] <= 2 ? Sys::fail(d::EINVAL_) : Sys::fail(d::ENOENT_);
+      } else if (e) {
+        // XNU unp_connect disconnects an existing SOCK_DGRAM peer before name/family
+        // checks, but rejects addrlen < 2 (EINVAL) before disconnecting.
+        if (n != B_bind && a[2] >= 2 && e != d::EFAULT_ && local_dgram(fd) &&
+            !is_pf_system_fd(fd) && !net_route_fd(fd) && lo_bound_port(fd) < 0) {
+          unix_peer_disconnect_dgram_host(fd);
+        }
+        *out = Sys::fail(e);
+      } else {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
         else if (done) *out = Sys::ok();
@@ -6045,7 +8715,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         } else {
           const bool icmp6_rx = is_icmp_v6_fd(fd);
           const int rflags = message_flags(a[3]);
-          auto receive = [&] {
+          const bool discard_rights = !icmp6_rx && unix_fd_can_receive_rights(fd);
+          auto receive = [&]() -> ssize_t {
+            if (discard_rights) {
+              iovec iov{reinterpret_cast<void*>(a[1]), a[2]};
+              return unix_recv_discard_rights(fd, &iov, 1, rflags,
+                                              dst ? addr.ptr() : nullptr,
+                                              dst ? &addr.len : nullptr);
+            }
             return recvfrom(fd, reinterpret_cast<void*>(a[1]), a[2], rflags,
                             (dst || icmp6_rx) ? addr.ptr() : nullptr,
                             (dst || icmp6_rx) ? &addr.len : nullptr);
@@ -6226,7 +8903,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       *out = accept_socket(fd, a[1], a[2]);
       return true;
     }
-    case B_shutdown: *out = host(shutdown(fd, a[1])); return true;
+    case B_shutdown: {
+      *out = host(shutdown(fd, a[1]));
+      if (!out->err && (a[1] == SHUT_WR || a[1] == SHUT_RDWR)) {
+        if (auto m = socket_meta(fd, true)) m->self_shutdown_wr.store(true, std::memory_order_release);
+        if (a[1] == SHUT_RDWR) unix_peer_note_shutdown_rdwr(fd);
+      }
+      return true;
+    }
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;
