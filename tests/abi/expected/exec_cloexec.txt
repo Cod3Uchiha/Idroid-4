@@ -1,3 +1,4 @@
+pf_system event initial getfd: 0
 shm_open initial getfd: 1
 fileport_makefd initial getfd: 1
 execve reg O_CLOEXEC: open=0 getfd=-1 errno=9
@@ -16,6 +17,8 @@ execve dup3 clear: open=1 getfd=0 errno=0
 execve unix F_SETFD: open=0 getfd=-1 errno=9
 execve unix cleared: open=1 getfd=0 errno=0
 execve tcp F_SETFD: open=0 getfd=-1 errno=9
+execve pf_system event plain: open=1 getfd=0 errno=0
+execve pf_system event F_SETFD: open=0 getfd=-1 errno=9
 execve shm_open default: open=0 getfd=-1 errno=9
 execve shm_open cleared: open=1 getfd=0 errno=0
 execve fileport_makefd default: open=0 getfd=-1 errno=9
@@ -45,4 +48,9 @@ setexec devnull F_SETFD: open=0 getfd=-1 errno=9
 setexec unix F_SETFD: open=0 getfd=-1 errno=9
 setexec tcp F_SETFD: open=0 getfd=-1 errno=9
 setexec shm_open default: open=0 getfd=-1 errno=9
+spawn open direct O_CLOEXEC: open=0 getfd=-1 errno=9
+spawn open dup O_CLOEXEC: open=1 getfd=0 errno=0
+spawn open direct plain: open=1 getfd=0 errno=0
+spawn default open direct O_CLOEXEC: open=0 getfd=-1 errno=9
+spawn default open dup O_CLOEXEC: open=1 getfd=0 errno=0
 end: reached

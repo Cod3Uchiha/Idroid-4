@@ -125,6 +125,8 @@ int main(int argc, char** argv) {
   int unix_clo = socket(AF_UNIX, SOCK_STREAM, 0);
   int unix_cleared = socket(AF_UNIX, SOCK_STREAM, 0);
   int tcp_clo = socket(AF_INET, SOCK_STREAM, 0);
+  int kev_plain = socket(32 /*PF_SYSTEM*/, SOCK_RAW, 1 /*SYSPROTO_EVENT*/);
+  int kev_clo = socket(32 /*PF_SYSTEM*/, SOCK_RAW, 1 /*SYSPROTO_EVENT*/);
 
   char shm_name[64];
   snprintf(shm_name, sizeof shm_name, "/abi-clo-%d-a", (int)getpid());
@@ -151,6 +153,7 @@ int main(int argc, char** argv) {
       reg_dupfd_clo < 0 || reg_dup_of_clo < 0 || reg_dup2_other < 0 ||
       reg_dup2_self < 0 || reg_dup3_clo < 0 || reg_dup3_plain_src < 0 ||
       reg_dup3_clear < 0 || unix_clo < 0 || unix_cleared < 0 || tcp_clo < 0 ||
+      kev_plain < 0 || kev_clo < 0 ||
       shm_default < 0 || shm_cleared < 0 || fp_default < 0 || fp_cleared < 0)
     return 1;
 
@@ -164,6 +167,8 @@ int main(int argc, char** argv) {
   if (fcntl(unix_clo, F_SETFD, FD_CLOEXEC) != 0) return 1;
   if (fcntl(unix_cleared, F_SETFD, FD_CLOEXEC) != 0 || fcntl(unix_cleared, F_SETFD, 0) != 0) return 1;
   if (fcntl(tcp_clo, F_SETFD, FD_CLOEXEC) != 0) return 1;
+  REC("pf_system event initial getfd", "%d", fcntl(kev_plain, F_GETFD));
+  if (fcntl(kev_clo, F_SETFD, FD_CLOEXEC) != 0) return 1;
   REC("shm_open initial getfd", "%d", fcntl(shm_default, F_GETFD));
   if (fcntl(shm_cleared, F_SETFD, 0) != 0) return 1;
   REC("fileport_makefd initial getfd", "%d", fcntl(fp_default, F_GETFD));
@@ -187,6 +192,8 @@ int main(int argc, char** argv) {
       {"execve unix F_SETFD", unix_clo},
       {"execve unix cleared", unix_cleared},
       {"execve tcp F_SETFD", tcp_clo},
+      {"execve pf_system event plain", kev_plain},
+      {"execve pf_system event F_SETFD", kev_clo},
       {"execve shm_open default", shm_default},
       {"execve shm_open cleared", shm_cleared},
       {"execve fileport_makefd default", fp_default},
@@ -286,6 +293,8 @@ int main(int argc, char** argv) {
   close(unix_clo);
   close(unix_cleared);
   close(tcp_clo);
+  close(kev_plain);
+  close(kev_clo);
   close(shm_default);
   close(shm_cleared);
   close(fp_default);
@@ -294,6 +303,68 @@ int main(int argc, char** argv) {
   close(p2[1]);
   close(p2_cleared[0]);
   close(p2_cleared[1]);
+
+  // 5. PSFA_OPEN with O_CLOEXEC: when the open lands directly on the requested slot,
+  //    XNU skips finishdup so UF_EXCLOSE persists and closes the descriptor at exec;
+  //    when duplication is needed (target slot > lowest free), finishdup clears UF_EXCLOSE.
+  {
+    int probe = open("/dev/null", O_RDONLY);
+    if (probe < 0) return 1;
+    int direct_slot = probe;
+    close(probe);
+    int dup_slot = direct_slot + 20;
+    while (fcntl(dup_slot, F_GETFD) >= 0) ++dup_slot;
+
+    // 5a. Direct slot with O_CLOEXEC -> closed at exec; dup slot with O_CLOEXEC -> survives.
+    {
+      posix_spawn_file_actions_t actions;
+      if (posix_spawn_file_actions_init(&actions) != 0) return 1;
+      if (posix_spawn_file_actions_addopen(&actions, direct_slot, "/dev/null", O_RDONLY | O_CLOEXEC, 0) != 0 ||
+          posix_spawn_file_actions_addopen(&actions, dup_slot, "/dev/null", O_RDONLY | O_CLOEXEC, 0) != 0)
+        return 1;
+      struct CheckSpec specs[] = {
+          {"spawn open direct O_CLOEXEC", direct_slot},
+          {"spawn open dup O_CLOEXEC", dup_slot},
+      };
+      int err = run_check_spawn(&actions, NULL, specs, 2, 0);
+      posix_spawn_file_actions_destroy(&actions);
+      if (err) return 1;
+    }
+
+    // 5b. Direct slot without O_CLOEXEC -> survives.
+    {
+      posix_spawn_file_actions_t actions;
+      if (posix_spawn_file_actions_init(&actions) != 0) return 1;
+      if (posix_spawn_file_actions_addopen(&actions, direct_slot, "/dev/null", O_RDONLY, 0) != 0)
+        return 1;
+      struct CheckSpec specs[] = {
+          {"spawn open direct plain", direct_slot},
+      };
+      int err = run_check_spawn(&actions, NULL, specs, 1, 0);
+      posix_spawn_file_actions_destroy(&actions);
+      if (err) return 1;
+    }
+
+    // 5c. Same with POSIX_SPAWN_CLOEXEC_DEFAULT.
+    {
+      posix_spawn_file_actions_t actions;
+      posix_spawnattr_t attr;
+      if (posix_spawn_file_actions_init(&actions) != 0 || posix_spawnattr_init(&attr) != 0) return 1;
+      if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT) != 0 ||
+          posix_spawn_file_actions_addinherit_np(&actions, STDOUT_FILENO) != 0 ||
+          posix_spawn_file_actions_addopen(&actions, direct_slot, "/dev/null", O_RDONLY | O_CLOEXEC, 0) != 0 ||
+          posix_spawn_file_actions_addopen(&actions, dup_slot, "/dev/null", O_RDONLY | O_CLOEXEC, 0) != 0)
+        return 1;
+      struct CheckSpec specs[] = {
+          {"spawn default open direct O_CLOEXEC", direct_slot},
+          {"spawn default open dup O_CLOEXEC", dup_slot},
+      };
+      int err = run_check_spawn(&actions, &attr, specs, 2, 0);
+      posix_spawnattr_destroy(&attr);
+      posix_spawn_file_actions_destroy(&actions);
+      if (err) return 1;
+    }
+  }
 
   ABI_END();
   return 0;

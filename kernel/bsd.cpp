@@ -3087,6 +3087,27 @@ int replace_guest_slot(int from, int to, int flags) {
   return result;
 }
 
+int replace_matching_slot(int source, int target, dev_t old_dev, ino_t old_ino) {
+  if (target < 0 || gpu::is_host_pidfd(target)) { errno = EBADF; return -1; }
+  Hold guard(fd_slot(target));
+  Hold hold(g_pipe_exec_lock);
+  int flags = fcntl(target, F_GETFD);
+  struct stat current{};
+  if (flags < 0 || fstat(target, &current) != 0 ||
+      current.st_dev != old_dev || current.st_ino != old_ino) {
+    errno = EBADF;
+    return -1;
+  }
+  auto it = g_exec_pipes.find(target);
+  const bool was_tracked = it != g_exec_pipes.end() &&
+                           it->second.dev == old_dev && it->second.ino == old_ino;
+  if (dup3(source, target, (flags & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0) return -1;
+  fd_replaced(target);
+  if ((flags & FD_CLOEXEC) && was_tracked) note_exec_pipe(target);
+  else if (was_tracked) erase_exec_pipe_locked(target);
+  return 0;
+}
+
 int guest_pipe2(int* fds, int flags) {
   if (!(flags & O_CLOEXEC)) return pipe2(fds, flags);
   Hold hold(g_pipe_exec_lock);
@@ -3094,6 +3115,14 @@ int guest_pipe2(int* fds, int flags) {
   note_exec_pipe(fds[0]);
   note_exec_pipe(fds[1]);
   return 0;
+}
+
+void begin_in_flight_cloexec() {
+  g_in_flight_cloexec_opens.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void end_in_flight_cloexec() {
+  g_in_flight_cloexec_opens.fetch_sub(1, std::memory_order_release);
 }
 
 void record_exec_cloexec(int fd) {
@@ -3121,29 +3150,59 @@ bool is_internal_exec_fd(int fd) {
 }
 }  // namespace
 
+void reconcile_exec_fd(int fd) {
+  if (fd < 0) return;
+  int fl = fcntl(fd, F_GETFD);
+  if (fl < 0 || !(fl & FD_CLOEXEC) || is_internal_exec_fd(fd)) return;
+  Hold hold(g_pipe_exec_lock);
+  note_exec_pipe(fd);
+}
+
+void reconcile_exec_fds_fallback() {
+  struct rlimit rl{};
+  rlim_t limit = fileport::kOpenFiles;
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
+    limit = std::min<rlim_t>(rl.rlim_cur, 1048576);
+  for (int fd = 0; fd < static_cast<int>(limit); ++fd) reconcile_exec_fd(fd);
+}
+
 void reconcile_exec_fds_after_fork() {
   if (!g_fork_had_in_flight_cloexec) return;
   g_fork_had_in_flight_cloexec = false;
-  int dir = open("/proc/self/fd", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
-  if (dir < 0) return;
+  int dir;
+  do {
+    dir = open("/proc/self/fd", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  } while (dir < 0 && errno == EINTR);
+  if (dir < 0) {
+    reconcile_exec_fds_fallback();
+    return;
+  }
   alignas(dirent) char entries[4096];
+  bool failed = false;
   for (;;) {
     long len = syscall(SYS_getdents64, dir, entries, sizeof entries);
-    if (len <= 0) break;
+    if (len < 0) {
+      if (errno == EINTR) continue;
+      failed = true;
+      break;
+    }
+    if (len == 0) break;
     for (long pos = 0; pos < len;) {
       auto* e = reinterpret_cast<dirent*>(entries + pos);
+      if (e->d_reclen == 0) {
+        failed = true;
+        break;
+      }
       pos += e->d_reclen;
       if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
       int fd = atoi(e->d_name);
-      if (fd == dir || is_internal_exec_fd(fd)) continue;
-      int fl = fcntl(fd, F_GETFD);
-      if (fl >= 0 && (fl & FD_CLOEXEC)) {
-        Hold hold(g_pipe_exec_lock);
-        note_exec_pipe(fd);
-      }
+      if (fd == dir) continue;
+      reconcile_exec_fd(fd);
     }
+    if (failed) break;
   }
   close(dir);
+  if (failed) reconcile_exec_fds_fallback();
 }
 
 void close_exec_pipes() {

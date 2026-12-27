@@ -1788,16 +1788,24 @@ int lo_convert(int fd, uint32_t port) {
   g_has_loopback = true;
   aliases.insert(aliases.begin(), fd);
   for (size_t i = 0; i < aliases.size(); ++i) {
-    int flags = fcntl(aliases[i], F_GETFD);
-    struct stat current{};
-    bool same = flags >= 0 && !fstat(aliases[i], &current) &&
-                current.st_dev == old.st_dev && current.st_ino == old.st_ino;
-    // Invalidate before replacement so converted aliases (including private kevent
-    // duplicates closed outside net_fd_closed) fall back to live probing cleanly.
-    if (same) clear_local_dgram(aliases[i]);
-    if (!same || dup3(s, aliases[i], (flags & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0) {
+    bool replaced = false;
+    if (trap::replace_matching_slot) {
+      // Invalidate before replacement so converted aliases (including private kevent
+      // duplicates closed outside net_fd_closed) fall back to live probing cleanly.
+      clear_local_dgram(aliases[i]);
+      replaced = trap::replace_matching_slot(s, aliases[i], old.st_dev, old.st_ino) == 0;
+    } else {
+      int flags = fcntl(aliases[i], F_GETFD);
+      struct stat current{};
+      bool same = flags >= 0 && !fstat(aliases[i], &current) &&
+                  current.st_dev == old.st_dev && current.st_ino == old.st_ino;
+      if (same) clear_local_dgram(aliases[i]);
+      if (!same) errno = EBADF;
+      replaced = same && dup3(s, aliases[i], (flags & FD_CLOEXEC) ? O_CLOEXEC : 0) >= 0;
+    }
+    if (!replaced) {
       if (i) continue;  // an alias closed meanwhile
-      int e = same ? errno : EBADF;
+      int e = errno;
       unlink(un.sun_path);
       close(s);
       return d::err(e);
