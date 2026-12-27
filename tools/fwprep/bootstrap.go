@@ -142,6 +142,9 @@ func bootstrapTar(dir string, inputs []bootstrapInput, w io.Writer) error {
 	if err := tarFile(tw, info+"list", 0644, []byte(list)); err != nil {
 		return err
 	}
+	if err := updateTrigger(tw); err != nil {
+		return err
+	}
 	for _, s := range pkg.scripts {
 		if err := tarFile(tw, info+s.name, 0755, s.body); err != nil {
 			return err
@@ -281,6 +284,30 @@ func pinStatus(status []byte, manager string) []byte {
 		}
 	}
 	return []byte(strings.Join(lines, "\n"))
+}
+
+// updateTrigger gives the held launchctl package a dpkg trigger that has idroid-installd look
+// at the apps when Irisin was updated, which irisind's replacement says. Irisin leaves its own
+// app out of what it registers, for the updated app to ask for as it exits; but irisind serves
+// the app only while its bundle is the package's, and here the app that asks still runs from
+// idroid-installd's copy of the one before. Until that copy is made again, Irisin can install
+// nothing. dpkg itself reads the interests from triggers/File, which the bootstrap does not
+// have, so uikittools' goes there too.
+func updateTrigger(tw *tar.Writer) error {
+	const daemon = "/var/jb/usr/libexec/irisind"
+	for _, f := range []struct {
+		name, body string
+		mode       int64
+	}{
+		{"info/launchctl.triggers", "interest-noawait " + daemon + "\n", 0644},
+		{"info/launchctl.postinst", "#!/var/jb/bin/sh\n[ \"$1\" = triggered ] && /var/jb/usr/bin/uicache -a\nexit 0\n", 0755},
+		{"triggers/File", "/var/jb/Applications uikittools\n" + daemon + " launchctl/noawait\n", 0644},
+	} {
+		if err := tarFile(tw, "Library/dpkg/"+f.name, f.mode, []byte(f.body)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // appendStanza adds a package's stanza to a status database, a blank line between stanzas.

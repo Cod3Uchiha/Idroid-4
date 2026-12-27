@@ -155,13 +155,18 @@ func TestBootstrapTar(t *testing.T) {
 			"/var/jb/Applications/irisin.app/irisin\n",
 		"Library/dpkg/info/wiki.qaq.irisin.postinst": "after",
 		"Library/dpkg/info/wiki.qaq.irisin.prerm":    "before",
+		"Library/dpkg/info/launchctl.triggers":       "interest-noawait /var/jb/usr/libexec/irisind\n",
+		"Library/dpkg/triggers/File": "/var/jb/Applications uikittools\n" +
+			"/var/jb/usr/libexec/irisind launchctl/noawait\n",
 	} {
 		if got[name] != want {
 			t.Errorf("%s = %q, want %q", name, got[name], want)
 		}
 	}
-	if mode := modes["Library/dpkg/info/wiki.qaq.irisin.postinst"]; mode != 0755 {
-		t.Errorf("postinst mode = %o", mode)
+	for _, pkg := range []string{"wiki.qaq.irisin", "launchctl"} {
+		if mode := modes["Library/dpkg/info/"+pkg+".postinst"]; mode != 0755 {
+			t.Errorf("%s's postinst mode = %o", pkg, mode)
+		}
 	}
 	if modes["usr/sbin/setuid"] != 04755 {
 		t.Errorf("setuid mode = %o", modes["usr/sbin/setuid"])
