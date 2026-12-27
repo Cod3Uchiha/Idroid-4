@@ -415,6 +415,67 @@ int main() {
   failures += s->counter != 3;
   waitpid(owner, nullptr, 0);
 
+  // Owners stopped with the lock held (Ctrl-Z, a guest's SIGSTOP). Eight others want it: they get
+  // it, and the owner is stopped again before the first of them has it. That one is a shell that
+  // continues the job (fg): the owner then stays running, whatever the other seven do.
+  auto state_of = [](pid_t p) {
+    char path[40], line[256] = "";
+    snprintf(path, sizeof path, "/proc/%d/stat", p);
+    if (FILE* f = fopen(path, "r")) {
+      (void)!fgets(line, sizeof line, f);
+      fclose(f);
+    }
+    const char* paren = strrchr(line, ')');
+    return paren ? paren[2] : '?';
+  };
+  int stop_rounds = 0;
+  for (; stop_rounds < 3; ++stop_rounds) {
+    s->counter = 0;
+    s->held.store(0);
+    const pid_t p = fork();
+    if (p == 0) {
+      {
+        shm::Hold h(s->lock);
+        raise(SIGSTOP);
+      }
+      for (;;) pause();
+    }
+    waitpid(p, nullptr, WUNTRACED);
+    pid_t lockers[8];
+    for (pid_t& l : lockers) {
+      if ((l = fork()) != 0) continue;
+      while (!s->held.load()) {}
+      shm::Hold h(s->lock);
+      if (s->counter++ == 0) {
+        // (Its SIGSTOP is on its way when the lock is free.)
+        for (int i = 0; i < 1000 && state_of(p) != 'T'; ++i) usleep(1000);
+        if (state_of(p) != 'T') s->counter = 100;
+        usleep(20 * 1000);
+        kill(p, SIGCONT);
+      }
+      _exit(0);
+    }
+    usleep(20 * 1000);
+    s->held.store(1);
+    int in = 0;
+    for (t = now(); now() - t < 5 && in < 8; usleep(1000))
+      for (pid_t& l : lockers)
+        if (l > 0 && waitpid(l, nullptr, WNOHANG) == l) l = 0, ++in;
+    usleep(20 * 1000);
+    const char state = state_of(p);
+    for (pid_t l : lockers)
+      if (l > 0) kill(l, SIGKILL), waitpid(l, nullptr, 0);
+    kill(p, SIGKILL);
+    waitpid(p, nullptr, 0);
+    if (in != 8 || s->counter != 8 || state == 'T') {
+      fprintf(stderr, "stopped owner, round %d: %d of 8 got the lock, counter %llu (100 and more: the owner was not stopped again), state %c after SIGCONT\n",
+              stop_rounds, in, (unsigned long long)s->counter, state);
+      break;
+    }
+  }
+  printf("stopped owners: %d of 3 rounds\n", stop_rounds);
+  failures += stop_rounds != 3;
+
   // 3. fcntl's advisory locks: another guest process sees a lock's type, range and
   //    its owner's guest pid, not the host process id Linux reports.
   proc::init_first(1);  // this process is guest pid 1

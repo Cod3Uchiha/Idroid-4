@@ -5,6 +5,7 @@
 
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -66,6 +67,9 @@ int class_of(size_t n) {
 namespace {
 
 constexpr uint32_t kWaiters = FUTEX_WAITERS, kTid = FUTEX_TID_MASK;
+// The owner's process was stopped with the lock held and runs only until it lets go (Lock::lock).
+// Linux sets this bit in robust futexes only.
+constexpr uint32_t kStopOwed = FUTEX_OWNER_DIED;
 // How long a locker sleeps before it looks whether the owner still exists.
 constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
 constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections without starving preempted holders
@@ -97,6 +101,7 @@ thread_local uint32_t t_lock_depth = 0;
 thread_local int t_tid = 0;
 thread_local int t_pid = 0;
 thread_local uint32_t t_seen = 0;  // when this thread read its TID (boot_ticks)
+thread_local bool t_stop_owed = false;  // it let go of a lock with kStopOwed
 
 // Time since boot in the unit of a thread's start time in /proc/<tid>/stat (USER_HZ, 100 a
 // second), modulo 2^32. The vDSO answers it: no system call.
@@ -174,6 +179,10 @@ bool leave_outer_lock() {
       return true;
     }
   }
+  if (__builtin_expect(t_stop_owed, 0)) {
+    t_stop_owed = false;
+    kill(getpid(), SIGSTOP);
+  }
   return false;
 }
 
@@ -196,7 +205,7 @@ inline uint64_t tick_rate() { return commpage::host_frequency(); }
 // started (field 22) after `seen`. (Within one 10 ms tick of it the two look alike: the owner
 // would have to read its id, take the lock, end and have its id given out again within that tick.
 // Ids are given in turn, but `seen` can be long after the owner's start: not impossible, only rare.)
-bool thread_alive(uint32_t tid, uint32_t seen) {
+bool thread_alive(uint32_t tid, uint32_t seen, bool* stopped = nullptr) {
   char path[40], buf[512];
   snprintf(path, sizeof path, "/proc/%u/stat", tid);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -213,7 +222,9 @@ bool thread_alive(uint32_t tid, uint32_t seen) {
   for (int i = 3; f && i < 22; ++i) f = strchr(f + 1, ' ');
   if (!f) return true;
   const uint32_t started = static_cast<uint32_t>(strtoull(f + 1, nullptr, 10));
-  return static_cast<int32_t>(started - seen) <= 0;
+  if (static_cast<int32_t>(started - seen) > 0) return false;
+  if (stopped) *stopped = paren[2] == 'T';
+  return true;
 }
 
 }  // namespace
@@ -264,7 +275,9 @@ void Lock::lock() {
       park_forever();
     }
     waited = true;
-    if (r < 0 && wait_errno == ETIMEDOUT && !thread_alive(v & kTid, v >> 32)) {
+    if (r >= 0 || wait_errno != ETIMEDOUT) continue;
+    bool stopped = false;
+    if (!thread_alive(v & kTid, v >> 32, &stopped)) {
       // The owner died holding it (SIGKILL from launchd, a crash inside the kernel):
       // whoever replaces the dead owner's word has the lock. The word cannot have come back
       // meanwhile through a new owner with the same TID: its time is a later one (thread_alive).
@@ -273,6 +286,15 @@ void Lock::lock() {
              static_cast<uint32_t>(v & kTid));
         return;
       }
+    } else if (stopped) {
+      // A stop (SIGSTOP from another guest process, Ctrl-Z in a terminal) found the owner here,
+      // where XNU stops a process only on its way out of the kernel. All of iOS would wait for it,
+      // a shell that could continue it included. So it runs on and stops itself once it holds no
+      // lock (leave_outer_lock). Of several waiters only the one that sets the bit continues it: a
+      // later SIGCONT would undo that stop. (If that one ended first, the next look finds the bit
+      // set and the owner still stopped.)
+      const auto owner = static_cast<pid_t>(v & kTid);  // a thread's id names its process too
+      if (s_.compare_exchange_strong(v, v | kStopOwed, std::memory_order_relaxed)) kill(owner, SIGCONT);
     }
   }
 }
@@ -280,6 +302,7 @@ void Lock::lock() {
 void Lock::unlock() {
   uint64_t v = s_.exchange(0, std::memory_order_release);
   if (v & kWaiters) syscall(SYS_futex, futex_word(&s_), FUTEX_WAKE, 1, nullptr, nullptr, 0);
+  if (__builtin_expect((v & kStopOwed) != 0, 0)) t_stop_owed = true;
   if (t_lock_depth > 0) {
     if (t_lock_depth > 1) {
       --t_lock_depth;
@@ -345,6 +368,7 @@ void reset_after_fork() {
   g_q->stopper_tid.store(0, std::memory_order_relaxed);
   g_q->owner_pid.store(0, std::memory_order_relaxed);
   t_lock_depth = 0;
+  t_stop_owed = false;
   t_tid = 0;
   t_pid = 0;
 }
