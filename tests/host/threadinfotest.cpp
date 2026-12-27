@@ -235,6 +235,10 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
 }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
 void kobject_destroy(uint32_t) {}
+int port_type(uint32_t, uint32_t* t) {
+  if (t) *t = 0;
+  return 0;
+}
 void kobject_destroy_key(uint64_t) {}
 static uint32_t owned_thread;
 static uint32_t owned_self;
