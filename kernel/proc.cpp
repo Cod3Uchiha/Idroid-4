@@ -230,6 +230,7 @@ struct Proc {
   uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
   bool sig_watched;               // it has an EVFILT_SIGNAL watch (posts then wake it)
   bool killed;                    // sent SIGKILL: its parent's observer looks for it soon
+  bool cont_owed;                 // its group was sent SIGCONT before its host pid was known
   // Its process watcher (kevent's proc_main) sleeps on this word unless it is pid 1: bumped
   // and futex-woken only by the events it follows (see Wakes).
   std::atomic<uint32_t> wake_seq;
@@ -490,6 +491,15 @@ void discard_child(int pslot, int slot, int32_t pid) {
   w.send();
 }
 
+// Records the host pid of the new child `p`, in its parent. A stop of the group (Ctrl-Z) can find
+// both between the host's fork and this: the child then missed the group's SIGCONT, and gets it
+// now. Table lock held.
+static void record_host_pid(Proc& p, pid_t host) {
+  p.host_pid = host;
+  if (p.cont_owed) ::kill(host, SIGCONT);
+  p.cont_owed = false;
+}
+
 // A new host child publishes itself in its reserved slot. pid 1 retires a reservation
 // whose parent died before publishing a host child; a real child that arrives after that
 // must not touch the retired (maybe reused) slot or its destroyed IPC task. Its parent
@@ -505,6 +515,7 @@ void claim_reservation_or_exit(int pslot, int32_t pid) {
       Proc& p = g->procs[pslot];
       if (p.used && p.pid == pid && !p.exited) {
         p.host_pid = me;
+        p.cont_owed = false;
         return;
       }
       if (::getppid() != g->procs[0].host_pid) {
@@ -3584,7 +3595,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       shm::Hold h(g->lock);
       Proc& p = g->procs[pslot];
       if (p.used && p.pid == pid) {
-        p.host_pid = host;
+        record_host_pid(p, host);
         kevent::watch_processes();
         published.add_watchers(p);
         published.bump();
@@ -3828,7 +3839,7 @@ trap::Sys fork() {
       shm::Hold h(g->lock);
       Proc& p = g->procs[pslot];
       if (p.used && p.pid == pid) {
-        p.host_pid = host;
+        record_host_pid(p, host);
         kevent::watch_processes();
       }
     }
@@ -4961,7 +4972,11 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
       for (auto& p : g->procs) {
         // An unpublished fork/spawn reservation is not a member yet. An exited process is
         // one until it is reaped, but is not signalled.
-        if (!p.used || p.pgid != target_gpgid || (!p.exited && p.host_pid <= 0)) continue;
+        if (!p.used || p.pgid != target_gpgid) continue;
+        if (!p.exited && p.host_pid <= 0) {
+          p.cont_owed |= sig == SIGCONT && may_signal_locked(p, self().cred, dsig);
+          continue;
+        }
         exists = true;
         // XNU leaves pid 1 out of a group signal, even its own, and checks each member against
         // the sending process's credentials, not an identity the calling thread assumed.

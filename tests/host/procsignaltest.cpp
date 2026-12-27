@@ -667,7 +667,18 @@ int main() {
   other.used = true;
   other.host_pid = 0;
   expect("group of one reservation", -60, 9, 1, esrch, 0);
-  other.host_pid = 1000060;
+  // Ctrl-Z can stop a child that its parent has not recorded yet: fg's SIGCONT to the group
+  // reaches it when the parent goes on and does so. No other signal is kept.
+  calls = 0;
+  p::record_host_pid(other, 1000060);
+  require("a signal kept for a reservation", calls == 0);
+  other.host_pid = 0;
+  expect("SIGCONT to a group of one reservation", -60, kContinue, 1, esrch, 0);
+  calls = 0;
+  p::record_host_pid(other, 1000060);
+  require("the group's SIGCONT to a new child", calls == 1 && target == 1000060 && signo == SIGCONT);
+  p::record_host_pid(other, 1000060);
+  require("the group's SIGCONT, once", calls == 1);
   expect("missing group", -4000, 0, 1, esrch, 0);
 
   // An identity the thread assumed counts for one process, not for a group.
