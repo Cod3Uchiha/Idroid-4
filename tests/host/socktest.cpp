@@ -334,6 +334,8 @@ static AuditIdentity audit_identity_stub{100000, -1};
 AuditIdentity audit_identity_of_pid(int32_t) { return audit_identity_stub; }
 bool is_open_receiver(int fd) { return fd >= 0 && fd == pending_receiver; }
 bool net_call(int n, const uint64_t* a, Sys* out);
+Sys net_route_write(int, uint64_t, size_t) { return Sys::fail(darwin::EINVAL_); }
+Sys net_route_write_buf(int, const void*, size_t) { return Sys::fail(darwin::EINVAL_); }
 Sys dns4(const uint64_t* a);
 Sys resolve4(const uint64_t* a);
 bool local_dgram(int fd);

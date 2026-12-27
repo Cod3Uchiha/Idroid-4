@@ -191,6 +191,9 @@ ssize_t get_guest_acl(const char* host_path, int fd, bool follow, void* data, si
 void lower_guest_crtime(const char* host_path, int fd, const struct ::timespec& old_ctime, bool follow = true);
 // True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.
 extern bool g_macos_ssv;
+// True when the current guest executable is a simulator binary
+// (PLATFORM_{IOS,TVOS,WATCHOS,VISIONOS}SIMULATOR).
+extern bool g_simulator_process;
 // True when a guest path, host path, or open fd targets the read-only sealed macOS System
 // volume (/System outside its writable Data and Hardware mounts, /usr, /bin, /sbin).
 bool is_macos_sealed_guest_path(const char* guest_path);
