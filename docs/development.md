@@ -181,6 +181,17 @@ status line shows **WebSocket** when the upgrade succeeds. Touch events travel i
 order without waiting for a reply after each event. At a round-trip time (RTT) of
 200 ms, waiting for each reply would limit input to five updates per second.
 
+The viewer maps up to five simultaneous pointers to the panel's finger slots (0–4).
+The screen accepts a long press as guest input. **Fullscreen** hides the controls;
+where the browser does not support the Fullscreen API it expands the view within
+the current tab. Use **Exit fullscreen** to bring the controls back.
+
+The small readout above the screen shows decoded frames per second and the time
+for a ping to travel to the viewer and back. A stationary screen can show 0 FPS:
+the panel sends only changes. The MJPEG fallback estimates FPS from the panel's
+frame counter and times its status requests. Neither delay includes iOS processing
+or the time to display a response to a touch.
+
 The browser acknowledges each JPEG after loading it or discarding it for a newer one.
 Each connection can have three unacknowledged images. When a slot opens, the server
 sends the latest available image, skipping intermediate frames. If the upgrade fails,
