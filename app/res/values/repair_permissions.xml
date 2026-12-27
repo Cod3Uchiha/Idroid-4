@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="repair_perms">Repair permissions</string>
+    <string name="repair_perms_detail">Restore ownership and permissions for system services such as Keychain and trustd if sign-in hangs or apps fail to save data.</string>
+    <string name="repair_perms_confirm_message">This restores guest file ownership and directory permissions for system services (such as Keychain, trustd and installd) and user data. Apps and data are kept. iOS will stop while repairing; you can restart it afterward.</string>
+    <string name="repair_perms_action">Repair</string>
+    <string name="repair_perms_running">Repairing permissions…</string>
+    <string name="repair_perms_done_updated">Permissions repaired (%1$d items updated).</string>
+    <string name="repair_perms_done_clean">Permissions are already valid (no changes needed).</string>
+    <string name="repair_perms_failed">Could not repair permissions: %1$s</string>
+    <string name="repair_perms_restart">Restart now</string>
+    <string name="repair_perms_later">Later</string>
+</resources>

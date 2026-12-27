@@ -81,6 +81,8 @@ public final class SettingsActivity extends Activity {
     private DaemonClient.BootstrapInfo bootstrapLiveInfo;
     private static volatile boolean bootstrapBusy;
     private Dialogs.Modal activeBootstrapDialog;
+    private static volatile boolean repairingPermissions;
+    private Dialogs.Modal activeRepairDialog;
     private int bootstrapProbeSeq;
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
@@ -249,6 +251,10 @@ public final class SettingsActivity extends Activity {
         if (activeBootstrapDialog != null) {
             activeBootstrapDialog.dismiss();
             activeBootstrapDialog = null;
+        }
+        if (activeRepairDialog != null) {
+            activeRepairDialog.dismiss();
+            activeRepairDialog = null;
         }
         super.onStop();
     }
@@ -1396,6 +1402,11 @@ public final class SettingsActivity extends Activity {
                     "network check connectivity 网络 检查 联网", Page.SUPPORT,
                     R.drawable.ic_ui_home_diagnostics, cyan);
         }
+        if (current != Device.MAC && current.installed(this)) {
+            indexSetting(R.string.repair_perms,
+                    "repair permissions fix owner keychain trustd signin xattr 修复 权限 钥匙串 登录", Page.SUPPORT,
+                    R.drawable.ic_ui_home_diagnostics, cyan);
+        }
         indexSetting(R.string.diag_title,
                 "diagnostics boot stats 诊断 启动 统计", Page.SUPPORT,
                 R.drawable.ic_ui_home_diagnostics, cyan);
@@ -2497,6 +2508,10 @@ public final class SettingsActivity extends Activity {
             rebuildIcons = ui.switchRow(g, getString(R.string.rebuild_icons), getString(R.string.rebuild_icons_detail),
                     prefs.getBoolean(key, false),
                     (button, checked) -> prefs.edit().putBoolean(key, checked).apply());
+        }
+        if (current != Device.MAC && current.installed(this)) {
+            row(g, getString(R.string.repair_perms), getString(R.string.repair_perms_detail),
+                    v -> confirmRepairPermissions(current));
         }
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
@@ -3780,6 +3795,107 @@ public final class SettingsActivity extends Activity {
                         });
                     }, "safe boot").start();
                 }).show();
+    }
+
+    private void confirmRepairPermissions(Device current) {
+        if (repairingPermissions || startingSafe || deleting || bootstrapBusy) return;
+        if (DownloadService.running()) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (Installer.busy()) {
+            android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        Dialogs.builder(this)
+                .setTitle(R.string.repair_perms)
+                .setMessage(current.words(getString(R.string.repair_perms_confirm_message)))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.repair_perms_action, (dialog, which) -> runRepairPermissions(current))
+                .show();
+    }
+
+    private void runRepairPermissions(Device current) {
+        if (repairingPermissions || startingSafe || deleting || bootstrapBusy) return;
+        repairingPermissions = true;
+        final android.content.Context app = getApplicationContext();
+        final java.io.File home = current.home(app);
+        final java.io.File root = new java.io.File(home, "root");
+        final java.io.File fwprep = new java.io.File(app.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+
+        Dialogs.Modal progress = Dialogs.builder(this)
+                .setTitle(R.string.repair_perms)
+                .setMessage(R.string.repair_perms_running)
+                .setCancelable(false)
+                .show();
+        activeRepairDialog = progress;
+
+        new Thread(() -> {
+            int repaired = -1;
+            String error = null;
+            try {
+                if (!fwprep.exists()) throw new IOException("libfwprep.so missing");
+                if (!root.isDirectory()) throw new IOException("root directory missing");
+                Kernel.switchTo(app, current);
+                java.io.File logFile = new java.io.File(home, "fwprep-perms.log");
+                Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "repair-perms", "-root", root.getPath()))
+                        .redirectError(logFile)
+                        .start();
+                String lastError = null;
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        if (line.startsWith("repaired ")) {
+                            try {
+                                repaired = Integer.parseInt(line.substring("repaired ".length()).trim());
+                            } catch (NumberFormatException ignored) { }
+                        } else if (line.startsWith("error ")) {
+                            lastError = line.substring("error ".length()).trim();
+                        }
+                    }
+                }
+                int exit = p.waitFor();
+                if (exit != 0) {
+                    error = lastError != null ? lastError : ("fwprep exited with " + exit);
+                } else if (repaired < 0) {
+                    repaired = 0;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                error = e.getMessage();
+            } catch (IOException | RuntimeException e) {
+                error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            }
+            final int finalRepaired = repaired;
+            final String finalError = error;
+            runOnUiThread(() -> {
+                repairingPermissions = false;
+                if (activeRepairDialog == progress) activeRepairDialog = null;
+                if (progress.isShowing()) progress.dismiss();
+                if (isDestroyed() || isFinishing()) return;
+                if (finalError != null) {
+                    Dialogs.builder(this)
+                            .setTitle(R.string.repair_perms)
+                            .setMessage(getString(R.string.repair_perms_failed, finalError))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                    return;
+                }
+                String msg = finalRepaired > 0
+                        ? getString(R.string.repair_perms_done_updated, finalRepaired)
+                        : getString(R.string.repair_perms_done_clean);
+                Dialogs.builder(this)
+                        .setTitle(R.string.repair_perms)
+                        .setMessage(msg)
+                        .setNegativeButton(R.string.repair_perms_later, null)
+                        .setPositiveButton(R.string.repair_perms_restart, (d, w) -> {
+                            startActivity(new Intent(this, MainActivity.class)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                            finish();
+                        })
+                        .show();
+            });
+        }, "repair-perms").start();
     }
 
     private void openMainActivity() {
