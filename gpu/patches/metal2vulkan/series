@@ -98,6 +98,7 @@ Runtime-persist-and-pre-warm-observed-line-and-point.patch
 Runtime-skip-m2v-form-helper-thread-when-pipeline-cr.patch
 Runtime-raise-Private-pool-unit-to-32-MiB-and-widen-.patch
 Runtime-raise-Private-pool-unit-to-64-MiB-keep-2-res.patch
+Runtime-add-bounded-in-memory-cache-for-decoded-tran.patch
 Runtime-bound-resumed-fetches-and-discard-final-scra.patch
 Runtime-separate-neighbouring-fetches-within-one-sci.patch
 Runtime-select-input-attachments-at-the-fetch-restar.patch
