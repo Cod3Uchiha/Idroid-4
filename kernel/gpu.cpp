@@ -49,6 +49,7 @@ constexpr int32_t kIOReturnNotOpen = static_cast<int32_t>(0xE00002CD);
 constexpr int32_t kIOReturnExclusiveAccess = static_cast<int32_t>(0xE00002C5);
 constexpr int32_t kIOReturnNotReady = static_cast<int32_t>(0xE00002D8);
 constexpr int32_t kIOReturnAborted = static_cast<int32_t>(0xE00002EB);
+constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xE00002F0);
 
 // ---- the two interfaces, as their clients speak them ---------------------------------------------
 //
@@ -74,6 +75,8 @@ constexpr uint32_t kRgfxSelFeatures = 3;
 constexpr uint32_t kRgfxSelSubmitBatch = 5;
 constexpr uint32_t kRgfxSelTakeAnswers = 7;
 constexpr uint32_t kRgfxSelSurfaceRetire = 9;
+constexpr uint32_t kRgfxSelPoolTake = 16;
+constexpr uint32_t kRgfxSelPoolGive = 17;
 constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kRgfxSelFree = 0x102;
 constexpr uint32_t kRgfxSelQueueCreate = 0x103;
@@ -323,6 +326,11 @@ std::vector<int> g_connecting;
 std::mutex g_connect_lock;
 uint32_t g_generation = 0;        // bumped at the client's end: a connection of before is stale
 std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
+struct PoolBlock {
+  uint64_t va;
+  uint64_t size;
+};
+std::map<uint64_t, PoolBlock> g_pool_blocks;  // pool offset -> mapped guest VA & size
 int g_opens = 0;  // the 'RGFX' connections this process holds
 
 // --log frames: this process's calls to the host. The completion thread's sleep is
@@ -698,7 +706,9 @@ void forget_queue_locked(uint64_t obj_id) { std::erase(g_queues, obj_id); }
 
 bool is_long_blocking_call(gpulink::Op op, uint32_t selector, const std::string& struct_in) {
   if (op == gpulink::kEventExport || op == gpulink::kEventImport) return true;
-  if (selector == kRgfxSelTakeAnswers || selector == kRgfxSelSurfaceBlock) return true;
+  if (selector == kRgfxSelTakeAnswers || selector == kRgfxSelSurfaceBlock ||
+      selector == kRgfxSelPoolTake)
+    return true;
   if (selector == kRgfxSelSubmit && struct_in.size() >= sizeof(uint32_t)) {
     uint32_t type = 0;
     memcpy(&type, struct_in.data(), sizeof type);
@@ -820,6 +830,7 @@ void end_client() {
   g_region_fd = -1;
   g_client = g_key = 0;
   g_blocks.clear();
+  g_pool_blocks.clear();
   g_generation++;
 }
 
@@ -974,6 +985,17 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       g_blocks.erase(it);
     }
   }
+  if (op == gpulink::kMethod && selector == kRgfxSelPoolGive && in.size() == 1 && out.empty()) {
+    // Unmap the Shared pool block from this process before telling the host to give it back.
+    std::lock_guard<std::mutex> hold(g_lock);
+    if (require_open && g_opens == 0) return kIOReturnNotOpen;
+    auto it = g_pool_blocks.find(in[0]);
+    if (it == g_pool_blocks.end()) return kIOReturnNotFound;
+    const PoolBlock b = it->second;
+    g_pool_blocks.erase(it);
+    vm::release(b.va, b.size);
+    memobj::bump_maps_gen();
+  }
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = op;
@@ -989,6 +1011,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   uint32_t generation = 0;
   uint64_t owner = 0;
   gpulink::Reply rp{};
+  int recv_fd = -1;
   bool submitted = false;
   bool answered = false;
 
@@ -1028,7 +1051,8 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     const int fd = take_connection(&generation, &owner, require_open);
     if (fd == -2) return kIOReturnNotOpen;
     if (fd < 0) return kIOReturnNotReady;
-    answered = exchange(fd, rq, struct_in.data(), rp, struct_out, nullptr, &submitted);
+    answered = exchange(fd, rq, struct_in.data(), rp, struct_out,
+                        selector == kRgfxSelPoolTake ? &recv_fd : nullptr, &submitted);
     // Closing the accelerator shuts down the socket even if the host has
     // not yet entered surface_block. Remember this connection's client id,
     // not the possibly reopened client. A failed send cannot have queued a packet.
@@ -1037,13 +1061,17 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     give_connection(fd, generation, answered);
   }
   if (!answered) {
+    if (recv_fd >= 0) ::close(recv_fd);
     // The client ended under the call (its close here, or the host's end).
     struct_out.clear();
     return selector == kRgfxSelWaitCompletions ? kIOReturnNotOpen : kIOReturnAborted;
   }
   for (size_t i = 0; i < out.size(); ++i) out[i] = rp.out[i];
   if (struct_out.size() > struct_out_max) struct_out.resize(struct_out_max);
-  if (rp.result != 0) return rp.result;
+  if (rp.result != 0) {
+    if (recv_fd >= 0) ::close(recv_fd);
+    return rp.result;
+  }
   if (op == gpulink::kMethod &&
       (selector == kRgfxSelQueueCreate || selector == kRgfxSelQueueDestroy ||
        selector == kRgfxSelSubmit || selector == kRgfxSelSubmitBatch)) {
@@ -1074,6 +1102,64 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       }
     }
   }
+  if (op == gpulink::kMethod && selector == kRgfxSelPoolTake) {
+    bool map_failed = false;
+    uint64_t give_offset = 0;
+    {
+      std::lock_guard<std::mutex> hold(g_lock);
+      if (generation != g_generation) {
+        if (recv_fd >= 0) ::close(recv_fd);
+        return kIOReturnNotOpen;
+      }
+      if (recv_fd < 0 || rp.map_size == 0 || out.size() < 3 || out[2] != rp.map_size) {
+        if (recv_fd >= 0) ::close(recv_fd);
+        map_failed = true;
+        give_offset = out.size() >= 2 ? out[1] : 0;
+      } else {
+        const uint64_t va = vm::allocate(rp.map_size);
+        void* mapped =
+            va ? mmap(reinterpret_cast<void*>(va), rp.map_size, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_FIXED, recv_fd, static_cast<off_t>(rp.map_offset))
+               : MAP_FAILED;
+        const int err = errno;
+        ::close(recv_fd);
+        recv_fd = -1;
+        if (!va || mapped == MAP_FAILED) {
+          if (va) vm::release(va, rp.map_size);
+          logf("ikernel: no mapping of GPU pool block at %#llx (%llu bytes, off %#llx, errno %d)",
+               (unsigned long long)out[1], (unsigned long long)rp.map_size,
+               (unsigned long long)rp.map_offset, err);
+          map_failed = true;
+          give_offset = out[1];
+        } else {
+          out[0] = va;
+          g_pool_blocks[out[1]] = {va, rp.map_size};
+          memobj::bump_maps_gen();
+          return 0;
+        }
+      }
+    }
+    if (map_failed) {
+      // Return the unmapped block to gpu-host so it does not leak in the pool.
+      uint32_t g2 = 0;
+      uint64_t o2 = 0;
+      const int gfd = take_connection(&g2, &o2, false);
+      if (gfd >= 0) {
+        gpulink::Request grq{};
+        grq.magic = gpulink::kMagic;
+        grq.op = gpulink::kMethod;
+        grq.selector = kRgfxSelPoolGive;
+        grq.scalars_in = 1;
+        grq.in[0] = give_offset;
+        gpulink::Reply grp{};
+        std::vector<uint8_t> gbytes;
+        const bool gok = exchange(gfd, grq, nullptr, grp, gbytes);
+        give_connection(gfd, g2, gok);
+      }
+      return kIOReturnNoMemory;
+    }
+  }
+  if (recv_fd >= 0) ::close(recv_fd);
   if (selector != kRgfxSelOpenContext && rp.map_size == 0) return 0;
   std::lock_guard<std::mutex> hold(g_lock);
   if (generation != g_generation) return kIOReturnNotOpen;
@@ -1280,6 +1366,8 @@ void close(uint32_t type) {
   if (!g_host.empty()) {
     // The process's connections share its one client at the host, which the last ends.
     if (g_opens > 0) return;
+    // Unmap Shared pool blocks before closing the host client (and posting CONTEXT_CLOSE).
+    for (const auto& [offset, b] : g_pool_blocks) vm::release(b.va, b.size);
     end_client();
     if (g_window) vm::release(g_window, g_record.region_size);
     g_window = 0;
