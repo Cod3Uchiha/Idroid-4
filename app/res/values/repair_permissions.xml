@@ -6,7 +6,9 @@
     <string name="repair_perms_action">Repair</string>
     <string name="repair_perms_running">Repairing permissions…</string>
     <string name="repair_perms_done_updated">Permissions repaired (%1$d items updated).</string>
-    <string name="repair_perms_done_clean">Permissions are already valid (no changes needed).</string>
+    <string name="repair_perms_done_updated_skipped">Permissions repaired (%1$d updated, %2$d existing or custom items kept).</string>
+    <string name="repair_perms_done_skipped">No eligible changes were made (%1$d existing or custom items kept).</string>
+    <string name="repair_perms_done_clean">No eligible permission changes were needed.</string>
     <string name="repair_perms_failed">Could not repair permissions: %1$s</string>
     <string name="repair_perms_restart">Restart now</string>
     <string name="repair_perms_later">Later</string>

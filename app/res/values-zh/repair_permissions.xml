@@ -6,7 +6,9 @@
     <string name="repair_perms_action">开始修复</string>
     <string name="repair_perms_running">正在修复权限…</string>
     <string name="repair_perms_done_updated">权限已修复（共更新 %1$d 项）。</string>
-    <string name="repair_perms_done_clean">权限正常，无需更改。</string>
+    <string name="repair_perms_done_updated_skipped">权限已修复（更新 %1$d 项，保留 %2$d 项现有或自定义设置）。</string>
+    <string name="repair_perms_done_skipped">未做更改（已保留 %1$d 项现有或自定义权限设置）。</string>
+    <string name="repair_perms_done_clean">未发现需要自动修复的权限项。</string>
     <string name="repair_perms_failed">修复权限失败：%1$s</string>
     <string name="repair_perms_restart">立即重启</string>
     <string name="repair_perms_later">稍后</string>

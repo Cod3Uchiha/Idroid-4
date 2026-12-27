@@ -35,9 +35,9 @@ type verifiedFileSpec struct {
 // Verified iOS/iPadOS daemon databases under /private/var whose missing user.idroid.owner
 // xattrs cause EACCES / SQLite shm deadlocks (e.g. securityd on keychain-2.db-shm, trustd on
 // TrustStore/valid/ocspcache/pinningrules). Only named files and directories are touched,
-// using symlink-safe openat + create-only Fsetxattr(XATTR_CREATE) so healthy root-owned
-// files, explicit non-default owners, malformed xattrs, and guest mode overrides are never
-// overwritten.
+// using symlink-safe openat(O_NOFOLLOW|O_NONBLOCK) + create-only Fsetxattr(XATTR_CREATE) so
+// healthy root-owned files, explicit non-default owners, malformed xattrs, and guest mode
+// overrides are never overwritten.
 var verifiedOwnerSpecs = []verifiedFileSpec{
 	{
 		dir:  "private/var/Keychains",
@@ -84,6 +84,11 @@ var verifiedOwnerSpecs = []verifiedFileSpec{
 	},
 }
 
+type repairResult struct {
+	repaired int
+	skipped  int
+}
+
 func repairPermsCmd(args []string) error {
 	fsFlags := flag.NewFlagSet("repair-perms", flag.ExitOnError)
 	root := fsFlags.String("root", "", "guest root directory")
@@ -91,11 +96,11 @@ func repairPermsCmd(args []string) error {
 	if *root == "" {
 		return errors.New("repair-perms: -root is required")
 	}
-	repaired, err := repairPermissions(*root)
+	res, err := repairPermissions(*root)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("repaired %d\n", repaired)
+	fmt.Printf("repaired %d skipped %d\n", res.repaired, res.skipped)
 	return nil
 }
 
@@ -150,7 +155,7 @@ func isXattrMissing(err error) bool {
 }
 
 // openDirNoFollow walks each component of rel below root with O_NOFOLLOW | O_DIRECTORY so
-// symlinks along the path are never followed. Returns (-1, os.ErrNotExist) when absent.
+// symlinks along the path are never followed.
 func openDirNoFollow(root, rel string) (int, error) {
 	cur, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -182,43 +187,62 @@ func hasAnyXattr(fd int, attr string) (bool, error) {
 	return false, err
 }
 
+type ownerAction int
+
+const (
+	ownerHealthy ownerAction = iota
+	ownerRepaired
+	ownerSkipped
+)
+
 // createMissingOwner writes user.idroid.owner with XATTR_CREATE only when neither
-// user.idroid.owner nor user.idroid.mode is already present on fd.
-func createMissingOwner(fd int, uid, gid uint32) (bool, error) {
+// user.idroid.owner nor user.idroid.mode is already present on fd. Existing matching owners
+// return ownerHealthy; conflicting/malformed owners or guest mode overrides return
+// ownerSkipped without modifying the file.
+func createMissingOwner(fd int, uid, gid uint32) (ownerAction, error) {
 	if hasMode, err := hasAnyXattr(fd, modeXattrName); err != nil {
-		return false, err
+		return ownerHealthy, err
 	} else if hasMode {
-		return false, nil
-	}
-	if hasOwn, err := hasAnyXattr(fd, ownerXattrName); err != nil {
-		return false, err
-	} else if hasOwn {
-		return false, nil
+		return ownerSkipped, nil
 	}
 	want := encodeOwnerXattr(uid, gid)
+	var cur [16]byte
+	n, err := unix.Fgetxattr(fd, ownerXattrName, cur[:])
+	if err == nil {
+		if n == len(want) && [8]byte(cur[:8]) == want {
+			return ownerHealthy, nil
+		}
+		return ownerSkipped, nil
+	}
+	if errors.Is(err, unix.ERANGE) {
+		return ownerSkipped, nil
+	}
+	if !isXattrMissing(err) {
+		return ownerHealthy, err
+	}
 	if err := unix.Fsetxattr(fd, ownerXattrName, want[:], unix.XATTR_CREATE); err != nil {
 		if errors.Is(err, unix.EEXIST) {
-			return false, nil
+			return ownerSkipped, nil
 		}
-		return false, err
+		return ownerHealthy, err
 	}
-	return true, nil
+	return ownerRepaired, nil
 }
 
 // repairPermissions restores missing user.idroid.owner xattrs on verified Keychain and
 // trustd database files (without ever overwriting existing/conflicting ownership or guest
 // mode overrides) and ensures standard /private/var/tmp and /private/var/keybags directory modes.
-func repairPermissions(root string) (int, error) {
+func repairPermissions(root string) (repairResult, error) {
 	st, err := os.Stat(root)
 	if err != nil {
-		return 0, fmt.Errorf("repair-perms: %w", err)
+		return repairResult{}, fmt.Errorf("repair-perms: %w", err)
 	}
 	if !st.IsDir() {
-		return 0, fmt.Errorf("repair-perms: %s is not a directory", root)
+		return repairResult{}, fmt.Errorf("repair-perms: %s is not a directory", root)
 	}
 
 	passwd := readPasswdOwners(root)
-	repaired := 0
+	var res repairResult
 	var errs []error
 
 	for _, spec := range verifiedOwnerSpecs {
@@ -235,16 +259,21 @@ func repairPermissions(root string) (int, error) {
 			uid, gid = pw.uid, pw.gid
 		}
 		if spec.repairDirOwn {
-			if changed, err := createMissingOwner(dirFD, uid, gid); err != nil {
+			switch act, err := createMissingOwner(dirFD, uid, gid); {
+			case err != nil:
 				errs = append(errs, fmt.Errorf("%s: %w", spec.dir, err))
-			} else if changed {
-				repaired++
+			case act == ownerRepaired:
+				res.repaired++
+			case act == ownerSkipped:
+				res.skipped++
 			}
 		}
 		for _, name := range spec.names {
-			fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			// O_NONBLOCK ensures a FIFO at a target path returns immediately instead of
+			// blocking before the S_IFREG check below.
+			fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 			if err != nil {
-				if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) {
+				if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENXIO) {
 					continue
 				}
 				errs = append(errs, fmt.Errorf("%s/%s: %w", spec.dir, name, err))
@@ -259,17 +288,22 @@ func repairPermissions(root string) (int, error) {
 			// Require singly linked regular files.
 			if fst.Mode&unix.S_IFMT != unix.S_IFREG || uint64(fst.Nlink) != 1 {
 				unix.Close(fd)
+				res.skipped++
 				continue
 			}
 			perm := fs.FileMode(fst.Mode) & fs.ModePerm
 			if spec.require0600 && perm != 0o600 {
 				unix.Close(fd)
+				res.skipped++
 				continue
 			}
-			if changed, err := createMissingOwner(fd, uid, gid); err != nil {
+			switch act, err := createMissingOwner(fd, uid, gid); {
+			case err != nil:
 				errs = append(errs, fmt.Errorf("%s/%s: %w", spec.dir, name, err))
-			} else if changed {
-				repaired++
+			case act == ownerRepaired:
+				res.repaired++
+			case act == ownerSkipped:
+				res.skipped++
 			}
 			unix.Close(fd)
 		}
@@ -298,12 +332,12 @@ func repairPermissions(root string) (int, error) {
 				if err := unix.Fchmod(fd, dm.mode); err != nil {
 					errs = append(errs, fmt.Errorf("%s: fchmod: %w", dm.rel, err))
 				} else {
-					repaired++
+					res.repaired++
 				}
 			}
 		}
 		unix.Close(fd)
 	}
 
-	return repaired, errors.Join(errs...)
+	return res, errors.Join(errs...)
 }

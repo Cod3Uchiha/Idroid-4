@@ -640,6 +640,10 @@ final class Kernel {
         final IOException[] ioErr = new IOException[1];
         final InterruptedException[] intErr = new InterruptedException[1];
         WatchActivity.locked(c, () -> {
+            if (new InstallJobs(d.home(c)).guestBusy()) {
+                ioErr[0] = new IOException(c.getString(R.string.settings_delete_system_installing));
+                return null;
+            }
             if (d == Device.current(c)) {
                 switchLocked(c, d);
             } else if (d == Device.WATCH && Device.current(c) == Device.PHONE) {

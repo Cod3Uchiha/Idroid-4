@@ -3803,7 +3803,7 @@ public final class SettingsActivity extends Activity {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
-        if (Installer.busy()) {
+        if (Installer.busy() || new InstallJobs(current.home(this)).guestBusy()) {
             android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
             return;
         }
@@ -3832,15 +3832,18 @@ public final class SettingsActivity extends Activity {
 
         new Thread(() -> {
             int repaired = -1;
+            int skipped = 0;
             String error = null;
             try {
                 if (!fwprep.exists()) throw new IOException("libfwprep.so missing");
                 if (!root.isDirectory()) throw new IOException("root directory missing");
                 if (DownloadService.running()) throw new IOException(getString(R.string.settings_device_busy));
-                if (Installer.busy()) throw new IOException(getString(Installer.busyMessage()));
-                final int[] parsed = {-1};
+                final int[] parsed = {-1, 0};
                 final String[] procErr = {null};
-                Kernel.runOfflineMaintenance(app, current, () -> {
+                // Run on the IPA installer worker between its tasks, then take the Kernel and
+                // WatchActivity locks inside so neither Android unpacking nor an in-flight
+                // guest app installation can be interrupted by offline permission repair.
+                Installer.between(() -> Kernel.runOfflineMaintenance(app, current, () -> {
                     java.io.File logFile = new java.io.File(home, "fwprep-perms.log");
                     Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "repair-perms", "-root", root.getPath()))
                             .redirectError(logFile)
@@ -3850,8 +3853,12 @@ public final class SettingsActivity extends Activity {
                         String line;
                         while ((line = br.readLine()) != null) {
                             if (line.startsWith("repaired ")) {
+                                String[] parts = line.trim().split("\\s+");
                                 try {
-                                    parsed[0] = Integer.parseInt(line.substring("repaired ".length()).trim());
+                                    if (parts.length >= 2) parsed[0] = Integer.parseInt(parts[1]);
+                                    if (parts.length >= 4 && "skipped".equals(parts[2])) {
+                                        parsed[1] = Integer.parseInt(parts[3]);
+                                    }
                                 } catch (NumberFormatException ignored) { }
                             } else if (line.startsWith("error ")) {
                                 lastError = line.substring("error ".length()).trim();
@@ -3863,19 +3870,24 @@ public final class SettingsActivity extends Activity {
                         procErr[0] = lastError != null ? lastError : ("fwprep exited with " + exit);
                     }
                     return null;
-                });
+                }));
                 if (procErr[0] != null) {
                     error = procErr[0];
                 } else {
                     repaired = Math.max(0, parsed[0]);
+                    skipped = Math.max(0, parsed[1]);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 error = e.getMessage();
-            } catch (IOException | RuntimeException e) {
+            } catch (java.util.concurrent.ExecutionException e) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                error = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
+            } catch (Exception e) {
                 error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             }
             final int finalRepaired = repaired;
+            final int finalSkipped = skipped;
             final String finalError = error;
             runOnUiThread(() -> {
                 repairingPermissions = false;
@@ -3890,9 +3902,16 @@ public final class SettingsActivity extends Activity {
                             .show();
                     return;
                 }
-                String msg = finalRepaired > 0
-                        ? getString(R.string.repair_perms_done_updated, finalRepaired)
-                        : getString(R.string.repair_perms_done_clean);
+                String msg;
+                if (finalRepaired > 0 && finalSkipped > 0) {
+                    msg = getString(R.string.repair_perms_done_updated_skipped, finalRepaired, finalSkipped);
+                } else if (finalRepaired > 0) {
+                    msg = getString(R.string.repair_perms_done_updated, finalRepaired);
+                } else if (finalSkipped > 0) {
+                    msg = getString(R.string.repair_perms_done_skipped, finalSkipped);
+                } else {
+                    msg = getString(R.string.repair_perms_done_clean);
+                }
                 Dialogs.builder(this)
                         .setTitle(R.string.repair_perms)
                         .setMessage(msg)

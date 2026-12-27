@@ -24,6 +24,19 @@ func readOwnerXattr(t *testing.T, path string) (uint32, uint32, bool) {
 	return binary.LittleEndian.Uint32(buf[0:4]), binary.LittleEndian.Uint32(buf[4:8]), true
 }
 
+func requireUserXattrSupport(t *testing.T, dir string) {
+	t.Helper()
+	probe := filepath.Join(dir, ".probe")
+	if err := os.WriteFile(probe, []byte("p"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	z := encodeOwnerXattr(64, 64)
+	if err := unix.Setxattr(probe, ownerXattrName, z[:], unix.XATTR_CREATE); err != nil {
+		t.Skipf("filesystem does not support user.* xattrs: %v", err)
+	}
+	os.Remove(probe)
+}
+
 func TestRepairPermissions(t *testing.T) {
 	root := t.TempDir()
 
@@ -49,17 +62,7 @@ func TestRepairPermissions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-
-	// Probe xattr support on this temp filesystem.
-	probe := filepath.Join(kcDir, ".probe")
-	if err := os.WriteFile(probe, []byte("p"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	z := encodeOwnerXattr(64, 64)
-	if err := unix.Setxattr(probe, ownerXattrName, z[:], unix.XATTR_CREATE); err != nil {
-		t.Skipf("filesystem does not support user.* xattrs: %v", err)
-	}
-	os.Remove(probe)
+	requireUserXattrSupport(t, kcDir)
 
 	// Verified Keychain & trustd files with missing user.idroid.owner.
 	kcDB := filepath.Join(kcDir, "keychain-2.db")
@@ -80,7 +83,7 @@ func TestRepairPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Existing explicit non-default owner must be preserved (never overwritten).
+	// 2. Existing explicit non-default owner must be preserved (never overwritten) and counted as skipped.
 	mixedFile := filepath.Join(trustPriv, "CTExceptions.plist")
 	if err := os.WriteFile(mixedFile, []byte("m"), 0o600); err != nil {
 		t.Fatal(err)
@@ -90,7 +93,7 @@ func TestRepairPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. Malformed owner xattr must be preserved (not overwritten).
+	// 3. Malformed owner xattr must be preserved (not overwritten) and counted as skipped.
 	malformedFile := filepath.Join(trustPriv, "CARevocation.plist")
 	if err := os.WriteFile(malformedFile, []byte("bad"), 0o600); err != nil {
 		t.Fatal(err)
@@ -113,9 +116,7 @@ func TestRepairPermissions(t *testing.T) {
 	if err := os.WriteFile(hardlinkTarget, []byte("hl"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(hardlinkTarget, filepath.Join(trustPriv, "ocspcache.hardlink")); err != nil {
-		t.Logf("hardlink unsupported on test fs: %v", err)
-	}
+	hardlinked := os.Link(hardlinkTarget, filepath.Join(trustPriv, "ocspcache.hardlink")) == nil
 
 	// 6. Symlink target must be skipped without error or following outside root.
 	outside := filepath.Join(t.TempDir(), "outside.sqlite3")
@@ -126,13 +127,22 @@ func TestRepairPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// First run repairs missing xattrs on verified targets + tmp/keybags modes.
-	n, err := repairPermissions(root)
+	// 7. FIFO at a target path must not block openat and must be skipped cleanly.
+	fifoPath := filepath.Join(trustPriv, "com.apple.security.exception_reset_counter.plist")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	// First run repairs missing xattrs on verified targets + tmp/keybags modes without hanging on FIFO.
+	res, err := repairPermissions(root)
 	if err != nil {
 		t.Fatalf("repairPermissions: %v", err)
 	}
-	if n == 0 {
+	if res.repaired == 0 {
 		t.Fatal("repairPermissions repaired 0 items, expected > 0")
+	}
+	if res.skipped < 4 {
+		t.Errorf("repairPermissions skipped = %d, want >= 4 (mixed, malformed, mode override, FIFO)", res.skipped)
 	}
 
 	// Verified targets got exact canonical ownership.
@@ -158,38 +168,30 @@ func TestRepairPermissions(t *testing.T) {
 	}
 
 	// Preservation invariants:
-	// - private/var/Keychains dir itself stays without owner xattr (root-owned on firmware).
 	if _, _, ok := readOwnerXattr(t, kcDir); ok {
 		t.Error("private/var/Keychains dir should not have owner xattr added")
 	}
-	// - Healthy root-owned unrelated file untouched.
 	if _, _, ok := readOwnerXattr(t, unrelated); ok {
 		t.Error("unrelated root-owned file should not have owner xattr added")
 	}
-	// - Conflicting existing owner preserved.
 	if uid, gid, ok := readOwnerXattr(t, mixedFile); !ok || uid != 501 || gid != 501 {
 		t.Errorf("existing owner overwritten: got (%d:%d, ok=%v), want (501:501, true)", uid, gid, ok)
 	}
-	// - Malformed owner xattr preserved untouched.
 	var malBuf [16]byte
 	if mn, merr := unix.Lgetxattr(malformedFile, ownerXattrName, malBuf[:]); merr != nil || mn != 4 {
 		t.Errorf("malformed owner xattr changed: n=%d err=%v, want n=4", mn, merr)
 	}
-	// - File with guest mode override skipped.
 	if _, _, ok := readOwnerXattr(t, modeOverrideFile); ok {
 		t.Error("file with user.idroid.mode override should be skipped")
 	}
-	// - Hard-linked file skipped (when hard links succeeded).
-	if fi, err := os.Stat(filepath.Join(trustPriv, "ocspcache.hardlink")); err == nil && fi != nil {
+	if hardlinked {
 		if _, _, ok := readOwnerXattr(t, hardlinkTarget); ok {
 			t.Error("hard-linked file should be skipped")
 		}
 	}
-	// - Symlink outside root untouched.
 	if _, _, ok := readOwnerXattr(t, outside); ok {
 		t.Error("symlink target outside root was modified")
 	}
-	// - Standard directory modes fixed.
 	if fi, err := os.Stat(tmpDir); err != nil || fi.Mode()&(os.ModePerm|os.ModeSticky) != (0o777|os.ModeSticky) {
 		t.Errorf("tmp mode = %v, want 01777", fi.Mode())
 	}
@@ -197,12 +199,55 @@ func TestRepairPermissions(t *testing.T) {
 		t.Errorf("keybags mode = %o, want 0700", fi.Mode().Perm())
 	}
 
-	// Second run must be completely idempotent.
-	n2, err := repairPermissions(root)
+	// Second run must perform 0 repairs while still reporting preserved conflicts.
+	res2, err := repairPermissions(root)
 	if err != nil {
 		t.Fatalf("second repairPermissions: %v", err)
 	}
-	if n2 != 0 {
-		t.Errorf("second repairPermissions repaired %d items, want 0", n2)
+	if res2.repaired != 0 {
+		t.Errorf("second repairPermissions repaired %d items, want 0", res2.repaired)
+	}
+	if res2.skipped != res.skipped {
+		t.Errorf("second repairPermissions skipped = %d, want %d", res2.skipped, res.skipped)
+	}
+}
+
+func TestRepairPermissionsReportsMalformedKeychainOwner(t *testing.T) {
+	root := t.TempDir()
+	kcDir := filepath.Join(root, "private/var/Keychains")
+	if err := os.MkdirAll(kcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	requireUserXattrSupport(t, kcDir)
+
+	secOwner := encodeOwnerXattr(64, 64)
+	for _, name := range []string{"keychain-2.db", "keychain-2.db-wal"} {
+		p := filepath.Join(kcDir, name)
+		if err := os.WriteFile(p, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Setxattr(p, ownerXattrName, secOwner[:], 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Malformed 4-byte owner xattr on keychain-2.db-shm while other targets are healthy.
+	badShm := filepath.Join(kcDir, "keychain-2.db-shm")
+	if err := os.WriteFile(badShm, []byte("bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setxattr(badShm, ownerXattrName, []byte{0x40, 0, 0, 0}, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := repairPermissions(root)
+	if err != nil {
+		t.Fatalf("repairPermissions: %v", err)
+	}
+	if res.repaired != 0 || res.skipped != 1 {
+		t.Fatalf("got repaired=%d skipped=%d, want repaired=0 skipped=1", res.repaired, res.skipped)
+	}
+	var got [16]byte
+	if n, err := unix.Lgetxattr(badShm, ownerXattrName, got[:]); err != nil || n != 4 {
+		t.Errorf("malformed keychain-2.db-shm owner xattr changed: n=%d err=%v, want n=4", n, err)
 	}
 }
