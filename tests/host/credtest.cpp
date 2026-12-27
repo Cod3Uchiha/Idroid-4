@@ -172,6 +172,24 @@ int main() {
     } else {
       printf("ok valid_spawn_cred boundary checks\n");
     }
+
+    // change_egid_groups: replace primary when absent, swap when present, no-op when equal.
+    uint32_t gl[cred::kMaxGroups] = {0, 1, 2, 80};
+    cred::change_egid_groups(gl, 4, 501);
+    bool egid_ok = gl[0] == 501 && gl[1] == 1 && gl[2] == 2 && gl[3] == 80;
+    cred::change_egid_groups(gl, 4, 80);
+    egid_ok &= gl[0] == 80 && gl[1] == 1 && gl[2] == 2 && gl[3] == 501;
+    cred::change_egid_groups(gl, 4, 80);
+    egid_ok &= gl[0] == 80 && gl[1] == 1 && gl[2] == 2 && gl[3] == 501;
+    uint32_t single[cred::kMaxGroups] = {0};
+    cred::change_egid_groups(single, 1, 501);
+    egid_ok &= single[0] == 501;
+    if (!egid_ok) {
+      printf("FAIL change_egid_groups replace/swap semantics\n");
+      ++failures;
+    } else {
+      printf("ok change_egid_groups replace/swap semantics\n");
+    }
   }
 
   if (failures) {

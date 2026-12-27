@@ -218,6 +218,38 @@ int main(int argc, char** argv) {
   REC("raw non-root missing path", "err=%d",
       raw_posix_spawn(&child, "/no/such/binary", &ad, args, environ));
 
+  // Combined error precedence: file_actions copy/validation runs before posix_cred_info
+  // (EFAULT/EINVAL win over EPERM/ERANGE), while PSFA_CHDIR path lookup runs after.
+  memset(&ad, 0, sizeof ad);
+  ad.file_actions_size = 1048;
+  ad.file_actions = bad;
+  ad.posix_cred_info_size = sizeof ci;
+  ad.posix_cred_info = &ci;
+  REC("raw bad fa ptr + non-root pcred", "err=%d",
+      raw_posix_spawn(&child, program, &ad, args, environ));
+
+  ad.posix_cred_info_size = sizeof(ci) - 4;
+  REC("raw bad fa ptr + bad pcred size", "err=%d",
+      raw_posix_spawn(&child, program, &ad, args, environ));
+
+  uint8_t tiny_fa[4] = {};
+  ad.file_actions_size = sizeof tiny_fa;
+  ad.file_actions = tiny_fa;
+  ad.posix_cred_info_size = sizeof ci;
+  REC("raw short fa size + non-root pcred", "err=%d",
+      raw_posix_spawn(&child, program, &ad, args, environ));
+
+  uint8_t chdir_fa[8 + 1040] = {};
+  int one = 1, psfa_chdir = 5;
+  memcpy(chdir_fa, &one, 4);
+  memcpy(chdir_fa + 4, &one, 4);
+  memcpy(chdir_fa + 8, &psfa_chdir, 4);
+  strcpy((char*)chdir_fa + 16, "/no/such/dir");
+  ad.file_actions_size = sizeof chdir_fa;
+  ad.file_actions = chdir_fa;
+  REC("raw bad chdir + non-root pcred", "err=%d",
+      raw_posix_spawn(&child, program, &ad, args, environ));
+
   munmap(bad, page);
   ABI_END();
   return 0;

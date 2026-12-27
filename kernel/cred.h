@@ -71,4 +71,19 @@ inline bool valid_spawn_cred(const SpawnPosixCred& info) {
   return !(info.flags & kSpawnCredGroups) || info.ngroups <= kMaxGroups;
 }
 
+// Updates a primary-first group list when the effective GID changes (XNU
+// kauth_cred_change_egid): if new_egid is already in groups[1..n), swaps it into
+// groups[0]; otherwise replaces groups[0] so the old primary group is not left behind.
+inline void change_egid_groups(uint32_t groups[kMaxGroups], uint32_t n, uint32_t new_egid) {
+  if (n == 0 || groups[0] == new_egid) return;
+  for (uint32_t i = 1; i < n && i < kMaxGroups; ++i) {
+    if (groups[i] == new_egid) {
+      groups[i] = groups[0];
+      groups[0] = new_egid;
+      return;
+    }
+  }
+  groups[0] = new_egid;
+}
+
 }  // namespace idroid::cred

@@ -250,6 +250,16 @@ int main(int argc, char** argv) {
     if (getuid() != 501 || geteuid() != 501) return 10;
     return write(3, msg, 2) == 2 ? 0 : 11;
   }
+  if (argc > 2 && !strcmp(argv[1], "--expect-open-eacces")) {
+    if (getuid() != 501 || geteuid() != 501) return 10;
+    errno = 0;
+    int fd = open(argv[2], O_WRONLY | O_TRUNC);
+    if (fd >= 0) {
+      close(fd);
+      return 11;
+    }
+    return errno == EACCES ? 0 : 12;
+  }
 
   assert(geteuid() == 0);
 
@@ -276,15 +286,40 @@ int main(int argc, char** argv) {
     assert(r.ngroups == 4 && r.groups[0] == 0 && r.groups[3] == 80);
   }
 
-  // 2. GID only: updates rgid/egid/svgid, leaves uid root.
+  // 2. GID only and UID+GID without GROUPS: updates rgid/egid/svgid and replaces the
+  // old primary group (wheel, gid 0) in the group list rather than leaving gid 0 behind;
+  // choosing a GID already in the supplementary list swaps it with the old primary (XNU
+  // kauth_cred_change_egid).
   {
     posix_spawnattr_t attr;
     assert(posix_spawnattr_init(&attr) == 0);
     assert(posix_spawnattr_set_gid_np(&attr, 501) == 0);
+    struct cred_report r_gid = spawn_and_read(self, &attr);
+    posix_spawnattr_destroy(&attr);
+    assert(r_gid.ruid == 0 && r_gid.euid == 0);
+    assert(r_gid.rgid == 501 && r_gid.egid == 501);
+    assert(r_gid.ngroups == 4 && r_gid.groups[0] == 501 && r_gid.groups[1] == 1 &&
+           r_gid.groups[2] == 2 && r_gid.groups[3] == 80);
+
+    assert(posix_spawnattr_init(&attr) == 0);
+    assert(posix_spawnattr_set_uid_np(&attr, 501) == 0);
+    assert(posix_spawnattr_set_gid_np(&attr, 501) == 0);
     struct cred_report r = spawn_and_read(self, &attr);
     posix_spawnattr_destroy(&attr);
-    assert(r.ruid == 0 && r.euid == 0);
+    assert(r.ruid == 501 && r.euid == 501);
     assert(r.rgid == 501 && r.egid == 501);
+    assert(r.ngroups == 4 && r.groups[0] == 501 && r.groups[1] == 1 && r.groups[2] == 2 &&
+           r.groups[3] == 80);
+
+    assert(posix_spawnattr_init(&attr) == 0);
+    assert(posix_spawnattr_set_uid_np(&attr, 501) == 0);
+    assert(posix_spawnattr_set_gid_np(&attr, 80) == 0);
+    struct cred_report r_swap = spawn_and_read(self, &attr);
+    posix_spawnattr_destroy(&attr);
+    assert(r_swap.ruid == 501 && r_swap.euid == 501);
+    assert(r_swap.rgid == 80 && r_swap.egid == 80);
+    assert(r_swap.ngroups == 4 && r_swap.groups[0] == 80 && r_swap.groups[1] == 1 &&
+           r_swap.groups[2] == 2 && r_swap.groups[3] == 0);
   }
 
   // 3. GROUPS only: sets egid = groups[0] and drops parent wheel (gid 0), matching XNU.
@@ -315,6 +350,8 @@ int main(int argc, char** argv) {
     assert(r.rgid == 501 && r.egid == 20);
     assert(r.tainted == 0);
     assert(r.setuid0_err == EPERM);
+    // ikernel's proc::group_list deduplicates supplementary groups (unlike XNU's
+    // kauth_cred_model_setgroups, which preserves duplicates in cr_groups).
     assert(r.ngroups == 3 && r.groups[0] == 20 && r.groups[1] == 80 && r.groups[2] == 12);
   }
 
@@ -445,6 +482,8 @@ int main(int argc, char** argv) {
   }
 
   // 9. PSFA_OPEN runs with the parent's root credentials before dropping to UID 501.
+  // Use mode 0400 so ikernel stores the virtual mode xattr and enforces EACCES on direct
+  // UID 501 writes, proving the spawn file action succeeded because it ran as root.
   {
     char dir[] = "/tmp/spawncred-open-XXXXXX";
     assert(mkdtemp(dir) != NULL);
@@ -453,7 +492,21 @@ int main(int argc, char** argv) {
     int f = open(root_file, O_CREAT | O_EXCL | O_RDWR, 0600);
     assert(f >= 0);
     close(f);
-    assert(chown(root_file, 0, 0) == 0 && chmod(root_file, 0600) == 0);
+    assert(chown(root_file, 0, 0) == 0 && chmod(root_file, 0400) == 0);
+
+    // Negative control: a child already running as UID 501 gets EACCES opening the file.
+    {
+      posix_spawnattr_t attr;
+      assert(posix_spawnattr_init(&attr) == 0);
+      assert(posix_spawnattr_set_uid_np(&attr, 501) == 0);
+      assert(posix_spawnattr_set_gid_np(&attr, 501) == 0);
+      char* args[] = {(char*)self, "--expect-open-eacces", root_file, NULL};
+      pid_t child = -1;
+      assert(posix_spawn(&child, self, NULL, &attr, args, environ) == 0 && child > 0);
+      posix_spawnattr_destroy(&attr);
+      int st = 0;
+      assert(waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
 
     posix_spawn_file_actions_t fa;
     assert(posix_spawn_file_actions_init(&fa) == 0);

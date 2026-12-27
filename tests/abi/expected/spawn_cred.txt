@@ -15,4 +15,8 @@ raw size 344: err=34
 raw non-root bad ptr: err=1
 raw non-root flags 0: err=1
 raw non-root missing path: err=1
+raw bad fa ptr + non-root pcred: err=14
+raw bad fa ptr + bad pcred size: err=14
+raw short fa size + non-root pcred: err=22
+raw bad chdir + non-root pcred: err=1
 end: reached

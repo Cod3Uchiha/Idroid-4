@@ -2895,14 +2895,9 @@ int read_spawn_posix_cred(uint64_t addr, uint64_t size, bool privileged,
   return 0;
 }
 
-int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
-                       char* host_out, char* canonical_out,
-                       std::vector<uint8_t>* actions_out, char* base_out) {
+static int resolve_spawn_path_actions(const char* gpath, const std::vector<uint8_t>& actions,
+                                      char* host_out, char* canonical_out, char* base_out) {
   if (!gpath) return d::EFAULT_;
-  std::vector<uint8_t> local_actions;
-  std::vector<uint8_t>& actions = actions_out ? *actions_out : local_actions;
-  if (int e = copy_spawn_file_actions(fa, fa_size, &actions)) return e;
-
   const char* base = nullptr;
   char chdir_cwd[path::kMax];
   const size_t fa_count = actions.size() / 1040;
@@ -2940,6 +2935,16 @@ int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
     snprintf(base_out, path::kMax, "%s", (cwd && cwd[0]) ? cwd : "/");
   }
   return path::resolve(gpath, true, host_out, canonical_out, base);
+}
+
+int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
+                       char* host_out, char* canonical_out,
+                       std::vector<uint8_t>* actions_out, char* base_out) {
+  if (!gpath) return d::EFAULT_;
+  std::vector<uint8_t> local_actions;
+  std::vector<uint8_t>& actions = actions_out ? *actions_out : local_actions;
+  if (int e = copy_spawn_file_actions(fa, fa_size, &actions)) return e;
+  return resolve_spawn_path_actions(gpath, actions, host_out, canonical_out, base_out);
 }
 
 // A process that is killed (SIGKILL from another guest, from Android, a crash inside the
@@ -3289,6 +3294,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   int32_t spawn_jetsam_priority = 0;
   idroid::cred::SpawnPosixCred spawn_pcred;
   bool have_pcred = false;
+  std::vector<uint8_t> fa_actions;
   if (a[2]) {
     if (!trap::copy_in(desc, a[2], sizeof desc)) return trap::Sys::fail(d::EFAULT_);
     const uint64_t attr_size = desc[0];
@@ -3307,6 +3313,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&sigmask, attr_buf + 8, 4);
       memcpy(&spawn_pgroup, attr_buf + 12, 4);
     }
+    // Match XNU bsd/kern/kern_exec.c: copy and validate file_actions before checking
+    // posix_cred_info so invalid file_actions (EFAULT/EINVAL) are not masked by EPERM/ERANGE.
+    if (int e = copy_spawn_file_actions(fa, fa_size, &fa_actions)) return trap::Sys::fail(e);
     if (desc[12] != 0 && desc[13] != 0) {
       if (desc[12] != sizeof(idroid::cred::SpawnPosixCred)) return trap::Sys::fail(d::ERANGE_);
       bool caller_root = false;
@@ -3328,7 +3337,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       }
     }
   }
-  std::vector<uint8_t> fa_actions;
   bool resolved = false;
   if (!may_fork()) {
     // Asked before the program is looked for, as XNU makes the process first. With SETEXEC
@@ -3342,7 +3350,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       bool jb_spawn = false;
       if (g_sileo_enabled) {
         const int spawn_err =
-            resolve_spawn_path(gpath, fa, fa_size, hpath, canonical, &fa_actions, effective_cwd);
+            resolve_spawn_path_actions(gpath, fa_actions, hpath, canonical, effective_cwd);
         if (spawn_err == 0) {
           resolved = true;
           jb_spawn = !strncmp(canonical, "/var/jb/", 8) ||
@@ -3359,7 +3367,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   if (!resolved) {
-    if (int e = resolve_spawn_path(gpath, fa, fa_size, hpath, canonical, &fa_actions, effective_cwd))
+    if (int e = resolve_spawn_path_actions(gpath, fa_actions, hpath, canonical, effective_cwd))
       return trap::Sys::fail(e);
   }
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
@@ -4017,10 +4025,19 @@ int set_groups(const uint32_t* gids, uint32_t n) {
 void adopt_posix_cred(Cred& cr, const idroid::cred::SpawnPosixCred& info) {
   // Match XNU's spawn_posix_cred_adopt order (bsd/kern/kern_exec.c): GID, GROUPS, then UID.
   // KAUTH_UID_NONE / KAUTH_GID_NONE (kAuthIdNone) leaves that axis unchanged.
-  // On XNU cr_gid is cr_groups[0], so GROUPS sets egid to groups[0] (or 0 when ngroups == 0).
+  // On XNU cr_gid is cr_groups[0]: GID updates the primary group via replacement/swap
+  // (kauth_cred_change_egid) so the old primary group (e.g. wheel) is not left behind;
+  // GROUPS replaces the group list and sets egid to groups[0] (or 0 when ngroups == 0).
   // kSpawnCredLogin is intentionally a no-op here, matching B_setlogin in bsd_fs.cpp.
-  if ((info.flags & idroid::cred::kSpawnCredGid) && info.gid != kAuthIdNone)
-    cr.rgid = cr.egid = cr.svgid = info.gid;
+  if ((info.flags & idroid::cred::kSpawnCredGid) && info.gid != kAuthIdNone) {
+    cr.rgid = cr.svgid = info.gid;
+    if (!(info.flags & idroid::cred::kSpawnCredGroups)) {
+      uint32_t cur[idroid::cred::kMaxGroups];
+      const uint32_t n = group_list(cr, cur);
+      idroid::cred::change_egid_groups(cur, n, info.gid);
+      write_groups_locked(cr, cur + 1, n - 1, /*set_egid=*/true, info.gid);
+    }
+  }
   if (info.flags & idroid::cred::kSpawnCredGroups) {
     const uint32_t new_egid = info.ngroups >= 1 ? info.groups[0] : 0u;
     write_groups_locked(cr, info.groups, info.ngroups, /*set_egid=*/true, new_egid);
