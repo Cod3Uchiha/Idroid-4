@@ -19,6 +19,8 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * Keeps the app's process, and with it iOS, running while the app is not on the screen: a
  * foreground service with a quiet notification. Without it the system ended the process
@@ -53,6 +55,11 @@ public class BackgroundService extends Service {
      * with a notification for a guest that is gone.
      */
     private static volatile boolean wanted;
+    /**
+     * How often the user asked for the device. Swiping the panel away ends the iOS of the opening
+     * before it, also one that is still starting or restarting, and none asked for since.
+     */
+    private static final AtomicInteger openings = new AtomicInteger();
 
     // The held link and its controls, on the main thread.
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -60,6 +67,11 @@ public class BackgroundService extends Service {
     private AudioLink audio;
     private MediaSession session;  // from the first sound the held link plays
     private boolean playing;  // what the controls show
+
+    /** The user asks for the device now: the panel comes to the screen, or Settings starts safe mode. */
+    static void opened() {
+        openings.incrementAndGet();
+    }
 
     static void start(Context c) {
         wanted = true;
@@ -246,11 +258,11 @@ public class BackgroundService extends Service {
         if (rootIntent == null || !new android.content.ComponentName(this, MainActivity.class)
                 .equals(rootIntent.getComponent()) || Device.current(this) != Device.PHONE
                 || !getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
-        int removed = Kernel.generation();
+        int opening = openings.get();  // not the boot's number: that moves on while iOS starts or restarts
         Context app = getApplicationContext();
         new Thread(() -> {
             synchronized (Kernel.class) {
-                if (running != this || Kernel.generation() != removed
+                if (!wanted || openings.get() != opening
                         || Device.current(app) != Device.PHONE || DownloadService.running() || Installer.busy()
                         || !app.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
                 // The callback can arrive after the user already reopened the panel.

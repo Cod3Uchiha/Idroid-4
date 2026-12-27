@@ -1511,6 +1511,7 @@ public class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         started = true;
+        BackgroundService.opened();
         startGeneration++;
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);  // back: the link stays
         linkRetiring = false;
