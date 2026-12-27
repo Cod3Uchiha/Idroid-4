@@ -5207,8 +5207,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             int lsig = proc::darwin_signal_to_linux(dsig);
             if (lsig <= 0) return;
             proc::post_signal(proc::self_pid(), dsig);
-            if (!guest_signal_is_caught(dsig)) {
-              ILOG(kMissing, "aio signal %d: guest signal has no handler", dsig);
+            if (!guest_signal_for_host(dsig)) {
+              ILOG(kMissing, "aio signal %d: not sent", dsig);
               return;
             }
             ::kill(getpid(), lsig);

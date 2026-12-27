@@ -2558,6 +2558,14 @@ bool guest_signal_is_caught(int dsig) {
   return g_guest_actions[dsig].handler > 1 && g_guest_actions[dsig].tramp != 0;
 }
 
+bool guest_signal_for_host(int dsig) {
+  if (!is_deliverable_darwin_sig(dsig)) return false;
+  SigActHold h;
+  const uint64_t handler = g_guest_actions[dsig].handler;
+  const bool stops = handler == 0 && (dsig == 18 /*SIGTSTP*/ || dsig == 21 /*SIGTTIN*/ || dsig == 22 /*SIGTTOU*/);
+  return !stops && !sigwait::ignores(dsig, handler, false);
+}
+
 bool guest_signal_has_pending(ThreadHost* th) {
   uint32_t mask = th ? th->guest_sigmask : 0;
   uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
