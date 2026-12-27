@@ -309,6 +309,7 @@ static uint64_t record_now_ns() {
 }
 
 constexpr uint64_t kProducer = offsetof(RgfxRingHeader, producer);
+constexpr uint64_t kCompletedSeqno = offsetof(RgfxRingHeader, completed_seqno);
 constexpr uint64_t kConsumer = offsetof(RgfxRingHeader, consumer);
 constexpr uint64_t kConsumerIdle = offsetof(RgfxRingHeader, consumer_idle);
 constexpr uint64_t kArmed = offsetof(RgfxRingHeader, armed);
@@ -2679,10 +2680,20 @@ class Host {
       }
       case kRgfxAccelMethodSurfaceRetire: {
         if (n_in != 2) return kIOReturnBadArgument;
-        std::lock_guard<std::mutex> hold(surface_lock_);
-        surface_writes_.retire(in[0], in[1]);
-        // Keep current lifetime/disconnect progress wakes separate from writer targeting.
-        if (surface_retire_waiters_) surface_changed_.notify_all();
+        {
+          std::lock_guard<std::mutex> hold(surface_lock_);
+          surface_writes_.retire(in[0], in[1]);
+          // Keep current lifetime/disconnect progress wakes separate from writer targeting.
+          if (surface_retire_waiters_) surface_changed_.notify_all();
+        }
+        // The guest took the completion. Where it was awake the device raised no interrupt for it,
+        // so the service thread may not have seen it: the locks waiting for the write go on here.
+        std::lock_guard<std::mutex> hold(lock_);
+        for (Queue& q : c.queues) {
+          if (q.create.obj_id != in[0] || q.completed >= in[1]) continue;
+          q.completed = in[1];
+          queue_waiters_.completed(in[0], in[1]);
+        }
         return kIOReturnSuccess;
       }
       default:
@@ -3307,14 +3318,16 @@ class Host {
   }
 
   // Whether the buffer `seqno` of queue `queue` still runs (lock_ held): not where the queue
-  // is gone.
+  // is gone. The device writes the ring's completed_seqno before the buffer's record, and raises
+  // no interrupt where the guest is awake, so the ring may tell before the service thread has looked.
   bool still_runs(uint64_t queue, uint64_t seqno) {
     // QueueCreate admits only IDs in the owning context's range.
     const uint64_t context = queue >> RGFX_CONTEXT_OBJ_ID_SHIFT;
     for (auto& [id, c] : clients_) {
       if (c->context != context) continue;
       for (const Queue& q : c->queues)
-        if (q.create.obj_id == queue) return q.completed < seqno;
+        if (q.create.obj_id == queue)
+          return q.completed < seqno && load64(region_ + q.create.complete_offset + kCompletedSeqno) < seqno;
     }
     return false;
   }
