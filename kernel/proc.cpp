@@ -4276,13 +4276,18 @@ bool container_of_pid(int32_t pid, char* out, size_t cap) {
   return true;
 }
 
+static uint32_t persona_of(const Proc& p) {
+  if (p.persona == kNoPersona && (identity::watch() || identity::tv())) return kSystemPersona;
+  return p.persona;
+}
+
 uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  if (!p) return kNoPersona;
-  if (p->persona == kNoPersona && (identity::watch() || identity::tv())) return kSystemPersona;
-  return p->persona;
+  return p ? persona_of(*p) : kNoPersona;
 }
+
+uint32_t self_persona() { return persona_of(self()); }
 
 int32_t asid() {
   int32_t v = __atomic_load_n(&self().asid, __ATOMIC_RELAXED);
