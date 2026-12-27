@@ -683,11 +683,17 @@ The decoder also checks the pipelines of every draw for accesses to
 discardable colours, including reads through a colour input with no write
 mask. Only a complete pass can prove a slot unused. A draw with an unknown
 pipeline, an indirect command buffer, tile dispatch or late resolve or store
-change rules that out. In single-sample colour passes with render pass
-objects, the runtime can then skip both the load and the store of a
-confirmed unused memoryless colour, including on every restart. It keeps
-the attachment and its format for pipeline compatibility. An ordinary
-untouched interval between two uses is insufficient for this optimisation.
+change rules that out. For a single-sample colour pass with separate input
+stores and no rasterization order, the runtime can skip both the load
+and store of a confirmed unused memoryless colour. It keeps the attachment
+and its format across restarts. In an ordered subpass, including on
+Turnip, the initial zero clear stays in place and the last rendering can
+still discard scratch.
+
+When every discardable colour is unused, the original render pass object
+may already have all the requested discard operations. Reusing that object
+still allows the final rendering to use the scissor bounds. An interruption
+keeps full coverage for the next load.
 
 For the framebuffer-fetch restarts below, a single-sample colour pass with
 discardable memoryless scratch can also defer the resumed draws. The first
