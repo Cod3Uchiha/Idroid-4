@@ -72,11 +72,11 @@ static void run_image() {
   tid = out = 0;
   made = g_made;
   int errors = 0;
-  waiter = std::thread([] {
+  waiter = std::thread([m = g_base + 64ull * image] {
     static thread_local ucontext_t uc;
     ThreadHost* self = thread_prepare();
     tid = gettid();
-    call(B_psynch_mutexwait, g_base + 64ull * image);
+    call(B_psynch_mutexwait, m);
     ++out;
     stop_if_suspended(self, &uc);  // as a call returns: the exec ends the thread here
   });
