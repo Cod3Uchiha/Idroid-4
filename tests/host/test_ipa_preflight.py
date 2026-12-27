@@ -591,8 +591,9 @@ esac
         for model, target in [
             (None, "root"),
             (b"iPhone14,7\n", "root"),
-            (b"iPad14,1\r\n", "pad/root"),
+            (b"  \tiPad14,1\r\n", "pad/root"),
             (b"AppleTV14,1\r\n", "tv/root"),
+            (b" \r\n\t ", "root"),
         ]:
             with self.subTest(model=model):
                 res, entries = self.run_for_device(INSTALL, model)
@@ -613,10 +614,17 @@ esac
                 self.assertEqual(res.returncode, 1, res.stderr)
                 self.assertIn("does not support IPA installs", res.stderr)
                 self.assertEqual(entries, {"root": [], "pad/root": [], "tv/root": []})
-        res, entries = self.run_for_device(INSTALL, b"Unknown99,1\n")
-        self.assertEqual(res.returncode, 1, res.stderr)
-        self.assertIn("unknown selected device: Unknown99,1", res.stderr)
-        self.assertEqual(entries, {"root": [], "pad/root": [], "tv/root": []})
+        for model, expected in [
+            (b"Unknown99,1\n", "unknown selected device: Unknown99,1"),
+            (b"iPad 14,1\n", "unknown selected device: iPad 14,1"),
+            (b"iPhone\t14,7\n", "unknown selected device: iPhone 14,7"),
+            (b"AppleTV\n14,1\n", "unknown selected device: AppleTV 14,1"),
+        ]:
+            with self.subTest(model=model):
+                res, entries = self.run_for_device(INSTALL, model)
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertIn(expected, res.stderr)
+                self.assertEqual(entries, {"root": [], "pad/root": [], "tv/root": []})
 
 
 if __name__ == "__main__":
