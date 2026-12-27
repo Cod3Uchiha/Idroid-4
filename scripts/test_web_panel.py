@@ -155,6 +155,10 @@ class Viewer(unittest.TestCase):
         stream = self.get("/stream.mjpg")
         frame = b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 6\r\n\r\njpeg-7\r\n--frame\r\n"
         self.assertEqual(stream.read(len(frame)), frame)
+        browser = self.get("/stream.mjpg?browser")
+        headers = b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+        frame = headers + b"jpeg-7\r\n" + headers
+        self.assertEqual(browser.read(len(frame)), frame)
 
     @unittest.skipUnless(Image, "requires Pillow")
     def test_width_limit_preserves_aspect_ratio_and_rgb_order(self):

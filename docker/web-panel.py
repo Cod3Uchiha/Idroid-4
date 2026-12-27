@@ -241,9 +241,10 @@ function connect() {
 
 function useHTTP() {
   socket = null;
+  const stream = '/stream.mjpg?browser';
   img.onload = visible;
-  img.onerror = () => setTimeout(() => { img.src = '/stream.mjpg'; }, 1000);
-  img.src = '/stream.mjpg';
+  img.onerror = () => setTimeout(() => { img.src = stream; }, 1000);
+  img.src = stream;
   flushQueue();
   pollStatus();
 }
@@ -704,7 +705,7 @@ def make_handler(bridge: PanelBridge):
                 self.send_header("Content-Length", str(len(jpg)))
                 self.end_headers()
                 self.wfile.write(jpg)
-            elif self.path == "/stream.mjpg":
+            elif self.path in ("/stream.mjpg", "/stream.mjpg?browser"):
                 self.close_connection = True
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -713,20 +714,22 @@ def make_handler(bridge: PanelBridge):
                 self.end_headers()
                 last_seq = -1
                 try:
-                    self.wfile.write(b"--frame\r\n")
+                    # Chrome waits for the next part's complete headers before painting.
+                    # Send them with the current JPEG, even if the screen stays still.
+                    # Keep per-part lengths on the original endpoint for non-browser clients.
+                    browser = self.path.endswith("?browser")
+                    boundary = b"--frame\r\nContent-Type: image/jpeg\r\n"
+                    if browser:
+                        boundary += b"\r\n"
+                    self.wfile.write(boundary)
                     while True:
                         with bridge.cond:
                             while bridge.frames == last_seq or bridge.jpeg is None:
                                 bridge.cond.wait(timeout=2.0)
                             jpg = bridge.jpeg
                             last_seq = bridge.frames
-                        self.wfile.write(
-                            b"Content-Type: image/jpeg\r\nContent-Length: "
-                            + str(len(jpg)).encode()
-                            + b"\r\n\r\n"
-                            + jpg
-                            + b"\r\n--frame\r\n"
-                        )
+                        length = b"" if browser else f"Content-Length: {len(jpg)}\r\n\r\n".encode()
+                        self.wfile.write(length + jpg + b"\r\n" + boundary)
                         self.wfile.flush()
                 except Exception:
                     pass
