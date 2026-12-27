@@ -61,16 +61,27 @@ constexpr uint32_t kMaxBufSize = 64u << 10;
 
 struct Slot {
   bool used;
+  uint32_t gen;
   uint32_t size;
   uint8_t* data;
 };
 
 struct Table {
   shm::Lock lock;
+  uint32_t next_gen;
   Slot slots[kMaxSlots];
 };
 
 Table* g_table = nullptr;
+
+bool decode_handle(uint64_t handle, uint32_t* idx_out, uint32_t* gen_out) {
+  const uint32_t raw_idx = static_cast<uint32_t>(handle & 0xffffffffu);
+  const uint32_t gen = static_cast<uint32_t>(handle >> 32);
+  if (raw_idx == 0 || raw_idx > kMaxSlots || gen == 0) return false;
+  *idx_out = raw_idx - 1;
+  *gen_out = gen;
+  return true;
+}
 
 // Static staging buffer for async-signal-safe crash collection.
 std::atomic_flag g_building = ATOMIC_FLAG_INIT;
@@ -236,20 +247,25 @@ uint64_t create(const uint8_t* data, uint32_t size) {
       uint8_t* copy = static_cast<uint8_t*>(shm::alloc_raw(size));
       if (!copy) return 0;
       memcpy(copy, data, size);
-      g_table->slots[i] = {true, size, copy};
-      return static_cast<uint64_t>(i) + 1;
+      uint32_t gen = ++g_table->next_gen;
+      if (gen == 0) gen = ++g_table->next_gen;
+      g_table->slots[i] = {true, gen, size, copy};
+      return (static_cast<uint64_t>(gen) << 32) | (static_cast<uint64_t>(i) + 1);
     }
   }
   return 0;
 }
 
-int map_into_self(uint64_t slot, uint64_t* addr_out, uint64_t* size_out) {
-  if (!g_table || slot == 0 || slot > kMaxSlots || !addr_out || !size_out) return 4;  // KERN_INVALID_ARGUMENT
+int map_into_self(uint64_t handle, uint64_t* addr_out, uint64_t* size_out) {
+  uint32_t idx = 0, gen = 0;
+  if (!g_table || !addr_out || !size_out || !decode_handle(handle, &idx, &gen)) {
+    return 4;  // KERN_INVALID_ARGUMENT
+  }
   uint32_t size = 0;
   {
     shm::Hold hold(g_table->lock);
-    const Slot& s = g_table->slots[slot - 1];
-    if (!s.used || !s.data || !s.size) return 4;
+    const Slot& s = g_table->slots[idx];
+    if (!s.used || s.gen != gen || !s.data || !s.size) return 4;
     size = s.size;
   }
   uint64_t addr = 0;
@@ -258,8 +274,8 @@ int map_into_self(uint64_t slot, uint64_t* addr_out, uint64_t* size_out) {
   if (kr != 0) return kr;
   {
     shm::Hold hold(g_table->lock);
-    const Slot& s = g_table->slots[slot - 1];
-    if (!s.used || !s.data || s.size != size) {
+    const Slot& s = g_table->slots[idx];
+    if (!s.used || s.gen != gen || !s.data || s.size != size) {
       vm::deallocate(addr, map_len);
       return 4;
     }
@@ -270,11 +286,12 @@ int map_into_self(uint64_t slot, uint64_t* addr_out, uint64_t* size_out) {
   return 0;
 }
 
-void port_gone(uint64_t slot) {
-  if (!g_table || slot == 0 || slot > kMaxSlots) return;
+void port_gone(uint64_t handle) {
+  uint32_t idx = 0, gen = 0;
+  if (!g_table || !decode_handle(handle, &idx, &gen)) return;
   shm::Hold hold(g_table->lock);
-  Slot& s = g_table->slots[slot - 1];
-  if (s.used) {
+  Slot& s = g_table->slots[idx];
+  if (s.used && s.gen == gen) {
     if (s.data) shm::free(s.data);
     s = {};
   }

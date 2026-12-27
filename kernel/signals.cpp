@@ -1836,11 +1836,12 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   log_crash_messages();
 
   kcdata::CrashInfo ci{};
-  ci.darwin_sig = proc::linux_signal_to_darwin(sig);
   ci.fault_addr = reinterpret_cast<uint64_t>(si->si_addr);
+  const bool prot_fault = (sig == SIGSEGV) && vm::fault_is_protection(si->si_code, ci.fault_addr);
+  ci.darwin_sig = proc::linux_signal_to_darwin(prot_fault ? SIGBUS : sig);
   if (sig == SIGSEGV) {
     ci.exc_type = 1;  // EXC_BAD_ACCESS
-    ci.code0 = vm::fault_is_protection(si->si_code, ci.fault_addr) ? 2 : 1;
+    ci.code0 = prot_fault ? 2 : 1;  // KERN_PROTECTION_FAILURE : KERN_INVALID_ADDRESS
     ci.code1 = static_cast<int64_t>(ci.fault_addr);
   } else if (sig == SIGBUS) {
     ci.exc_type = 1;  // EXC_BAD_ACCESS

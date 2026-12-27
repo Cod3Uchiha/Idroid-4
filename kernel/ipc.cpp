@@ -3063,7 +3063,8 @@ bool deliver_corpse_backtrace(uint64_t kcdata_slot, int64_t code0, int64_t code1
   const uint32_t dest_id = ex.port_key ? port_for_key(ex.port_key) : 0;
   if (!dest_id || !(static_cast<uint32_t>(ex.behavior) & kMachExcBacktracePreferred)) return false;
 
-  const uint32_t kc_id = alloc_port(Kind::kKobj);
+  const uint32_t kc_id = try_alloc_port(Kind::kKobj);
+  if (!kc_id) return false;
   Port& kp = g->ports[kc_id];
   kp.kobj = mig::Kobj::kKcdata;
   kp.kobj_data = kcdata_slot;

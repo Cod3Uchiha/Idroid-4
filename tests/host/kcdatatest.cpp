@@ -159,14 +159,37 @@ int main() {
   kcdata::port_gone(slot);
   CHECK(kcdata::map_into_self(slot, &mapped, &msize) == 4, "mapped freed slot fails");
 
-  // 2. Slot reuse across more than kMaxSlots (32) allocations.
+  // 2. Generation-tagged handle rejects ABA reuse after same-sized slot recycling.
+  uint8_t sample_a[64], sample_b[64];
+  memset(sample_a, 0x11, sizeof sample_a);
+  memset(sample_b, 0x22, sizeof sample_b);
+  const uint64_t old_handle = kcdata::create(sample_a, sizeof sample_a);
+  CHECK(old_handle != 0, "create initial slot for ABA test");
+  kcdata::port_gone(old_handle);
+  const uint64_t new_handle = kcdata::create(sample_b, sizeof sample_b);
+  CHECK(new_handle != 0 && new_handle != old_handle, "reused slot gets distinct generation handle");
+  CHECK((new_handle & 0xffffffffu) == (old_handle & 0xffffffffu), "same underlying slot index reused");
+  CHECK(kcdata::map_into_self(old_handle, &mapped, &msize) == 4,
+        "stale generation handle rejected after same-sized reuse");
+  // Stale port_gone must not reclaim the live replacement slot.
+  kcdata::port_gone(old_handle);
+  CHECK(kcdata::map_into_self(new_handle, &mapped, &msize) == 0,
+        "live replacement slot unaffected by stale port_gone");
+  if (mapped) {
+    CHECK(memcmp(reinterpret_cast<void*>(mapped), sample_b, sizeof sample_b) == 0,
+          "replacement slot returns new buffer bytes");
+    vm::deallocate(mapped, vm::round_up(msize));
+  }
+  kcdata::port_gone(new_handle);
+
+  // 3. Slot reuse across more than kMaxSlots (32) allocations.
   for (int i = 0; i < 40; ++i) {
     uint64_t s = kcdata::create(sample, sizeof sample);
     CHECK(s != 0, "slot reuse allocation succeeds");
     kcdata::port_gone(s);
   }
 
-  // 3. Host EXC_CORPSE_NOTIFY backtrace handler registration and delivery.
+  // 4. Host EXC_CORPSE_NOTIFY backtrace handler registration and delivery.
   CHECK(!ipc::has_corpse_backtrace_handler(), "no corpse handler registered initially");
 
   const uint32_t exc_port = ipc::port_allocate(1 /*MACH_PORT_RIGHT_RECEIVE*/);
@@ -241,6 +264,68 @@ int main() {
   CHECK(ipc::port_deallocate(kc_port_name) == 0, "deallocate kcdata port send right");
   CHECK(kcdata::map_into_self(delivered_slot, &mapped, &msize) == 4,
         "kcdata slot reclaimed on port teardown");
+
+  // 5. End-to-end kcdata::report_crash() encoding for unmapped SIGSEGV and protection SIGBUS.
+  auto check_report_crash = [&](int32_t dsig, int64_t subcode, int64_t fault_addr) {
+    kcdata::CrashInfo ci{};
+    ci.darwin_sig = dsig;
+    ci.exc_type = 1;  // EXC_BAD_ACCESS
+    ci.code0 = subcode;
+    ci.code1 = fault_addr;
+    ci.fault_addr = static_cast<uint64_t>(fault_addr);
+    ci.pc = 0x100004000ull;
+    ci.thread_id = 4242;
+    CHECK(kcdata::report_crash(ci), "report_crash delivers lightweight corpse");
+
+    alignas(8) uint8_t rmsg[256] = {};
+    uint32_t rsize = 0;
+    CHECK(ipc::receive_into(exc_port, 0, reinterpret_cast<uint64_t>(rmsg), sizeof rmsg, &rsize) == 0,
+          "receive report_crash message");
+    uint32_t pname = 0;
+    int64_t rc0 = 0, rc1 = 0;
+    memcpy(&pname, rmsg + 28, 4);
+    memcpy(&rc0, rmsg + 56, 8);
+    memcpy(&rc1, rmsg + 64, 8);
+    const int64_t expect_c0 = (static_cast<int64_t>(dsig) << 24) | (int64_t{1} << 20) | subcode;
+    CHECK(rc0 == expect_c0 && rc1 == fault_addr, "report_crash EXC_CRASH wire codes match");
+
+    uint64_t handle = 0;
+    CHECK(ipc::kobject_of(pname, &handle) == mig::Kobj::kKcdata && handle != 0,
+          "report_crash delivers IKOT_KCDATA port");
+    uint64_t buf_addr = 0, buf_size = 0;
+    CHECK(kcdata::map_into_self(handle, &buf_addr, &buf_size) == 0 && buf_size >= 32,
+          "map report_crash kcdata buffer");
+    if (buf_addr) {
+      // Verify KCDATA_BUFFER_BEGIN_BTINFO magic and KCDATA_TYPE_BUFFER_END terminator, plus codes item.
+      const uint8_t* p = reinterpret_cast<const uint8_t*>(buf_addr);
+      uint32_t magic = 0;
+      memcpy(&magic, p, 4);
+      CHECK(magic == 0x46414E47u, "kcdata begins with KCDATA_BUFFER_BEGIN_BTINFO");
+      bool saw_codes = false, saw_end = false;
+      for (uint64_t off = 0; off + 16 <= buf_size;) {
+        uint32_t itype = 0, isize = 0;
+        memcpy(&itype, p + off, 4);
+        memcpy(&isize, p + off + 4, 4);
+        if (itype == 0xA09u && isize >= 16 && off + 32 <= buf_size) {
+          int64_t kc_codes[2] = {};
+          memcpy(kc_codes, p + off + 16, 16);
+          CHECK(kc_codes[0] == expect_c0 && kc_codes[1] == fault_addr,
+                "TASK_BTINFO_EXCEPTION_CODES matches EXC_CRASH encoding");
+          saw_codes = true;
+        }
+        if (itype == 0xF19158EDu) {
+          saw_end = true;
+          break;
+        }
+        off += 16 + isize;
+      }
+      CHECK(saw_codes && saw_end, "kcdata contains exception codes and BUFFER_END");
+      vm::deallocate(buf_addr, vm::round_up(buf_size));
+    }
+    CHECK(ipc::port_deallocate(pname) == 0, "release report_crash kcdata port");
+  };
+  check_report_crash(11 /*SIGSEGV*/, 1 /*KERN_INVALID_ADDRESS*/, 0xdeadbeef00ll);
+  check_report_crash(10 /*SIGBUS*/, 2 /*KERN_PROTECTION_FAILURE*/, 0x100008000ll);
 
   if (failures) {
     fprintf(stderr, "kcdatatest: %d failure(s)\n", failures);
