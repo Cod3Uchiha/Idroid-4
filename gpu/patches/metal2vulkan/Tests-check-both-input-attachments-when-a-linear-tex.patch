@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:11:57 +0800
+Subject: [PATCH] Tests: check both input attachments when a linear texture
+ needs a copy
+
+Refusing linear input attachment usage still permits an optimal
+copy with that usage. On an Adreno 750 with Turnip the mixed case
+then runs with two inputs, so the old test expected loop reads
+where it measured two in-place reads.
+
+Require a backing copy in this case and check the exact in-place
+read and barrier counts. Keep the loop and shadow checks for a
+pass without both inputs. All three paths check every output
+texel. The loop path still ran on the Apple M4.
+
+Upstream-Status: Pending
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+---
+ .../src/tests/in_place_reads.rs               | 25 +++++++++++++------
+ 1 file changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+index 17d4a4c58c7f231ee51bd1e55eb6281d272221fe..4e647bad83dff64b481f1e8bf8aa6b1a258d568c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
++++ b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+@@ -289,9 +289,11 @@ mod on_device {
+     /// A pass of two `RGBA8Unorm` colours of one sample: colour 0 a render target whose image
+     /// takes the input attachment usage where the device's query gives it, colour 1 a texture over
+     /// a Shared buffer laid in place as a linear image whose linear query refuses that usage (the
+-    /// tests' stand-in, `Core::linear_inputs_refused`), so it takes none. Its draws are those of
++    /// tests' stand-in, `Core::linear_inputs_refused`). Where the device needs an optimal copy
++    /// of the linear texture, the copy can take the usage. With two inputs the pass reads
++    /// colour 0 in place, even on a device with the loop. Its draws are those of
+     /// `every_device_reads_its_own_target_in_place_where_the_read_is_its_pixels`'s own-pixel case,
+-    /// colour 1 written by none (its write mask none). With the loop both reading draws read
++    /// colour 1 written by none (its write mask none). With mixed inputs and the loop both read
+     /// through it, the one after the barrier ordered by one by-region barrier inside the
+     /// rendering, which ends and begins again only around the first's move. Without it the pass
+     /// is of the no inputs form, as colour 1 is not its own input
+@@ -355,9 +357,12 @@ mod on_device {
+             t.storage_mode = StorageMode::Shared;
+             let other = (buffer.new_texture(&t, Some(4097), 0, pitch))
+                 .unwrap_or_else(|error| panic!("{name}: colour 1: {error}"));
+-            let mixed =
+-                device.core().render_pass_inputs && color.takes_input() && !other.takes_input();
+-            if !looped && !mixed {
++            let inputs = core.render_pass_inputs && color.takes_input();
++            let both = inputs && other.takes_input();
++            if both {
++                assert!(other.copied_over().is_some(), "{name}: colour 1 has a copy");
++            }
++            if !looped && !inputs {
+                 println!(
+                     "{name}: colour 0 input usage {}, colour 1 laid in a copy {}, its input \
+                      usage {}: no mixed pass",
+@@ -406,12 +411,16 @@ mod on_device {
+                 after.first_use_waits - before.first_use_waits,
+                 after.rendering_interrupts - before.rendering_interrupts,
+             ];
+-            let (form, want) = match looped {
+-                true => (
++            let (form, want) = match (both, looped) {
++                (true, _) => (
++                    "input attachments on both colours",
++                    [0, 2, 2 - u64::from(orders(&device)), 0, 0, 0, 0],
++                ),
++                (false, true) => (
+                     "the feedback loop, ordered at its pixels",
+                     [2, 0, 1, 0, 0, 0, 1],
+                 ),
+-                false => ("the no inputs form, its shadow", [0, 0, 0, 1, 0, 0, 1]),
++                (false, false) => ("the no inputs form, its shadow", [0, 0, 0, 1, 0, 0, 1]),
+             };
+             assert_eq!(
+                 counted, want,
