@@ -58,6 +58,11 @@ using namespace idroid::gen;
 namespace d = idroid::darwin;
 
 std::atomic<int> g_darwin_proc_prio{0};
+}  // namespace
+
+void reset_darwin_proc_prio() { g_darwin_proc_prio.store(0, std::memory_order_relaxed); }
+
+namespace {
 
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }

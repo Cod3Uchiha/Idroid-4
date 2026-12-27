@@ -225,6 +225,7 @@ struct MemoryStatus {
   static constexpr uint32_t kPriorityAssertion = 1u << 2;  // P_MEMSTAT_PRIORITY_ASSERTION
   static constexpr uint32_t kElevatedInactive = 1u << 3;   // P_MEMSTAT_USE_ELEVATED_INACTIVE_BAND
   static constexpr uint32_t kEffectiveInit = 1u << 4;      // effective_priority initialized
+  static constexpr uint32_t kMemlimitSet = 1u << 5;        // explicit memlimit_active set
 
   // posix_spawnattr psa_jetsam_flags bits (XNU bsd/sys/spawn_internal.h).
   static constexpr uint16_t kSpawnJetsamSet = 0x8000;
@@ -317,7 +318,6 @@ bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out);
 // dup2 and spawn file actions leave it alone.
 bool is_image_fd(int fd);
 int32_t ppid_of(int32_t pid);
-int32_t pgid_of(int32_t pid);
 // Default process group for launchd (pid 1).
 inline constexpr int32_t kProcessGroup = 1;
 trap::Sys setsid();
@@ -634,6 +634,7 @@ extern const char* g_p_core_programs;
 extern const char* g_e_core_programs;
 extern bool g_packages_enabled;  // read-only boot decision for the installer
 extern bool g_tweaks_enabled;
+bool safe_mode_active();         // true after SpringBoard crashes twice with tweaks
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
 extern const char* g_panel_env;

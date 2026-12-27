@@ -3205,14 +3205,12 @@ void forget_exec_fd(int fd, uint64_t gen) {
   }
 }
 
-namespace {
 bool is_internal_exec_fd(int fd) {
   return fd == kLogFd || proc::is_image_fd(fd) || fileport::is_internal_fd(fd) ||
          kevent::is_internal_fd(fd) || wifi::is_internal_fd(fd) || gpu::is_internal_fd(fd) ||
          torch::is_internal_fd(fd) || hostlink::is_internal_fd(fd) ||
          is_open_receiver(fd) || net_is_internal_fd(fd);
 }
-}  // namespace
 
 void reconcile_exec_fd(int fd) {
   if (fd < 0) return;

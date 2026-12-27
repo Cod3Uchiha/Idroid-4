@@ -5282,6 +5282,7 @@ struct ButtonReport { uint64_t timestamp; bool down; };
 struct UserPointerReport {
   uint64_t time_ns;
   double x, y;
+  uint32_t buttons;
   int source;
 };
 struct ButtonReports {
@@ -5755,11 +5756,14 @@ void* deliver_buttons(void*) {
     }
     std::lock_guard<std::mutex> hold(g_hid_lock);
     if (action == PointerDevice) {
-      if (!pointer_source || g_user_pointer.source >= 0)
+      if (!pointer_source || g_user_pointer.source >= 0) {
+        if (g_user_pointer.source >= 0) set_pointer_buttons(g_user_pointer.source, 0);
         hotplug_device(g_user_pointer, g_user_pointer.source, nullptr);
+      }
       if (pointer_source) hotplug_device(g_user_pointer, pointer_source, &pointer_display);
     } else if (action == PointerMove) {
       if (g_user_pointer.source == ptr_report.source) {
+        set_pointer_buttons(ptr_report.source, ptr_report.buttons & kPointerButtonMask);
         if (auto* d = hid_service(g_user_pointer.node))
           pointer_from_host(*d, ptr_report.x, ptr_report.y, ptr_report.time_ns, /*absolute=*/true);
       }
@@ -6029,7 +6033,8 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
           --g_buttons->pointer_count;
         }
         const uint32_t tail = (g_buttons->pointer_head + g_buttons->pointer_count) % cap;
-        g_buttons->pointer_pending[tail] = {now_ns(), x, y, cn.user_pointer_source};
+        g_buttons->pointer_pending[tail] = {now_ns(), x, y, static_cast<uint32_t>(bytes[0]),
+                                            cn.user_pointer_source};
         ++g_buttons->pointer_count;
         shm::wake_all(&g_buttons->changed);
         return 0;

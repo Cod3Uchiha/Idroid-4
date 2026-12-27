@@ -1645,7 +1645,8 @@ int apply(int kq, const Kev& c) {
               activate(i);
             }
           } else {
-            int wd = inotify_add_watch(g_vnode_fd, path_buf, inotify_mask_for_vnode(k.kev.fflags));
+            int wd = inotify_add_watch(g_vnode_fd, path_buf,
+                                       inotify_mask_for_vnode(k.kev.fflags) | IN_MASK_ADD);
             if (wd >= 0) k.vnode_wd = wd;
           }
         }
@@ -1717,6 +1718,20 @@ int apply(int kq, const Kev& c) {
       k.kev.fflags = c.fflags;
       k.kev.data = c.data;
       timer_set(i);
+    }
+    if (c.filter == EVFILT_VNODE && k.kev.fflags != c.fflags) {
+      k.kev.fflags = c.fflags;
+      if (g_vnode_fd >= 0) {
+        char proc_fd[64], path_buf[PATH_MAX];
+        snprintf(proc_fd, sizeof proc_fd, "/proc/self/fd/%d", static_cast<int>(c.ident));
+        ssize_t plen = readlink(proc_fd, path_buf, sizeof path_buf - 1);
+        if (plen > 0) {
+          path_buf[plen] = '\0';
+          int wd = inotify_add_watch(g_vnode_fd, path_buf,
+                                     inotify_mask_for_vnode(k.kev.fflags) | IN_MASK_ADD);
+          if (wd >= 0) k.vnode_wd = wd;
+        }
+      }
     }
     // A descriptor knote re-added with EV_ADD is watched again if it is still enabled
     // and inactive (epoll_arm is a no-op if already armed or edge-watched).
@@ -1833,7 +1848,12 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
       out->fflags = 0;
       if (polled > 0) {
         if (pf.revents & (POLLERR | POLLHUP | POLLRDHUP)) out->flags |= EV_EOF;
-        if (pf.revents & POLLERR) out->fflags = static_cast<uint32_t>(d::err(ECONNRESET));
+        if (pf.revents & POLLERR) {
+          int so_err = 0;
+          socklen_t so_len = sizeof so_err;
+          if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err > 0)
+            out->fflags = static_cast<uint32_t>(d::err(so_err));
+        }
         if (pf.revents & POLLPRI) out->data = 1;
       }
       k.active = false;
@@ -1860,7 +1880,10 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
       }
       if (polled > 0 && (pf.revents & POLLERR)) {
         out->flags |= EV_EOF;
-        out->fflags = static_cast<uint32_t>(d::err(ECONNRESET));
+        int so_err = 0;
+        socklen_t so_len = sizeof so_err;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err > 0)
+          out->fflags = static_cast<uint32_t>(d::err(so_err));
       }
       int avail = 0;
       if (k.kev.filter == EVFILT_READ) {
@@ -2740,7 +2763,8 @@ int fd_closed(int fd) {
     auto& k = g_knotes[i];
     if (!k.used || k.dying || k.kev.ident != uint64_t(fd)) continue;
     if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE &&
-        k.kev.filter != EVFILT_SOCK && k.kev.filter != EVFILT_VNODE) continue;
+        k.kev.filter != EVFILT_EXCEPT && k.kev.filter != EVFILT_SOCK &&
+        k.kev.filter != EVFILT_VNODE) continue;
     if (k.busy) {
       k.enabled = false;
       k.active = false;
@@ -2967,7 +2991,7 @@ trap::Sys kqueue_create() {
 bool is_internal_fd(int fd) {
   if (fd < 0) return false;
   KevHold h;
-  if (fd == g_epoll) return true;
+  if (fd == g_epoll || fd == g_vnode_fd) return true;
   if (fd >= kEdgeFdMin) {
     for (int i = 0; i < g_knote_end; ++i)
       if (g_knotes[i].used && g_knotes[i].edge_fd == fd) return true;

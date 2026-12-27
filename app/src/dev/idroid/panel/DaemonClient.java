@@ -11,6 +11,7 @@ import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
 import org.xml.sax.InputSource;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
@@ -44,7 +45,8 @@ import javax.xml.parsers.DocumentBuilderFactory;
  * legacy {@code /var/jb} bootstrap trees when the guest is not running.
  */
 final class DaemonClient {
-    static final String DAEMON_SOCKET_REL = "private/var/idroid/daemon.sock";
+    /** Host-side Unix domain socket outside the mounted guest root (mapped by ikernel from /private/var/idroid/daemon.sock). */
+    static final String DAEMON_SOCKET_NAME = "idroid-daemon.sock";
     static final String BOOTSTRAP_RECORD_REL = "private/var/db/idroid/bootstrap.plist";
     private static final String LEGACY_VPHONED_RECORD_REL = "private/var/db/vphoned/bootstrap.plist";
 
@@ -242,7 +244,10 @@ final class DaemonClient {
     }
 
     static File socketFile(File root) {
-        return new File(root, DAEMON_SOCKET_REL);
+        File parent = root != null ? root.getParentFile() : null;
+        return parent != null
+                ? new File(parent, DAEMON_SOCKET_NAME)
+                : new File(root, "private/var/idroid/daemon.sock");
     }
 
     static DaemonClient forRoot(File root) {
@@ -443,6 +448,22 @@ final class DaemonClient {
      * Returns {@code null} when no valid completed record exists or when a tombstone ({@code installed=false})
      * is present.
      */
+    private static final class LocalBootstrapCache {
+        final String path;
+        final long mtime;
+        final long size;
+        final BootstrapInfo info;
+
+        LocalBootstrapCache(String path, long mtime, long size, BootstrapInfo info) {
+            this.path = path;
+            this.mtime = mtime;
+            this.size = size;
+            this.info = info;
+        }
+    }
+
+    private static volatile LocalBootstrapCache localBootstrapCache;
+
     static BootstrapInfo readLocalBootstrap(File root) {
         if (root == null) return null;
         File record = new File(root, BOOTSTRAP_RECORD_REL);
@@ -450,9 +471,18 @@ final class DaemonClient {
             record = new File(root, LEGACY_VPHONED_RECORD_REL);
             if (!record.isFile()) return null;
         }
+        String path = record.getPath();
+        long mtime = record.lastModified();
+        long size = record.length();
+        LocalBootstrapCache cached = localBootstrapCache;
+        if (cached != null && cached.path.equals(path) && cached.mtime == mtime && cached.size == size) {
+            return cached.info;
+        }
         try {
             byte[] bytes = Files.readAllBytes(record.toPath());
-            return parseBootstrapPlist(bytes);
+            BootstrapInfo info = parseBootstrapPlist(bytes);
+            localBootstrapCache = new LocalBootstrapCache(path, mtime, size, info);
+            return info;
         } catch (IOException e) {
             return null;
         }
@@ -638,7 +668,7 @@ final class DaemonClient {
             } catch (NumberFormatException e) {
                 throw new IOException("Invalid chunk size: " + sizeLine, e);
             }
-            if (chunkSize < 0 || totalBody + chunkSize > MAX_BODY_BYTES) {
+            if (chunkSize < 0 || chunkSize > MAX_BODY_BYTES - totalBody) {
                 throw new IOException("Invalid or oversized HTTP chunk: " + chunkSize);
             }
             if (chunkSize == 0) {
@@ -753,7 +783,7 @@ final class DaemonClient {
             }
             pos = crlf + 2;
             if (chunkSize == 0) break;
-            if (chunkSize < 0 || pos + chunkSize > end) {
+            if (chunkSize < 0 || chunkSize > end - pos) {
                 throw new IOException("Truncated chunk payload");
             }
             out.write(raw, pos, chunkSize);
@@ -796,7 +826,7 @@ final class DaemonClient {
                 out.flush();
                 // Do NOT call shutdownOutput(): SwiftNIO closes channels on remote EOF
                 // before flushing the HTTP response when allowRemoteHalfClosure is false.
-                return readHttpMessage(socket.getInputStream());
+                return readHttpMessage(new BufferedInputStream(socket.getInputStream(), 8192));
             } finally {
                 try {
                     socket.close();

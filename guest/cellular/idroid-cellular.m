@@ -70,19 +70,22 @@ static STStatusBarDataCellularEntry* entry_of(const struct Sim* sim) {
 #ifdef IDROID_CELLULAR_EMBEDDED
 void idroid_cellular_bridge_start(void) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-    dlopen("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus", RTLD_NOW);
-    STStatusBarOverridesStatusDomainPublisher* publisher =
-        [NSClassFromString(@"STStatusBarOverridesStatusDomainPublisher") new];
+    STStatusBarOverridesStatusDomainPublisher* publisher = nil;
     uint32_t seen = 0;
-    while (publisher) {
+    for (;;) {
       struct Value value;
       size_t size = sizeof value;
       if (sysctlbyname("net.idroid.cellular", &value, &size, &seen, sizeof seen) != 0) {
         if (errno == EAGAIN || errno == EINTR) continue;
-        NSLog(@"idroid-cellular: net.idroid.cellular: %s", strerror(errno));
+        if (errno != ENOENT) NSLog(@"idroid-cellular: net.idroid.cellular: %s", strerror(errno));
         break;
       }
       seen = value.generation;
+      if (!publisher) {
+        dlopen("/System/Library/PrivateFrameworks/SystemStatus.framework/SystemStatus", RTLD_NOW);
+        publisher = [NSClassFromString(@"STStatusBarOverridesStatusDomainPublisher") new];
+        if (!publisher) break;
+      }
       @autoreleasepool {
         [publisher updateDataWithBlock:^(STMutableStatusBarOverridesStatusDomainData* data) {
           [data setEntry:entry_of(&value.sims[0]) forKey:@"cellularEntry"];

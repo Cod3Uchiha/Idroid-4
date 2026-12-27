@@ -221,7 +221,8 @@ final class Kernel {
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
-        boolean packages = !safe && (device.ios() || device.tvos());
+        boolean packages = !safe && (device.ios() || device == Device.TV)
+                && (DaemonClient.readLocalBootstrap(root) != null || DaemonClient.hasLegacyBootstrap(root));
         PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {

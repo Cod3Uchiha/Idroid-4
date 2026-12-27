@@ -70,12 +70,22 @@ extension GuestIrisinInstaller {
         }
         let files = FileManager.default
 
+        func resolveRealPath(_ p: String) -> String? {
+            guard let resolved = realpath(p, nil) else { return nil }
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        let canonicalRoot = resolveRealPath(root) ?? root
+
         func link(_ path: String, target: String) throws {
             var info = stat()
             if lstat(path, &info) == 0 {
-                guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK),
-                      try files.destinationOfSymbolicLink(atPath: path) == target
-                else {
+                guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK) else {
+                    throw GuestAPIError.operationFailed("RootHide loader link is not a symlink: \(path)")
+                }
+                let rawTarget = try files.destinationOfSymbolicLink(atPath: path)
+                let resolvedTarget = resolveRealPath(path)
+                guard rawTarget == target || resolvedTarget == canonicalRoot else {
                     throw GuestAPIError.operationFailed("RootHide loader link has an unexpected target: \(path)")
                 }
                 return

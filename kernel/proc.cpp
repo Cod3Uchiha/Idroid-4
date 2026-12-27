@@ -647,65 +647,53 @@ int guest_env(const char* gpath, const char** out) {
     out[n++] = bluetooth::kTransport;
     return n;
   }
-  static bool has_systemhook_checked = false;
-  static bool has_systemhook = false;
-  if (!has_systemhook_checked) {
-    char sh_host[path::kMax];
-    has_systemhook = path::resolve("/usr/lib/SystemHook-idroid.dylib", true, sh_host) == 0 &&
-                     access(sh_host, R_OK) == 0;
-    has_systemhook_checked = true;
-  }
-  // When SystemHook-idroid.dylib is installed, it owns per-process dylib injection for
-  // status bar, camera zoom, map snapshot, AirDrop, and sensors; keep IDROID_CAMERA_HOLE
-  // in SpringBoard's environment so the status bar library still sees it.
+  // Keep IDROID_CAMERA_HOLE in SpringBoard's environment so the status bar library sees it.
   if (identity::phone() &&
       !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
     static const char* hole = getenv("IDROID_CAMERA_HOLE");
     static const std::string variable = std::string("IDROID_CAMERA_HOLE=") + (hole ? hole : "");
     if (hole) out[n++] = variable.c_str();
   }
-  if (!has_systemhook) {
-    // Only SpringBoard draws the shared status bar and the Home Screen. The library keeps the
-    // stock choice where there is one, and is told where the panel has its camera hole. Respect
-    // developer overrides.
-    if (identity::phone() &&
-        !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
-      for (int i = 0; i < n; ++i)
-        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-      char host[path::kMax];
-      if (path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host) == 0 && access(host, R_OK) == 0) {
-        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib";
-      }
+  // Only SpringBoard draws the shared status bar and the Home Screen. The library keeps the
+  // stock choice where there is one, and is told where the panel has its camera hole. Respect
+  // developer overrides.
+  if (identity::phone() &&
+      !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+    char host[path::kMax];
+    if (path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host) == 0 && access(host, R_OK) == 0) {
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib";
     }
-    // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
-    if (identity::phone() && std::string_view(gpath).ends_with("/Camera.app/Camera")) {
-      for (int i = 0; i < n; ++i)
-        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-      char identifier[64], host[path::kMax];
-      if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
-          std::string_view(identifier) == "com.apple.camera" &&
-          path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
-        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
-    }
-    // The Maps widget can request a snapshot before loading Metal. Load its MapKit
-    // adapter at exec, only where installed and without replacing a developer's override.
-    if (identity::phone() &&
-        std::string_view(gpath).ends_with("/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget")) {
-      for (int i = 0; i < n; ++i)
-        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-      char host[path::kMax];
-      if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
-        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
-    }
-    // AirDrop's window in the share sheet: its adapter hands what is shared to Android's Quick
-    // Share, since there is no AWDL here to find anyone with (guest/airdrop/AirDrop.m).
-    if (identity::phone() && std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
-      for (int i = 0; i < n; ++i)
-        if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-      char host[path::kMax];
-      if (path::resolve("/usr/libexec/idroid-airdrop.dylib", true, host) == 0 && access(host, R_OK) == 0)
-        out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-airdrop.dylib";
-    }
+  }
+  // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
+  if (identity::phone() && std::string_view(gpath).ends_with("/Camera.app/Camera")) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+    char identifier[64], host[path::kMax];
+    if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
+        std::string_view(identifier) == "com.apple.camera" &&
+        path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
+  }
+  // The Maps widget can request a snapshot before loading Metal. Load its MapKit
+  // adapter at exec, only where installed and without replacing a developer's override.
+  if (identity::phone() &&
+      std::string_view(gpath).ends_with("/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget")) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+    char host[path::kMax];
+    if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
+  }
+  // AirDrop's window in the share sheet: its adapter hands what is shared to Android's Quick
+  // Share, since there is no AWDL here to find anyone with (guest/airdrop/AirDrop.m).
+  if (identity::phone() && std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+    char host[path::kMax];
+    if (path::resolve("/usr/libexec/idroid-airdrop.dylib", true, host) == 0 && access(host, R_OK) == 0)
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-airdrop.dylib";
   }
   // The JDK's ZGC on macOS takes 47-bit addresses as given and puts its heap at 4 TiB and up
   // (from 4 to 8 TiB at the least). Guest addresses end below that (vm::guest_hi; Android's
@@ -717,7 +705,7 @@ int guest_env(const char* gpath, const char** out) {
   if (vm::guest_hi() < (uint64_t{1} << 43))
     out[n++] = "_JAVA_OPTIONS=-XX:+IgnoreUnrecognizedVMOptions -XX:-UseZGC";
   // Leave explicit developer overrides alone, including those used for tracing.
-  if (!has_systemhook && identity::phone() && panel::motion_client(gpath)) {
+  if (identity::phone() && panel::motion_client(gpath)) {
     for (int i = 0; i < n; ++i)
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];
@@ -805,12 +793,41 @@ int copy_in_strings(uint64_t arr, char*** out, const char* const* extra = nullpt
     return d::ENOMEM_;
   }
   for (size_t i = 0; i < n; ++i) r[i] = items[i];
+  size_t out_n = n;
   for (int i = 0; i < nextra; ++i) {
-    r[n + i] = strdup(extra[i]);
-    if (!r[n + i]) {
+    if (strncmp(extra[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+      size_t existing = out_n;
+      for (size_t j = 0; j < out_n; ++j) {
+        if (strncmp(r[j], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+          existing = j;
+          break;
+        }
+      }
+      if (existing < out_n) {
+        // Merge iDroid helper dylibs onto SystemHook-idroid.dylib; leave explicit overrides alone.
+        if (strcmp(r[existing], "DYLD_INSERT_LIBRARIES=/usr/lib/SystemHook-idroid.dylib") == 0) {
+          const char* add = extra[i] + 22;
+          if (!strstr(r[existing] + 22, add)) {
+            size_t need = strlen(r[existing]) + 1 + strlen(add) + 1;
+            char* merged = static_cast<char*>(malloc(need));
+            if (!merged) {
+              free_strings(r);
+              return d::ENOMEM_;
+            }
+            snprintf(merged, need, "%s:%s", r[existing], add);
+            free(r[existing]);
+            r[existing] = merged;
+          }
+        }
+        continue;
+      }
+    }
+    r[out_n] = strdup(extra[i]);
+    if (!r[out_n]) {
       free_strings(r);
       return d::ENOMEM_;
     }
+    ++out_n;
   }
   *out = r;
   return 0;
@@ -1544,8 +1561,42 @@ static void clear_assumed_identity();
     const bool daemon_target =
         daemon && g->tweak_daemons[daemon - 1].crashes.load(std::memory_order_acquire) < kTweakDaemonCrashes;
     // When SystemHook-idroid.dylib is installed, LaunchHook + SystemHook own tweak loading;
-    // keep the legacy ikernel fallback only when SystemHook is absent.
+    // keep the legacy ikernel fallback only when SystemHook is absent, while preserving
+    // SpringBoard crash tracking and safe-mode propagation in both modes.
     const bool systemhook_active = host_exists("/usr/lib/SystemHook-idroid.dylib");
+    if (systemhook_active && safe_mode_active && is_springboard && !safe_mode_env) {
+      char** new_envp = static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
+      if (new_envp) {
+        envp = new_envp;
+        if (char* entry = strdup("_SafeMode=1")) {
+          envp[nenv++] = entry;
+          envp[nenv] = nullptr;
+          safe_mode_env = true;
+        }
+      }
+    }
+    if (systemhook_active && tweaks_opt_in && !safe_mode_env && !safe_mode_active &&
+        is_springboard &&
+        !host_exists("/var/mobile/.eksafemode") &&
+        !host_exists("/var/jb/var/mobile/.eksafemode") &&
+        !host_exists("/var/jb/usr/lib/ellekit/.safemode")) {
+      static constexpr const char* kRhRoot =
+          "/private/var/containers/Bundle/Application/.jbroot-000114514191980C";
+      auto root_has_loader = [&](const char* r) {
+        char p[path::kMax];
+        static constexpr const char* kLoaders[] = {
+            "/usr/lib/TweakLoader.dylib",
+            "/usr/lib/TweakInject.dylib",
+            "/usr/lib/ellekit/libinjector.dylib",
+        };
+        for (const char* l : kLoaders) {
+          if (snprintf(p, sizeof p, "%s%s", r, l) < static_cast<int>(sizeof p) && host_exists(p))
+            return true;
+        }
+        return false;
+      };
+      if (root_has_loader(kRhRoot) || root_has_loader("/var/jb")) self().tweak_injected = true;
+    }
     if (!systemhook_active && tweaks_opt_in && !safe_mode_env && !safe_mode_active &&
         (is_tweak_target(path_buf) || daemon_target) &&
         !host_exists("/var/mobile/.eksafemode") &&
@@ -1603,6 +1654,7 @@ static void clear_assumed_identity();
   }
 
   trap::end_open_exec();
+  trap::reset_darwin_proc_prio();
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
   gpu::reset();
@@ -3801,6 +3853,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   // File actions (copied and validated in the parent before fork/exec).
   bool keep[1025] = {};
+  std::vector<int> keep_high;
   const size_t fa_count = fa_actions.size() / 1040;
   for (size_t i = 0; i < fa_count; ++i) {
     const uint8_t* act = fa_actions.data() + i * 1040;
@@ -3814,7 +3867,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&nfd, act + 8, 4);
       if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || gpu::is_host_pidfd(nfd)) continue;
       if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
-    } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
+      else if (nfd >= 1024) keep_high.push_back(nfd);
+    } else if (type != 1) {
+      if (fd >= 0 && fd < 1024) keep[fd] = true;
+      else if (fd >= 1024) keep_high.push_back(fd);
+    }
     // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
     // the old socket or kqueue association on close or replacement.
     if (type == 1) {
@@ -3886,8 +3943,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   std::vector<uint8_t>().swap(fa_actions);
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     auto close_unlisted = [&](int fd) {
-      if (fd < 0 || fd == kLogFd) return;
-      if (fd < 1024 && keep[fd]) return;
+      if (fd < 0 || trap::is_internal_exec_fd(fd)) return;
+      if (fd < 1024) {
+        if (keep[fd]) return;
+      } else {
+        for (int kept : keep_high)
+          if (kept == fd) return;
+      }
       if (setexec) kevent::fd_gone(fd);
       trap::net_fd_closed(fd);
       fsevents::forget(fd);
@@ -3900,7 +3962,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       while (dirent* ent = readdir(dir)) {
         if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
         int fd = atoi(ent->d_name);
-        if (fd >= 1024 && fd != dfd && fd != kLogFd) extra.push_back(fd);
+        if (fd >= 1024 && fd != dfd && !trap::is_internal_exec_fd(fd)) extra.push_back(fd);
       }
       closedir(dir);
       for (int fd : extra) close_unlisted(fd);
@@ -5697,26 +5759,29 @@ trap::Sys memorystatus_control(uint32_t cmd, int32_t pid, uint32_t flags, uint64
   switch (cmd) {
     case MemoryStatus::kCmdGetPriorityList: {
       if (!may_control()) return trap::Sys::fail(d::EPERM_);
-      std::vector<PriorityEntry> entries;
+      PriorityEntry entries[kMaxProcs];
+      size_t count = 0;
       {
         shm::Hold h(g->lock);
-        entries.reserve(64);
         for (int i = 0; i < kMaxProcs; ++i) {
           const Proc& p = g->procs[i];
-          if (p.pid <= 0 || p.exited) continue;
+          if (!p.used || p.pid <= 0 || p.exited) continue;
           const int32_t prio = (p.memstat.state & MemoryStatus::kEffectiveInit)
                                    ? p.memstat.effective_priority
                                    : MemoryStatus::kPrioDefault;
-          const int32_t limit = p.memstat.memlimit_active > 0 ? p.memstat.memlimit_active : -1;
-          entries.push_back({p.pid, prio, p.memstat.user_data, limit, p.memstat.state});
+          const int32_t limit = (p.memstat.state & MemoryStatus::kMemlimitSet)
+                                    ? p.memstat.memlimit_active
+                                    : -1;
+          entries[count++] = {p.pid, prio, p.memstat.user_data, limit, p.memstat.state};
         }
       }
-      const uint64_t bytes = static_cast<uint64_t>(entries.size()) * sizeof(PriorityEntry);
-      if (!buffer || buffersize == 0) return trap::Sys::ok(bytes);
-      if (buffersize < bytes) return trap::Sys::fail(d::EINVAL_);
-      if (bytes && !trap::copy_out(buffer, entries.data(), static_cast<size_t>(bytes)))
+      const uint64_t total_bytes = static_cast<uint64_t>(count) * sizeof(PriorityEntry);
+      if (!buffer || buffersize == 0) return trap::Sys::ok(total_bytes);
+      const size_t fit = std::min<size_t>(buffersize / sizeof(PriorityEntry), count);
+      const uint64_t out_bytes = static_cast<uint64_t>(fit) * sizeof(PriorityEntry);
+      if (out_bytes && !trap::copy_out(buffer, entries, static_cast<size_t>(out_bytes)))
         return trap::Sys::fail(d::EFAULT_);
-      return trap::Sys::ok(bytes);
+      return trap::Sys::ok(out_bytes);
     }
 
     case MemoryStatus::kCmdGetJetsamSnapshot:
@@ -5724,6 +5789,7 @@ trap::Sys memorystatus_control(uint32_t cmd, int32_t pid, uint32_t flags, uint64
 
     case MemoryStatus::kCmdSetMemlimitProperties: {
       if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      if (pid == 1) return trap::Sys::fail(d::EPERM_);
       if (pid == 0 || !buffer || buffersize != sizeof(MemlimitProperties))
         return trap::Sys::fail(d::EINVAL_);
       MemlimitProperties props{};
@@ -5733,6 +5799,7 @@ trap::Sys memorystatus_control(uint32_t cmd, int32_t pid, uint32_t flags, uint64
       if (!p) return trap::Sys::fail(d::ESRCH_);
       p->memstat.memlimit_active = props.memlimit_active;
       p->memstat.memlimit_inactive = props.memlimit_inactive;
+      p->memstat.state |= MemoryStatus::kMemlimitSet;
       return trap::Sys::ok(0);
     }
 
@@ -5915,6 +5982,10 @@ int task_suspend_resume(int task, bool suspend) {
   }
   trap::Sys r = suspend_resume(pid, suspend);
   return r.err ? 4 : 0;
+}
+
+bool safe_mode_active() {
+  return g && g->sb_tweak_crashes.load(std::memory_order_acquire) >= 2;
 }
 
 }  // namespace idroid::proc

@@ -57,15 +57,16 @@ final class GuestFiles {
             registry(c, root);
             return;
         }
-        if (device.tvos()) {
+        if (device == Device.TV) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
             new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
             copyCached(c, "assets/daemons-tv/", new File(root, "usr/libexec"));
             deleteRetiredDaemons(root, "idroid-dns", "idroid-installd");
             copyCached(c, "assets/hooks-tvos/", new File(root, "usr/lib"));
-            if (device == Device.TV) {
-                tvAudio(c, root);
-            }
+            tvAudio(c, root);
+        } else if (device.tvos()) {
+            // Interrupted boots can otherwise send PreBoard into hardware recovery.
+            new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
         }
         if (!device.ios()) {  // the iOS daemons and audio driver are built for iOS
             // The watch also starts with a UTC Data volume, even alongside a local-time phone.

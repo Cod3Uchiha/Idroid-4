@@ -79,7 +79,8 @@ public final class SettingsActivity extends Activity {
     private boolean bootstrapLiveChecked;
     private boolean bootstrapLiveReachable;
     private DaemonClient.BootstrapInfo bootstrapLiveInfo;
-    private boolean bootstrapBusy;
+    private static volatile boolean bootstrapBusy;
+    private Dialogs.Modal activeBootstrapDialog;
     private int bootstrapProbeSeq;
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
@@ -185,7 +186,7 @@ public final class SettingsActivity extends Activity {
                 IconCache.REBUILD + Device.current(this).model, false)) render();
         if (resumedOnce && page == Page.DEVICE) {
             Device currentDevice = Device.current(this);
-            if ((currentDevice.ios() || currentDevice.tvos()) && currentDevice.installed(this)) {
+            if ((currentDevice.ios() || currentDevice == Device.TV) && currentDevice.installed(this)) {
                 bootstrapLiveChecked = false;
                 render();
             }
@@ -245,6 +246,10 @@ public final class SettingsActivity extends Activity {
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (panelPrefs != null) panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefListener);
         if (crashes != null) crashes.dismiss();
+        if (activeBootstrapDialog != null) {
+            activeBootstrapDialog.dismiss();
+            activeBootstrapDialog = null;
+        }
         super.onStop();
     }
     private static boolean checking, collecting, shuttingDown;
@@ -886,7 +891,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.settings_delete_system) summaryRes = R.string.settings_delete_system_detail;
         else if (titleRes == R.string.settings_serial) summaryRes = R.string.settings_serial_detail;
         else if (titleRes == R.string.settings_bootstrap_install)
-            summaryRes = Device.current(this).tvos()
+            summaryRes = Device.current(this) == Device.TV
                     ? R.string.settings_bootstrap_install_detail_tv
                     : R.string.settings_bootstrap_install_detail;
         else if (titleRes == R.string.settings_bootstrap_uninstall)
@@ -961,7 +966,7 @@ public final class SettingsActivity extends Activity {
         indexSetting(R.string.settings_download_connections,
                 "download connection firmware parallel 下载 连接数 固件 并行", Page.DEVICE,
                 R.drawable.ic_ui_home_device, grey);
-        boolean bootstrapVisible = (current.ios() || current.tvos()) && current.installed(this);
+        boolean bootstrapVisible = (current.ios() || current == Device.TV) && current.installed(this);
         if (bootstrapVisible) {
             java.io.File root = new java.io.File(Kernel.home(this), "root");
             DaemonClient.BootstrapInfo local = DaemonClient.readLocalBootstrap(root);
@@ -1510,7 +1515,7 @@ public final class SettingsActivity extends Activity {
                 FirmwareConnectionChooser.label(this, FirmwareConnectionChooser.get(this)),
                 R.string.settings_download_connections_help,
                 v -> FirmwareConnectionChooser.show(this, ui, this::render));
-        if ((current.ios() || current.tvos()) && current.installed(this)) {
+        if ((current.ios() || current == Device.TV) && current.installed(this)) {
             renderBootstrapSection(current);
         }
         boolean installed = false;
@@ -1568,7 +1573,7 @@ public final class SettingsActivity extends Activity {
                         getString(R.string.settings_bootstrap_legacy_detail),
                         v -> confirmDeleteLegacyBootstrap(current, root));
             }
-            String installDetail = getString(current.tvos()
+            String installDetail = getString(current == Device.TV
                     ? R.string.settings_bootstrap_install_detail_tv
                     : R.string.settings_bootstrap_install_detail);
             row(jbGroup, getString(R.string.settings_bootstrap_install), installDetail,
@@ -1647,7 +1652,7 @@ public final class SettingsActivity extends Activity {
 
     private void showInstallBootstrapDialog(Device current, java.io.File root) {
         if (bootstrapBusy) return;
-        boolean tvos = current.tvos();
+        boolean tvos = current == Device.TV;
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
 
@@ -1732,6 +1737,7 @@ public final class SettingsActivity extends Activity {
                 .setView(progressView)
                 .setCancelable(false)
                 .show();
+        activeBootstrapDialog = progress;
 
         new Thread(() -> {
             DaemonClient client = DaemonClient.forRoot(root);
@@ -1943,6 +1949,7 @@ public final class SettingsActivity extends Activity {
                 .setMessage(R.string.settings_bootstrap_uninstalling)
                 .setCancelable(false)
                 .show();
+        activeBootstrapDialog = progress;
         new Thread(() -> {
             IOException failure = null;
             try {
@@ -1994,6 +2001,7 @@ public final class SettingsActivity extends Activity {
                             .setMessage(R.string.settings_bootstrap_legacy_deleting)
                             .setCancelable(false)
                             .show();
+                    activeBootstrapDialog = progress;
                     new Thread(() -> {
                         boolean deleted = DaemonClient.deleteLegacyBootstrap(root);
                         runOnUiThread(() -> {

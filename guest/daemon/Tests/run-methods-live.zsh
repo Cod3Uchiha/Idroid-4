@@ -1,4 +1,5 @@
 #!/usr/bin/env zsh
+# SPDX-License-Identifier: GPL-3.0-or-later
 # MANUAL live-guest check of the vphoned methods catalog and central force gate.
 # NOT part of the guest-independent suite: it needs a VM, so run it by hand:
 #   zsh VPhoneDaemon/Tests/run-methods-live.zsh

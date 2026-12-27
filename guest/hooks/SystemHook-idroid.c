@@ -4,6 +4,7 @@
 #include "InjectionEnvironment.h"
 #include "RootHideLoaderLinks.h"
 #include <crt_externs.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
@@ -113,6 +114,27 @@ static int idroidSafeModeFilePresent(const char *root) {
     return 0;
 }
 
+static int idroidDirHasDylib(const char *root, const char *subdir) {
+    char dirpath[PATH_MAX];
+    int used = snprintf(dirpath, sizeof(dirpath), "%s%s", root, subdir);
+    if (used <= 0 || (size_t)used >= sizeof(dirpath))
+        return 0;
+    DIR *dir = opendir(dirpath);
+    if (!dir)
+        return 0;
+    int found = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        size_t len = strlen(entry->d_name);
+        if (len > 6 && strcmp(entry->d_name + len - 6, ".dylib") == 0) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
 __attribute__((constructor)) static void idroidSystemHookInit(void) {
     char path[PATH_MAX];
     uint32_t length = sizeof(path);
@@ -136,12 +158,16 @@ __attribute__((constructor)) static void idroidSystemHookInit(void) {
     if (!idroidTweaksEnabledByKernel())
         return;
 
-    if (!idroidInBootstrap && !idroidIsAppPath(path))
-        return;
-
     if (!root || !*root)
         return;
     if (idroidSafeModeFilePresent(root))
+        return;
+
+    // Avoid loading the tweak injector into system daemons unless at least one tweak dylib
+    // is actually installed; the injector itself then filters targets via Filter.Executables.
+    if (!idroidInBootstrap && !idroidIsAppPath(path) &&
+        !idroidDirHasDylib(root, "/Library/MobileSubstrate/DynamicLibraries") &&
+        !idroidDirHasDylib(root, "/usr/lib/TweakInject"))
         return;
 
     static const char *const kLoaders[] = {

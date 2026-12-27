@@ -8,88 +8,24 @@
 #include <string.h>
 #include <unistd.h>
 
-static int idroidLibraryReadable(uint32_t bit, const char *path) {
-#ifndef IDROID_TEST_LIBRARY_DIR
-    static uint32_t presentMask;
-    uint32_t mask = __atomic_load_n(&presentMask, __ATOMIC_RELAXED);
-    if (mask & bit)
-        return 1;
-    if (access(path, R_OK) == 0) {
-        __atomic_fetch_or(&presentMask, bit, __ATOMIC_RELAXED);
-        return 1;
-    }
-    return 0;
-#else
-    (void)bit;
-    return access(path, R_OK) == 0;
-#endif
-}
-
 #ifndef IDROID_SYSTEM_HOOK
 #define IDROID_SYSTEM_HOOK "/usr/lib/SystemHook-idroid.dylib"
 #endif
 
-#ifndef IDROID_STATUS_BAR_DYLIB
-#define IDROID_STATUS_BAR_DYLIB "/usr/libexec/idroid-status-bar.dylib"
-#endif
-#ifndef IDROID_CAMERA_ZOOM_DYLIB
-#define IDROID_CAMERA_ZOOM_DYLIB "/usr/libexec/idroid-camera-zoom.dylib"
-#endif
-#ifndef IDROID_MAP_SNAPSHOT_DYLIB
-#define IDROID_MAP_SNAPSHOT_DYLIB "/usr/libexec/idroid-map-snapshot.dylib"
-#endif
-#ifndef IDROID_AIRDROP_DYLIB
-#define IDROID_AIRDROP_DYLIB "/usr/libexec/idroid-airdrop.dylib"
-#endif
-#ifndef IDROID_SENSORS_DYLIB
-#define IDROID_SENSORS_DYLIB "/usr/libexec/idroid-sensors.dylib"
-#endif
-
 #define IDROID_INSERTED_LIBRARIES_MAX 6
-
-static int idroidPathHasSuffix(const char *path, const char *suffix) {
-    size_t length = path ? strlen(path) : 0;
-    size_t want = strlen(suffix);
-    return length >= want && strcmp(path + length - want, suffix) == 0;
-}
 
 typedef struct {
     const char *paths[IDROID_INSERTED_LIBRARIES_MAX];
     size_t count;
 } IDroidInsertedLibraries;
 
-static int idroidIsMotionClient(const char *path) {
-    if (!path)
-        return 0;
-    return idroidPathHasSuffix(path, "/Compass.app/Compass") ||
-           idroidPathHasSuffix(path, "/Measure.app/Measure");
-}
-
 static inline IDroidInsertedLibraries idroidInsertedLibrariesFor(const char *path) {
+    // Device-gated iDroid helper dylibs (status bar, camera zoom with com.apple.camera
+    // entitlement check, map snapshot, AirDrop, sensors) are injected by ikernel's
+    // guest_env() and merged onto SystemHook-idroid.dylib in copy_in_strings() so they
+    // never leak onto iPadOS or unauthorized Camera.app lookalikes.
+    (void)path;
     IDroidInsertedLibraries result = {{0}, 0};
-    if (!path)
-        return result;
-    const char *const candidates[] = {
-        idroidPathHasSuffix(path, "/SpringBoard.app/SpringBoard") &&
-                idroidLibraryReadable(1u << 0, IDROID_STATUS_BAR_DYLIB)
-            ? IDROID_STATUS_BAR_DYLIB : NULL,
-        idroidPathHasSuffix(path, "/Camera.app/Camera") &&
-                idroidLibraryReadable(1u << 1, IDROID_CAMERA_ZOOM_DYLIB)
-            ? IDROID_CAMERA_ZOOM_DYLIB : NULL,
-        idroidPathHasSuffix(path, "/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget") &&
-                idroidLibraryReadable(1u << 2, IDROID_MAP_SNAPSHOT_DYLIB)
-            ? IDROID_MAP_SNAPSHOT_DYLIB : NULL,
-        idroidPathHasSuffix(path, "/Sharing.framework/PlugIns/AirDrop.appex/AirDrop") &&
-                idroidLibraryReadable(1u << 3, IDROID_AIRDROP_DYLIB)
-            ? IDROID_AIRDROP_DYLIB : NULL,
-        idroidIsMotionClient(path) &&
-                idroidLibraryReadable(1u << 4, IDROID_SENSORS_DYLIB)
-            ? IDROID_SENSORS_DYLIB : NULL,
-    };
-    for (size_t index = 0; index < sizeof(candidates) / sizeof(candidates[0]); index++) {
-        if (candidates[index] && result.count < IDROID_INSERTED_LIBRARIES_MAX)
-            result.paths[result.count++] = candidates[index];
-    }
     return result;
 }
 

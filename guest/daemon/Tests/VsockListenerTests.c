@@ -5,19 +5,26 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/vsock.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 
-// A Mac has no vsock of its own, so the calls go to a small stand-in for the
-// kernel: the runner renames them (-Dsocket=fake_socket and so on).
-
-enum { SOUND, DROPPED, ENDED };
-static int kinds[16], opened, closed, last_closed, bind_error, listen_error, socket_error;
-static struct sockaddr_vm bound;
+static int opened, closed, last_closed, bind_error, listen_error, socket_error, chmod_error;
+static struct sockaddr_un bound;
 static int backlog_seen;
+static mode_t chmod_mode;
+static char chmod_path[256];
 
+int fake_mkdir(const char *path, mode_t mode) { (void)path; (void)mode; return 0; }
+int fake_unlink(const char *path) { (void)path; return 0; }
+int fake_chmod(const char *path, mode_t mode) {
+    if (chmod_error) { errno = chmod_error; return -1; }
+    strlcpy(chmod_path, path, sizeof(chmod_path));
+    chmod_mode = mode;
+    return 0;
+}
 int fake_socket(int domain, int type, int protocol) {
     if (socket_error) { errno = socket_error; return -1; }
-    return domain == AF_VSOCK && type == SOCK_STREAM && protocol == 0 ? 100 + opened++ : -1;
+    return domain == AF_UNIX && type == SOCK_STREAM && protocol == 0 ? 100 + opened++ : -1;
 }
 int fake_bind(int descriptor, const struct sockaddr *address, socklen_t length) {
     (void)descriptor;
@@ -31,20 +38,12 @@ int fake_listen(int descriptor, int backlog) {
     if (listen_error) { errno = listen_error; return -1; }
     return 0;
 }
-ssize_t fake_recv(int descriptor, void *buffer, size_t length, int flags) {
-    (void)buffer; (void)length; (void)flags;
-    int kind = kinds[descriptor - 100];
-    if (kind == ENDED) return 0;
-    errno = kind == SOUND ? ENOTCONN : EINVAL;
-    return -1;
-}
 int fake_close(int descriptor) {
     closed++;
     last_closed = descriptor;
     errno = EIO; // close() may change errno
     return 0;
 }
-int fake_usleep(useconds_t microseconds) { (void)microseconds; return 0; }
 
 static int checks, failures;
 static void check(bool condition, const char *message) {
@@ -52,41 +51,41 @@ static void check(bool condition, const char *message) {
     if (!condition) { failures++; printf("FAIL: %s\n", message); }
 }
 static void reset(void) {
-    memset(kinds, 0, sizeof(kinds));
     memset(&bound, 0, sizeof(bound));
-    opened = closed = last_closed = bind_error = listen_error = socket_error = backlog_seen = 0;
+    memset(chmod_path, 0, sizeof(chmod_path));
+    opened = closed = last_closed = bind_error = listen_error = socket_error = chmod_error = 0;
+    backlog_seen = 0;
+    chmod_mode = 0;
 }
 
 int main(void) {
     reset();
-    check(vp_vsock_listen(1339, 128) == 100 && opened == 1 && closed == 0, "a sound listener is used as it is");
-    check(bound.svm_family == AF_VSOCK && bound.svm_port == 1339 && bound.svm_cid == VMADDR_CID_ANY &&
-              bound.svm_len == sizeof(bound) && backlog_seen == 128,
-          "it listens on the given port, for any context");
-
-    reset();
-    kinds[0] = DROPPED;
-    check(vp_vsock_listen(1339, 128) == 101 && closed == 1 && last_closed == 100, "a dropped listener is replaced");
-
-    reset();
-    kinds[0] = ENDED; kinds[1] = DROPPED;
-    check(vp_vsock_listen(1338, 2) == 102 && closed == 2, "so is one that reports the end of the stream, and the next");
-
-    reset();
-    for (int i = 0; i < 16; i++) kinds[i] = DROPPED;
-    check(vp_vsock_listen(1339, 128) == 104 && opened == 5 && closed == 4, "it does not try forever, and keeps the last one open");
+    check(vp_vsock_listen(1339, 128) == 100 && opened == 1 && closed == 0,
+          "opens AF_UNIX listener on /private/var/idroid/daemon.sock");
+    check(bound.sun_family == AF_UNIX &&
+              strcmp(bound.sun_path, "/private/var/idroid/daemon.sock") == 0 &&
+              backlog_seen == 128 && chmod_mode == 0660,
+          "binds expected path with backlog and 0660 mode");
 
     reset();
     bind_error = EADDRINUSE;
-    check(vp_vsock_listen(1339, 128) == -1 && errno == EADDRINUSE && closed == 1, "a failed bind is reported and leaves nothing open");
+    check(vp_vsock_listen(1339, 128) == -1 && errno == EADDRINUSE && closed == 1 && last_closed == 100,
+          "a failed bind is reported and closes the socket");
+
+    reset();
+    chmod_error = EPERM;
+    check(vp_vsock_listen(1339, 128) == -1 && errno == EPERM && closed == 1 && last_closed == 100,
+          "a failed chmod is reported and closes the socket");
 
     reset();
     listen_error = EPERM;
-    check(vp_vsock_listen(1339, 128) == -1 && errno == EPERM && closed == 1, "so is a failed listen");
+    check(vp_vsock_listen(1339, 128) == -1 && errno == EPERM && closed == 1 && last_closed == 100,
+          "a failed listen is reported and closes the socket");
 
     reset();
-    socket_error = ENODEV;
-    check(vp_vsock_listen(1339, 128) == -1 && errno == ENODEV && closed == 0, "and a Mac without vsock");
+    socket_error = EMFILE;
+    check(vp_vsock_listen(1339, 128) == -1 && errno == EMFILE && closed == 0,
+          "a failed socket call returns errno without closing");
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

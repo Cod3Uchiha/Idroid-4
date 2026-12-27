@@ -1,4 +1,5 @@
 #!/bin/zsh
+# SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 
 # Builds the bundle, creates a throw-away VM from nothing but the build's own options (no existing VM is read or

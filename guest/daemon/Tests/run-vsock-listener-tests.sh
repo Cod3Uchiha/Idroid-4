@@ -7,7 +7,7 @@ temporary="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/vphone-vsock-listener-tests.XXX
 trap '/bin/rm -rf "$temporary"' EXIT
 
 fakes=()
-for call in socket bind listen recv close usleep; do
+for call in socket bind listen close mkdir unlink chmod; do
     fakes+=("-D$call=fake_$call")
 done
 
