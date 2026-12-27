@@ -1344,7 +1344,9 @@ void epoll_arm(int i) {
   // filt_sowrite_common): Network.framework adds its filters before it connects, and an EV_EOF
   // then fails the connection at once (ENETDOWN, "The Internet connection appears to be
   // offline"). Armed once the socket connects or listens (socket_ready).
-  if ((k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) && waiting_socket(static_cast<int>(k.kev.ident)))
+  if ((k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+       k.kev.filter == EVFILT_EXCEPT) &&
+      waiting_socket(static_cast<int>(k.kev.ident)))
     return;
   k.in_epoll = true;
   update_epoll(static_cast<int>(k.kev.ident));
@@ -1434,7 +1436,8 @@ void drop(int i) {
   if (k.in_epoll) {
     k.in_epoll = false;
     update_epoll(efd);
-  } else if ((k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE || k.kev.filter == EVFILT_SOCK) &&
+  } else if ((k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+              k.kev.filter == EVFILT_EXCEPT || k.kev.filter == EVFILT_SOCK) &&
              k.edge_fd < 0 && fd_disarmed_epoll(efd)) {
     // Disarmed means no other knote on efd is armed in epoll; delete directly without scanning.
     set_epoll_events(efd, 0);
@@ -1475,7 +1478,8 @@ int apply(int kq, const Kev& c) {
   // The old host fd is still open between fd_closed and dup2. A private
   // edge duplicate taken there would keep watching the old file indefinitely.
   if ((c.flags & EV_ADD) &&
-      (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_SOCK)) {
+      (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE ||
+       c.filter == EVFILT_EXCEPT || c.filter == EVFILT_SOCK)) {
     for (int fd : g_replacing)
       if (c.ident == static_cast<uint64_t>(fd)) return d::EBADF_;
   }
@@ -2658,6 +2662,7 @@ static bool arm_waiting(int fd, bool connecting) {
         if (int err = register_edge(i, k.edge_fd))
           ILOG(kMissing, "kevent: arming edge fd %d failed: errno %d", k.edge_fd, err);
       } else if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+                 k.kev.filter == EVFILT_EXCEPT ||
                  (connecting && k.kev.filter == EVFILT_SOCK)) {
         epoll_arm(i);
       }

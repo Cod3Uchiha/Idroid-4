@@ -5300,6 +5300,7 @@ struct ButtonReports {
   carplay::ControlQueue controls;
   int controls_touch_source;
   hostlink::DeviceInfo pointer_device;
+  int32_t pointer_producer_pid;
   int pointer_source;
   int pointer_next_source;
   uint32_t pointer_head, pointer_count;
@@ -5937,6 +5938,7 @@ void close_user_device(Connection& cn) {
       g_buttons->pointer_device = {};
       g_buttons->pointer_head = g_buttons->pointer_count = 0;
       shm::wake_all(&g_buttons->changed);
+      g_buttons->pointer_producer_pid = 0;
     }
   }
   if (cn.car_buttons) {
@@ -6002,6 +6004,7 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
           int src = ++g_buttons->pointer_next_source;
           if (src <= 0) src = g_buttons->pointer_next_source = 1;
           g_buttons->pointer_source = src;
+          g_buttons->pointer_producer_pid = proc::self_pid();
           g_buttons->pointer_device = dev;
           g_buttons->pointer_head = g_buttons->pointer_count = 0;
           cn.user_pointer_source = src;
@@ -6203,6 +6206,13 @@ void release_process(int32_t pid) {
     g_buttons->controls_touch_source = 0;
     shm::wake_all(&g_buttons->changed);
   });
+  if (g_buttons->pointer_producer_pid == pid) {
+    g_buttons->pointer_source = 0;
+    g_buttons->pointer_device = {};
+    g_buttons->pointer_head = g_buttons->pointer_count = 0;
+    shm::wake_all(&g_buttons->changed);
+    g_buttons->pointer_producer_pid = 0;
+  }
 }
 
 void init_input() {
