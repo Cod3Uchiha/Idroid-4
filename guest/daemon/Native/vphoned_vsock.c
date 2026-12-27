@@ -35,7 +35,7 @@ int vp_vsock_listen(uint32_t port, int backlog) {
     address.sun_len = (unsigned char)sizeof(address);
 
     if (bind(descriptor, (const struct sockaddr *)&address, sizeof(address)) != 0 ||
-        chmod(kIDroidDaemonSocket, 0660) != 0 ||
+        (chmod(kIDroidDaemonSocket, 0660) != 0 && errno != ENOENT) ||
         listen(descriptor, backlog) != 0) {
         int error = errno;
         close(descriptor);

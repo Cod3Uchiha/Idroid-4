@@ -5163,7 +5163,9 @@ void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next, 
           if (!settings.motion) hostlink::gamepad_motion(node.gamepad, false);
         }
       }
-    } else {
+    } else if (node.user_pointer) {
+      // UserPointer buttons are released in deliver_buttons() before detaching.
+    } else if (node.mouse >= 0) {
       auto& mouse = g_mice[node.mouse];
       if (mouse.buttons) mouse_report(mouse, 0, 0, 0, 0, 0, 0);
       mouse.buttons = 0;
@@ -5197,8 +5199,9 @@ void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next, 
   if (!same || owner_changed)
     ILOG(kMissing, "%s %d %s (VID %04x PID %04x)",
          node.car_touch ? "external touch" : node.car_controls ? "car controls" :
+         node.user_pointer ? "user pointer" :
          node.keyboard >= 0 ? "keyboard" : node.gamepad >= 0 ? "gamepad" : "mouse",
-         (node.car_touch || node.car_controls) ? 0 :
+         (node.car_touch || node.car_controls || node.user_pointer) ? 0 :
          node.keyboard >= 0 ? node.keyboard : node.gamepad >= 0 ? node.gamepad : node.mouse,
          !present ? "detached" : same ? "synced" : "attached",
          present ? next->vendor : 0, present ? next->product : 0);
@@ -5755,15 +5758,21 @@ void* deliver_buttons(void*) {
       continue;
     }
     std::lock_guard<std::mutex> hold(g_hid_lock);
+    static constexpr int kUserPointerSourceTag = 0x40000000;
     if (action == PointerDevice) {
       if (!pointer_source || g_user_pointer.source >= 0) {
-        if (g_user_pointer.source >= 0) set_pointer_buttons(g_user_pointer.source, 0);
+        if (g_user_pointer.source >= 0 &&
+            set_pointer_buttons(kUserPointerSourceTag | g_user_pointer.source, 0)) {
+          if (auto* d = hid_service(g_user_pointer.node))
+            pointer_from_host(*d, 0.0, 0.0, now_ns());
+        }
         hotplug_device(g_user_pointer, g_user_pointer.source, nullptr);
       }
       if (pointer_source) hotplug_device(g_user_pointer, pointer_source, &pointer_display);
     } else if (action == PointerMove) {
       if (g_user_pointer.source == ptr_report.source) {
-        set_pointer_buttons(ptr_report.source, ptr_report.buttons & kPointerButtonMask);
+        set_pointer_buttons(kUserPointerSourceTag | ptr_report.source,
+                            ptr_report.buttons & kPointerButtonMask);
         if (auto* d = hid_service(g_user_pointer.node))
           pointer_from_host(*d, ptr_report.x, ptr_report.y, ptr_report.time_ns, /*absolute=*/true);
       }

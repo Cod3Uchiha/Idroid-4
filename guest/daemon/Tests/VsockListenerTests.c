@@ -73,6 +73,11 @@ int main(void) {
           "a failed bind is reported and closes the socket");
 
     reset();
+    chmod_error = ENOENT;
+    check(vp_vsock_listen(1339, 128) == 100 && opened == 1 && closed == 0,
+          "ignores ENOENT from chmod when ikernel redirects socket outside guest root");
+
+    reset();
     chmod_error = EPERM;
     check(vp_vsock_listen(1339, 128) == -1 && errno == EPERM && closed == 1 && last_closed == 100,
           "a failed chmod is reported and closes the socket");

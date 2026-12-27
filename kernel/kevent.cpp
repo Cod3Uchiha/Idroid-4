@@ -823,6 +823,38 @@ uint32_t vnode_notes_from_inotify(uint32_t mask) {
   return notes;
 }
 
+void arm_vnode_watch(int i, int fd) {
+  Knote& k = g_knotes[i];
+  struct stat st{};
+  if (fstat(fd, &st) == 0 && st.st_nlink == 0) {
+    uint32_t matched = (NOTE_DELETE | NOTE_LINK) & k.kev.fflags;
+    if (matched) {
+      k.vnode_pending |= matched;
+      activate(i);
+    }
+    return;
+  }
+  char proc_fd[64];
+  snprintf(proc_fd, sizeof proc_fd, "/proc/self/fd/%d", fd);
+  char path_buf[PATH_MAX];
+  ssize_t plen = readlink(proc_fd, path_buf, sizeof path_buf - 1);
+  if (plen <= 0 || !ensure_vnode_fd()) return;
+  path_buf[plen] = '\0';
+  static constexpr const char kDeleted[] = " (deleted)";
+  if (plen >= static_cast<ssize_t>(sizeof kDeleted - 1) &&
+      strcmp(path_buf + plen - (sizeof kDeleted - 1), kDeleted) == 0) {
+    uint32_t matched = (NOTE_DELETE | NOTE_LINK) & k.kev.fflags;
+    if (matched) {
+      k.vnode_pending |= matched;
+      activate(i);
+    }
+    return;
+  }
+  int wd = inotify_add_watch(g_vnode_fd, path_buf,
+                             inotify_mask_for_vnode(k.kev.fflags) | IN_MASK_ADD);
+  if (wd >= 0) k.vnode_wd = wd;
+}
+
 void remove_vnode_watch(int i) {
   Knote& k = g_knotes[i];
   if (k.kev.filter != EVFILT_VNODE) return;
@@ -1620,36 +1652,7 @@ int apply(int kq, const Kev& c) {
         mark_tracked_fd(fd);
         if (fcntl(fd, F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         k.kev.flags |= EV_CLEAR;
-        struct stat st{};
-        bool unlinked = fstat(fd, &st) == 0 && st.st_nlink == 0;
-        if (unlinked) {
-          uint32_t matched = (NOTE_DELETE | NOTE_LINK) & k.kev.fflags;
-          if (matched) {
-            k.vnode_pending |= matched;
-            activate(i);
-          }
-          break;
-        }
-        char proc_fd[64];
-        snprintf(proc_fd, sizeof proc_fd, "/proc/self/fd/%d", fd);
-        char path_buf[PATH_MAX];
-        ssize_t plen = readlink(proc_fd, path_buf, sizeof path_buf - 1);
-        if (plen > 0 && ensure_vnode_fd()) {
-          path_buf[plen] = '\0';
-          static constexpr const char kDeleted[] = " (deleted)";
-          if (plen >= static_cast<ssize_t>(sizeof kDeleted - 1) &&
-              strcmp(path_buf + plen - (sizeof kDeleted - 1), kDeleted) == 0) {
-            uint32_t matched = (NOTE_DELETE | NOTE_LINK) & k.kev.fflags;
-            if (matched) {
-              k.vnode_pending |= matched;
-              activate(i);
-            }
-          } else {
-            int wd = inotify_add_watch(g_vnode_fd, path_buf,
-                                       inotify_mask_for_vnode(k.kev.fflags) | IN_MASK_ADD);
-            if (wd >= 0) k.vnode_wd = wd;
-          }
-        }
+        arm_vnode_watch(i, fd);
         break;
       }
       case EVFILT_PROC: {
@@ -1721,22 +1724,12 @@ int apply(int kq, const Kev& c) {
     }
     if (c.filter == EVFILT_VNODE && k.kev.fflags != c.fflags) {
       k.kev.fflags = c.fflags;
-      if (g_vnode_fd >= 0) {
-        char proc_fd[64], path_buf[PATH_MAX];
-        snprintf(proc_fd, sizeof proc_fd, "/proc/self/fd/%d", static_cast<int>(c.ident));
-        ssize_t plen = readlink(proc_fd, path_buf, sizeof path_buf - 1);
-        if (plen > 0) {
-          path_buf[plen] = '\0';
-          int wd = inotify_add_watch(g_vnode_fd, path_buf,
-                                     inotify_mask_for_vnode(k.kev.fflags) | IN_MASK_ADD);
-          if (wd >= 0) k.vnode_wd = wd;
-        }
-      }
+      arm_vnode_watch(i, static_cast<int>(c.ident));
     }
     // A descriptor knote re-added with EV_ADD is watched again if it is still enabled
     // and inactive (epoll_arm is a no-op if already armed or edge-watched).
     if (k.enabled && !k.active && !(c.flags & EV_DISABLE) &&
-        (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE))
+        (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_EXCEPT))
       epoll_arm(i);
   }
   if (c.filter == EVFILT_USER) {
@@ -1762,6 +1755,7 @@ int apply(int kq, const Kev& c) {
     k.enabled = true;
     sync_active(i);
     if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+        k.kev.filter == EVFILT_EXCEPT ||
         (k.kev.filter == EVFILT_SOCK && !k.active && sock_can_arm(k)))
       epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
@@ -1847,13 +1841,9 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
       }
       out->fflags = 0;
       if (polled > 0) {
+        // Never read SO_ERROR here: Linux clears sk_err on read, so the pending
+        // error belongs to the guest's getsockopt(SO_ERROR) (see epoll_main).
         if (pf.revents & (POLLERR | POLLHUP | POLLRDHUP)) out->flags |= EV_EOF;
-        if (pf.revents & POLLERR) {
-          int so_err = 0;
-          socklen_t so_len = sizeof so_err;
-          if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err > 0)
-            out->fflags = static_cast<uint32_t>(d::err(so_err));
-        }
         if (pf.revents & POLLPRI) out->data = 1;
       }
       k.active = false;
@@ -1879,11 +1869,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
         return false;
       }
       if (polled > 0 && (pf.revents & POLLERR)) {
+        // Never read SO_ERROR here: leave the pending error for the guest.
         out->flags |= EV_EOF;
-        int so_err = 0;
-        socklen_t so_len = sizeof so_err;
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err > 0)
-          out->fflags = static_cast<uint32_t>(d::err(so_err));
       }
       int avail = 0;
       if (k.kev.filter == EVFILT_READ) {
@@ -2089,6 +2076,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
       active_list_remove(i);
     }
     if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+        k.kev.filter == EVFILT_EXCEPT ||
         (k.kev.filter == EVFILT_SOCK && sock_can_arm(k))) {
       epoll_arm(i);
     }

@@ -221,8 +221,11 @@ final class Kernel {
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
-        boolean packages = !safe && (device.ios() || device == Device.TV)
-                && (DaemonClient.readLocalBootstrap(root) != null || DaemonClient.hasLegacyBootstrap(root));
+        // Keep --packages enabled on non-safe iOS/tvOS boots so first-time online bootstrap
+        // installation (postinst /bin/sh scripts and in-session terminal spawns) works without
+        // a reboot; all --packages paths are no-ops when no bootstrap root exists, and --tweaks
+        // stays gated separately below on an installed bootstrap + explicit opt-in.
+        boolean packages = !safe && (device.ios() || device == Device.TV);
         PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
