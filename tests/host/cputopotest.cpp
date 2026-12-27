@@ -981,12 +981,20 @@ int main() {
     cpu_set_t live_fast{};
     if (sched_getaffinity(0, sizeof orig, &orig) == 0 &&
         home_cores::choose(cpu_topo::info(), orig, &live_fast)) {
-      cpu_set_t live_other{};
-      CPU_XOR(&live_other, &orig, &live_fast);
-      const bool live_faster = launch_boost::sys_p_faster_now(live_fast, live_other);
+      static bool observed_p_faster = false;
+      static int p_faster_calls = 0;
+      observed_p_faster = false;
+      p_faster_calls = 0;
+      auto& live_seams = launch_boost::seams();
+      live_seams.p_faster_now = [](const cpu_set_t& fast, const cpu_set_t& other) {
+        ++p_faster_calls;
+        observed_p_faster = launch_boost::sys_p_faster_now(fast, other);
+        return observed_p_faster;
+      };
       const bool boosted = launch_boost::begin("/Applications/Preferences.app/Preferences", true);
-      check(boosted == live_faster,
-            "live launch_boost activation matches live scaling_max_freq comparison");
+      live_seams = saved_seams;
+      check(p_faster_calls == 1 && boosted == observed_p_faster,
+            "live launch_boost activation matches the scaling_max_freq sample taken during begin");
       if (boosted) {
         cpu_set_t cur{};
         check(sched_getaffinity(0, sizeof cur, &cur) == 0 && CPU_EQUAL(&cur, &live_fast),

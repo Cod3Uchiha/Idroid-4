@@ -72,7 +72,6 @@ constexpr uint32_t kRgfxSelDoorbell = 0;
 constexpr uint32_t kRgfxSelFeatures = 3;
 constexpr uint32_t kRgfxSelSubmitBatch = 5;
 constexpr uint32_t kRgfxSelTakeAnswers = 7;
-constexpr uint32_t kRgfxSelSurfaceBlockRelease = 8;
 constexpr uint32_t kRgfxSelSurfaceRetire = 9;
 constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kRgfxSelFree = 0x102;
@@ -652,21 +651,6 @@ bool can_send_one_way_locked(gpulink::Op op, uint32_t selector, std::span<const 
              in[0] != kRgfxControlRingId;
     case kRgfxSelSurfaceRetire:
       return in.size() == 2 && out.empty() && struct_in.empty();
-    case kRgfxSelSurfaceBlockRelease:
-      return in.size() == 1 && out.empty() && struct_in.empty();
-    case kRgfxSelSubmit: {
-      if (!g_context || !in.empty() || out.size() != 1 || struct_in.size() != kRgfxObjectDestroySize)
-        return false;
-      uint32_t type = 0;
-      uint64_t obj_id = 0;
-      memcpy(&type, struct_in.data(), sizeof type);
-      memcpy(&obj_id, struct_in.data() + kRgfxMsgHeaderSize, sizeof obj_id);
-      if (type != kRgfxCmdObjectDestroy || (obj_id >> kRgfxContextObjIdShift) != g_context ||
-          is_tracked_queue_locked(obj_id))
-        return false;
-      out[0] = 0;
-      return true;
-    }
     case kRgfxSelSubmitBatch: {
       if (!g_context || !in.empty() || out.size() != 1 || struct_in.empty() ||
           struct_in.size() > kRgfxSubmitBatchBytes ||

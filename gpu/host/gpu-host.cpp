@@ -1750,6 +1750,12 @@ class Host {
 
   static constexpr uint64_t kDeferredBlock = 4 * 1024 * 1024;
   static constexpr size_t kReturnSlots = 8;
+  static constexpr size_t kMaxSurfaceReturns = 32;
+
+  struct PendingSurfaceBlock {
+    const Client* owner;
+    uint64_t seqno, offset, bytes;
+  };
 
   // Under blocks_lock_. Keep the synchronous Free guarantee under pressure:
   // the next Alloc can need these exact pages, even if the reply takes longer
@@ -1851,20 +1857,21 @@ class Host {
 
   struct BlockDeadline {
     std::chrono::steady_clock::time_point until{};
-    uint64_t through = UINT64_MAX;  // fixed at the first wait, before releasing blocks_lock_
+    uint64_t through = UINT64_MAX;          // fixed at the first wait, before releasing blocks_lock_
+    uint64_t surface_through = UINT64_MAX;  // pending_surface_blocks_ seqno fixed at the first wait
   };
 
   // Where would the caller's earlier frees offer a first fit?
   // Expand each such block into the free spans on either side, then merge
-  // the at most eight intervals. No page is actually handed out here.
-  std::optional<uint64_t> pending_fit(const Client& caller, uint64_t through,
-                                      uint64_t bytes, uint64_t align) const {
-    std::array<std::pair<uint64_t, uint64_t>, kReturnSlots> spans;
+  // the intervals. No page is actually handed out here.
+  std::optional<uint64_t> pending_fit(const Client& caller, uint64_t through, uint64_t bytes,
+                                      uint64_t align,
+                                      uint64_t surface_through = UINT64_MAX) const {
+    std::array<std::pair<uint64_t, uint64_t>, kReturnSlots + kMaxSurfaceReturns> spans;
     size_t n = 0;
-    for (size_t i = 0; i < returns_count_; ++i) {
-      const auto& block = returns_[i];
-      if (block.owner != &caller || block.seqno > through) continue;
-      uint64_t lo = block.offset, hi = lo + block.bytes;
+    auto push_span = [&](uint64_t offset, uint64_t len) {
+      if (n >= spans.size()) return;
+      uint64_t lo = offset, hi = lo + len;
       auto next = free_.lower_bound(lo);
       if (next != free_.end() && next->first == hi) hi += next->second;
       if (next != free_.begin()) {
@@ -1872,6 +1879,15 @@ class Host {
         if (prev.first + prev.second == lo) lo = prev.first;
       }
       spans[n++] = {lo, hi};
+    };
+    for (size_t i = 0; i < returns_count_; ++i) {
+      const auto& block = returns_[i];
+      if (block.owner != &caller || block.seqno > through) continue;
+      push_span(block.offset, block.bytes);
+    }
+    for (const auto& block : pending_surface_blocks_) {
+      if (block.owner != &caller || block.seqno > surface_through) continue;
+      push_span(block.offset, block.bytes);
     }
     std::sort(spans.begin(), spans.begin() + n);
     uint64_t at = 0, end = 0;
@@ -1890,31 +1906,36 @@ class Host {
   bool wait_for_blocks(std::unique_lock<std::mutex>& blocks, BlockDeadline& deadline,
                        const Client* caller = nullptr, uint64_t bytes = 0, uint64_t align = 0) {
     constexpr auto interval = std::chrono::milliseconds(200);
-    if (!returns_count_ && !reclaiming_) return false;
+    if (!returns_count_ && pending_surface_blocks_.empty() && !reclaiming_) return false;
     const auto now = std::chrono::steady_clock::now();
     if (deadline.until == std::chrono::steady_clock::time_point{}) {
       deadline.until = now + interval;
       deadline.through = 0;
       for (size_t i = 0; i < returns_count_; ++i)
         deadline.through = std::max(deadline.through, returns_[i].seqno);
+      deadline.surface_through = 0;
+      for (const auto& block : pending_surface_blocks_)
+        deadline.surface_through = std::max(deadline.surface_through, block.seqno);
     }
     if (now < deadline.until) blocks_changed_.wait_until(blocks, deadline.until);
-    else if (reclaiming_ || (caller && pending_fit(*caller, deadline.through, bytes, align)))
+    else if (reclaiming_ ||
+             (caller && pending_fit(*caller, deadline.through, bytes, align, deadline.surface_through)))
       blocks_changed_.wait_for(blocks, interval);
     else return false;
     return true;
   }
 
   bool take_block(uint64_t bytes, uint64_t align, uint64_t* offset,
-                  const Client* caller = nullptr, uint64_t through = UINT64_MAX) {
+                  const Client* caller = nullptr, uint64_t through = UINT64_MAX,
+                  uint64_t surface_through = UINT64_MAX) {
     for (auto it = free_.begin(); it != free_.end(); ++it) {
       const uint64_t at = (it->first + align - 1) & ~(align - 1);
       if (at < it->first || at - it->first > it->second || it->second - (at - it->first) < bytes) continue;
       // Taking a later fit now can permanently split the span a subsequent
       // larger allocation needs. Retry after the earlier release completes,
       // before changing free_. An earlier or equally good free fit can proceed.
-      if (caller && returns_count_) {
-        auto earlier = pending_fit(*caller, through, bytes, align);
+      if (caller && (returns_count_ || !pending_surface_blocks_.empty())) {
+        auto earlier = pending_fit(*caller, through, bytes, align, surface_through);
         if (earlier && *earlier < at) return false;
       }
       const uint64_t lo = it->first, len = it->second;
@@ -2166,7 +2187,7 @@ class Host {
             {
               std::lock_guard<std::mutex> hold(lock_);
               if (!c.has_context) return kIOReturnBadArgument;
-              if (take_block(bytes, align, &offset, &c, deadline.through)) {
+              if (take_block(bytes, align, &offset, &c, deadline.through, deadline.surface_through)) {
                 c.blocks[offset] = bytes;
                 break;
               }
@@ -3403,7 +3424,7 @@ class Host {
           std::lock(hold, blocks);
           if (surfaces_.count(surface)) continue;
         }
-        if (take_block(kSurfaceTaken, kPage, &offset, &c, deadline.through)) break;
+        if (take_block(kSurfaceTaken, kPage, &offset, &c, deadline.through, deadline.surface_through)) break;
         hold.unlock();
         if (!wait_for_blocks(blocks, deadline, &c, kSurfaceTaken, kPage)) return kIOReturnNoResources;
         blocks.unlock();
@@ -3539,16 +3560,20 @@ class Host {
     const uint32_t surface = b.surface;
     const uint64_t offset = b.offset;
     if (allow_defer && surface_worker_.joinable()) {
-      // Release surface_lock_ before taking lock_ (dump() takes lock_ -> surface_lock_).
+      // Release surface_lock_ before taking blocks_lock_ -> lock_ (dump() takes lock_ -> surface_lock_,
+      // and return_block/pop_return take blocks_lock_ -> lock_).
       // `c` is already pinned by the active kMethod call (c.calls >= 1), and `b.releasing`
       // keeps `b` alive and serialized against re-open, lock, and close_context().
       hold.unlock();
       bool queued = false;
       {
+        std::lock_guard<std::mutex> blocks(blocks_lock_);
         std::lock_guard<std::mutex> client_lock(lock_);
         if (!c.closed && surface_returns_.size() < kMaxSurfaceReturns) {
+          const uint64_t seqno = ++surface_return_seqno_;
+          pending_surface_blocks_.push_back({&c, seqno, offset, kSurfaceTaken});
           ++c.calls;  // Pin this context through the async release, including across detach().
-          surface_returns_.push_back({&c, surface, offset});
+          surface_returns_.push_back({&c, surface, offset, seqno});
           queued = true;
         }
       }
@@ -3592,7 +3617,15 @@ class Host {
       }
       surface_release(*item.owner, item.surface, item.offset);
       {
+        std::lock_guard<std::mutex> blocks(blocks_lock_);
         std::lock_guard<std::mutex> hold(lock_);
+        for (auto it = pending_surface_blocks_.begin(); it != pending_surface_blocks_.end(); ++it) {
+          if (it->seqno == item.seqno) {
+            pending_surface_blocks_.erase(it);
+            break;
+          }
+        }
+        blocks_changed_.notify_all();  // A refused release also changes which spans can become free.
         if (--item.owner->calls == 0 && item.owner->closed)
           item.owner->wakes_changed.notify_all();
       }
@@ -4247,6 +4280,8 @@ class Host {
   std::mutex blocks_lock_;
   std::condition_variable blocks_changed_;
   uint32_t reclaiming_ = 0;  // detached blocks currently being zeroed off blocks_lock_
+  uint64_t surface_return_seqno_ = 0;
+  std::vector<PendingSurfaceBlock> pending_surface_blocks_;  // deferred surface releases, under blocks_lock_
   std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
 
   void on_peer_gone(uint64_t watch_id) {
@@ -4372,8 +4407,8 @@ class Host {
     Client* owner;
     uint32_t surface;
     uint64_t offset;
+    uint64_t seqno;
   };
-  static constexpr size_t kMaxSurfaceReturns = 32;
   std::thread surface_worker_;
   std::deque<SurfaceReturn> surface_returns_;  // under lock_
   std::condition_variable surface_returns_changed_;

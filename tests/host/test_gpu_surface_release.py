@@ -16,6 +16,8 @@ def methods(first, after):
 
 
 HARNESS = r'''
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -25,8 +27,10 @@ HARNESS = r'''
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #define VERBOSE(...) ((void)0)
@@ -89,14 +93,33 @@ struct SurfaceBlock {
 };
 
 struct Host {
+  struct BlockReturn {
+    Client* owner;
+    uint64_t seqno, offset, bytes;
+  };
+  static constexpr size_t kReturnSlots = 8;
+  static constexpr size_t kMaxSurfaceReturns = 32;
+  struct PendingSurfaceBlock {
+    const Client* owner;
+    uint64_t seqno, offset, bytes;
+  };
   struct SurfaceReturn {
     Client* owner;
     uint32_t surface;
     uint64_t offset;
+    uint64_t seqno;
   };
-  static constexpr size_t kMaxSurfaceReturns = 32;
   uint8_t region_buf_[4 * kSurfaceTotal]{};
   volatile uint8_t* region_ = region_buf_;
+
+  std::mutex blocks_lock_;
+  std::condition_variable blocks_changed_;
+  uint32_t reclaiming_ = 0;
+  uint64_t surface_return_seqno_ = 0;
+  std::array<BlockReturn, kReturnSlots> returns_{};
+  size_t returns_count_ = 0;
+  std::vector<PendingSurfaceBlock> pending_surface_blocks_;
+  std::map<uint64_t, uint64_t> free_;
 
   std::mutex lock_;
   std::mutex surface_lock_;
@@ -115,6 +138,7 @@ struct Host {
   bool release_entered_ = false;
   uint32_t next_status_ = RGFX_STATUS_OK;
   uint32_t last_flags_ = 0;
+  uint32_t last_clients_at_ = 0;
   uint64_t reclaimed_offset_ = 0;
   int reclaimed_count_ = 0;
 
@@ -130,11 +154,27 @@ struct Host {
   uint32_t status_of(const std::vector<uint8_t>& r) {
     return r.empty() ? RGFX_STATUS_REFUSED : r[0];
   }
-  void reclaim_block(uint64_t offset, uint64_t) {
-    std::lock_guard<std::mutex> g(mock_lock_);
-    reclaimed_offset_ = offset;
-    ++reclaimed_count_;
-    mock_cv_.notify_all();
+  void zero_block(uint64_t offset, uint64_t bytes) {
+    memset(region_buf_ + offset, 0, bytes);
+  }
+  void reclaim_block(uint64_t offset, uint64_t bytes) {
+    {
+      std::lock_guard<std::mutex> hold(blocks_lock_);
+      ++reclaiming_;
+    }
+    zero_block(offset, bytes);
+    {
+      std::lock_guard<std::mutex> hold(blocks_lock_);
+      give_block(offset, bytes);
+      --reclaiming_;
+    }
+    blocks_changed_.notify_all();
+    {
+      std::lock_guard<std::mutex> g(mock_lock_);
+      reclaimed_offset_ = offset;
+      ++reclaimed_count_;
+      mock_cv_.notify_all();
+    }
   }
   int32_t post(ControlMessage) { return kIOReturnSuccess; }
   template <typename Gone>
@@ -144,13 +184,14 @@ struct Host {
     memcpy(&rel, msg.data, sizeof rel);
     std::unique_lock<std::mutex> g(mock_lock_);
     last_flags_ = rel.flags;
+    last_clients_at_ = load32(rel.offset + kSurfaceClientsAt);
     release_entered_ = true;
     mock_cv_.notify_all();
     mock_cv_.wait(g, [&] { return !block_release_; });
     reply->assign(1, static_cast<uint8_t>(next_status_));
     return kIOReturnSuccess;
   }
-''' + methods('  // The kext\'s selector 8:', '  // After the close of `c`\'s context') + r'''
+''' + methods('  struct BlockDeadline {', '  // Reclaim detached pages') + methods('  // Returns an already-zeroed block to free_', '  // Whether [offset, offset + length)') + methods('  // The kext\'s selector 8:', '  // After the close of `c`\'s context') + r'''
 };
 
 int main() {
@@ -177,6 +218,7 @@ int main() {
     }
     const auto t0 = std::chrono::steady_clock::now();
     assert(h.surface_let_go(c, off) == kIOReturnSuccess);
+    assert(h.surface_let_go(c, off) == kIOReturnBadArgument);  // duplicate release rejected
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
     assert(elapsed_ms < 50);
@@ -250,8 +292,14 @@ int main() {
       assert(h.mock_cv_.wait_for(g, std::chrono::seconds(2), [&] { return h.reclaimed_count_ == 1; }));
       assert(h.last_flags_ == 0);
     }
-    assert(h.load32(off + kSurfaceClientsAt) == 1);
+    assert(h.last_clients_at_ == 1);
     assert(h.surface_unheld_releases_ == 0);
+    {
+      std::unique_lock<std::mutex> g(h.lock_);
+      c.closed = true;
+      --c.calls;
+      assert(c.wakes_changed.wait_for(g, std::chrono::seconds(2), [&] { return c.calls == 0; }));
+    }
     h.surface_worker_.detach();
   }
 
@@ -279,6 +327,128 @@ int main() {
     }
     assert(h.reclaimed_count_ == 0);
     assert(h.surfaces_.count(77) == 1 && !h.surfaces_.at(77).releasing);
+    h.surface_worker_.detach();
+  }
+
+  // 4. Full GPU region: a client's delayed async surface release supplies space for an
+  //    immediate replacement allocation even when the device reply exceeds the 200 ms interval.
+  {
+    auto& h = *new Host();
+    h.surface_worker_ = std::thread([&] { h.surface_release_loop(); });
+    Client c;
+    c.calls = 1;
+    const uint64_t off = kSurfaceTotal;
+    auto& b = h.surfaces_[104];
+    b.surface = 104;
+    b.offset = off;
+    b.size = 4096;
+    b.holds[c.id] = 1;
+    Host::store32(h.region_ + off + kSurfaceClientsAt, 1);
+    h.surfaces_by_offset_[off] = &b;
+    {
+      std::lock_guard<std::mutex> g(h.mock_lock_);
+      h.block_release_ = true;
+    }
+
+    assert(h.surface_let_go(c, off) == kIOReturnSuccess);
+    {
+      std::unique_lock<std::mutex> g(h.mock_lock_);
+      assert(h.mock_cv_.wait_for(g, std::chrono::seconds(2), [&] { return h.release_entered_; }));
+    }
+
+    // Release device reply after 260 ms (> 200 ms wait_for_blocks interval).
+    std::thread unblocker([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(260));
+      {
+        std::lock_guard<std::mutex> g(h.mock_lock_);
+        h.block_release_ = false;
+      }
+      h.mock_cv_.notify_all();
+    });
+
+    uint64_t got = 0;
+    bool allocated = false;
+    Host::BlockDeadline deadline{};
+    {
+      std::unique_lock<std::mutex> blocks(h.blocks_lock_);
+      for (;;) {
+        if (h.take_block(kSurfaceTaken, 4096, &got, &c, deadline.through, deadline.surface_through)) {
+          allocated = true;
+          break;
+        }
+        if (!h.wait_for_blocks(blocks, deadline, &c, kSurfaceTaken, 4096)) break;
+      }
+    }
+    unblocker.join();
+    assert(allocated && got == off);
+    {
+      std::unique_lock<std::mutex> g(h.lock_);
+      c.closed = true;
+      --c.calls;
+      assert(c.wakes_changed.wait_for(g, std::chrono::seconds(2), [&] { return c.calls == 0; }));
+    }
+    h.surface_worker_.detach();
+  }
+
+  // 5. Full GPU region: a refused async surface release wakes the waiting allocator promptly.
+  {
+    auto& h = *new Host();
+    h.next_status_ = RGFX_STATUS_REFUSED;
+    h.surface_worker_ = std::thread([&] { h.surface_release_loop(); });
+    Client c;
+    c.calls = 1;
+    const uint64_t off = kSurfaceTotal;
+    auto& b = h.surfaces_[105];
+    b.surface = 105;
+    b.offset = off;
+    b.size = 4096;
+    b.holds[c.id] = 1;
+    Host::store32(h.region_ + off + kSurfaceClientsAt, 1);
+    h.surfaces_by_offset_[off] = &b;
+    {
+      std::lock_guard<std::mutex> g(h.mock_lock_);
+      h.block_release_ = true;
+    }
+
+    assert(h.surface_let_go(c, off) == kIOReturnSuccess);
+    {
+      std::unique_lock<std::mutex> g(h.mock_lock_);
+      assert(h.mock_cv_.wait_for(g, std::chrono::seconds(2), [&] { return h.release_entered_; }));
+    }
+
+    std::thread refuser([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      {
+        std::lock_guard<std::mutex> g(h.mock_lock_);
+        h.block_release_ = false;
+      }
+      h.mock_cv_.notify_all();
+    });
+
+    uint64_t got = 0;
+    bool allocated = false;
+    Host::BlockDeadline deadline{};
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+      std::unique_lock<std::mutex> blocks(h.blocks_lock_);
+      for (;;) {
+        if (h.take_block(kSurfaceTaken, 4096, &got, &c, deadline.through, deadline.surface_through)) {
+          allocated = true;
+          break;
+        }
+        if (!h.wait_for_blocks(blocks, deadline, &c, kSurfaceTaken, 4096)) break;
+      }
+    }
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    refuser.join();
+    assert(!allocated && elapsed_ms < 500);
+    {
+      std::unique_lock<std::mutex> g(h.lock_);
+      c.closed = true;
+      --c.calls;
+      assert(c.wakes_changed.wait_for(g, std::chrono::seconds(2), [&] { return c.calls == 0; }));
+    }
     h.surface_worker_.detach();
   }
 
