@@ -4118,10 +4118,18 @@ int main() {
           sigaction(SIGPIPE, &old_sa, nullptr);
           return false;
         }
+        int sp0_keep = dup(sp[0]);
+        if (sp0_keep < 0) {
+          close(sp[0]);
+          close(sp[1]);
+          sigaction(SIGPIPE, &old_sa, nullptr);
+          return false;
+        }
         int small_buf = 4096;
         setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &small_buf, sizeof small_buf);
         setsockopt(sp[1], SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof small_buf);
         if (set_nosig(sp[0], 1).err) {
+          close(sp0_keep);
           close(sp[0]);
           close(sp[1]);
           sigaction(SIGPIPE, &old_sa, nullptr);
@@ -4189,8 +4197,12 @@ int main() {
           trap::net_fd_closed(sp[0]);
           close(sp[0]);
         }
-        close(sp[1]);
+        // Trigger EPIPE (rather than ECONNRESET from closing sp[1] with unread data)
+        // on the original socket while sp[0] is already closed or replaced.
+        shutdown(sp0_keep, SHUT_WR);
         sender.join();
+        close(sp0_keep);
+        close(sp[1]);
         idroid::threads::g_blocking_enter = prev_enter;
         idroid::threads::g_blocking_leave = prev_leave;
         if (replace_with_unconnected_tcp) {
