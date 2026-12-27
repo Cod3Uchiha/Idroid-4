@@ -933,6 +933,62 @@ static bool send_right(uint32_t port, uint32_t right, uint8_t disposition) {
   return ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS;
 }
 
+// A thread waits for an exception handler's answer while another thread's exit ends the task: the
+// reply port goes with the task, and its place may be another port's at once, in any process. The
+// thread takes no message from that port and leaves it alone. Runs before any helper thread starts.
+static void exception_raise_task_ends() {
+  const int me = ipc::current_task();
+  const int32_t cpid = 613;
+  const uint32_t port = ipc::port_allocate(1);
+  ipc::port_insert_right(port, port, 20 /*MAKE_SEND*/);
+  ipc::exception_ports_set(ipc::ExcTarget::kTask, me, ipc::pid_of_task(me), 1u << 1, port,
+                           static_cast<int32_t>(0x80000002u), 6);
+  const int child = ipc::task_create_for_spawn(cpid, me);  // which has the handler too
+  ipc::exception_ports_set(ipc::ExcTarget::kTask, me, ipc::pid_of_task(me), 1u << 1, 0, 0, 0);
+  int done[2];
+  if (child < 0 || pipe(done)) {
+    check(false, "exception_raise: a child task and a pipe");
+    return;
+  }
+  const pid_t pid = fork();
+  if (pid == 0) {
+    ipc::become_task(child);
+    const int64_t code[2] = {1, 0};
+    uint32_t state[ipc::kThreadState64Words] = {};
+    const char handled = ipc::exception_raise(0, 77, 1, code, state);
+    _exit(write(done[1], &handled, 1) != 1);
+  }
+  close(done[1]);
+  uint32_t size = 0;
+  bool asked = false;
+  for (int i = 0; i < 2000 && !(asked = ipc::peek(port, &size, nullptr, 0)); ++i) usleep(1000);
+  check(asked, "exception_raise: the child's request");
+  usleep(20000);  // it sleeps
+  // Free places are given out again, the oldest first, while there are 512 or more.
+  uint32_t many[1400], mine[700];
+  for (uint32_t& p : many) p = ipc::port_allocate(1);
+  ipc::task_destroy(child, cpid);
+  for (uint32_t p : many) ipc::port_mod_refs(p, 1 /*MACH_PORT_RIGHT_RECEIVE*/, -1);
+  for (uint32_t& p : mine) {
+    p = ipc::port_allocate(1);
+    send_empty(p, 0x7575);
+  }
+  char handled = 1;
+  struct pollfd pf = {done[0], POLLIN, 0};
+  const bool back = poll(&pf, 1, 2000) == 1 && read(done[0], &handled, 1) == 1;
+  check(back && !handled, "exception_raise: the task ends, and the wait with it");
+  int lost = 0;
+  for (uint32_t p : mine) {
+    if (!ipc::peek(p, &size, nullptr, 0)) ++lost;
+    ipc::port_mod_refs(p, 1, -1);
+  }
+  check(!lost, "exception_raise: another port in the reply port's place keeps its message");
+  if (!back) kill(pid, SIGKILL);
+  waitpid(pid, nullptr, 0);
+  close(done[0]);
+  ipc::port_mod_refs(port, 1, -1);
+}
+
 // A child process (task `child`, sharing the IPC tables) blocks receiving on a port of its
 // own with no timeout; this process, as the broker, extracts that port's receive right. The
 // child's receiver must wake, without another message, and find the name no longer its
@@ -1873,6 +1929,104 @@ static void qlimit_and_send_timeout() {
   }
 }
 
+// A fault offered to the exception handlers: what each kind of reply does, and what one that
+// cannot come does (tests/guest/machexc.c has the messages as a program gets them).
+static void exception_raise_replies() {
+  constexpr uint32_t kBadAccess = 1u << 1;
+  constexpr int32_t kStateCodes = static_cast<int32_t>(0x80000002u);  // EXCEPTION_STATE | MACH_EXCEPTION_CODES
+  constexpr uint32_t kWords = ipc::kThreadState64Words;
+  const int me = ipc::current_task();
+  const int32_t mypid = ipc::pid_of_task(me);
+  const uint32_t port = ipc::port_allocate(1);
+  check(port && ipc::port_insert_right(port, port, 20 /*MAKE_SEND*/) == 0, "exception_raise: handler port");
+  check(!ipc::exception_has_handler(0, 1), "exception_raise: no handler set");
+
+  struct Raise {
+    uint32_t state[kWords];
+    bool handled;
+    std::atomic<bool> done;
+  };
+  enum class Reply { kNewState, kNoState, kRefused, kShort, kLongCount, kOtherFlavor, kOtherId, kDropped, kPortGone };
+  auto round = [&](Reply how, uint32_t dest) {
+    Raise r{};
+    for (uint32_t i = 0; i < kWords; ++i) r.state[i] = i;
+    pthread_t t;
+    pthread_create(&t, nullptr, [](void* p) -> void* {
+      auto* x = static_cast<Raise*>(p);
+      const int64_t code[2] = {2, 0x500004000};
+      x->handled = ipc::exception_raise(0, 77, 1, code, x->state);
+      x->done = true;
+      return nullptr;
+    }, &r);
+    if (how == Reply::kPortGone) {
+      uint32_t size = 0;
+      while (!ipc::peek(dest, &size, nullptr, 0)) usleep(1000);
+      ipc::port_mod_refs(dest, 1 /*MACH_PORT_RIGHT_RECEIVE*/, -1);
+    } else {
+      uint32_t q[128] = {};
+      trap::Ctx ctx{};
+      ipc::MsgArgs a{};
+      a.options = 2;
+      a.rcv_name = dest;
+      a.rcv_size = sizeof q;
+      a.buf = reinterpret_cast<uint64_t>(q);
+      // NDR, type, count, two codes, flavor, count, state
+      const bool got = ipc::mach_msg(ctx, a) == 0;
+      check(got && q[5] == 2406 && q[1] == 24 + 8 + 8 + 16 + 8 + 4 * kWords && q[8] == 1 && q[9] == 2 && q[10] == 2 &&
+                q[12] == 0x4000 && q[13] == 5 && q[14] == 6 && q[15] == kWords && q[16 + 67] == 67,
+            "exception_raise: the request");
+      if (how == Reply::kDropped) {
+        ipc::port_deallocate(q[2]);
+      } else {
+        uint32_t m[128] = {18 /*MOVE_SEND_ONCE*/, 44 + 4 * kWords, q[2], 0, 0, 2506, 0, 1, 0, 6, kWords};
+        for (uint32_t i = 0; i < kWords; ++i) m[11 + i] = 1000 + i;
+        if (how == Reply::kNoState) m[10] = 0, m[1] = 44;
+        if (how == Reply::kRefused) m[8] = 5, m[1] = 36;
+        if (how == Reply::kShort) m[1] = 32;
+        if (how == Reply::kLongCount) m[1] = 44 + 4 * 20;
+        if (how == Reply::kOtherFlavor) m[9] = 17;
+        if (how == Reply::kOtherId) m[5] = 2505;
+        ipc::MsgArgs s{};
+        s.options = 1;
+        s.bits = m[0];
+        s.send_size = m[1];
+        s.remote = m[2];
+        s.id = static_cast<int32_t>(m[5]);
+        s.buf = reinterpret_cast<uint64_t>(m);
+        check(ipc::mach_msg(ctx, s) == 0, "exception_raise: the reply is sent");
+      }
+    }
+    for (int i = 0; i < 5000 && !r.done; ++i) usleep(1000);
+    if (!r.done) {
+      check(false, "exception_raise: the thread goes on");
+      _exit(1);
+    }
+    pthread_join(t, nullptr);
+    const bool replaced = r.state[0] == 1000 && r.state[67] == 1067, kept = r.state[0] == 0 && r.state[67] == 67;
+    if (how == Reply::kNewState) return r.handled && replaced;
+    if (how == Reply::kNoState) return r.handled && kept;
+    return !r.handled && kept;
+  };
+  auto set = [&](uint32_t to) {
+    return ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, to, kStateCodes, 6) == 0;
+  };
+  check(set(port) && ipc::exception_has_handler(0, 1) && !ipc::exception_has_handler(0, 2),
+        "exception_raise: a handler for one type");
+  check(round(Reply::kNewState, port), "exception_raise: handled, with a new state");
+  check(round(Reply::kNoState, port), "exception_raise: handled, the state kept");
+  check(round(Reply::kRefused, port), "exception_raise: refused");
+  check(round(Reply::kShort, port), "exception_raise: a reply too short for a return code");
+  check(round(Reply::kLongCount, port), "exception_raise: a count past the reply's end");
+  check(round(Reply::kOtherFlavor, port), "exception_raise: a state of another flavor");
+  check(round(Reply::kOtherId, port), "exception_raise: a reply to something else");
+  check(round(Reply::kDropped, port), "exception_raise: the reply right destroyed");
+  check(round(Reply::kPortGone, port), "exception_raise: the handler's port ends with the request in it");
+  int64_t code[2] = {1, 0};
+  uint32_t state[kWords] = {};
+  check(!ipc::exception_raise(0, 77, 1, code, state), "exception_raise: a dead handler is passed over");
+  check(set(0) && !ipc::exception_has_handler(0, 1), "exception_raise: the handler taken away");
+}
+
 // Host/task/thread exception port storage, atomic swap, spawn inheritance, and cleanup.
 static void exception_ports_lifecycle() {
   constexpr uint32_t kBadAccess = 1u << 1;  // EXC_MASK_BAD_ACCESS
@@ -2342,6 +2496,7 @@ int main(int argc, char** argv) {
         "terminated waiter releases the eventlink claim");
   ipc::eventlink_destroy(ends[0]);
   ipc::port_deallocate(ends[1]);
+  exception_raise_task_ends();
   blocked_receiver_wakes();
   blocked_receiver_round_trip();
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
@@ -4650,6 +4805,7 @@ int main(int argc, char** argv) {
   dead_send_once_after_reuse();
   qlimit_and_send_timeout();
   exception_ports_lifecycle();
+  exception_raise_replies();
   // Voucher transport (msgh_voucher_port / MACH_RCV_VOUCHER).
   {
     uint32_t dest = ipc::port_allocate(1);
