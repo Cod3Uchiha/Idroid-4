@@ -785,7 +785,9 @@ static void check_suspend_signal_rate() {
 }
 
 // A caller that is itself to end (exec, thread_terminate) does not wait on for another thread, and
-// takes back its own suspend only. A second caller then still gets the thread to stop.
+// takes back its own suspend only: not a newer one, made after the thread was resumed meanwhile.
+// thread_get_state and a thread_terminate that fails do the same with theirs. A second caller then
+// still gets the thread to stop.
 static void check_ending_suspender() {
   constexpr uint32_t kPort = 0x5c09;
   static std::atomic<ThreadHost*> target;
@@ -794,6 +796,9 @@ static void check_ending_suspender() {
   if (create_host_thread(&t, nullptr, [](void*) -> void* {
         ThreadHost* th = thread_prepare();
         sigset_t held;
+        sigemptyset(&held);
+        sigaddset(&held, kTerminateSignal);
+        pthread_sigmask(SIG_BLOCK, &held, nullptr);  // no handler is installed here
         sigemptyset(&held);
         sigaddset(&held, kSuspendSignal);
         pthread_sigmask(SIG_BLOCK, &held, nullptr);
@@ -816,6 +821,7 @@ static void check_ending_suspender() {
   const uint32_t was = ipc::owned_thread;
   ipc::owned_thread = kPort;
   struct Caller {
+    int (*call)() = [] { return thread_suspend_port(kPort); };
     std::atomic<ThreadHost*> th{nullptr};
     std::atomic<int> answer{-1};
     pthread_t t;
@@ -824,7 +830,7 @@ static void check_ending_suspender() {
     if (create_host_thread(&c.t, nullptr, [](void* p) -> void* {
           auto* c = static_cast<Caller*>(p);
           c->th = thread_prepare();
-          c->answer = thread_suspend_port(kPort);
+          c->answer = c->call();
           thread_retire();
           return nullptr;
         }, &c) != 0)
@@ -838,12 +844,23 @@ static void check_ending_suspender() {
     pthread_join(c.t, nullptr);
   };
 
-  Caller undone, first, second;
+  Caller undone, old, fresh, first, second;
   start(undone);
   while (count() != 1) usleep(1000);
   check(thread_resume_port(kPort) == 0 && count() == 0, "another thread resumes the thread meanwhile");
   end(undone);
   check(count() == 0, "a suspend already undone is not taken back again");
+  __atomic_store_n(&target.load()->suspend_count, 0, __ATOMIC_SEQ_CST);
+
+  start(old);
+  while (count() != 1) usleep(1000);
+  thread_resume_port(kPort);
+  start(fresh);
+  while (count() != 1) usleep(1000);
+  end(old);
+  check(count() == 1, "a caller that gives up leaves a newer suspend alone");
+  end(fresh);
+  check(count() == 0, "the newer suspend's own caller takes it back");
   __atomic_store_n(&target.load()->suspend_count, 0, __ATOMIC_SEQ_CST);
 
   start(first);
@@ -856,6 +873,36 @@ static void check_ending_suspender() {
   pthread_join(second.t, nullptr);
   check(signalled.load() == 1 && second.answer.load() == 0,
         "the second caller stops the thread when the first has given up");
+
+  // The same with the suspends of thread_get_state (which succeeds) and thread_terminate (which
+  // fails, as the thread does not end within its second).
+  auto stands = [](int32_t in_call) {
+    __atomic_store_n(&target.load()->call_state, in_call, __ATOMIC_SEQ_CST);
+  };
+  for (const bool state : {true, false}) {
+    stands(0);
+    __atomic_store_n(&target.load()->suspend_count, 0, __ATOMIC_SEQ_CST);
+    Caller other, newer;
+    if (state)
+      other.call = [] {
+        uint32_t st[68] = {}, n = 68;
+        return thread_get_state_port(kPort, 6, st, &n);
+      };
+    else
+      other.call = [] { return thread_terminate_port(kPort); };
+    start(other);
+    while (count() != 1) usleep(1000);
+    thread_resume_port(kPort);
+    start(newer);
+    while (count() != 1) usleep(1000);
+    if (state) stands(1);
+    pthread_join(other.t, nullptr);
+    stands(1);
+    pthread_join(newer.t, nullptr);
+    check(other.answer.load() == (state ? 0 : 5) && newer.answer.load() == 0 && count() == 1,
+          state ? "thread_get_state leaves a newer suspend alone"
+                : "a thread_terminate that fails leaves a newer suspend alone");
+  }
   __atomic_store_n(&target.load()->suspend_count, 0, __ATOMIC_SEQ_CST);
   step = 2;
   pthread_join(t, nullptr);

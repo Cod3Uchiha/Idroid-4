@@ -99,6 +99,8 @@ struct ThreadHost {
   // Per-thread POSIX cancellation flags (XNU bsd/sys/user.h uthread.uu_flag:
   // UT_NOTCANCELPT, UT_CANCEL, UT_CANCELED, UT_CANCELDISABLE). Atomic accesses.
   uint32_t cancel_flags;
+  // How often suspend_count has come back to 0. Under RetiredHold; only compared for equality.
+  uint32_t suspend_zeros;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
