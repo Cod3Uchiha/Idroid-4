@@ -837,10 +837,10 @@ invalidates the command buffer.
 In the Settings transition on Adreno 750 a pass can need ten or more of
 these boundaries. After GPU completion and a successful pool reset, a warm
 recorder that used a secondary for a restart or a later drawing subpass
-keeps up to ten extra secondary command buffers across shorter recordings.
-Only a resumed fetch can increase this allowance. A primary-only recording
-can keep the buffers without resetting the unused secondary pool. A cold
-reset drops the extras and the device-wide idle trim still counts them.
+keeps up to ten extra secondary command buffers across shorter runs of
+secondaries. Only a resumed fetch can increase this allowance. A primary-only
+recording drops the extras without resetting the unused secondary pool.
+A cold reset drops them too. The device-wide idle trim still counts them.
 
 On Arm's proprietary driver the primary pool releases memory
 at the next reset after 64 dynamic renderings. The encoder counts each

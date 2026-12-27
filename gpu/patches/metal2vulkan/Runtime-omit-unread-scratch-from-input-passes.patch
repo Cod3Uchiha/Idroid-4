@@ -35,10 +35,10 @@ Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
  7 files changed, 409 insertions(+), 101 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 7063ff2ef3ce14209bffcb3e00e027a26df7b3ef..01d2a0b9dd5c27dd2ddd74a701a3143c19c5f19b 100644
+index 5fca6fdf261b7fc77c2071d36a71ffeca9e2dcb8..2024eaa546245b3304c5fa9a2555e0563718dca6 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -3790,10 +3790,16 @@ same colour with the larger mantissas.
+@@ -3791,10 +3791,16 @@ same colour with the larger mantissas.
    textures with other usages or views, or after a transient allocation fallback, it holds device
    memory, a Private texture's image, where Metal's on an Apple GPU holds none: Metal keeps its
    contents in tile memory for its render pass. A pass with persistent output can also omit
@@ -59,7 +59,7 @@ index 7063ff2ef3ce14209bffcb3e00e027a26df7b3ef..01d2a0b9dd5c27dd2ddd74a701a3143c
    may then need backing. An uninterrupted colour resolve can omit the final store of the
    transient colours, depth and stencil (Render encoders below). Each non-transient memoryless
    texture alive holds its image's bytes. At 1920 x 1080, one sample and `RenderTarget`
-@@ -9335,8 +9341,8 @@ cache is answered compile-required on both.
+@@ -9336,8 +9342,8 @@ cache is answered compile-required on both.
    streams of guest programs begin 5.74 and 4.72 passes a frame with a `DontCare` store (6,401 of
    80,906 passes over 1,115 frames, 7.9%, and 4,886 of 73,212 over 1,036 frames, 6.7%); each of
    those passes stores one colour attachment and does not care about a second one or its stencil
@@ -688,7 +688,7 @@ index c7fb385e56a2a6c91da97368adbaa309d74c8d54..850a2fd27f802fa2913fe798726233c8
          colors,
          inputs: input_refs,
 diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-index d8cb61cd06872a27af534f6dfba05f1177384e11..4ba65d86e2d99a4182ac8cd45c08b4d64c3cce15 100644
+index dddefbdd9d46ea894bc0cbdd17883831fa162e4c..71c78bae28cf2210a7e254a1bc7d2484861d5bca 100644
 --- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
 @@ -3199,7 +3199,9 @@ mod on_device {
