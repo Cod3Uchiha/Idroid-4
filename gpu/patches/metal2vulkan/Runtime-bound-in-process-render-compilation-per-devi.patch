@@ -14,10 +14,10 @@ Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
  3 files changed, 24 insertions(+), 3 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..b646004a007837e16f3cebd135e5023ba294c6b3 100644
+index 23e45e040530da2ff4a548ecf863768db74cc83e..a4f55a9ded3608969890d64a9a6e0e18934fcb28 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -755,6 +755,10 @@ pub(crate) struct Core {
+@@ -759,6 +759,10 @@ pub(crate) struct Core {
      pub(crate) caches: Caches,
      /// [`DeviceOptions::stage_memory_ceiling`], kept with a memory breach and compared at a make.
      pub(crate) stage_memory_ceiling: u64,
@@ -28,7 +28,7 @@ index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..b646004a007837e16f3cebd135e5023b
      /// [`DeviceOptions::host_memory_limit`], which each allocation that holds host memory is
      /// compared with ([`memory::allocate_spilling`]); the most a `u64` holds where it is `None`.
      pub(crate) host_memory_limit: u64,
-@@ -852,6 +856,10 @@ pub struct DeviceOptions {
+@@ -856,6 +860,10 @@ pub struct DeviceOptions {
      /// breach entry that holds no ceiling counts as kept under 0, the default, so on a device
      /// given 0 every memory breach refuses.
      pub stage_memory_ceiling: u64,
@@ -39,7 +39,7 @@ index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..b646004a007837e16f3cebd135e5023b
      /// No Metal counterpart: the most bytes the runtime holds in host memory at once for the
      /// pool's Shared allocations and for Private memory that spilled out of the Private memory
      /// type, a block's allocation or a texture's own
-@@ -1709,6 +1717,14 @@ impl Device {
+@@ -1722,6 +1730,14 @@ impl Device {
              translator,
              caches,
              stage_memory_ceiling: options.stage_memory_ceiling,
