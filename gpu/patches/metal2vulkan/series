@@ -99,3 +99,4 @@ Runtime-skip-unused-memoryless-colours-across-restar.patch
 Runtime-order-framebuffer-fetches-in-drawing-subpass.patch
 Refresh-the-runtime-API-signatures.patch
 Runtime-preserve-single-subpass-scratch-clears-and-r.patch
+Runtime-version-the-framebuffer-fetch-command-stream.patch
