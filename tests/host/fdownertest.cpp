@@ -10,7 +10,7 @@
 int main() {
   // From XNU's sys/filio.h and sys/fcntl.h.
   enum : uint64_t { fioasync = 0x8004667d, fiosetown = 0x8004667c, fiogetown = 0x4004667b };
-  enum { f_getown = 5, f_setown = 6 };
+  enum { f_getown = 5, f_setown = 6, f_setnosigpipe = 73, f_getnosigpipe = 74 };
   start("fdowner");
   const uint64_t mem = guest_pages(16384);
   int* m = reinterpret_cast<int*>(mem);
@@ -54,6 +54,7 @@ int main() {
   close(probe);
   const long long udp = result(call(B_socket, 2, SOCK_DGRAM, 0));
   expect("F_SETOWN of a UDP socket", result(call(B_fcntl, udp, f_setown, self)), 0);
+  expect("F_SETNOSIGPIPE of it", result(call(B_fcntl, udp, f_setnosigpipe, 1)), 0);
   uint8_t* address = reinterpret_cast<uint8_t*>(mem + 64);
   address[0] = 16, address[1] = 2, address[3] = 53, address[4] = 127, address[7] = 1;
   expect("connect to a private port nobody has", result(call(B_connect, udp, mem + 64, 16)), -61 /*ECONNREFUSED*/);
@@ -62,5 +63,6 @@ int main() {
   getsockopt(static_cast<int>(udp), SOL_SOCKET, SO_DOMAIN, &domain, &size);
   expect("the host's socket is a local one", domain, AF_UNIX);
   expect("its owner after a connect", result(call(B_fcntl, udp, f_getown)), self);
+  expect("its F_SETNOSIGPIPE after a connect", result(call(B_fcntl, udp, f_getnosigpipe)), 1);
   return finish();
 }
