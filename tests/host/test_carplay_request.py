@@ -838,6 +838,15 @@ public class FailedJoinReplay {
         CarPlay.approve(activeSession);
         ConnectivityManager.NetworkCallback activeCb = app.cm.callback;
         check(activeCb != null && app.cm.registered.contains(activeCb), "active request was not registered");
+        android.net.Network wifi = new android.net.Network();
+        activeCb.onAvailable(wifi);
+        activeCb.onCapabilitiesChanged(wifi, new android.net.NetworkCapabilities());
+        activeCb.onLinkPropertiesChanged(wifi, new android.net.LinkProperties());
+        CarPlay.Link activeRoute = CarPlay.route();
+        android.net.wifi.WifiManager wm = app.getSystemService(android.net.wifi.WifiManager.class);
+        check(activeRoute != null && activeRoute.session == activeSession, "active route was not published");
+        check(wm.lastMulticastLock != null && wm.lastMulticastLock.isHeld(), "multicast lock was not acquired");
+        check(!active.requestSpent(), "active handoff must not be spent");
 
         // 8 non-ASCII UTF-8 characters (16 bytes): accepted by BluetoothHandoff.text() and
         // CarPlay.join() length check, then rejected by WifiNetworkSpecifier.Builder.
@@ -847,21 +856,29 @@ public class FailedJoinReplay {
         BluetoothHandoff.Target incoming = CarPlay.handoffTarget();
         incoming.handoff("BAD-CAR", nonAscii, "192.0.2.2", 7000);
         check(CarPlay.requestSession() == activeSession, "failed retryStep=0 join cleared active session");
+        check(CarPlay.route() == activeRoute, "failed retryStep=0 join cleared active route");
+        check(wm.lastMulticastLock.isHeld(), "failed retryStep=0 join released multicast lock");
         check(app.cm.registered.contains(activeCb), "failed retryStep=0 join released active callback");
-        check(active.joining(), "failed retryStep=0 join detached active handoff");
-        check(!incoming.joining(), "failed retryStep=0 join attached incoming handoff");
+        check(active.joining() && !active.requestSpent(), "failed retryStep=0 join detached active handoff");
+        check(!incoming.joining() && incoming.requested() && incoming.requestSpent(),
+                "failed retryStep=0 handoff must be marked spent");
 
         // Build failure on a new SSID with retryStep=0 must also preserve active.
-        CarPlay.handoffTarget().handoff("THROW-BUILD", "pass1234", "192.0.2.3", 7000);
+        BluetoothHandoff.Target buildFail = CarPlay.handoffTarget();
+        buildFail.handoff("THROW-BUILD", "pass1234", "192.0.2.3", 7000);
         check(CarPlay.requestSession() == activeSession, "build failure on new SSID cleared active session");
+        check(CarPlay.route() == activeRoute, "build failure on new SSID cleared active route");
+        check(wm.lastMulticastLock.isHeld(), "build failure on new SSID released multicast lock");
         check(app.cm.registered.contains(activeCb), "build failure on new SSID released active callback");
+        check(buildFail.requested() && buildFail.requestSpent(), "build failure handoff must be marked spent");
 
         // After replacing request with next, a failure in WifiLink.refresh() must release next.
         WifiLink.failNextRefresh = true;
         BluetoothHandoff.Target next = CarPlay.handoffTarget();
         next.handoff("NEXT-CAR", "pass5678", "192.0.2.4", 7000);
         check(CarPlay.requestSession() == 0, "post-install refresh failure left broken request active");
-        check(!next.joining(), "post-install refresh failure left next handoff joined");
+        check(!next.joining() && next.requestSpent(), "post-install refresh failure left next handoff joined");
+        check(active.requestSpent(), "replaced handoff must be marked spent");
 
         // retryStep > 0 failure on the active handoff itself must release it (matching join() guard).
         Handler.delayed.clear();
@@ -882,7 +899,7 @@ public class FailedJoinReplay {
                 "retryStep>0 build was not attempted");
         check(CarPlay.requestSession() == 0, "retryStep>0 failure on active handoff kept stale session");
         check(!app.cm.registered.contains(retryCb), "retryStep>0 failure did not unregister active callback");
-        check(!retry.joining(), "retryStep>0 failure left retry handoff joining");
+        check(!retry.joining() && retry.requestSpent(), "retryStep>0 failure left retry handoff joining");
 
         CarPlay.stop();
     }

@@ -238,10 +238,18 @@ final class CarPlay {
             join(this, ssid, passphrase, peer, hidden, security, channel, 0);
             // Other threads read this together with requestSession(), so it
             // must not become true before join() has stored the request.
-            requested = true;
+            synchronized (joinLock) {
+                requested = true;
+            }
         }
 
         @Override public boolean requested() { return requested; }
+
+        @Override public boolean requestSpent() {
+            synchronized (joinLock) {
+                return requested && (joined == null || !joined.active());
+            }
+        }
 
         @Override public boolean joining() {
             synchronized (joinLock) {
