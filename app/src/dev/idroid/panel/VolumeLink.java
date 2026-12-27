@@ -30,9 +30,10 @@ final class VolumeLink {
     private final Listener listener;
     private final Runnable onConnected;  // optional: the answer said before a record is read
     private final LinkedBlockingQueue<Float> outgoing = new LinkedBlockingQueue<>();
+    private final Object lock = new Object();
     private volatile boolean running = true;
     private volatile LocalSocket socket;
-    private volatile Thread writer;
+    private Thread writer;
     private Thread thread;
 
     VolumeLink(String socketPath, Listener listener) {
@@ -51,19 +52,37 @@ final class VolumeLink {
     }
 
     void start() {
-        thread = new Thread(this::run, "volume-link");
-        thread.start();
+        synchronized (lock) {
+            if (!running) return;
+            thread = new Thread(this::run, "volume-link");
+            thread.start();
+        }
     }
 
     void stop() {
-        running = false;
-        LocalSocket s = socket;
-        if (s != null) {
-            try { s.close(); } catch (IOException ignored) { }
+        LocalSocket s;
+        Thread w;
+        Thread t;
+        synchronized (lock) {
+            running = false;
+            s = socket;
+            socket = null;
+            w = writer;
+            writer = null;
+            t = thread;
+            thread = null;
         }
-        Thread w = writer;
+        if (s != null) {
+            closeSocket(s);
+        }
         if (w != null) w.interrupt();
-        if (thread != null) thread.interrupt();
+        if (t != null) t.interrupt();
+    }
+
+    private static void closeSocket(LocalSocket s) {
+        try { s.shutdownInput(); } catch (IOException ignored) { }
+        try { s.shutdownOutput(); } catch (IOException ignored) { }
+        try { s.close(); } catch (IOException ignored) { }
     }
 
     private void run() {
@@ -75,12 +94,18 @@ final class VolumeLink {
             try {
                 s.connect(new LocalSocketAddress(path, LocalSocketAddress.Namespace.FILESYSTEM));
                 attempt = 0;
-                socket = s;
-                outgoing.clear();  // a step of a link that went is not this link's
+                synchronized (lock) {
+                    if (!running) return;
+                    socket = s;
+                    outgoing.clear();  // a step of a link that went is not this link's
+                }
                 if (onConnected != null) onConnected.run();
-                w = new Thread(() -> write(s), "volume-link-out");
-                writer = w;
-                w.start();
+                synchronized (lock) {
+                    if (!running || socket != s) return;
+                    w = new Thread(() -> write(s), "volume-link-out");
+                    writer = w;
+                    w.start();
+                }
                 DataInputStream in = new DataInputStream(new LocalSocketInput(s.getInputStream()));
                 while (running) {
                     in.readFully(record);
@@ -93,13 +118,16 @@ final class VolumeLink {
             } catch (IOException e) {
                 // Not up yet, or gone: try again.
             } finally {
-                socket = null;
-                if (w != null) {
-                    if (writer == w) writer = null;
-                    w.interrupt();
+                Thread toInterrupt;
+                synchronized (lock) {
+                    if (socket == s) socket = null;
+                    toInterrupt = w;
+                    if (w != null && writer == w) writer = null;
                 }
-                try { s.close(); } catch (IOException ignored) { }
+                if (toInterrupt != null) toInterrupt.interrupt();
+                closeSocket(s);
             }
+            if (!running) return;
             try {
                 Thread.sleep(BootWait.retryDelayMs(attempt++, 500));
             } catch (InterruptedException e) {
