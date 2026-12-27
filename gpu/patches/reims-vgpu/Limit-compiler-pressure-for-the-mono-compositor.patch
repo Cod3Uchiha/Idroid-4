@@ -13,7 +13,7 @@ Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
  2 files changed, 12 insertions(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index c3bb64cb789bd05ea088e4d8fd06b7c19df7fdc5..ba81e0e4beaf33f259d1e182518ba226a9430fef 100644
+index 00c8729c40501f438df6e369a26fa0a7044caf77..838ed4a23f23835234e70c9d09e09dffedc1b35d 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 @@ -3229,6 +3229,12 @@ pub(crate) fn shared_options(
