@@ -39,8 +39,23 @@ let fileIO = NonBlockingFileIO(threadPool: filePool)
 let hub = APIEventHub()
 let eventPublisher = GuestEventPublisher(hub: hub)
 
-do {
-    let server = try ServerBootstrap(group: group)
+// Run boot-time bootstrap maintenance asynchronously off the server bind
+// path so Android's control probe connects immediately and bootstrap daemons
+// still load even if the control socket bind retries.
+let startupQueue = DispatchQueue(label: "dev.idroid.daemon.startup", qos: .userInitiated)
+startupQueue.async {
+    GuestIrisinInstaller.refreshBootstrapOnStartup()
+}
+
+// Keep the HTTP/WebSocket control server isolated from the host bridges
+// (DNS/configd, IPA/inbox/clipboard, location, cellular): bind failures or
+// unexpected socket closes retry with backoff instead of exiting the process.
+let apiServerQueue = DispatchQueue(label: "dev.idroid.daemon.api-server", qos: .userInitiated)
+
+func startAPIServer(attempt: Int) {
+    _ = eventPublisher
+    _ = mkdir(daemonDir, 0o755)
+    let bootstrap = ServerBootstrap(group: group)
         .serverChannelOption(ChannelOptions.backlog, value: 128)
         .childChannelInitializer { channel in
             let http = GuestHyperTextHandler(hub: hub, fileIO: fileIO)
@@ -97,30 +112,32 @@ do {
                 withServerUpgrade: (upgraders: [upgrader], completionHandler: { _ in }),
             ).flatMap { channel.pipeline.addHandler(http) }
         }
-        .bind(unixDomainSocketPath: daemonSocketPath, cleanupExistingSocketFile: true)
-        .wait()
-    _ = chmod(daemonSocketPath, 0o660)
-    try server.pipeline.addHandler(GuestAcceptErrorLogger()).wait()
-    NSLog("idroid-daemon: HTTP/WebSocket API listening on %@", daemonSocketPath)
 
-    // Run boot-time bootstrap maintenance asynchronously off the server bind
-    // path so Android's control probe connects immediately.
-    let startupQueue = DispatchQueue(label: "dev.idroid.daemon.startup", qos: .userInitiated)
-    startupQueue.async {
-        GuestIrisinInstaller.refreshBootstrapOnStartup()
-    }
-
-    server.closeFuture.whenComplete { _ in
-        DispatchQueue.main.async {
-            try? group.syncShutdownGracefully()
-            try? filePool.syncShutdownGracefully()
-            _ = eventPublisher
-            exit(0)
+    do {
+        let server = try bootstrap
+            .bind(unixDomainSocketPath: daemonSocketPath, cleanupExistingSocketFile: true)
+            .wait()
+        _ = chmod(daemonSocketPath, 0o660)
+        try server.pipeline.addHandler(GuestAcceptErrorLogger()).wait()
+        NSLog("idroid-daemon: HTTP/WebSocket API listening on %@", daemonSocketPath)
+        server.closeFuture.whenComplete { result in
+            NSLog("idroid-daemon: HTTP/WebSocket API listener closed (%@); restarting", String(describing: result))
+            apiServerQueue.asyncAfter(deadline: .now() + 1.0) {
+                startAPIServer(attempt: 1)
+            }
+        }
+    } catch {
+        let delay = min(pow(2.0, Double(min(attempt - 1, 5))), 30.0)
+        NSLog("idroid-daemon: HTTP/WebSocket API bind failed (attempt %d): %@; retrying in %.0fs",
+              attempt, String(describing: error), delay)
+        apiServerQueue.asyncAfter(deadline: .now() + delay) {
+            startAPIServer(attempt: attempt + 1)
         }
     }
-} catch {
-    NSLog("idroid-daemon: HTTP/WebSocket API failed: %@", String(describing: error))
-    exit(1)
+}
+
+apiServerQueue.async {
+    startAPIServer(attempt: 1)
 }
 
 // Keep the main run loop alive for UIPasteboard, XPC/dispatch main-queue

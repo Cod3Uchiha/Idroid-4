@@ -185,9 +185,68 @@ enum GuestIrisinInstaller {
             }
             try files.removeItem(atPath: removal.physicalPath)
         }
+        if layout == "rootless" {
+            cleanupLegacyRootlessApps()
+        }
         if removal.isSymlink {
             try files.removeItem(at: rootURL)
         }
+    }
+
+    /// Legacy iDroid (`idroid-installd`) copied `/var/jb/Applications/*.app` into
+    /// container directories recorded in `/private/var/idroid/jb-apps.plist`.
+    /// Unregister and delete those copies when removing a rootless bootstrap so
+    /// switching to RootHide does not collide on existing bundle registrations.
+    private static func cleanupLegacyRootlessApps() {
+        let plistPath = "/private/var/idroid/jb-apps.plist"
+        var info = stat()
+        guard lstat(plistPath, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            return
+        }
+        guard let entries = NSDictionary(contentsOfFile: plistPath) as? [String: Any] else {
+            try? FileManager.default.removeItem(atPath: plistPath)
+            return
+        }
+        let files = FileManager.default
+        let allowedPrefixes = [
+            "/private/var/containers/Bundle/Application/",
+            "/var/containers/Bundle/Application/",
+        ]
+        for (bundleID, raw) in entries {
+            let containerPath: String?
+            let appName: String?
+            if let dict = raw as? [String: Any] {
+                containerPath = dict["container"] as? String
+                appName = dict["app"] as? String
+            } else if let str = raw as? String {
+                containerPath = str
+                appName = nil
+            } else {
+                continue
+            }
+            guard let containerPath,
+                  allowedPrefixes.contains(where: { containerPath.hasPrefix($0) }),
+                  !containerPath.contains("..")
+            else { continue }
+            var appPaths: [String] = []
+            if let appName, appName.hasSuffix(".app"), !appName.contains("/") {
+                appPaths.append(containerPath + "/" + appName)
+            } else if let children = try? files.contentsOfDirectory(atPath: containerPath) {
+                for child in children where child.hasSuffix(".app") {
+                    appPaths.append(containerPath + "/" + child)
+                }
+            }
+            for appPath in appPaths where files.fileExists(atPath: appPath) {
+                do {
+                    _ = try unregisterApp(appPath, force: true)
+                } catch {
+                    NSLog("idroid-daemon: legacy app unregister failed for %@ (%@): %@",
+                          bundleID, appPath, String(describing: error))
+                }
+                try? files.removeItem(atPath: appPath)
+            }
+        }
+        try? files.removeItem(atPath: plistPath)
     }
 
     /// A RootHide root must be a physical directory; only rootless `/var/jb`
