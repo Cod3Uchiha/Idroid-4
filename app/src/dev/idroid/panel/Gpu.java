@@ -864,7 +864,7 @@ final class Gpu {
 
         static RefreshMode current(Context c) {
             String saved = WatchSettings.string(c, PREF, null);
-            if (saved == null) return WatchSettings.flag(c, LEGACY_CAP_60, false) ? HZ60 : AUTO;
+            if (saved == null) return HZ60;
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
         }
