@@ -471,12 +471,25 @@ int copy_data(int in, int out, const struct stat& st, CloneScratch& scratch) {
   const off_t size = st.st_size;
   const bool sparse = size >= 1 << 16 && st.st_blocks < size / 512;
   bool by_kernel = true;
+  off_t copied = 0;  // the end of what was written
   for (off_t at = 0; at < size;) {
     off_t end = size;
+    bool found = false;  // by a search that told data from holes
     if (sparse) {
       const off_t data = lseek(in, at, SEEK_DATA);
-      if (data < 0 && errno == ENXIO) break;  // nothing but a hole to the end
+      if (data < 0 && errno == ENXIO) {
+        // Nothing but a hole to the end, or another thread or process cut the source short: the
+        // clone goes as far as the source does now. Searched again after its size was taken, and
+        // the size compared once more, or data written in between would be missing.
+        struct stat now, again;
+        if (fstat(in, &now) != 0) return d::err(errno);
+        if (lseek(in, at, SEEK_DATA) >= 0) continue;
+        if (fstat(in, &again) != 0) return d::err(errno);
+        if (again.st_size != now.st_size) continue;
+        return ftruncate(out, std::max(copied, std::min(size, now.st_size))) != 0 ? d::err(errno) : 0;
+      }
       if (data >= 0) {
+        found = true;
         at = data;
         const off_t hole = lseek(in, at, SEEK_HOLE);
         if (hole > at && hole < size) end = hole;
@@ -503,11 +516,15 @@ int copy_data(int in, int out, const struct stat& st, CloneScratch& scratch) {
       }
       if (n < 0 && errno == EINTR) continue;
       if (n < 0) return d::err(errno);
-      if (n == 0) return 0;  // cut short meanwhile
-      at += n;
+      if (n == 0) {  // cut short meanwhile
+        if (!found) return 0;
+        by_kernel = false;  // read() knows the end for certain, so the search cannot go round for ever
+        break;
+      }
+      copied = at += n;
     }
   }
-  return sparse && ftruncate(out, size) != 0 ? d::err(errno) : 0;
+  return copied < size && ftruncate(out, size) != 0 ? d::err(errno) : 0;  // a hole at the end
 }
 
 int clone_entry(char* src, char* dst, bool own, bool copy_acl, CloneScratch& scratch, int depth) {
