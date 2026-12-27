@@ -3,7 +3,8 @@
 
 The device raises a completion ring's interrupt only where the guest armed the ring. Of a
 completion that comes while the guest is awake the host hears by the guest's retire, or by the
-completed_seqno in the ring.
+completed_seqno in the ring. A buffer that fails at once finishes ahead of earlier ones of its
+queue, and says nothing of them.
 """
 import os
 from pathlib import Path
@@ -29,13 +30,16 @@ PREAMBLE = r"""
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string>
 #include <thread>
 #include <vector>
 #include "gpu/host/queue_waiters.hpp"
@@ -53,8 +57,19 @@ void store64(volatile uint8_t* at, uint64_t v) { __atomic_store_n(reinterpret_ca
 uint64_t load64(volatile uint8_t* at) { return __atomic_load_n(reinterpret_cast<volatile uint64_t*>(at), __ATOMIC_ACQUIRE); }
 void say(const char* line, ...) { fputs(line, stderr); fputc(10, stderr); }
 bool peer_gone(int) { return false; }
-struct Queue { struct { uint64_t obj_id = 0, complete_offset = 0; } create; uint64_t completed = 0; };
-struct Client { uint64_t context = 1; std::vector<Queue> queues; };
+constexpr bool g_trace = false, g_verbose = false;
+constexpr uint32_t RGFX_RING_HEADER_SIZE = 64, RGFX_EVT_CB_COMPLETE = 5, RGFX_EVT_CB_SUBMITTED = 6,
+                   RGFX_EVT_CB_SCHEDULED = 7, RGFX_CB_OK = 0;
+struct RgfxMsgHeader { uint32_t type, size; uint64_t seqno; };
+struct RgfxCbComplete { RgfxMsgHeader header; uint32_t status, error_code; uint64_t gpu_start_ns, gpu_end_ns; };
+template <class... A> std::string format_log(const char*, A...) { return {}; }
+double trace_now_ms() { return 0; }
+struct Queue {
+  struct { uint64_t obj_id = 0, complete_offset = 0, complete_data_size = 0; } create;
+  uint64_t last_producer = 0, completed = 0;
+  std::set<uint64_t> ahead;
+};
+struct Client { uint64_t context = 1; std::string name; std::vector<Queue> queues; };
 struct SurfaceBlock {
   uint64_t offset = 0, serial = 1, cpu_gen = 0;
   bool making = false, releasing = false, syncing = false, written = false;
@@ -70,6 +85,11 @@ struct Host {
   uint64_t region_words[8] = {};
   volatile uint8_t* region_ = reinterpret_cast<volatile uint8_t*>(region_words);
   uint64_t surface_locks_ = 0, surface_downloads_ = 0;
+  std::mutex trace_lock_;
+  uint64_t trace_base_ns_ = 0;
+  std::map<std::pair<uint64_t, uint64_t>, std::string> posted_text_;
+  template <class... A> void note_delivery(A&&...) {}
+  template <class... A> void note_gpu_time(A&&...) {}
   uint32_t surface_waits_out_ = 0, surface_downloads_refused_ = 0, surface_retire_waiters_ = 0;
   template <class M, class Gone>
   int32_t post(const M&, unsigned, std::vector<uint8_t>*, void*, Gone) { return kIOReturnSuccess; }
@@ -122,6 +142,56 @@ int main() {
   const auto from = std::chrono::steady_clock::now();
   assert(h.surface_lock(-1, 7, true) == kIOReturnSuccess);
   assert(std::chrono::steady_clock::now() - from < std::chrono::milliseconds(80));
+
+  // Buffer `next` fails at once while `next - 1` runs. Its completion is no word of the earlier
+  // one's, whether the retire tells of it or, where the guest sleeps, the ring's record.
+  uint64_t next = 13;
+  auto fails = [&](bool by_record) {
+    if (!by_record) return (void)h.retire(c, kQueue, next);
+    alignas(8) static uint8_t ring[RGFX_RING_HEADER_SIZE + 64];
+    const RgfxCbComplete record{{RGFX_EVT_CB_COMPLETE, sizeof record, next}, 1, 0, 0, 0};
+    memcpy(ring + RGFX_RING_HEADER_SIZE, &record, sizeof record);
+    std::lock_guard<std::mutex> hold(h.lock_);
+    Queue& q = c.queues[0];
+    q.create.complete_data_size = 64, q.last_producer = 0;
+    h.queue_waiters_.completed(kQueue, h.note_completed(c, q, ring, sizeof record, nullptr));
+  };
+  enum Case { kEarlierAlone, kBoth, kBefore };
+  for (bool by_record : {false, true})
+    for (Case which : {kEarlierAlone, kBoth, kBefore}) {
+      // The lock waits for the earlier buffer alone, or for both; or comes after the failure.
+      h.surface_writes_.add(b.writes, kQueue, next - 1);
+      if (which != kEarlierAlone) h.surface_writes_.add(b.writes, kQueue, next);
+      if (which == kBefore) fails(by_record);
+      b.written = true, done = false;
+      std::thread reader([&] { assert(h.surface_lock(-1, 7, true) == kIOReturnSuccess); done = true; });
+      if (which != kBefore) {
+        assert(!within(50));
+        fails(by_record);
+      }
+      const bool early = within(250);
+      store64(h.region_ + 16, next - 1);
+      assert(h.retire(c, kQueue, next - 1) == kIOReturnSuccess);
+      const bool then = within(1500);
+      reader.join();
+      assert(!early && "a buffer that failed ahead ended the wait for an earlier one that still runs");
+      assert(then && "a CPU lock slept on after both had finished");
+      h.surface_writes_.forget(b.writes);
+      next += 3;
+    }
+  // The failed buffer's own write is waited for no longer.
+  h.surface_writes_.add(b.writes, kQueue, next);
+  b.written = true, done = false;
+  std::thread failed([&] { assert(h.surface_lock(-1, 7, true) == kIOReturnSuccess); done = true; });
+  assert(!within(50));
+  fails(false);
+  const bool let_go = within(1500);
+  failed.join();
+  assert(let_go && "a CPU lock slept on after the write it waits for had failed");
+  // What the queue completes later takes the failures along.
+  c.queues[0].ahead.insert(next + 1);
+  store64(h.region_ + 16, next + 2);
+  assert(h.retire(c, kQueue, next + 2) == kIOReturnSuccess && c.queues[0].ahead.empty());
 }
 """
 
@@ -129,9 +199,13 @@ int main() {
 class SurfaceRetire(unittest.TestCase):
     def test_retire_lets_the_waiting_cpu_lock_go_on(self):
         retire = block('      case kRgfxAccelMethodSurfaceRetire: {')
-        code = (PREAMBLE + block('  bool still_runs(') + block('  int32_t surface_lock(int fd,')
+        helpers = ''.join(block(s) for s in ('  bool still_runs(', '  bool finished_alone(',
+                                            '  uint64_t completed_through(', '  const Queue* queue_of(',
+                                            '  static bool finished(', '  uint64_t note_completed('))
+        code = (PREAMBLE + '  static constexpr size_t kAheadMost = 1024;\n' + helpers
+                + block('  int32_t surface_lock(int fd,')
                 + '\n  int32_t retire(Client& c, uint64_t queue, uint64_t seqno) {\n'
-                  '    (void)c;\n    const uint64_t in[2] = {queue, seqno};\n    const uint32_t n_in = 2;\n'
+                  '    const uint64_t in[2] = {queue, seqno};\n    const uint32_t n_in = 2;\n'
                   '    switch (kRgfxAccelMethodSurfaceRetire) {\n' + retire + '\n    }\n    return -1;\n  }\n' + TESTS)
         with tempfile.TemporaryDirectory() as temporary:
             binary = str(Path(temporary) / 'surface-retire')
