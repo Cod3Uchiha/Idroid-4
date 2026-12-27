@@ -186,7 +186,9 @@ final class BluetoothAttributes<T> {
         if (row.value != null) {
             if (write) return error(op, handle, 3);
             if (known.values.containsKey(handle)) return error(op, handle, 0x12);
-            discovered(row);
+            // The first part holds a whole declaration. A later one alone, or a
+            // refused offset, does not tell the guest what is declared.
+            if (offset == 0) discovered(row);
             return part(row, row.value);
         }
         int valueHandle = row.configuration ? handle - 1 : handle;

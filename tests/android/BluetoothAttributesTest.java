@@ -71,6 +71,20 @@ public final class BluetoothAttributesTest {
         check(att.pending() == null);
         check(att.request(bytes(8,2,0,3,0,3,40))[0] == 9);
         check(att.request(bytes(18,3,0,9)) == null && att.pending().target == second);
+
+        // Only the first part of a declaration, which holds all of it, is a discovery.
+        att = new BluetoothAttributes<>(cache);
+        att.service(service);
+        att.characteristic(id, 10, first);
+        att.characteristic(id, 10, second);
+        expect(att.request(bytes(12,2,0,6,0)), 1,12,2,0,7);
+        expect(att.request(bytes(18,3,0,9)), 1,18,3,0,18);
+        expect(att.request(bytes(12,2,0,1,0)), 13,3,0,25,42);
+        expect(att.request(bytes(12,2,0,5,0)), 13);
+        expect(att.request(bytes(18,3,0,9)), 1,18,3,0,18);
+        expect(att.request(bytes(12,2,0,0,0)), 13,10,3,0,25,42);
+        expect(att.request(bytes(12,2,0,5,0)), 13);
+        check(att.request(bytes(18,3,0,9)) == null && att.pending().target == first);
     }
 
     // Read a value the way an ATT client does: a full response asks for the next part.
