@@ -4045,11 +4045,29 @@ int main() {
       // can start a new recovery window when its successor is lost.
       {
         constexpr uint32_t kLost = 173, kTwice = 180, kHidden = 187, kQueued = 195, kExpired = 202;
+        // With just two replacements, the last producer can depend on
+        // the retry's release. A retry still on the host must stay pinned.
+        constexpr uint32_t kTail = 209, kHeld = 212;
+        static std::atomic<bool> tail_ready{false};
         static std::atomic<uint32_t> declined{0};
         static std::atomic<bool> released{false}, notified{false};
         static int missed_at = -1;  // both hooks run on the display thread
-        g_swap_wait_hook = [](uint64_t name, uint64_t value, uint32_t) {
+        g_swap_wait_hook = [](uint64_t name, uint64_t value, uint32_t timeout_ms) {
           const uint32_t first = declined.load();
+          if (name == 9 && (first == kTail || first == kHeld) && value == first + 2) {
+            std::unique_lock<std::mutex> lock(g_swap_test_lock);
+            auto retry_released = [&] {
+              return !g_swap_signaled.empty() && g_swap_signaled.back().first == 8 &&
+                     g_swap_signaled.back().second == 600 + first + 1;
+            };
+            auto& holds = g_swap_surf_holds[first + 1 - kSwapSurfBase];
+            if (first == kTail)
+              tail_ready = g_swap_test_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), retry_released) &&
+                           holds.load() == 0;
+            else
+              tail_ready = !retry_released() && holds.load() != 0;
+            return tail_ready.load();
+          }
           if (name != 9 || value != first + 1) return true;
           {
             std::lock_guard<std::mutex> lock(g_swap_test_lock);
@@ -4073,12 +4091,15 @@ int main() {
           if (surface == kHidden || surface == kExpired + 1)
             std::this_thread::sleep_for(std::chrono::milliseconds(120));
           const bool accepts = surface != declined.load() && surface != kTwice + 1 && surface != kTwice + 2 &&
-                               surface != kExpired + 1;
-          if (copied) *copied = accepts;
+                               surface != kExpired + 1 && surface != kTail + 1;
+          if (copied) *copied = accepts && surface != kHeld + 1;
           return accepts;
         };
         g_combined_swaps = true;
-        for (uint32_t first : {kLost, kTwice, kHidden, kQueued, kExpired}) {
+        for (uint32_t first : {kLost, kTwice, kHidden, kQueued, kExpired, kTail, kHeld}) {
+          const bool short_queue = first == kTail || first == kHeld;
+          const uint32_t last = first + (short_queue ? 2 : 6);
+          tail_ready = false;
           declined = first;
           released = false;
           // For kQueued the delay precedes the refusal, unlike a hidden display.
@@ -4086,19 +4107,24 @@ int main() {
           arm_block(block);
           check_child("enqueue blocker", sendFrame(block, block, 0x3008, 600 + block, 0x3009, block) == 0);
           check_child("present blocked", wait_blocked());
-          for (uint32_t s = block + 1; s <= first + 6; ++s)
+          for (uint32_t s = block + 1; s <= last; ++s)
             check_child("queue replacement", sendFrame(s, s, 0x3008, 600 + s, 0x3009, s) == 0);
           if (first == kQueued) std::this_thread::sleep_for(std::chrono::milliseconds(120));
           unblock();
           {
             std::unique_lock<std::mutex> lock(g_swap_test_lock);
             check_child("replacement copied", g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [&] {
-              return !g_swap_signaled.empty() && g_swap_signaled.back().second == 606 + first;
+              return !g_swap_signaled.empty() && g_swap_signaled.back().second == 600 + last;
             }));
             std::vector<uint32_t> attempts;
             for (uint32_t id : g_swap_presented)
               if (id >= first) attempts.push_back(id - first);
-            if (first == kHidden)
+            if (short_queue) {
+              check_child("retry and final swap attempted", attempts == std::vector<uint32_t>{0, 1, 2});
+              check_child(first == kTail ? "release refused retry before final producer wait"
+                                         : "retain host-held retry until replaced",
+                          tail_ready);
+            } else if (first == kHidden)
               check_child("no retry after hidden wait", attempts == std::vector<uint32_t>{0, 6});
             else if (first == kExpired)
               check_child("a later refusal cannot extend recovery", attempts == std::vector<uint32_t>{0, 1, 6});
@@ -4110,11 +4136,11 @@ int main() {
             std::vector<uint64_t> actual, expected;
             for (const auto& [port, value] : g_swap_signaled)
               if (port == 8 && value >= 600 + block) actual.push_back(value);
-            for (uint32_t s = block; s <= first + 6; ++s) expected.push_back(600 + s);
+            for (uint32_t s = block; s <= last; ++s) expected.push_back(600 + s);
             check_child("each release once and in order", actual == expected);
           }
-          bool holds_ok = wait_front(first + 6);
-          for (uint32_t s = block; s < first + 6; ++s) holds_ok &= holds_of(s) == 0;
+          bool holds_ok = wait_front(last);
+          for (uint32_t s = block; s < last; ++s) holds_ok &= holds_of(s) == 0;
           check_child("recovery keeps only the new front", holds_ok);
         }
         g_combined_swaps = false;

@@ -3333,13 +3333,18 @@ void* show_swaps(void*) {
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
     shown = std::move(swap.signals);
-    // And this swap's own, where the screen shows a copy of it the host's display made: a
-    // phone's panel scans the surface out until the next swap, this one does not. The
+    // Retire a refused retry now. Its queued replacement may be the last
+    // swap and need this release before its producer can finish. A surface
+    // still on the host stays pinned.
+    const bool refused_retry = superseded_evented && !copied && !g_front_on_host.load();
+    if (refused_retry) retire_front();
+    // A host copy also lets us release this swap's surfaces immediately.
+    // A phone's panel scans the surface out until the next swap, this one does not. The
     // compositor has two surfaces, and draws its next frame into the one the swap before
     // showed; freed only as this swap is shown, that frame could not start on the GPU until
     // this one's picture was whole, and the GPU stood idle between frames. Freed here, the
     // next frame is on the GPU's queue behind this one's.
-    if (copied) {
+    if (copied || refused_retry) {
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
     }
