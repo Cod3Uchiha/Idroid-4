@@ -1157,8 +1157,10 @@ int classify_copy_target(uint64_t dst, uint64_t size, CopyTarget* target, int* p
     visit_maps(dst, [&](uint64_t lo, uint64_t hi, uint64_t, int host_prot, bool shared, const char*) {
       if (lo > addr) return false;
       const uint64_t next = std::min(hi, end);
-      // A CoW snapshot keeps its pages read-only until they are written.
-      const bool writable = (host_prot & PROT_WRITE) || writable_cow_range(addr, next);
+      // A CoW snapshot or actively watched GPU Shared pool mapping keeps its host pages
+      // read-only until written while remaining logically writable.
+      const bool writable = (host_prot & PROT_WRITE) || writable_cow_range(addr, next) ||
+                            gpu::is_watched_writable(addr, next);
       if (!writable) {
         denied = addr;
         kr = mapping_access_failure(addr, host_prot);
@@ -2161,6 +2163,8 @@ void reset_lock_after_fork() {
 }
 
 int logical_prot(uint64_t addr, int host_prot) {
+  if (!(host_prot & PROT_WRITE) && gpu::is_watched_writable(addr, addr + 1))
+    host_prot |= PROT_WRITE;
   if (g_cow_count.load(std::memory_order_relaxed) == 0) return host_prot;
   LocalGuard lg;
   for (int i = 0; i < g_local_used; ++i) {
@@ -2171,6 +2175,7 @@ int logical_prot(uint64_t addr, int host_prot) {
 }
 
 bool uniform_logical_prot(uint64_t lo, uint64_t hi, int host_prot, int* out_prot) {
+  if (!(host_prot & PROT_WRITE) && gpu::is_watched_writable(lo, hi)) host_prot |= PROT_WRITE;
   if (g_cow_count.load(std::memory_order_relaxed) == 0) {
     *out_prot = host_prot;
     return true;

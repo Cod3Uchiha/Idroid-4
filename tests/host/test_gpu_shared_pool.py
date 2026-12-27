@@ -144,7 +144,7 @@ constexpr size_t kMaxWatchBlocks = 256;
 enum PoolPageState : uint8_t {
   kPoolPageNone = 0, kPoolPageProtecting = 1, kPoolPagePublishing = 2,
   kPoolPageProtected = 3, kPoolPageRestoring = 4, kPoolPageRestored = 5,
-  kPoolPageGuestBlocked = 6,
+  kPoolPageGuestBlocked = 6, kPoolPageCancel = 7,
 };
 struct WatchBlock { std::atomic<uint32_t> active{0}; uint64_t va = 0, end = 0, pool_offset = 0; };
 struct PoolHeapInfo { uint64_t pool_offset = 0, size = 0; };
@@ -392,6 +392,7 @@ int main() {
                 "void pool_watch_note_message_locked(",
                 "bool handle_pool_write_fault(",
                 "bool prepare_write(",
+                "bool is_watched_writable(",
                 "void pool_watch_invalidate_guest_range(",
                 "void on_protect(",
                 "void on_unmap(",
@@ -407,11 +408,18 @@ int main() {
 #include <cstring>
 #include <map>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
+static void (*g_before_mprotect_ro_hook)(void*, size_t) = nullptr;
 static void (*g_after_mprotect_ro_hook)(void*, size_t) = nullptr;
 static int test_mprotect(void* addr, size_t len, int prot) {
+  if (prot == PROT_READ && g_before_mprotect_ro_hook) {
+    auto hook = g_before_mprotect_ro_hook;
+    g_before_mprotect_ro_hook = nullptr;
+    hook(addr, len);
+  }
   int r = ::mprotect(addr, len, prot);
   if (r == 0 && prot == PROT_READ && g_after_mprotect_ro_hook) {
     auto hook = g_after_mprotect_ro_hook;
@@ -457,7 +465,7 @@ constexpr uint8_t kPoolWatchMaxFaults = 4;
 enum PoolPageState : uint8_t {
   kPoolPageNone = 0, kPoolPageProtecting = 1, kPoolPagePublishing = 2,
   kPoolPageProtected = 3, kPoolPageRestoring = 4, kPoolPageRestored = 5,
-  kPoolPageGuestBlocked = 6,
+  kPoolPageGuestBlocked = 6, kPoolPageCancel = 7,
 };
 struct WatchBlock {
   std::atomic<uint32_t> active{0};
@@ -630,14 +638,63 @@ int main() {
   *reinterpret_cast<volatile uint32_t*>(va) = 0x66BB66BBu;
   assert(g_watch_page_faults[p_only10].load() == fc_before);
 
-  // Guest protection change (on_protect) must invalidate watch state, clear pool_prot,
-  // and prevent handle_pool_write_fault from overriding guest PROT_NONE / PROT_READ.
+  // Concurrent race #2: invoke prepare_write on a second thread BETWEEN claiming
+  // kPoolPageProtecting and calling mprotect(PROT_READ). The writer must wait for cancellation
+  // and a real store afterwards must succeed with pool_prot == 0 and pool_dirty == 1!
+  {
+    rpc->pool_prot[p_only10 >> 6].store(0);
+    rpc->pool_dirty[p_only10 >> 6].store(0);
+    static uint64_t race_va = 0;
+    static size_t race_len = 0;
+    static std::atomic<bool> writer_started{false};
+    static std::atomic<bool> writer_done{false};
+    static std::thread race_writer;
+    race_va = va;
+    race_len = hp;
+    writer_started.store(false);
+    writer_done.store(false);
+    g_before_mprotect_ro_hook = [](void*, size_t) {
+      race_writer = std::thread([] {
+        writer_started.store(true, std::memory_order_release);
+        assert(idroid::gpu::prepare_write(race_va, race_len));
+        writer_done.store(true, std::memory_order_release);
+      });
+      while (!writer_started.load(std::memory_order_acquire)) {}
+      while (idroid::gpu::g_watch_page_state[race_va == 0 ? 0 : 16].load(std::memory_order_acquire) !=
+             idroid::gpu::kPoolPageCancel) {}
+      // Confirm writer is blocked waiting for mprotect(PROT_READ) + cancel completion!
+      assert(!writer_done.load(std::memory_order_acquire));
+    };
+    g_pool_watch_need_reprotect.store(true);
+    pool_watch_flush_pending_locked();
+    race_writer.join();
+    assert(writer_done.load(std::memory_order_acquire));
+    assert(((rpc->pool_prot[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 0);
+    assert(((rpc->pool_dirty[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 1);
+    assert(g_watch_page_state[p_only10].load() == kPoolPageRestored);
+    // Real store must succeed immediately without faulting!
+    const uint8_t fc_pre = g_watch_page_faults[p_only10].load();
+    *reinterpret_cast<volatile uint32_t*>(va) = 0x77CC77CCu;
+    assert(*reinterpret_cast<volatile uint32_t*>(va) == 0x77CC77CCu);
+    assert(g_watch_page_faults[p_only10].load() == fc_pre);
+  }
+
+  // Guest protection change (BSD/Mach ordering: on_protect BEFORE host mprotect):
+  // 1) If host mprotect FAILS after on_protect on a protected page, the page must already be
+  //    restored to its original logical RW permission so a subsequent store succeeds!
+  g_pool_watch_need_reprotect.store(true);
   pool_watch_flush_pending_locked();
   assert(((rpc->pool_prot[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 1);
-  assert(mprotect(reinterpret_cast<void*>(va), hp, PROT_NONE) == 0);
-  on_protect(va, hp, PROT_NONE);
+  assert(is_watched_writable(va, va + hp));
+  on_protect(va, hp, PROT_READ | PROT_WRITE | PROT_EXEC);
+  assert(!is_watched_writable(va, va + hp));
   assert(((rpc->pool_prot[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 0);
   assert(((rpc->pool_dirty[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 1);
+  // Simulated failed host mprotect: real store still succeeds because on_protect restored RW!
+  *reinterpret_cast<volatile uint32_t*>(va) = 0x88DD88DDu;
+  assert(*reinterpret_cast<volatile uint32_t*>(va) == 0x88DD88DDu);
+  // 2) If host mprotect(PROT_NONE) succeeds after on_protect, handle_pool_write_fault returns false.
+  assert(mprotect(reinterpret_cast<void*>(va), hp, PROT_NONE) == 0);
   assert(!handle_pool_write_fault(SIGSEGV, SEGV_ACCERR, 0, va));
   // Re-flushing or destroying the texture must NOT re-protect or override guest PROT_NONE.
   g_pool_watch_need_reprotect.store(true);
@@ -668,7 +725,7 @@ int main() {
             exe = Path(tmp) / "pool_watch"
             src.write_text(source, encoding="utf-8")
             subprocess.run(
-                [compiler, "-std=c++20", "-O2", str(src), "-o", str(exe)],
+                [compiler, "-std=c++20", "-O2", "-pthread", str(src), "-o", str(exe)],
                 check=True,
             )
             res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
@@ -769,7 +826,7 @@ int main() {
             exe = Path(tmp) / "host_slice_sync"
             src.write_text(source, encoding="utf-8")
             subprocess.run(
-                [compiler, "-std=c++20", "-O2", str(src), "-o", str(exe)],
+                [compiler, "-std=c++20", "-O2", "-pthread", str(src), "-o", str(exe)],
                 check=True,
             )
             res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)

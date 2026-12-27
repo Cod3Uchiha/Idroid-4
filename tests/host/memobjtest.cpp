@@ -100,10 +100,14 @@ void reset_after_fork() {}
 
 namespace gpu {
 static bool (*g_prepare_write_hook)(uint64_t, uint64_t) = nullptr;
+static bool (*g_is_watched_writable_hook)(uint64_t, uint64_t) = nullptr;
 static void (*g_on_protect_hook)(uint64_t, uint64_t, int) = nullptr;
 static void (*g_on_unmap_hook)(uint64_t, uint64_t) = nullptr;
 bool prepare_write(uint64_t addr, uint64_t len) {
   return g_prepare_write_hook ? g_prepare_write_hook(addr, len) : false;
+}
+bool is_watched_writable(uint64_t lo, uint64_t hi) {
+  return g_is_watched_writable_hook ? g_is_watched_writable_hook(lo, hi) : false;
 }
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (g_on_protect_hook) g_on_protect_hook(addr, len, new_prot);
@@ -3008,6 +3012,34 @@ int main() {
     const bool bytes_ok = memcmp(src_m, dst_m, kLen) == 0;
     check(kr == 0 && bytes_ok && prepare_hits.load(std::memory_order_relaxed) >= 1,
           "large aligned vm_copy into watch-protected Shared mapping prepares write and succeeds");
+    // Also verify concurrent reprotection between initial prepare_write and classify_copy_target:
+    // on call 1 (vm_copy's pre-classify prepare_write), simulate a concurrent Doorbell reprotecting
+    // dst back to PROT_READ; classify_copy_target must still accept via gpu::is_watched_writable,
+    // and copy_bytes' prepare_write (call 2) restores RW so the copy succeeds!
+    check(mprotect(dst_m, kLen, PROT_READ) == 0, "re-protect dst for concurrent vm_copy test");
+    memset(src_m, 0x7a, kLen);
+    memobj::bump_maps_gen();
+    prepare_hits.store(0, std::memory_order_relaxed);
+    gpu::g_is_watched_writable_hook = [](uint64_t lo, uint64_t hi) -> bool {
+      return lo >= watched_lo && hi <= watched_hi;
+    };
+    gpu::g_prepare_write_hook = [](uint64_t addr, uint64_t len) -> bool {
+      if (addr + len <= watched_lo || addr >= watched_hi) return false;
+      const int hit = prepare_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (hit == 1) {
+        // Simulate concurrent Doorbell immediately re-protecting dst to PROT_READ.
+        return mprotect(reinterpret_cast<void*>(watched_lo), watched_hi - watched_lo, PROT_READ) == 0;
+      }
+      return mprotect(reinterpret_cast<void*>(watched_lo), watched_hi - watched_lo,
+                      PROT_READ | PROT_WRITE) == 0;
+    };
+    const int kr2 = memobj::vm_copy(kSrc, kLen, kDst);
+    const int lprot = memobj::logical_prot(kDst, PROT_READ);
+    gpu::g_prepare_write_hook = nullptr;
+    gpu::g_is_watched_writable_hook = nullptr;
+    check(kr2 == 0 && memcmp(src_m, dst_m, kLen) == 0 && prepare_hits.load() >= 2 &&
+              (lprot & PROT_WRITE) != 0,
+          "concurrent reprotection between prepare_write and classify_copy_target still succeeds");
     vm::release(kDst, kLen);
     vm::release(kSrc, kLen);
   }
