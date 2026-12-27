@@ -2977,10 +2977,16 @@ int main() {
   // Large aligned mach_vm_copy into a watch-protected GPU Shared mapping restores writability
   // before classify_copy_target instead of failing with KERN_PROTECTION_FAILURE.
   {
+    constexpr uint64_t kSrc = 0x400a00000ull, kDst = 0x400b00000ull;
     constexpr size_t kLen = 128 * 1024;
-    void* src_m = mmap(nullptr, kLen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    void* dst_m = mmap(nullptr, kLen, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    check(src_m != MAP_FAILED && dst_m != MAP_FAILED, "alloc buffers for watched vm_copy test");
+    void* src_m = mmap(reinterpret_cast<void*>(kSrc), kLen, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    void* dst_m = mmap(reinterpret_cast<void*>(kDst), kLen, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    check(src_m == reinterpret_cast<void*>(kSrc) && dst_m == reinterpret_cast<void*>(kDst),
+          "alloc buffers for watched vm_copy test");
+    vm::mark(kSrc, kLen, true);
+    vm::mark(kDst, kLen, true);
     memset(src_m, 0x3c, kLen);
     memset(dst_m, 0x00, kLen);
     // Simulate GPU Shared pool write-protection on the destination mapping.
@@ -2988,8 +2994,8 @@ int main() {
     memobj::bump_maps_gen();
     static uint64_t watched_lo = 0, watched_hi = 0;
     static std::atomic<int> prepare_hits{0};
-    watched_lo = reinterpret_cast<uint64_t>(dst_m);
-    watched_hi = watched_lo + kLen;
+    watched_lo = kDst;
+    watched_hi = kDst + kLen;
     prepare_hits.store(0, std::memory_order_relaxed);
     gpu::g_prepare_write_hook = [](uint64_t addr, uint64_t len) -> bool {
       if (addr + len <= watched_lo || addr >= watched_hi) return false;
@@ -2997,13 +3003,13 @@ int main() {
       return mprotect(reinterpret_cast<void*>(watched_lo), watched_hi - watched_lo,
                       PROT_READ | PROT_WRITE) == 0;
     };
-    const int kr = memobj::vm_copy(reinterpret_cast<uint64_t>(src_m), kLen, watched_lo);
+    const int kr = memobj::vm_copy(kSrc, kLen, kDst);
     gpu::g_prepare_write_hook = nullptr;
     const bool bytes_ok = memcmp(src_m, dst_m, kLen) == 0;
     check(kr == 0 && bytes_ok && prepare_hits.load(std::memory_order_relaxed) >= 1,
           "large aligned vm_copy into watch-protected Shared mapping prepares write and succeeds");
-    munmap(dst_m, kLen);
-    munmap(src_m, kLen);
+    vm::release(kDst, kLen);
+    vm::release(kSrc, kLen);
   }
 
   cleanup_dir(path::g_shm_dir);
