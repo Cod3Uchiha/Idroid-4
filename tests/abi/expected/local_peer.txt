@@ -78,62 +78,6 @@ cred dgram null both: r=-1 errno=22
 cred dgram val ro: r=-1 errno=22 len=76
 cred dgram len ro: r=-1 errno=22
 cred dgram len na: r=-1 errno=14
-stream peer close cred: r=0 len=76 ver=0 uid=1 egid=1 ng=1 groups=1 pad0=1 trail0=1
-stream peer close getpeereid: r=0 errno=0 uid=1 gid=1
-stream peer close pid: r=-1 errno=57 len=4
-stream peer close epid: r=-1 errno=57 len=4
-stream peer close token: r=-1 errno=57 len=32
-stream local shut_rdwr pid: r=0 len=4 match=1
-stream local shut_rdwr peer close pid: r=-1 errno=57 len=4
-stream local shut_rdwr peer close cred: r=0 len=76 ver=0 uid=1 egid=1 ng=1 groups=1 pad0=1 trail0=1
-stream peer shut_rdwr pid: r=0 len=4 match=1
-stream peer shut_rdwr close pid: r=-1 errno=57 len=4
-stream peer shut_rdwr close cred: r=0 len=76 ver=0 uid=1 egid=1 ng=1 groups=1 pad0=1 trail0=1
-dgram pair close cred: r=-1 errno=22 len=76
-dgram pair close pid: r=-1 errno=57 len=4
-dgram pair close epid: r=-1 errno=57 len=4
-dgram pair close token: r=-1 errno=57 len=32
-listen cred: r=-1 errno=57 len=76
-listen pid: r=-1 errno=57 len=4
-listen epid: r=-1 errno=57 len=4
-listen token: r=-1 errno=57 len=32
-listen getpeereid: r=-1 errno=57
-child live pid: r=0 len=4 match=1
-child unreaped cred: r=0 len=76 ver=0 uid=1 egid=1 ng=1 groups=1 pad0=1 trail0=1
-child unreaped pid: r=-1 errno=57 len=4
-child unreaped epid: r=-1 errno=57 len=4
-child unreaped token: r=-1 errno=57 len=32
-child reaped cred: r=0 len=76 ver=0 uid=1 egid=1 ng=1 groups=1 pad0=1 trail0=1
-child reaped pid: r=-1 errno=57 len=4
-child reaped epid: r=-1 errno=57 len=4
-child reaped token: r=-1 errno=57 len=32
-stream shut before accept pid: r=0 len=4 match=1
-stream shut before accept close pid: r=-1 errno=57 len=4
-stream shut before accept close cred: r=0 len=76 ver=0 uid=1 egid=1 ng=1 groups=1 pad0=1 trail0=1
-accept after reap cred: r=0 len=76 ver=0 uid=1 egid=1 ng=1 groups=1 pad0=1 trail0=1
-accept after reap pid: r=-1 errno=57 len=4
-accept after reap epid: r=-1 errno=57 len=4
-accept after reap token: r=-1 errno=57 len=32
-dgram path cred: r=-1 errno=22 len=76
-dgram path getpeereid: r=-1 errno=22
-dgram path pid: r=0 len=4 match=1
-dgram path epid: r=0 len=4 match=1
-dgram path token: r=0 len=32 match=1
-dgram path reconn pid: r=0 len=4 match=1
-dgram path reconn token: r=0 len=32 match=1
-dgram path connect len1: r=-1 errno=22
-dgram path after len1 pid: r=0 len=4 match=1
-dgram path connect inet: r=-1 errno=47
-dgram path after inet pid: r=-1 errno=57 len=4
-dgram path disconnect: r=-1 errno=2
-dgram path disconn pid: r=-1 errno=57 len=4
-dgram path disconn epid: r=-1 errno=57 len=4
-dgram path disconn token: r=-1 errno=57 len=32
-dgram path srv close pid: r=-1 errno=57 len=4
-dgram path srv close epid: r=-1 errno=57 len=4
-dgram path srv close token: r=-1 errno=57 len=32
-dgram path unreaped pid: r=-1 errno=57 len=4
-dgram path noclose live pid: r=0 len=4 match=1
-dgram path noclose unreaped pid: r=-1 errno=57 len=4
-dgram path noclose reaped pid: r=-1 errno=57 len=4
+peer closed cred: r=0 len=76 uid=1
+peer closed pid: r=-1 errno=57 len=4
 end: reached

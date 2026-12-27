@@ -1482,6 +1482,10 @@ Sys duplicated(int from, int to, bool clofork = false) {
   return host(to);
 }
 
+// All four read-modify-write paths (F_SETFL, F_SETNOSIGPIPE, SO_NOSIGPIPE and FIONBIO)
+// share this lock across fork and descriptor passing. Never hold it over a write.
+shm::Lock* g_status_lock;
+
 bool anonymous_pipe(int fd) {
   struct statfs fs;
   return fstatfs(fd, &fs) == 0 && fs.f_type == PIPEFS_MAGIC;
@@ -1707,7 +1711,6 @@ Sys do_fcntl(const uint64_t* a) {
       return host(r);
     }
     case 3: {
-      shm::Hold hold(*g_status_lock);
       int r = fcntl(fd, F_GETFL);
       return r < 0 ? host(r) : Sys::ok(fcntl_flags_from_linux(r));
     }
@@ -3036,11 +3039,6 @@ bool synthetic_device(const char* host_path) {
 
 bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 
-// All read-modify-write paths (F_SETFL, F_SETNOSIGPIPE, FIONBIO, and accept4's
-// transient O_NONBLOCK toggle) plus F_GETFL share this lock across fork and
-// descriptor passing. Never hold it over a write.
-shm::Lock* g_status_lock = nullptr;
-
 void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
@@ -3831,15 +3829,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const int fd = static_cast<int>(a[0]);
       threads::BlockingGuard bg(threads::fd_may_block(fd));
       if (const uint64_t watcher = fsevents::watcher(fd)) return read_watcher(watcher, fd, a[1], a[2], copy_out);
-      auto do_read = [&]() -> ssize_t {
-        if (unix_fd_can_receive_rights(fd)) {
-          iovec iov{gp<void>(a[1]), a[2]};
-          return unix_read_discard_rights(fd, &iov, 1);
-        }
-        return read(fd, gp<void>(a[1]), a[2]);
-      };
-      ssize_t r = do_read();
-      if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2])) r = do_read();
+      ssize_t r = read(fd, gp<void>(a[1]), a[2]);
+      if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
+        r = read(fd, gp<void>(a[1]), a[2]);
       return transfer(a[0], false, host(r));
     }
     case B_write: case B_write_nocancel: case B_guarded_write_np: {
@@ -3929,16 +3921,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
       threads::BlockingGuard bg(threads::fd_may_block(fd));
       if (const uint64_t watcher = fsevents::watcher(fd)) return readv_watcher(watcher, fd, iovs, cnt);
-      auto do_readv = [&]() -> ssize_t {
-        if (unix_fd_can_receive_rights(fd)) return unix_read_discard_rights(fd, iovs, cnt);
-        return readv(fd, iovs, cnt);
-      };
-      ssize_t r = do_readv();
+      ssize_t r = readv(fd, iovs, cnt);
       if (r < 0 && errno == EFAULT) {
         bool hit = false;
         for (int i = 0; i < cnt; ++i)
           hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iovs[i].iov_base), iovs[i].iov_len);
-        if (hit) r = do_readv();
+        if (hit) r = readv(fd, iovs, cnt);
       }
       return transfer(a[0], false, host(r));
     }

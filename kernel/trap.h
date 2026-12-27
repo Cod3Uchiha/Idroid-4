@@ -11,16 +11,12 @@
 #include <sys/types.h>
 #include <cstddef>
 #include <cstdint>
-#include <sys/uio.h>
 #include <ucontext.h>
 
 #include "fsevents.h"
 
 namespace idroid {
 struct ThreadHost;
-namespace shm {
-class Lock;
-}
 }
 
 namespace idroid::trap {
@@ -73,21 +69,8 @@ bool necp_has_route_watch();
 void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false, bool fileport = false);
 int necp_clofork(int fd, int flags = -1);
-struct NetFdRef {
-  uint64_t dev = 0;
-  uint64_t ino = 0;
-  uint64_t bound_seq = 0;
-  uint64_t conn_seq = 0;
-  uint32_t bound_idx = 0;
-  uint32_t conn_idx = 0;
-};
 void net_fd_closed(int fd);
-void net_fd_export_ref(int fd, NetFdRef* out);
-void net_fd_received(int fd, const NetFdRef* ref = nullptr);
-void unix_peer_release_process(int32_t guest_pid);
-bool unix_fd_has_in_flight_rights(int fd);
-bool unix_fd_can_receive_rights(int fd);
-ssize_t unix_read_discard_rights(int fd, iovec* iovs, int count);
+void net_fd_received(int fd);
 bool net_is_internal_fd(int fd);
 bool icmp_poll_err_is_readable(int fd);
 ssize_t icmp_format_errqueue_packet(int fd, uint8_t ee_type, uint8_t ee_code, uint32_t offender_ip,
@@ -96,8 +79,8 @@ ssize_t icmp_format_errqueue_packet(int fd, uint8_t ee_type, uint8_t ee_code, ui
                                     size_t dst_cap, bool* truncated_out = nullptr);
 uint32_t net_guest_ifindex_to_host(uint32_t gif);
 uint32_t net_host_ifindex_to_guest(uint32_t hif);
-void necp_before_fork(int32_t child_pid = 0);
-void necp_after_fork(bool forked = false, bool is_child = false);
+void necp_before_fork();
+void necp_after_fork();
 enum class NecpReset { Fork, Spawn, Exec };
 void necp_reset(NecpReset how);
 
@@ -110,7 +93,6 @@ void codesign_before_fork();
 void codesign_after_fork(bool child);
 
 // Shared lock for file status flag changes, initialized before the first fork.
-extern shm::Lock* g_status_lock;
 void init_status_lock();
 Sys set_fd_nosigpipe(int fd, bool on);
 int spawn_open(const char* name, int flags, unsigned mode);

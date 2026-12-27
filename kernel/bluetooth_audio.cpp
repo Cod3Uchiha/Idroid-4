@@ -28,7 +28,6 @@
 #include "darwin.h"
 #include "fileport.h"
 #include "gen/trap_names.inc"
-#include "proc.h"
 #include "shm.h"
 #include "trap.h"
 #include "vm.h"
@@ -301,7 +300,7 @@ Sys open_channel(bool server, const uint64_t* a) {
     if (trap::record_exec_cloexec) trap::record_exec_cloexec(fd);
   } else {
     if (!pipe->receiver) return Sys::fail(d::ENOENT_);
-    fd = fileport::copy(pipe->receiver, proc::self_pid());
+    fd = fileport::copy(pipe->receiver);
     if (fd < 0) return Sys::fail(d::EIO_);
     fcntl(fd, F_SETFD, FD_CLOEXEC);
   }

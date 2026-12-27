@@ -9,7 +9,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
@@ -19,7 +18,6 @@
 #include "../../kernel/ipc.h"
 #include "../../kernel/log.h"
 #include "../../kernel/shm.h"
-#include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
 namespace idroid {
@@ -43,13 +41,6 @@ void port_gone(uint32_t) {}
 namespace trap {
 void necp_duplicated(int, int, bool, bool) {}
 void net_fd_closed(int) {}
-void net_fd_export_ref(int, NetFdRef* out) {
-  if (out) *out = {};
-}
-std::atomic<int> received_fds_count{0};
-void net_fd_received(int fd, const NetFdRef*) {
-  if (fd >= 0) received_fds_count.fetch_add(1, std::memory_order_release);
-}
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!n) return true;
   if (!vm::range_in_guest(src, n)) return false;
@@ -315,77 +306,6 @@ int main() {
   fileport::port_gone(first);
   close(last);
   close(fd);
-
-  // Cross-process fileport::copy() must call net_fd_received() before port_gone() releases.
-  {
-    int sp[2];
-    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
-    trap::received_fds_count.store(0, std::memory_order_release);
-    uint64_t key = fileport::keep(sp[0]);
-    assert(key);
-    pid_t ch = child_process();
-    assert(ch >= 0);
-    if (!ch) {
-      int got = fileport::copy(key);
-      assert(got >= 0);
-      assert(trap::received_fds_count.load(std::memory_order_acquire) == 1);
-      fileport::port_gone(key);
-      close(got);
-      _exit(0);
-    }
-    reap(ch);
-    fileport::collect();
-    close(sp[0]);
-    close(sp[1]);
-  }
-  // Cross-process fileport::copy() with monotonic guest copier_pid + release_process().
-  {
-    int sp[2];
-    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
-    uint64_t key = fileport::keep(sp[0]);
-    assert(key);
-    pid_t ch = child_process();
-    assert(ch >= 0);
-    if (!ch) {
-      int got = fileport::copy(key, 200);
-      assert(got >= 0);
-      close(got);
-      _exit(0);
-    }
-    reap(ch);
-    fileport::release_process(200);
-    fileport::port_gone(key);
-    fileport::collect();
-    close(sp[0]);
-    close(sp[1]);
-  }
-  // Concurrent cross-process copy() vs port_gone() must stay race-free (either EBADF or a valid
-  // descriptor whose net_fd_received() completed before deferred release).
-  for (int i = 0; i < 64; ++i) {
-    int sp[2];
-    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
-    uint64_t key = fileport::keep(sp[0]);
-    assert(key);
-    pid_t ch = child_process();
-    assert(ch >= 0);
-    if (!ch) {
-      trap::received_fds_count.store(0, std::memory_order_release);
-      int got = fileport::copy(key, 300 + i);
-      if (got >= 0) {
-        assert(trap::received_fds_count.load(std::memory_order_acquire) == 1);
-        close(got);
-      } else {
-        assert(errno == EBADF);
-      }
-      _exit(0);
-    }
-    fileport::port_gone(key);
-    reap(ch);
-    fileport::release_process(300 + i);
-    fileport::collect();
-    close(sp[0]);
-    close(sp[1]);
-  }
   puts("fileporttest: ok");
   fflush(stdout);
   // As in ikernel, terminate the detached IPC and relay threads with the

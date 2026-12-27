@@ -32,11 +32,6 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }
 void necp_duplicated(int, int, bool, bool) {}
 void net_fd_closed(int) {}
-void net_fd_export_ref(int, NetFdRef* out) {
-  if (out) *out = {};
-}
-void net_fd_received(int, const NetFdRef*) {}
-void unix_peer_release_process(int32_t) {}
 bool necp_has_route_watch() { return false; }
 void necp_route_tick() {}
 void necp_route_event() {}

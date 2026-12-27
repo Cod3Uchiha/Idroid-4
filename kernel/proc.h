@@ -682,18 +682,14 @@ void issue_container(int32_t pid, const char* path);
 bool consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
-// Atomic snapshot of a live peer process's guest PID and credentials looked up by Linux host
-// PID under the process table lock (for AF_UNIX LOCAL_PEER* socket options).
+// The guest process with this host PID, read under one hold of the process table's lock (the
+// LOCAL_PEER* socket options). False: it is no guest process, or one that has been reaped.
 struct PeerIdentity {
   int32_t pid;
   Cred cred;
+  bool exited;  // ended, and not reaped yet
 };
-enum class PeerLookup : uint8_t {
-  kNotGuest,     // no entry in guest process table (external host process or reaped guest)
-  kExitedGuest,  // exited guest entry retained until parent waitpid()
-  kLiveGuest,    // live guest process
-};
-PeerLookup peer_identity_of_host_pid(int32_t host_pid, PeerIdentity* out);
+bool peer_identity_of_host_pid(int32_t host_pid, PeerIdentity* out);
 // RUSAGE_CHILDREN: the usage of the guest children this process's wait4 collected (Linux
 // layout). ikernel's own helper processes are not among them.
 void children_usage(struct rusage* out);
