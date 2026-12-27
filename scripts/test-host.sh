@@ -112,6 +112,7 @@ HOST_TESTS="
   forklocktest
   knownfiletest
   sigwaittest
+  faultstatetest
   sysctltest
   framehinttest
   gpulocktest
@@ -320,6 +321,7 @@ if [ -x "$CXX" ]; then
   link_test codesigntest   tests/host/codesigntest.cpp
   link_test knownfiletest tests/host/knownfiletest.cpp
   link_test sigwaittest    tests/host/sigwaittest.cpp
+  link_test faultstatetest tests/host/faultstatetest.cpp "$OBJ/darwin.o"
   link_test sysctltest     tests/host/sysctltest.cpp kernel/entry.S
   link_test framehinttest  tests/host/framehinttest.cpp -ldl
   link_test gpulocktest    tests/host/gpulocktest.cpp kernel/gpu.cpp

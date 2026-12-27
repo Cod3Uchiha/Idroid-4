@@ -69,6 +69,7 @@ EXPECTED_HOST_ORDER = [
     "forklocktest",
     "knownfiletest",
     "sigwaittest",
+    "faultstatetest",
     "sysctltest",
     "framehinttest",
     "gpulocktest",
