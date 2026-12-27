@@ -184,7 +184,7 @@ struct Proc {
   bool used;
   bool exited;
   bool cleanup_pending;  // collected, invisible to lookup, slot reserved until task_destroy returns
-  bool suspended_spawn;  // distinguish image startup from setpgid-only publication
+  bool suspended_spawn;  // distinguish image startup from setpgid/setsid-only publication
   bool auto_collect;              // adopted orphan or abandoned spawn, never a guest wait target
   bool readers_stopped;          // local kevent users can no longer read shared watches
   bool defer_release;            // teardown began before host death was confirmed
@@ -205,9 +205,11 @@ struct Proc {
   std::atomic<uint32_t> suspend_seq;
   TaskHold hold;                  // pid_suspend: its guest threads stand still (signals.h)
   int64_t held_since_ns;          // steady_clock ns when hold.held became 1 (0 if not held)
+  std::atomic<uint32_t> setsid_state;  // 0: pending, 1: done, 2: failed/exited
+  int32_t setsid_err;                  // Darwin errno when setsid_state == 2
   std::atomic<uint32_t> spawn_state;  // 0: loading, 1: dyld published, 2: failed/exited
   int32_t spawn_err;                  // Darwin errno when spawn_state == 2
-  bool spawn_pending;                 // START_SUSPENDED parent exclusively owns slot/reap until commit
+  bool spawn_pending;                 // parent exclusively owns slot/reap until spawn setup commits
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
   char path[path::kMax];
@@ -1843,6 +1845,9 @@ void on_exit(int status) {
     uint32_t expected = 0;
     if (self().spawn_state.compare_exchange_strong(expected, 2, std::memory_order_release))
       shm::futex_wake_all(&self().spawn_state);
+    uint32_t setsid_expected = 0;
+    if (self().setsid_state.compare_exchange_strong(setsid_expected, 2, std::memory_order_release))
+      shm::futex_wake_all(&self().setsid_state);
     torch::on_process_exit();
 
     // Standalone descendants can outlive the initial process. Once it
@@ -3209,6 +3214,43 @@ int start_reaper() {
   }
 }
 
+// Wait for a POSIX_SPAWN_SETSID child to complete setsid() (and any preceding setpgid())
+// before returning to the parent, so getsid(child)/getpgid(child)/kill(-child, ...) observe
+// the new session immediately, matching XNU (bsd/kern/kern_exec.c).
+int await_setsid(Proc& child, pid_t host, std::chrono::nanoseconds timeout) {
+  using namespace std::chrono;
+  const auto deadline = steady_clock::now() + timeout;
+  int error = d::EPERM_;
+  for (;;) {
+    uint32_t state = child.setsid_state.load(std::memory_order_acquire);
+    if (state == 1) return 0;
+    if (state == 2) {
+      if (child.setsid_err) error = child.setsid_err;
+      break;
+    }
+    siginfo_t si{};
+    int wr = waitid(P_PID, static_cast<id_t>(host), &si, WEXITED | WNOHANG | WNOWAIT);
+    bool dead = (wr == 0 && si.si_pid) || (wr < 0 && errno == ECHILD);
+    auto remaining = duration_cast<nanoseconds>(deadline - steady_clock::now());
+    if (dead || remaining <= nanoseconds::zero()) {
+      // Publication can race both waitid and the last deadline check.
+      if (child.setsid_state.load(std::memory_order_acquire) != 0) continue;
+      if (dead) break;
+      error = d::ETIMEDOUT_;
+      ::kill(host, SIGKILL);
+      break;
+    }
+    shm::wait(&child.setsid_state, 0, std::min(remaining, nanoseconds(milliseconds(50))).count());
+  }
+  {
+    shm::Hold h(g->lock);
+    child.auto_collect = true;
+    child.spawn_pending = false;
+  }
+  shm::wake_all(&self().child_events);
+  return error;
+}
+
 // The spawning thread owns this reservation until publication or abandonment.
 // Never replace the startup deadline with a blocking wait for a stalled host.
 int await_suspended_image(Proc& child, pid_t host, std::chrono::nanoseconds timeout) {
@@ -3478,16 +3520,16 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   const int nadded = guest_env(spawn_path, added);
   StringList envp;
   if (int e = copy_in_strings(a[4], &envp.data, added, nadded)) return trap::Sys::fail(e);
-  bool setexec = flags & 0x40;
-  const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
-  if (want_setpgroup && spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
-  if (setexec && !trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
-  if (want_setpgroup) {
-    if (setexec) {
-      // XNU ends the process when SETEXEC cannot set the group (tests/abi/spawn_group.c).
-      // Check before changing credentials, ports or files, and never enter the new image.
-      if (proc::setpgid(0, spawn_pgroup).err) trap::guest_crashed(SIGKILL);
-    } else if (spawn_pgroup > 0) {
+  const bool setexec = (flags & 0x40) != 0;        // POSIX_SPAWN_SETEXEC (XNU bsd/sys/spawn.h)
+  const bool want_setsid = (flags & 0x400) != 0;   // POSIX_SPAWN_SETSID (XNU bsd/sys/spawn.h)
+  const bool want_setpgroup = (flags & 0x02) != 0; // POSIX_SPAWN_SETPGROUP (XNU bsd/sys/spawn.h)
+  if (!setexec && want_setpgroup) {
+    if (spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
+    // XNU (bsd/kern/kern_exec.c) applies POSIX_SPAWN_SETPGROUP before POSIX_SPAWN_SETSID:
+    // pgroup == 0 makes the new child a process-group leader, so setsid_internal() always
+    // fails with EPERM.
+    if (want_setsid && spawn_pgroup == 0) return trap::Sys::fail(d::EPERM_);
+    if (spawn_pgroup > 0) {
       shm::Hold h(g->lock);
       int32_t self_sid = self().sid ? self().sid : kProcessGroup;
       bool found = false;
@@ -3506,6 +3548,19 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       }
       if (!found) return trap::Sys::fail(d::EPERM_);
     }
+  }
+  if (setexec && !trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
+  if (setexec && (want_setpgroup || want_setsid)) {
+    // XNU (bsd/kern/kern_exec.c) ends the process with SIGKILL when SETEXEC cannot apply
+    // SETPGROUP or SETSID (tests/abi/spawn_group.c, tests/abi/spawn_setsid.c). Check before
+    // changing credentials, ports or files, and never enter the new image.
+    bool was_pgroup_leader = false;
+    if (want_setsid) {
+      shm::Hold h(g->lock);
+      was_pgroup_leader = self().pid != 1 && self().pgid == self().pid;
+    }
+    if (want_setpgroup && proc::setpgid(0, spawn_pgroup).err) trap::guest_crashed(SIGKILL);
+    if (want_setsid && (was_pgroup_leader || proc::setsid().err)) trap::guest_crashed(SIGKILL);
   }
   if (!setexec) {
     if (int err = start_reaper()) return trap::Sys::fail(err);
@@ -3616,7 +3671,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
     p.suspended_spawn = (flags & 0x80) != 0;
-    p.spawn_pending = p.suspended_spawn || want_setpgroup;
+    p.spawn_pending = p.suspended_spawn || want_setpgroup || want_setsid;
     const int64_t spawn_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now().time_since_epoch())
                                      .count();
@@ -3664,7 +3719,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     // Notify kevent watchers of publication (the child's, and pid 1's as for every event).
     // The parent's child observer has a separate wake below, after process group setup.
     published.send();
-    if (want_setpgroup) {
+    Proc& child = g->procs[pslot];
+    if (want_setsid) {
+      if (int error = await_setsid(child, host, std::chrono::seconds(30)))
+        return finish(trap::Sys::fail(error));
+    } else if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
       if (pr.err) {
         int32_t want_pgid = spawn_pgroup ? spawn_pgroup : pid;
@@ -3672,7 +3731,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           ::kill(host, SIGKILL);
           {
             shm::Hold h(g->lock);
-            Proc& child = g->procs[pslot];
             child.auto_collect = true;
             child.spawn_pending = false;
           }
@@ -3681,12 +3739,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         }
       }
     }
-    Proc& child = g->procs[pslot];
     if (flags & 0x80) {
       if (int error = await_suspended_image(child, host, std::chrono::seconds(30)))
         return finish(trap::Sys::fail(error));
     }
-    if ((flags & 0x80) || want_setpgroup) {
+    if ((flags & 0x80) || want_setpgroup || want_setsid) {
       shm::Hold h(g->lock);
       child.spawn_pending = false;
     }
@@ -3713,6 +3770,25 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
+    if (want_setsid) {
+      // Apply SETPGROUP (if also requested) then SETSID synchronously before releasing
+      // the parent from posix_spawn(), matching XNU (bsd/kern/kern_exec.c).
+      int err = 0;
+      if (want_setpgroup) err = proc::setpgid(0, spawn_pgroup).err;
+      if (!err) err = proc::setsid().err;
+      if (err) {
+        {
+          shm::Hold h(g->lock);
+          self().setsid_err = err;
+        }
+        self().setsid_state.store(2, std::memory_order_release);
+        shm::futex_wake_all(&self().setsid_state);
+        on_exit(127 << 8);
+        _exit(127);
+      }
+      self().setsid_state.store(1, std::memory_order_release);
+      shm::futex_wake_all(&self().setsid_state);
+    }
     // XNU runs exec_handle_file_actions under the parent's credentials before adopting
     // posix_cred_info. Assume the parent's credentials on this thread while file actions
     // run (keeping self().cred already published with the adopted credentials, and preserving
@@ -3821,8 +3897,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         trap::close_guest_slot(fd);
       }
   }
-  if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
-  else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
+  if (flags & 0x400) {
+    // POSIX_SPAWN_SETSID was already applied synchronously before returning to the parent
+    // (or before replacing the image for POSIX_SPAWN_SETEXEC).
+  } else if (want_setpgroup && !setexec) {
+    (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
+  }
   if (have_pcred) clear_assumed_identity();
   if (flags & 0x04) {  // POSIX_SPAWN_SETSIGDEF: reset specified signals to SIG_DFL
     guest_signals_reset_default(sigdefault);
@@ -4545,11 +4625,13 @@ bool start_time_of(int32_t pid, int64_t* sec, int32_t* usec) {
 trap::Sys setsid() {
   pid_t r = ::setsid();
   if (r < 0) {
+    const int saved_errno = errno;
     // Allow best-effort fallback only when the first guest process (pid 1) inherited host
-    // process-group leadership from its launcher; real forked children get POSIX EPERM if
-    // already a process group leader.
+    // process-group leadership from its launcher; real forked children get POSIX errno
+    // directly (e.g. EPERM when already a process group leader or when a live or unreaped
+    // zombie process still belongs to process group self().pid).
     shm::Hold h(g->lock);
-    if (self().pid != 1 && self().pgid == self().pid) return trap::Sys::fail(d::EPERM_);
+    if (self().pid != 1) return trap::Sys::fail(d::err(saved_errno));
     self().sid = self().pid;
     self().pgid = self().pid;
     self().host_pgid = static_cast<int32_t>(::getpgrp());
