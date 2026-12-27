@@ -26,10 +26,10 @@ Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
  6 files changed, 430 insertions(+), 103 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..47b4bf5cbbf96b8a865555b637672cd1b113d652 100644
+index 23e45e040530da2ff4a548ecf863768db74cc83e..e7e93e815614aff6bdae0c5bd93b9368f1f0f208 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -455,6 +455,9 @@ pub(crate) struct Core {
+@@ -459,6 +459,9 @@ pub(crate) struct Core {
      /// For the device tests: how many more ends of one (`record::end_secondary`) do.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
      pub(crate) fail_secondary_ends: std::sync::atomic::AtomicU32,
@@ -39,7 +39,7 @@ index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..47b4bf5cbbf96b8a865555b637672cd1
      /// For the device tests: the segments' command buffers whose commands ended
      /// (`command::Building::close`).
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -1591,6 +1594,8 @@ impl Device {
+@@ -1604,6 +1607,8 @@ impl Device {
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
              fail_secondary_ends: std::sync::atomic::AtomicU32::new(0),
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
