@@ -19,7 +19,7 @@ bool is_internal_fd(int fd);
 // For one caller (fsevents::init): only the last fd given is remembered as an endpoint.
 int add_endpoint(int fd);
 
-// Called once before the first guest fork. Pidfd hosts need no relay.
+// Called once before the first guest fork. Without try_pidfd every file is taken from the relay.
 void init(bool try_pidfd = true);
 void before_fork();
 void after_fork(bool child);

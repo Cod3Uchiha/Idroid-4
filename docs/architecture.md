@@ -20,6 +20,8 @@ app and links are structured, and where everything lives in the repository.
   message leaves the guest's POSIX record locks intact. The first eight queues
   are inherited across forks. Additional queues and other descriptors such as
   sockets use `pidfd_getfd` where available, or a Unix socket relay on older hosts.
+  The first process holds a reference to each of those too, for when the owner has
+  exited before a receiver takes the file.
   When another task drops the last right, the owner's IPC watcher releases its
   private descriptor even if the owner never uses a kqueue.
 - **One-time shared cache preparation (`fwprep cache`).** Ahead of boots, the dyld shared

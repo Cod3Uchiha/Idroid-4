@@ -36,6 +36,9 @@ struct Entry {
   int fd;
   int task;
   bool queued;
+  // fd's file, to know it by when taken from the owner. (All eventfds share one, and all
+  // terminals' masters.)
+  uint64_t dev, ino;
 };
 struct Table {
   shm::Lock lock;
@@ -66,10 +69,13 @@ bool private_pair(int& first, int& second, int minimum = kPrivate) {
   return false;
 }
 
-// Without pidfd_getfd, reopening /proc/pid/fd/N would lose the file offset,
-// change access mode and fail for sockets. Instead the first process holds
-// the descriptor sent with SCM_RIGHTS. Every child inherits only the request
-// endpoint. A private reply socket keeps concurrent callers' replies separate.
+// A port outlives the process that made it, whose descriptors do not: the first
+// process holds each file too, sent with SCM_RIGHTS. Every child inherits only
+// the request endpoint. A private reply socket keeps concurrent callers' replies
+// separate. While the owner lives, pidfd_getfd takes the file from it instead,
+// where the host has that (direct). (Reopening /proc/pid/fd/N would lose the
+// file offset, change access mode and fail for sockets.)
+bool direct;
 int client = -1, server = -1;
 int added = -1;  // add_endpoint's
 std::mutex server_lock;
@@ -90,7 +96,7 @@ void release(int fd) {
   close(fd);
 }
 
-enum class Op : uint32_t { Store, Copy, Drop };
+enum class Op : uint32_t { Store, Copy, Drop, Keep };
 struct Packet {
   uint64_t key;
   Op op;
@@ -98,7 +104,8 @@ struct Packet {
 };
 
 // A request carries a reply endpoint and, for Store, the reference to hold.
-// The reply to Copy carries one descriptor. Drop needs no reply.
+// The reply to Copy carries one descriptor. Drop needs no reply, nor does Keep,
+// a Store with the reference alone: any later request is read after it.
 bool send_packet(int socket, Packet packet, int first = -1, int second = -1, int flags = 0) {
   iovec iov{&packet, sizeof packet};
   msghdr msg{};
@@ -225,13 +232,14 @@ void* serve(void*) {
       continue;
     }
     if (reply < 0) continue;
-    if (op == Op::Store) {
-      int fd = fcntl(req.fds[1], F_DUPFD_CLOEXEC, kPrivate);
+    if (op == Op::Store || op == Op::Keep) {
+      int fd = fcntl(req.fds[op == Op::Store], F_DUPFD_CLOEXEC, kPrivate);
       if (fd < 0) error = errno;
       else {
         if (h.key) close(h.fd);
         h = {key, fd};
       }
+      if (op == Op::Keep) continue;
     } else if (op == Op::Copy && h.key == key && key) {
       result = h.fd;
     } else {
@@ -345,7 +353,7 @@ void init(bool try_pidfd) {
     if (!private_pair(q.send, q.receive, nshared ? kPrivate : 2048)) break;
     ++nshared;
   }
-  if (try_pidfd && can_duplicate()) return;
+  direct = try_pidfd && can_duplicate();
   if (private_pair(client, server)) {
     pthread_t t;
     if (!setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) &&
@@ -412,7 +420,7 @@ uint64_t keep(int fd) {
       uint64_t key = ++table->next * kSlots + i;
       // Reserve before enqueueing. A sender killed during sendmsg must
       // never leave a message at the head of a reusable queue.
-      e = {key, 0, shared[i].receive, -1, true};
+      e = {key, 0, shared[i].receive, -1, true, 0, 0};
       if (!send_packet(shared[i].send, {key, Op::Store, 0}, fd, -1, MSG_DONTWAIT)) {
         e = {};
         return 0;
@@ -428,6 +436,7 @@ uint64_t keep(int fd) {
   std::lock_guard<std::mutex> lock(local_lock);
   int copy = queued ? queue_file(fd) : fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);
   if (copy < 0) return 0;
+  if (queued) fstat(copy, &st);
   uint64_t key = 0;
   {
     shm::Hold hold(table->lock);
@@ -437,11 +446,13 @@ uint64_t keep(int fd) {
       auto& e = table->entries[slot];
       if (e.key) continue;
       key = next * kSlots + slot;
-      e = {key, getpid(), copy, task, queued};
+      e = {key, getpid(), copy, task, queued, st.st_dev, st.st_ino};
       break;
     }
   }
-  if (!key || (client >= 0 && request(key, Op::Store, copy) < 0)) {
+  // With direct, nobody has to hear that it is held: the owner answers while it lives.
+  if (key && client >= 0 && direct) send_packet(client, {key, Op::Keep, 0}, copy);
+  if (!key || (client >= 0 && !direct && request(key, Op::Store, copy) < 0)) {
     int error = key ? errno : ENFILE;
     if (key) {
       send_packet(client, {key, Op::Drop, 0});
@@ -479,11 +490,18 @@ int copy(uint64_t key, bool* duplicated, int exec_slot) {
     }
     if (!e.owner) shared_fd = peek_file(e.fd, exec_slot);
     // Keep the owner from recycling e.fd until the host has taken a reference.
-    else if (e.owner != getpid() && client < 0) remote = pidfd::duplicate(e.owner, e.fd);
+    else if (e.owner != getpid() && direct) remote = pidfd::duplicate(e.owner, e.fd);
   }
   if (!e.owner) return finish(shared_fd);
   if (e.owner != getpid()) {
-    if (client >= 0) remote = request(key, Op::Copy);
+    // The owner has exited, or its pid is another process's by now.
+    struct stat st;
+    if (remote >= 0 && (fstat(remote, &st) < 0 || st.st_dev != e.dev || st.st_ino != e.ino)) {
+      close(remote);
+      remote = -1;
+      errno = EBADF;
+    }
+    if (remote < 0 && client >= 0) remote = request(key, Op::Copy);
     if (remote < 0 || !e.queued) return finish(remote);
     // pidfd_getfd can put the queue itself in the vacated destination.
     if (remote == exec_slot) {

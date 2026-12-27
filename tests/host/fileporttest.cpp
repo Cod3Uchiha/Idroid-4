@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Exercise the SCM_RIGHTS transport even on hosts where pidfd_getfd works.
+// Exercise the SCM_RIGHTS transport even on hosts where pidfd_getfd works, and pidfd_getfd
+// where Yama makes ikernel do without.
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -11,8 +13,10 @@
 
 #include <cassert>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "../../kernel/fileport.h"
 #include "../../kernel/ipc.h"
@@ -57,6 +61,22 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }  // namespace idroid
 
 using namespace idroid;
+
+// Phones have no Yama. Where it is (CI's Ubuntu), fileport::init is told that it is not: a
+// parent may take its children's descriptors all the same.
+static bool no_yama;
+extern "C" int __real_open(const char* path, int flags, ...);
+extern "C" int __wrap_open(const char* path, int flags, ...) {
+  va_list args;
+  va_start(args, flags);
+  const int mode = flags & O_CREAT ? va_arg(args, int) : 0;
+  va_end(args);
+  if (no_yama && !strcmp(path, "/proc/sys/kernel/yama/ptrace_scope")) {
+    errno = ENOENT;
+    return -1;
+  }
+  return __real_open(path, flags, mode);
+}
 
 static pid_t child_process() {
   int task = ipc::task_create_for_spawn(101, ipc::current_task());
@@ -200,6 +220,34 @@ static void lifetime(bool child_sends) {
   shm::free(key);
 }
 
+// The number a sender's reference has can be another file's by the time a receiver asks: the
+// sender closed all its descriptors, or exited and its pid was given again.
+static void number_reused() {
+  int pair[2], other[2];
+  assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair) && !pipe(other));
+  auto* key = shm::make<uint64_t>();
+  pid_t child = child_process();
+  if (!child) {
+    const uint64_t made = fileport::keep(pair[0]);
+    assert(made);
+    int fd = fileport::kPrivate;
+    while (fileport::is_endpoint(fd) || !fileport::is_internal_fd(fd)) ++fd;
+    assert(dup2(other[1], fd) == fd);
+    __atomic_store_n(key, made, __ATOMIC_RELEASE);
+    pause();
+  }
+  while (!__atomic_load_n(key, __ATOMIC_ACQUIRE)) usleep(1000);
+  int fd = fileport::copy(*key);
+  assert(fd >= 0 && write(fd, "a", 1) == 1);
+  char buf[1];
+  assert(recv(pair[1], buf, 1, MSG_DONTWAIT) == 1 && buf[0] == 'a');
+  fileport::port_gone(*key);
+  kill(child, SIGKILL);
+  assert(waitpid(child, nullptr, 0) == child);
+  for (int f : {fd, pair[0], pair[1], other[0], other[1]}) close(f);
+  shm::free(key);
+}
+
 // A process loses its POSIX locks on a file when it closes *any* descriptor
 // for that file, even when the guest still holds its original descriptor.
 static void check_lock(int fd) {
@@ -331,10 +379,13 @@ int main() {
   assert(child >= 0);
   if (!child) {
     ipc::init(100);
+    no_yama = true;
     fileport::init();
     read_only();
     record_lock();
     lifetime(false);
+    lifetime(true);  // pidfd_getfd has no owner to ask: the first process keeps the file
+    number_reused();
     _exit(0);
   }
   reap(child);
