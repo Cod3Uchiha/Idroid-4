@@ -74,11 +74,15 @@ constexpr uint32_t kWaiters = FUTEX_WAITERS, kTid = FUTEX_TID_MASK;
 // The owner's process was stopped with the lock held and runs only until it lets go (Lock::lock).
 // Linux sets this bit in robust futexes only.
 constexpr uint32_t kStopOwed = FUTEX_OWNER_DIED;
-// An entry of Header::stops: a host pid (the bits of kTid), whether that process still has to
-// stop itself, how many of its threads are about to or did (kStopping1 each), and in the upper
-// half when the entry was made (boot_ticks), which tells the process from a later one of that pid.
-constexpr uint64_t kOwed = 1u << 30, kStopping1 = 1u << 24, kStoppingAll = 63 * kStopping1;
-constexpr uint32_t kPid = (1u << 24) - 1;  // (Linux's pids are below 1 << 22)
+// An entry of Header::stops: a host pid, how many threads of that process are about to stop it or
+// did (kStopping1 each), whether it still has to stop itself, when the entry was made (made_at),
+// which tells the process from a later one of that pid, and in the top bits a count of the turns
+// taken from their holders (Continuing), which stays when the entry is freed.
+constexpr uint32_t kPid = (1u << 22) - 1;  // (Linux's pids are below this)
+constexpr uint64_t kStopping1 = 1u << 22, kStoppingAll = 63 * kStopping1, kOwed = 1u << 28;
+constexpr int kMadeShift = 29;
+constexpr uint64_t kTaken1 = 1ull << 61, kTakenAll = 7 * kTaken1;
+inline uint32_t made_at(uint64_t entry) { return static_cast<uint32_t>(entry >> kMadeShift); }
 // How long a locker sleeps before it looks whether the owner still exists.
 constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
 constexpr uint32_t kGiveUpTicks = 100;  // a second (boot_ticks): Continuing, continue_process
@@ -272,7 +276,10 @@ struct SignalsBlocked {
 // Held by the one thread that sends SIGCONT to a process of Header::stops, or that finds an
 // owner stopped and does: no other SIGCONT comes between its look and its own. Nobody waits for
 // a lock with it held. One that is stopped itself or died does not keep it, nor does one that
-// something else holds (a debugger, Android's freezer) for longer than kGiveUpTicks.
+// something else holds (a debugger, Android's freezer) for longer than kGiveUpTicks. A turn
+// taken from its holder changes every entry (kTaken1): when that one runs again, what it was
+// about to record from an earlier look at them does not get in (owe_stop), unless eight turns or
+// a multiple of that were taken meanwhile.
 class Continuing {
  public:
   Continuing() : me_(self_word()) {
@@ -285,8 +292,10 @@ class Continuing {
       bool stopped = false;
       if ((boot_ticks() - since >= kGiveUpTicks ||
            (looks % 8 == 7 && (!thread_alive(v & kTid, v >> 32, &stopped) || stopped))) &&
-          g_hdr->continuer.compare_exchange_strong(v, me_))
+          g_hdr->continuer.compare_exchange_strong(v, me_)) {
+        for (auto& e : g_hdr->stops) e.fetch_add(kTaken1);
         return;
+      }
       usleep(1000);
     }
   }
@@ -316,25 +325,33 @@ uint64_t change_stop(pid_t pid, F change) {
   do {
     if ((v & kPid) != static_cast<uint32_t>(pid)) return 0;
     to = change(v);
-    if (!(to & (kOwed | kStoppingAll))) to = 0;
+    if (!(to & (kOwed | kStoppingAll))) to = v & kTakenAll;
   } while (!e->compare_exchange_weak(v, to));
   return v;
 }
 
 // Records that `pid`, stopped now, is to stop itself again. With every entry in use by a live
-// process it does not: a job that runs on is better than an iOS that hangs. Continuing held.
-void owe_stop(pid_t pid) {
-  std::atomic<uint64_t>* e = find_stop(pid);
-  if (e && thread_alive(pid, e->load() >> 32)) {
-    e->fetch_or(kOwed);
-    return;
+// process it does not: a job that runs on is better than an iOS that hangs. False, and nothing is
+// recorded: the turn `c` was taken from this thread.
+bool owe_stop(const Continuing& c, pid_t pid) {
+  for (;;) {
+    std::atomic<uint64_t>* e = nullptr;  // its entry, else the first that is free or a dead process's
+    uint64_t v = 0;
+    bool alive = false;
+    for (auto& entry : g_hdr->stops) {
+      const uint64_t w = entry.load();
+      const bool its = (w & kPid) == static_cast<uint32_t>(pid);
+      if (e && !its) continue;
+      alive = (w & kPid) && thread_alive(w & kPid, made_at(w));
+      if (its || !alive) e = &entry, v = w;
+      if (its) break;
+    }
+    const uint64_t to = alive ? v | kOwed
+                              : (v & kTakenAll) | static_cast<uint64_t>(boot_ticks()) << kMadeShift |
+                                    kOwed | static_cast<uint32_t>(pid);
+    if (!c.still()) return false;
+    if (!e || e->compare_exchange_strong(v, to)) return true;
   }
-  for (auto& other : g_hdr->stops) {
-    if (e) break;
-    const uint64_t v = other.load();
-    if (!v || !thread_alive(v & kPid, v >> 32)) e = &other;
-  }
-  if (e) e->store(static_cast<uint64_t>(boot_ticks()) << 32 | kOwed | static_cast<uint32_t>(pid));
 }
 
 // This process was continued only to let go of its locks: stops it again, unless a guest's
@@ -361,9 +378,8 @@ void continue_owner(std::atomic<uint64_t>& lock, uint32_t tid) {
   bool stopped = false;
   // Another waiter may have continued it, for this lock or another one.
   if ((v & kTid) != tid || !thread_alive(tid, v >> 32, &stopped) || !stopped) return;
-  if (!c.still()) return;
   // It stays stopped until the kill(): only a holder of Continuing continues it.
-  owe_stop(pid);
+  if (!owe_stop(c, pid)) return;
   while ((v & kTid) == tid && !lock.compare_exchange_weak(v, v | kStopOwed)) {}
   if ((v & kTid) == tid && c.still()) kill(pid, SIGCONT);
 }
@@ -375,25 +391,27 @@ int continue_process(pid_t pid) {
   // A thread of it that is about to stop it (stop_as_owed) may not have done so yet, and would
   // undo a SIGCONT sent now. It is through once it has taken its kStopping1 back. (A process that
   // something else holds, a debugger, does not get there: give up after a second.)
-  const uint32_t start = boot_ticks();
-  for (int i = 0;; ++i) {
-    bool stopping = false, stopped = false;
+  uint32_t start = boot_ticks();
+  for (bool sent = false;;) {
+    bool again = false, stopped = false;
     {
       Continuing c;
       const uint64_t was = change_stop(pid, [](uint64_t v) { return v & ~kOwed; });
-      stopping = was & kStoppingAll;
-      if (stopping && !thread_alive(pid, was >> 32, &stopped)) {
-        change_stop(pid, [](uint64_t) { return 0; });  // it was killed while stopped
-        stopping = false;
+      again = was & kStoppingAll;
+      if (again && !thread_alive(pid, made_at(was), &stopped)) {
+        // It was killed while stopped. (The entry may be a later process's by now.)
+        change_stop(pid, [was](uint64_t v) { return made_at(v) == made_at(was) ? 0 : v; });
+        again = false;
       }
-      if (i == 0) {
-        r = kill(pid, SIGCONT);
-        e = errno;
-      } else if (stopped) {
-        kill(pid, SIGCONT);
+      if ((!sent || stopped) && c.still()) {
+        const int k = kill(pid, SIGCONT);
+        if (!sent) r = k, e = errno;
+        sent = true;
       }
+      // With the turn taken from this thread, a waiter may have recorded a stop since: once more.
+      if (!c.still()) again = true, start = boot_ticks();
     }
-    if (r != 0 || !stopping || boot_ticks() - start >= kGiveUpTicks) break;
+    if (r != 0 || !again || boot_ticks() - start >= kGiveUpTicks) break;
     usleep(1000);
   }
   errno = e;

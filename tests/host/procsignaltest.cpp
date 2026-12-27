@@ -33,12 +33,14 @@ namespace p = idroid::proc;
 static int calls;
 static pid_t target;
 static int signo;
+static bool to_self;  // a signal to this process itself is sent
 
 // Link with --wrap=kill so even a regression cannot signal the host group.
 extern "C" int __wrap_kill(pid_t pid, int sig) {
   ++calls;
   target = pid;
   signo = sig;
+  if (to_self && pid == getpid()) return static_cast<int>(syscall(SYS_kill, pid, sig));
   return 0;
 }
 
@@ -717,6 +719,41 @@ int main() {
     require("the group's SIGCONT, once", calls == 0);
     syscall(SYS_kill, host, SIGKILL);  // (kill() is this test's own)
     waitpid(host, nullptr, 0);
+  }
+  // The child can record itself first. It runs, but a Ctrl-Z may be pending that it blocks: fg's
+  // SIGCONT ends that one too.
+  for (const bool pending : {false, true}) {
+    other.host_pid = 0;
+    expect("SIGCONT to a group of one reservation", -60, kContinue, 1, esrch, 0);
+    const pid_t host = fork();
+    if (host < 0) {
+      perror("fork");
+      return 1;
+    }
+    if (host == 0) {
+      idroid::shm::reset_after_fork();
+      setpgid(0, 0);  // (SIGTSTP does not stop an orphaned group)
+      sigset_t set;
+      sigemptyset(&set);
+      sigaddset(&set, SIGTSTP);
+      sigprocmask(SIG_BLOCK, &set, nullptr);
+      if (pending) raise(SIGTSTP);
+      calls = 0;
+      to_self = true;
+      p::claim_reservation_or_exit(static_cast<int>(&other - perm.procs), other.pid);
+      const bool ok = calls == pending && other.host_pid == getpid() && !other.cont_owed;
+      sigprocmask(SIG_UNBLOCK, &set, nullptr);  // (stops here if the signal is still pending)
+      _exit(ok ? 0 : 3);
+    }
+    int status = -1;
+    waitpid(host, &status, WUNTRACED);
+    if (WIFSTOPPED(status)) {
+      syscall(SYS_kill, host, SIGKILL);
+      waitpid(host, nullptr, 0);
+    }
+    if (status) fprintf(stderr, "child first, a stop %s: status %#x\n", pending ? "pending" : "not pending", status);
+    require("a child that records itself first", status == 0);
+    other.cont_owed = false;
   }
   other.host_pid = 1000060;
   expect("missing group", -4000, 0, 1, esrch, 0);

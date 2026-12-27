@@ -513,10 +513,10 @@ static bool host_stopped(pid_t host) {
   return false;
 }
 
-// Records the host pid of the new child `p`, in its parent. A stop of the group (Ctrl-Z) can find
-// both between the host's fork and this: the child then missed the group's SIGCONT, and gets it
-// now. A child that is not stopped was forked after that SIGCONT, or had no need of it. Table
-// lock held.
+// Records the host pid of the new child `p`: its parent and the child itself both do, in either
+// order. A stop of the group (Ctrl-Z) can come between the host's fork and this: the child then
+// missed the group's SIGCONT, and gets it now, also if it runs and blocks a stop that is pending.
+// A child without a stop was forked after that SIGCONT, or had no need of it. Table lock held.
 static void record_host_pid(Proc& p, pid_t host) {
   p.host_pid = host;
   if (p.cont_owed && host_stopped(host)) shm::continue_process(host);
@@ -542,8 +542,7 @@ void claim_reservation_or_exit(int pslot, int32_t pid) {
       shm::Hold h(g->lock);
       Proc& p = g->procs[pslot];
       if (p.used && p.pid == pid && !p.exited) {
-        p.host_pid = me;
-        p.cont_owed = false;
+        record_host_pid(p, me);
         return;
       }
       if (::getppid() != g->procs[0].host_pid) {

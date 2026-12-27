@@ -33,12 +33,18 @@
 static std::atomic<int> g_recoveries{0};
 
 // Set in one process of a test: its SIGCONT to another process, or its SIGSTOP to itself, comes
-// this much later than it decided on it. (Link with --wrap=kill,--wrap=syscall.)
+// this much later than it decided on it, or it stops when it has just chosen the entry for an
+// owner's stop or is about to send its SIGCONT. (Link with --wrap=kill,--wrap=syscall,--wrap=clock_gettime.)
 static useconds_t g_late_continue_us, g_late_stop_us;
+static bool g_stop_at_continue;
 static std::atomic<bool>* g_stop_begun;  // set when that SIGSTOP is about to wait
 extern "C" int __real_kill(pid_t, int);
 extern "C" int __wrap_kill(pid_t pid, int sig) {
   if (sig == SIGCONT && g_late_continue_us) usleep(g_late_continue_us);
+  if (sig == SIGCONT && g_stop_at_continue) {
+    g_stop_at_continue = false;
+    raise(SIGSTOP);
+  }
   return __real_kill(pid, sig);
 }
 extern "C" long __real_syscall(long, ...);
@@ -53,6 +59,18 @@ extern "C" long __wrap_syscall(long n, ...) {
     usleep(g_late_stop_us);
   }
   return __real_syscall(n, a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+
+static bool g_stop_at_choice;
+extern "C" int __real_clock_gettime(clockid_t, timespec*);
+extern "C" int __wrap_clock_gettime(clockid_t clock, timespec* t) {
+  // The first time that a thread with the turn and every signal blocked asks for is the entry's.
+  sigset_t set;
+  if (g_stop_at_choice && !sigprocmask(SIG_BLOCK, nullptr, &set) && sigismember(&set, SIGTERM)) {
+    g_stop_at_choice = false;
+    raise(SIGSTOP);
+  }
+  return __real_clock_gettime(clock, t);
 }
 
 namespace idroid {
@@ -92,7 +110,7 @@ struct Shared {
   shm::Lock lock;
   uint64_t counter;
   std::atomic<uint32_t> held;
-  shm::Lock lock2;
+  shm::Lock lock2, lock3, lock4;
   std::atomic<bool> continued, let_go, stop_begun;  // stopped_owner
 };
 
@@ -399,9 +417,9 @@ static bool set_soon(const std::atomic<bool>& flag) {
   return flag.load();
 }
 
-// A process that stops itself with s->lock and s->lock2 held; 0 if there is none. Continued, it
-// says so, and with `wait` lets go only when told to.
-static pid_t stopped_owner(Shared* s, bool wait, useconds_t late_stop_us = 0) {
+// A process that stops itself with s->lock and s->lock2 (`other`: lock3 and lock4) held; 0 if
+// there is none. Continued, it says so, and with `wait` lets go only when told to.
+static pid_t stopped_owner(Shared* s, bool wait, useconds_t late_stop_us = 0, bool other = false) {
   s->continued.store(false);
   s->let_go.store(!wait);
   s->stop_begun.store(false);
@@ -410,8 +428,8 @@ static pid_t stopped_owner(Shared* s, bool wait, useconds_t late_stop_us = 0) {
     g_late_stop_us = late_stop_us;
     g_stop_begun = &s->stop_begun;
     {
-      shm::Hold h(s->lock);
-      shm::Hold h2(s->lock2);
+      shm::Hold h(other ? s->lock3 : s->lock);
+      shm::Hold h2(other ? s->lock4 : s->lock2);
       raise(SIGSTOP);
       s->continued.store(true);
       while (!s->let_go.load()) usleep(1000);
@@ -537,6 +555,60 @@ static void test_stopped_owners(Shared* s, int& failures) {
     printf("a late SIGCONT, %s: %s\n", two_locks ? "two locks" : "one lock", ok ? "ok" : "FAILED");
     failures += !ok;
   }
+
+  // Two owners, a waiter for each. The first waiter is stopped when it has chosen the entry for
+  // its owner's stop, and the second takes the turn and the same entry. The first one then leaves
+  // that entry alone: both owners are stopped again, until their SIGCONT.
+  bool ok = false;
+  const pid_t p = stopped_owner(s, true), q = p ? stopped_owner(s, true, 0, true) : 0;
+  if (q) {
+    pid_t lockers[2];
+    g_stop_at_choice = true;
+    lockers[0] = locker(s->lock);
+    g_stop_at_choice = false;
+    const bool chosen = lockers[0] > 0 && becomes_stopped(lockers[0]);
+    lockers[1] = locker(s->lock3);
+    const bool there = set_soon(s->continued);
+    if (lockers[0] > 0) kill(lockers[0], SIGCONT);
+    usleep(50 * 1000);
+    s->let_go.store(true);
+    const bool in = all_end(lockers, 2);
+    const bool p_stops = becomes_stopped(p), q_stops = becomes_stopped(q);
+    ok = chosen && there && in && p_stops && q_stops;
+    if (!ok)
+      fprintf(stderr, "a turn taken: chosen %d, other owner continued %d, lockers %d, stopped again %d %d\n",
+              chosen, there, in, p_stops, q_stops);
+    for (const pid_t o : {p, q})
+      if (ok && (shm::continue_process(o) != 0 || (usleep(50 * 1000), state_of(o)) == 'T')) ok = false;
+  }
+  if (p) end(p);
+  if (q) end(q);
+  printf("a turn taken before the stop is recorded: %s\n", ok ? "ok" : "FAILED");
+  failures += !ok;
+
+  // The shell is stopped just before its SIGCONT, and a waiter takes the turn. The SIGCONT then
+  // comes when the owner is about to stop itself for that waiter: still for good.
+  ok = false;
+  if (const pid_t o = stopped_owner(s, false, 300 * 1000)) {
+    const pid_t shell = fork();
+    if (shell == 0) {
+      g_stop_at_continue = true;
+      _exit(shm::continue_process(o) != 0);
+    }
+    pid_t both[2] = {shell, 0};
+    const bool held = shell > 0 && becomes_stopped(shell);
+    both[1] = locker(s->lock);
+    const bool there = set_soon(s->stop_begun);
+    if (shell > 0) kill(shell, SIGCONT);
+    const bool in = all_end(both, 2);
+    usleep(500 * 1000);
+    const char state = state_of(o);
+    ok = held && there && in && state != 'T' && state != '?';
+    if (!ok) fprintf(stderr, "a turn taken from the shell: held %d, there %d, ended %d, state %c\n", held, there, in, state);
+    end(o);
+  }
+  printf("a turn taken before the shell's SIGCONT: %s\n", ok ? "ok" : "FAILED");
+  failures += !ok;
 }
 
 int main() {
