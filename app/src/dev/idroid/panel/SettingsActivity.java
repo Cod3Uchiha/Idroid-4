@@ -82,7 +82,6 @@ public final class SettingsActivity extends Activity {
     private boolean showDesktopSetup;
     private boolean resumedOnce;
     private boolean macRestartPromptShown;
-    private Dialogs.Modal sileoProgress;
     private boolean micEnabled, cellularGranted, shownBattery;
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
@@ -212,11 +211,6 @@ public final class SettingsActivity extends Activity {
         resumedInstance = new java.lang.ref.WeakReference<>(this);
         deliverSafeBootResult(this);
         deliverMacRestartOperation(this);
-        SileoOperation sileo = sileoOperation;
-        if (sileo != null) {
-            if (sileo.finished && page == Page.DEVICE) finishSileoOperation(sileo);
-            else if (!sileo.finished) syncSileoProgress();
-        }
         if (page == Page.ABOUT) {
             if (updateDetail != null && (checking || updateFinished)) applyUpdateResult(updateDetail);
             deliverPendingUpdateOffer(this);
@@ -250,11 +244,9 @@ public final class SettingsActivity extends Activity {
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (panelPrefs != null) panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefListener);
         if (crashes != null) crashes.dismiss();
-        dismissSileoProgress();
         super.onStop();
     }
     private static boolean checking, collecting, shuttingDown;
-    private static SileoOperation sileoOperation;
     private static SafeBootOperation safeBootOperation;
 
     private static MacRestartOperation macRestartOperation;
@@ -273,15 +265,6 @@ public final class SettingsActivity extends Activity {
         volatile boolean finished;
         volatile String error;
         boolean delivered;
-    }
-
-    /** Download state outlives SettingsActivity; only the currently resumed screen owns its dialog. */
-    private static final class SileoOperation {
-        final java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
-        volatile int percent;
-        volatile boolean finished;
-        volatile String error;
-        volatile String preferenceKey;
     }
 
     private static java.lang.ref.WeakReference<SettingsActivity> resumedInstance =
@@ -1649,45 +1632,6 @@ public final class SettingsActivity extends Activity {
                 }
             });
         }, "package-download").start();
-    }
-
-    private void syncSileoProgress() {
-        SileoOperation operation = sileoOperation;
-        if (operation == null || operation.finished || page != Page.DEVICE
-                || isFinishing() || isDestroyed()) return;
-        if (sileoProgress != null && sileoProgress.isShowing()) {
-            sileoProgress.setMessage(getString(R.string.settings_sileo_downloading, operation.percent));
-            return;
-        }
-        sileoProgress = Dialogs.builder(this)
-                .setTitle(R.string.settings_sileo)
-                .setMessage(getString(R.string.settings_sileo_downloading, operation.percent))
-                .setCancelable(false)
-                .setNegativeButton(android.R.string.cancel, (dialog, which) -> operation.cancelled.set(true))
-                .show();
-    }
-
-    private void dismissSileoProgress() {
-        if (sileoProgress != null) {
-            sileoProgress.dismiss();
-            sileoProgress = null;
-        }
-    }
-
-    private void finishSileoOperation(SileoOperation operation) {
-        if (sileoOperation != operation || page != Page.DEVICE
-                || isFinishing() || isDestroyed()) return;
-        dismissSileoProgress();
-        sileoOperation = null;
-        if (operation.error == null && !operation.cancelled.get()) {
-            render();
-        } else if (operation.error != null && !operation.cancelled.get()) {
-            Dialogs.builder(this)
-                    .setTitle(R.string.settings_sileo)
-                    .setMessage(getString(R.string.settings_sileo_download_failed, operation.error))
-                    .setPositiveButton(android.R.string.ok, null)
-                    .show();
-        }
     }
 
     private void display() {
