@@ -3,18 +3,27 @@
 """Lightweight interactive web viewer for ikernel's panel link (port 27042)."""
 
 import argparse
+import base64
 import io
 import json
 import math
+import os
 import socket
 import struct
 import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from PIL import Image
+
+try:
+    from h11 import ProtocolError
+    from wsproto import ConnectionType, WSConnection, events
+    from wsproto.utilities import LocalProtocolError, RemoteProtocolError
+except ImportError:  # Older hosts running the script outside Docker can still use HTTP.
+    WSConnection = None
 
 FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
 
@@ -22,6 +31,7 @@ HTML_PAGE = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>iDroid (Docker)</title>
 <style>
   * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
@@ -39,6 +49,7 @@ HTML_PAGE = """<!doctype html>
     display: block; max-height: 86vh; max-width: 92vw; width: auto; height: auto;
     touch-action: none; cursor: pointer;
   }
+  #screen:not([src]) { width: min(39vh, 92vw); aspect-ratio: 9 / 19.5; }
   #status {
     position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
     background: rgba(0,0,0,0.75); font-size: 15px; padding: 24px; text-align: center;
@@ -54,8 +65,8 @@ HTML_PAGE = """<!doctype html>
 </head>
 <body>
   <div id="stage">
-    <img id="screen" src="/stream.mjpg" alt="iOS screen" draggable="false">
-    <div id="status">Booting iOS... waiting for backboardd framebuffer</div>
+    <img id="screen" data-frame="0" alt="iOS screen" draggable="false">
+    <div id="status">Waiting for the first iOS frame…</div>
   </div>
   <div class="bar">
     <button onclick="homeSwipe()">Home Swipe</button>
@@ -69,8 +80,10 @@ HTML_PAGE = """<!doctype html>
 const img = document.getElementById('screen');
 const statusEl = document.getElementById('status');
 const metaEl = document.getElementById('meta');
+let panelReady = img.hasAttribute('src');
 
-let down = false;
+let pointer = null;
+let socket;
 const sendQueue = [];
 let flushing = false;
 
@@ -102,6 +115,12 @@ async function flushQueue() {
 }
 
 function post(path, body) {
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    // Preserve gesture boundaries even when the uplink is congested.
+    if (body.phase === 1 && socket.bufferedAmount > 4096) return;
+    socket.send(JSON.stringify({path, body}));
+    return;
+  }
   // Coalesce consecutive move events already queued while keeping down/up/cancel strictly ordered.
   if (
     path === '/api/touch' &&
@@ -114,57 +133,135 @@ function post(path, body) {
   } else {
     sendQueue.push({path, body});
   }
-  flushQueue();
+  if (!socket) flushQueue();
 }
 
 img.addEventListener('pointerdown', (e) => {
   e.preventDefault();
+  if (pointer !== null) return;
   img.setPointerCapture(e.pointerId);
-  down = true;
+  pointer = e.pointerId;
   const [x, y] = coords(e);
   post('/api/touch', {phase: 0, x, y});
 });
 img.addEventListener('pointermove', (e) => {
-  if (!down) return;
+  if (pointer !== e.pointerId) return;
   const [x, y] = coords(e);
   post('/api/touch', {phase: 1, x, y});
 });
 function endPointer(e, phase) {
-  if (!down) return;
-  down = false;
+  if (pointer !== e.pointerId) return;
+  pointer = null;
   const [x, y] = coords(e);
   post('/api/touch', {phase, x, y});
 }
 img.addEventListener('pointerup', (e) => endPointer(e, 2));
 img.addEventListener('pointercancel', (e) => endPointer(e, 3));
+img.addEventListener('lostpointercapture', (e) => endPointer(e, 3));
 
 function sendKey(name) { post('/api/key', {name}); }
 function homeSwipe() { post('/api/swipe', {x0: 0.5, y0: 0.995, x1: 0.5, y1: 0.4, duration: 0.25}); }
 function controlCenter() { post('/api/swipe', {x0: 0.85, y0: 0.0, x1: 0.85, y1: 0.45, duration: 0.25}); }
 
+function showStatus(s, transport) {
+  panelReady = s.connected && s.frames > 0;
+  if (panelReady) {
+    metaEl.textContent = `${transport} | ${s.width}×${s.height} | frame #${s.frames} | panel ${s.power ? 'on' : 'off'}`;
+  } else {
+    statusEl.style.display = 'flex';
+    statusEl.textContent = s.connected ? 'Waiting for the first iOS frame…' : 'Waiting for the iOS display service…';
+    metaEl.textContent = `${transport} | ${s.connected ? 'Panel connected' : 'Panel disconnected'}`;
+  }
+}
+
+// A snapshot in the HTML also covers a static screen: the panel only sends changes.
+function visible() { if (panelReady) statusEl.style.display = 'none'; }
+if (img.naturalWidth) visible();
+img.onload = visible;
+
+function connect() {
+  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  try {
+    socket = new WebSocket(`${scheme}//${location.host}/ws?since=${img.dataset.frame}`);
+  } catch (_) {
+    return useHTTP();
+  }
+  const ws = socket;
+  let opened = false;
+  let decoding = false;
+  let latest = null;
+  const timeout = setTimeout(() => ws.close(), 4000);
+  ws.onopen = () => {
+    clearTimeout(timeout);
+    opened = true;
+    for (const item of sendQueue.splice(0)) ws.send(JSON.stringify(item));
+  };
+  function ack() {
+    if (ws.readyState === WebSocket.OPEN) ws.send('ack');
+  }
+  function display(blob) {
+    decoding = true;
+    const url = URL.createObjectURL(blob);
+    img.onload = img.onerror = (event) => {
+      URL.revokeObjectURL(url);
+      if (socket !== ws) return;
+      if (event.type === 'load') visible();
+      ack();
+      decoding = false;
+      if (latest) {
+        const next = latest;
+        latest = null;
+        display(next);
+      }
+    };
+    img.src = url;
+  }
+  ws.onmessage = ({data}) => {
+    if (typeof data === 'string') {
+      showStatus(JSON.parse(data), 'WebSocket');
+    } else if (decoding) {
+      if (latest) ack(); // Superseded before decode.
+      latest = data;
+    } else {
+      display(data);
+    }
+  };
+  ws.onclose = () => {
+    clearTimeout(timeout);
+    if (!opened) return useHTTP();
+    pointer = null;
+    sendQueue.length = 0;
+    panelReady = false;
+    img.dataset.frame = '0';
+    statusEl.style.display = 'flex';
+    statusEl.textContent = 'Reconnecting…';
+    setTimeout(connect, 300);
+  };
+}
+
+function useHTTP() {
+  socket = null;
+  img.onload = visible;
+  img.onerror = () => setTimeout(() => { img.src = '/stream.mjpg'; }, 1000);
+  img.src = '/stream.mjpg';
+  flushQueue();
+  pollStatus();
+}
+
 async function pollStatus() {
   try {
-    const r = await fetch('/api/status');
+    const r = await fetch('/api/status', {cache: 'no-store'});
     const s = await r.json();
-    if (s.connected && s.frames > 0) {
-      statusEl.style.display = 'none';
-      metaEl.textContent = `Connected | ${s.width}x${s.height} | frame #${s.frames} | panel ${s.power ? 'on' : 'off'}`;
-    } else {
-      statusEl.style.display = 'flex';
-      statusEl.textContent = s.connected
-        ? 'Connected to panel link; waiting for first iOS frame...'
-        : 'Booting iOS... waiting for backboardd panel link (port 27042)';
-      metaEl.textContent = s.connected ? 'Waiting for first frame...' : 'Waiting for backboardd...';
-    }
+    showStatus(s, 'MJPEG');
+    if (s.connected && s.frames && img.naturalWidth) visible();
   } catch (e) {
-    // The stream does not start again by itself: a page opened anew has one.
     statusEl.style.display = 'flex';
     statusEl.textContent = 'The viewer does not answer. Reload this page once it runs again.';
     metaEl.textContent = 'Not connected';
   }
   setTimeout(pollStatus, 1000);
 }
-pollStatus();
+if (window.WebSocket) connect(); else useHTTP();
 </script>
 </body>
 </html>
@@ -178,20 +275,33 @@ KEY_CODES = {
 }
 
 
-def recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(min(1 << 20, n - len(buf)))
-        if not chunk:
+def recv_exact(sock: socket.socket, n: int) -> bytearray:
+    buf = bytearray(n)
+    view = memoryview(buf)
+    while view:
+        count = sock.recv_into(view)
+        if not count:
             raise EOFError("panel link closed")
-        buf += chunk
-    return bytes(buf)
+        view = view[count:]
+    return buf
+
+
+def encode_frame(rgba, width, height, max_width):
+    # The panel is opaque. Ignore alpha and share the receive buffer until resize.
+    image = Image.frombuffer("RGBX", (width, height), rgba, "raw", "RGBX", 0, 1)
+    if width > max_width:
+        size = (max_width, max(1, height * max_width // width))
+        image = image.resize(size, Image.Resampling.BILINEAR)
+    out = io.BytesIO()
+    image.convert("RGB").save(out, format="JPEG", quality=82)
+    return out.getvalue()
 
 
 class PanelBridge:
-    def __init__(self, host: str, port: int):
+    def __init__(self, host: str, port: int, max_width: int = 720):
         self.host = host
         self.port = port
+        self.max_width = max_width
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
         self.sock: socket.socket | None = None
@@ -204,6 +314,11 @@ class PanelBridge:
         self.frames = 0
         self.jpeg: bytes | None = None
 
+    def status(self) -> dict:
+        """Snapshot under self.lock; never advertise a previous connection's frame."""
+        return dict(connected=self.connected, power=self.power, width=self.width,
+                    height=self.height, frames=self.frames if self.jpeg else 0)
+
     def start(self) -> None:
         t = threading.Thread(target=self._loop, daemon=True)
         t.start()
@@ -214,21 +329,18 @@ class PanelBridge:
             try:
                 s = socket.create_connection((self.host, self.port), timeout=5.0)
                 s.settimeout(None)
-                with self.lock:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                with self.cond:
                     self.sock = s
                     self.connected = True
+                    self.cond.notify_all()
                 while True:
                     magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
                     if magic == FRAME:
+                        if not a or not b or a * b * 4 > 64 << 20:
+                            raise ValueError(f"invalid panel frame dimensions: {a}x{b}")
                         rgba = recv_exact(s, a * b * 4)
-                        img = Image.frombytes("RGBA", (a, b), rgba).convert("RGB")
-                        # Scale down slightly if huge to keep MJPEG responsive
-                        if a > 720:
-                            nh = int(b * 720 / a)
-                            img = img.resize((720, nh), Image.Resampling.BILINEAR)
-                        out = io.BytesIO()
-                        img.save(out, format="JPEG", quality=82)
-                        jpg = out.getvalue()
+                        jpg = encode_frame(rgba, a, b, self.max_width)
                         with self.cond:
                             self.width = a
                             self.height = b
@@ -236,12 +348,16 @@ class PanelBridge:
                             self.jpeg = jpg
                             self.cond.notify_all()
                     elif magic == POWER:
-                        with self.lock:
+                        with self.cond:
                             self.power = bool(a)
+                            self.cond.notify_all()
             except Exception:
-                with self.lock:
+                with self.cond:
                     self.connected = False
                     self.sock = None
+                    self.jpeg = None
+                    self.width = self.height = 0
+                    self.cond.notify_all()
                 if s is not None:
                     try:
                         s.close()
@@ -312,7 +428,7 @@ def control_number(data: dict, key: str, default, low: float, high: float):
     value = data.get(key, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise InvalidControl(f"{key} is not a number")
-    if not math.isfinite(value) or not low <= value <= high:
+    if not low <= value <= high or not math.isfinite(value):
         raise InvalidControl(f"{key} is outside {low:g}..{high:g}")
     return value
 
@@ -337,7 +453,10 @@ def parse_content_length(value: str | None) -> int:
 
 
 def _host_matches(url_header: str, host_header: str) -> bool:
-    parsed = urlparse(url_header)
+    try:
+        parsed = urlparse(url_header)
+    except ValueError:
+        return False
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return False
     return parsed.netloc.lower() == host_header.strip().lower()
@@ -347,14 +466,164 @@ def _reject_constant(name: str):
     raise InvalidControl(f"{name} is not a number the panel can use")
 
 
+def decode_control(text: str) -> dict:
+    try:
+        data = json.loads(text, parse_constant=_reject_constant)
+    except InvalidControl:
+        raise
+    except (ValueError, RecursionError) as e:
+        raise InvalidControl("control body is not JSON") from e
+    if not isinstance(data, dict):
+        raise InvalidControl("control body is not a JSON object")
+    return data
+
+
+def dispatch_control(bridge, path, data):
+    """Both transports use the same validation and serialized panel writes."""
+    if not isinstance(data, dict):
+        raise InvalidControl("control body is not a JSON object")
+    if path == "/api/touch":
+        phase = control_number(data, "phase", 0, 0, 3)
+        if phase != int(phase):
+            raise InvalidControl("touch phase must be an integer")
+        x = control_number(data, "x", 0.5, 0.0, 1.0)
+        y = control_number(data, "y", 0.5, 0.0, 1.0)
+        if bridge.touch(int(phase), x, y) and phase < 2:
+            return (x, y)
+    elif path == "/api/key":
+        name = data.get("name", "")
+        if not isinstance(name, str) or name not in KEY_CODES:
+            raise InvalidControl(f"unknown key: {name!r}")
+        bridge.key(name)
+    elif path == "/api/swipe":
+        bridge.swipe(
+            control_number(data, "x0", 0.5, 0.0, 1.0),
+            control_number(data, "y0", 0.99, 0.0, 1.0),
+            control_number(data, "x1", 0.5, 0.0, 1.0),
+            control_number(data, "y1", 0.4, 0.0, 1.0),
+            control_number(data, "duration", 0.25, 0.0, 60.0),
+        )
+    else:
+        raise KeyError(path)
+
+
+class WebViewer:
+    # One outstanding JPEG would cap a 200 ms link at five frames per second.
+    # Bound each browser independently and skip to the latest frame on each ack.
+    WINDOW = 3
+
+    def __init__(self, bridge, ws, connection):
+        self.bridge = bridge
+        self.ws = ws
+        self.connection = connection
+        self.protocol_lock = threading.Lock()
+        self.write_lock = threading.Lock()
+        self.in_flight = 0
+        self.closed = False
+        self.touch = None
+
+    def send(self, event):
+        # Never hold the panel or parser lock while waiting on a slow download.
+        with self.write_lock:
+            with self.protocol_lock:
+                data = self.ws.send(event)
+            self.connection.sendall(data)
+
+    def stream(self, last):
+        bridge = self.bridge
+        state = None
+
+        def changed():
+            return (self.closed or state != (bridge.connected, bridge.power, bridge.jpeg is not None)
+                    or (bridge.jpeg and last != bridge.frames and self.in_flight < self.WINDOW))
+
+        try:
+            while True:
+                with bridge.cond:
+                    ready = bridge.cond.wait_for(changed, timeout=15)
+                    if self.closed:
+                        return
+                    state = (bridge.connected, bridge.power, bridge.jpeg is not None)
+                    status = bridge.status()
+                    jpg = None
+                    if bridge.jpeg and last != bridge.frames and self.in_flight < self.WINDOW:
+                        last = bridge.frames
+                        jpg = bridge.jpeg
+                        self.in_flight += 1
+                if not ready:
+                    self.send(events.Ping())
+                    continue
+                self.send(events.TextMessage(data=json.dumps(status)))
+                if jpg:
+                    self.send(events.BytesMessage(data=jpg))
+        except (OSError, LocalProtocolError):
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def receive(self, reader):
+        message = ""
+        while data := reader.read1(8192):
+            with self.protocol_lock:
+                self.ws.receive_data(data)
+                incoming = list(self.ws.events())
+            for event in incoming:
+                if isinstance(event, events.CloseConnection):
+                    self.send(event.response())
+                    return
+                if isinstance(event, events.Ping):
+                    self.send(event.response())
+                elif isinstance(event, events.BytesMessage):
+                    self.send(events.CloseConnection(code=1003))
+                    return
+                elif isinstance(event, events.TextMessage):
+                    message += event.data
+                    if len(message) > 4096:
+                        self.send(events.CloseConnection(code=1009))
+                        return
+                    if not event.message_finished:
+                        continue
+                    if message == "ack":
+                        with self.bridge.cond:
+                            if self.in_flight:
+                                self.in_flight -= 1
+                                self.bridge.cond.notify_all()
+                    else:
+                        item = decode_control(message)
+                        touch = dispatch_control(self.bridge, item.get("path"), item.get("body"))
+                        if item["path"] == "/api/touch":
+                            self.touch = touch
+                    message = ""
+
+    def run(self, reader, since):
+        self.connection.settimeout(45)
+        writer = threading.Thread(target=self.stream, args=(since,), daemon=True)
+        writer.start()
+        try:
+            try:
+                self.receive(reader)
+            except (InvalidControl, KeyError):
+                self.send(events.CloseConnection(code=1008, reason="Invalid control"))
+        except (OSError, LocalProtocolError, RemoteProtocolError):
+            pass  # The browser closed the page or the tunnel dropped.
+        finally:
+            with self.bridge.cond:
+                self.closed = True
+                self.bridge.cond.notify_all()
+            if self.touch:
+                self.bridge.touch(3, *self.touch)
+
+
 def make_handler(bridge: PanelBridge):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
 
         def log_message(self, fmt, *args):
             pass
 
-        def _same_origin_ok(self) -> bool:
+        def _same_origin_ok(self, websocket=False) -> bool:
             host = self.headers.get("Host", "").strip()
             if not host:
                 return False
@@ -362,6 +631,8 @@ def make_handler(bridge: PanelBridge):
             if sec_fetch_site is not None and sec_fetch_site.strip().lower() != "same-origin":
                 return False
             origin = self.headers.get("Origin")
+            if websocket:
+                return bool(origin and _host_matches(origin, host))
             if origin is not None:
                 if origin.strip().lower() == "null" or not _host_matches(origin, host):
                     return False
@@ -374,26 +645,49 @@ def make_handler(bridge: PanelBridge):
                 return False
             return True
 
+        def _websocket(self):
+            self.close_connection = True
+            if WSConnection is None:
+                self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+                return
+            if not self._same_origin_ok(websocket=True):
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+            ws = WSConnection(ConnectionType.SERVER)
+            try:
+                headers = [(k.encode("ascii"), v.encode("latin1")) for k, v in self.headers.items()]
+                ws.initiate_upgrade_connection(headers, self.path)
+                since = int(parse_qs(urlparse(self.path).query).get("since", ["0"])[0])
+                response = ws.send(events.AcceptConnection())
+            except (LocalProtocolError, RemoteProtocolError, ProtocolError, ValueError):
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            self.wfile.write(response)
+            WebViewer(bridge, ws, self.connection).run(self.rfile, since)
+
         def do_GET(self):
             if self.path in ("/", "/index.html"):
-                body = HTML_PAGE.encode("utf-8")
+                with bridge.lock:
+                    jpg, frame = bridge.jpeg, bridge.frames
+                page = HTML_PAGE
+                if jpg:
+                    preview = base64.b64encode(jpg).decode("ascii")
+                    page = page.replace('data-frame="0"',
+                                        f'data-frame="{frame}" src="data:image/jpeg;base64,{preview}"')
+                body = page.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif self.path.partition("?")[0] == "/ws":
+                self._websocket()
             elif self.path == "/api/status":
                 with bridge.lock:
-                    payload = json.dumps(
-                        {
-                            "connected": bridge.connected,
-                            "power": bridge.power,
-                            "width": bridge.width,
-                            "height": bridge.height,
-                            "frames": bridge.frames,
-                        }
-                    ).encode("utf-8")
+                    payload = json.dumps(bridge.status()).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
@@ -405,6 +699,7 @@ def make_handler(bridge: PanelBridge):
                     self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "no frame yet")
                     return
                 self.send_response(HTTPStatus.OK)
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(jpg)))
                 self.end_headers()
@@ -418,6 +713,7 @@ def make_handler(bridge: PanelBridge):
                 self.end_headers()
                 last_seq = -1
                 try:
+                    self.wfile.write(b"--frame\r\n")
                     while True:
                         with bridge.cond:
                             while bridge.frames == last_seq or bridge.jpeg is None:
@@ -425,11 +721,11 @@ def make_handler(bridge: PanelBridge):
                             jpg = bridge.jpeg
                             last_seq = bridge.frames
                         self.wfile.write(
-                            b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                            b"Content-Type: image/jpeg\r\nContent-Length: "
                             + str(len(jpg)).encode()
                             + b"\r\n\r\n"
                             + jpg
-                            + b"\r\n"
+                            + b"\r\n--frame\r\n"
                         )
                         self.wfile.flush()
                 except Exception:
@@ -451,40 +747,12 @@ def make_handler(bridge: PanelBridge):
                 return
             raw = self.rfile.read(n) if n > 0 else b""
             try:
-                # NaN and Infinity are not JSON, and the panel cannot use them.
-                data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
-            except InvalidControl as e:
+                dispatch_control(bridge, self.path, decode_control(raw.decode("utf-8")))
+            except (UnicodeDecodeError, InvalidControl) as e:
                 self.send_error(HTTPStatus.BAD_REQUEST, str(e))
                 return
-            except Exception:
-                self.send_error(HTTPStatus.BAD_REQUEST, "control body is not JSON")
-                return
-            if not isinstance(data, dict):
-                self.send_error(HTTPStatus.BAD_REQUEST, "control body is not a JSON object")
-                return
-            try:
-                if self.path == "/api/touch":
-                    phase = int(control_number(data, "phase", 0, 0, 3))
-                    bridge.touch(phase, control_number(data, "x", 0.5, 0.0, 1.0),
-                                 control_number(data, "y", 0.5, 0.0, 1.0))
-                elif self.path == "/api/key":
-                    name = data.get("name", "")
-                    if not isinstance(name, str) or name not in KEY_CODES:
-                        raise InvalidControl(f"unknown key: {name!r}")
-                    bridge.key(name)
-                elif self.path == "/api/swipe":
-                    bridge.swipe(
-                        control_number(data, "x0", 0.5, 0.0, 1.0),
-                        control_number(data, "y0", 0.99, 0.0, 1.0),
-                        control_number(data, "x1", 0.5, 0.0, 1.0),
-                        control_number(data, "y1", 0.4, 0.0, 1.0),
-                        control_number(data, "duration", 0.25, 0.0, 60.0),
-                    )
-                else:
-                    self.send_error(HTTPStatus.NOT_FOUND)
-                    return
-            except InvalidControl as e:
-                self.send_error(HTTPStatus.BAD_REQUEST, str(e))
+            except KeyError:
+                self.send_error(HTTPStatus.NOT_FOUND)
                 return
             self.send_response(HTTPStatus.NO_CONTENT)
             self.send_header("Content-Length", "0")
@@ -499,9 +767,12 @@ def main():
     ap.add_argument("--panel-port", type=int, default=27042)
     ap.add_argument("--listen-host", default="0.0.0.0")
     ap.add_argument("--listen-port", type=int, default=8080)
+    ap.add_argument("--max-width", type=int, default=os.environ.get("IDROID_WEB_WIDTH", "720"))
     args = ap.parse_args()
+    if args.max_width <= 0:
+        ap.error("--max-width must be positive")
 
-    bridge = PanelBridge(args.panel_host, args.panel_port)
+    bridge = PanelBridge(args.panel_host, args.panel_port, args.max_width)
     bridge.start()
     srv = ThreadingHTTPServer((args.listen_host, args.listen_port), make_handler(bridge))
     print(f"[web-panel] listening on http://{args.listen_host}:{args.listen_port}", flush=True)

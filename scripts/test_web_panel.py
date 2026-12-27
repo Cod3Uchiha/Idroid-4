@@ -1,14 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Tests of docker/web-panel.py's control request length parsing."""
+"""HTTP and WebSocket tests for the Docker viewer. No guest or firmware needed."""
 
+import base64
+import http.client
 import importlib.util
+import io
+import json
 from pathlib import Path
+import queue
+import socket
 import sys
+import threading
 import types
 import unittest
 
-# The panel only uses Pillow when decoding frames; provide the module for the parse tests.
-if "PIL" not in sys.modules:
+try:
+    from PIL import Image
+except ImportError:  # The control and transport tests don't need a JPEG encoder.
+    Image = None
     pil = types.ModuleType("PIL")
     image = types.ModuleType("PIL.Image")
     image.Image = object
@@ -110,6 +119,126 @@ class ControlBody(unittest.TestCase):
         seen, calls = self.post("/api/key", b'{"name": "power"}')
         self.assertEqual(seen.get("response"), 204)
         self.assertEqual(calls, [("key", "power")])
+
+
+class Viewer(unittest.TestCase):
+    def setUp(self):
+        self.bridge = web_panel.PanelBridge("127.0.0.1", 0)
+        self.server = web_panel.ThreadingHTTPServer(("127.0.0.1", 0), web_panel.make_handler(self.bridge))
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
+        self.host = "%s:%d" % self.server.server_address
+
+    def publish(self, n):
+        with self.bridge.cond:
+            self.bridge.connected = True
+            self.bridge.frames = n
+            self.bridge.jpeg = f"jpeg-{n}".encode()
+            self.bridge.cond.notify_all()
+
+    def get(self, path):
+        conn = http.client.HTTPConnection(self.host, timeout=2)
+        self.addCleanup(conn.close)
+        conn.request("GET", path)
+        response = conn.getresponse()
+        self.addCleanup(response.close)
+        return response
+
+    def test_snapshot_in_first_response_and_complete_static_mjpeg_frame(self):
+        self.assertNotIn(b"data:image/jpeg;base64,", self.get("/").read())
+        self.publish(7)
+        page = self.get("/")
+        self.assertEqual(page.getheader("Cache-Control"), "no-store")
+        self.assertIn(b'data-frame="7" src="data:image/jpeg;base64,' + base64.b64encode(b"jpeg-7"), page.read())
+        self.assertEqual(self.get("/frame.jpg").read(), b"jpeg-7")
+        stream = self.get("/stream.mjpg")
+        frame = b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 6\r\n\r\njpeg-7\r\n--frame\r\n"
+        self.assertEqual(stream.read(len(frame)), frame)
+
+    @unittest.skipUnless(Image, "requires Pillow")
+    def test_width_limit_preserves_aspect_ratio_and_rgb_order(self):
+        rgba = bytearray([200, 40, 10, 0] * 32 * 64)
+        for limit, size in ((16, (16, 32)), (720, (32, 64))):
+            jpg = web_panel.encode_frame(rgba, 32, 64, limit)
+            with Image.open(io.BytesIO(jpg)) as img:
+                self.assertEqual(img.size, size)
+                self.assertGreater(img.getpixel((0, 0))[0], 190)
+
+    def connect(self, path="/ws", origin="http://{host}"):
+        if web_panel.WSConnection is None:
+            self.skipTest("requires wsproto")
+        self.events = web_panel.events
+        self.client = web_panel.WSConnection(web_panel.ConnectionType.CLIENT)
+        self.sock = socket.create_connection(self.server.server_address, timeout=2)
+        self.addCleanup(self.sock.close)
+        headers = [(b"origin", origin.format(host=self.host).encode())] if origin else []
+        self.send(self.events.Request(host=self.host, target=path, extra_headers=headers))
+        self.incoming = self.read_events()
+        return next(self.incoming)
+
+    def send(self, event):
+        self.sock.sendall(self.client.send(event))
+
+    def read_events(self):
+        while data := self.sock.recv(8192):
+            self.client.receive_data(data)
+            yield from self.client.events()
+
+    def test_requires_matching_origin(self):
+        for origin in (None, "null", "https://elsewhere.test"):
+            with self.subTest(origin=origin):
+                self.assertEqual(self.connect(origin=origin).status_code, 403)
+
+    def test_snapshot_not_resent_and_disconnect_visible(self):
+        self.publish(1)
+        self.assertIsInstance(self.connect("/ws?since=1"), self.events.AcceptConnection)
+        self.assertEqual(json.loads(next(self.incoming).data)["frames"], 1)
+        self.publish(2)
+        self.assertEqual(json.loads(next(self.incoming).data)["frames"], 2)
+        self.assertEqual(next(self.incoming).data, b"jpeg-2")
+        with self.bridge.cond:
+            self.bridge.connected = False
+            self.bridge.jpeg = None
+            self.bridge.cond.notify_all()
+        status = json.loads(next(self.incoming).data)
+        self.assertFalse(status["connected"])
+        self.assertEqual(status["frames"], 0)
+
+    def test_full_video_window_allows_input_and_skips_old_frames(self):
+        calls = queue.Queue()
+        self.bridge.touch = lambda *args: calls.put(args) or True
+        self.connect()
+        self.assertFalse(json.loads(next(self.incoming).data)["connected"])
+        for n in range(1, web_panel.WebViewer.WINDOW + 1):
+            self.publish(n)
+            self.assertEqual(json.loads(next(self.incoming).data)["frames"], n)
+            self.assertEqual(next(self.incoming).data, f"jpeg-{n}".encode())
+        self.publish(42)
+        for phase in (0, 1, 2, 0):
+            body = json.dumps({"path": "/api/touch", "body": {"phase": phase}})
+            self.send(self.events.TextMessage(data=body[:12], message_finished=False))
+            self.send(self.events.TextMessage(data=body[12:]))
+        self.assertEqual([calls.get(timeout=2)[0] for _ in range(4)], [0, 1, 2, 0])
+        self.publish(99)
+        self.send(self.events.TextMessage(data="ack"))
+        self.assertEqual(json.loads(next(self.incoming).data)["frames"], 99)
+        self.assertEqual(next(self.incoming).data, b"jpeg-99")
+        self.sock.close()
+        self.assertEqual(calls.get(timeout=2), (3, 0.5, 0.5))
+
+    def test_invalid_messages_never_reach_the_panel(self):
+        calls = []
+        self.bridge.touch = lambda *args: calls.append(args)
+        for text, code in [('null', 1008), ('{"path":"/api/touch","body":{"x":2}}', 1008),
+                           ('{"path":"/api/unknown","body":{}}', 1008), ('a' * 4097, 1009)]:
+            with self.subTest(code=code):
+                self.connect()
+                next(self.incoming)  # initial status
+                self.send(self.events.TextMessage(data=text))
+                self.assertEqual(next(self.incoming).code, code)
+                self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
