@@ -312,6 +312,8 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean onPointer(android.view.MotionEvent event, int width, int height, boolean touch) {
+                if (touch && !PanelView.isMouseEvent(event)
+                        && panel.handleExternalTouch(event, width, height, true)) return true;
                 return (!touch || PanelView.isMouseEvent(event)) && panel.handleMouseEvent(event, width, height, true);
             }
 
@@ -322,6 +324,7 @@ public class MainActivity extends Activity {
                 syncKeyCapture();
                 if (!focused) {
                     scheduleKeyRelease();
+                    panel.cancelExternalTouches();
                     if (!panelHasFocus() && panel != null) panel.cancelTouches();
                 }
             }
@@ -1023,6 +1026,7 @@ public class MainActivity extends Activity {
                 @Override public void onInputDeviceAdded(int id) { inputDevicesChanged(); }
                 @Override public void onInputDeviceRemoved(int id) {
                     if (macControls != null) macControls.inputDeviceRemoved(id);
+                    if (mac && panel != null) panel.cancelExternalTouches();
                     if (tv && panel != null) panel.tvInputDeviceRemoved(id);
                     inputDevicesChanged();
                 }
