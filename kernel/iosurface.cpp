@@ -1773,7 +1773,10 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
   }
   Local l;
   if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { drop_global(id, true); return false; }
-  p.matrix = *reinterpret_cast<const volatile uint8_t*>(l.addr + kStMatrix);
+  {
+    shm::Hold h(g->lock);  // change_bulk_attachments writes it
+    p.matrix = *reinterpret_cast<const uint8_t*>(l.addr + kStMatrix);
+  }
   *layout_out = p;
   *base = reinterpret_cast<void*>(l.addr + kStatePage);
   return true;
