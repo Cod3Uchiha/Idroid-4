@@ -16,6 +16,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
 
 /**
  * "Send to iOS" in Android's share sheet, for files: they go to the "From Android" folder of
@@ -60,6 +63,7 @@ public final class SendActivity extends Activity {
             File dir = new File(storage, getString(R.string.send_folder));
             dir.mkdirs();
             IosFiles.shared(dir);
+            discardParts(dir);
             int done = 0;
             for (Uri u : files) if (copy(u, dir)) done++;
             int n = done;
@@ -77,20 +81,54 @@ public final class SendActivity extends Activity {
         if (name == null || name.isEmpty()) name = "file";
         name = name.replace('/', '_');
         if (name.startsWith(".")) name = "_" + name;
-        File f = new File(dir, name);
-        for (int k = 2; f.exists(); k++) {
-            int dot = name.lastIndexOf('.');
-            f = new File(dir, (dot > 0 ? name.substring(0, dot) : name) + " (" + k + ")" + (dot > 0 ? name.substring(dot) : ""));
-        }
-        try (InputStream in = getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(f)) {
+        try (InputStream in = getContentResolver().openInputStream(u)) {
             if (in == null) throw new IOException("no stream");
-            byte[] buf = new byte[1 << 16];
-            for (int r; (r = in.read(buf)) > 0; ) out.write(buf, 0, r);
+            receive(in, dir, name);
+            return true;
         } catch (IOException | SecurityException e) {
-            f.delete();
             return false;
         }
-        IosFiles.shared(f);
-        return true;
+    }
+
+    // iOS's Files app leaves out names that start with a dot.
+    private static final String PART = ".send-", UUID_PATTERN = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+    private static final Set<String> writing = new HashSet<>();
+
+    /**
+     * The stream's file in `dir`, under its own name only once it is whole: while iOS is off
+     * nothing keeps this process after the user has left, so Android can end it half way, and a
+     * short file would look like the one that was shared.
+     */
+    static File receive(InputStream in, File dir, String name) throws IOException {
+        File part = new File(dir, PART + UUID.randomUUID());
+        synchronized (writing) { writing.add(part.getName()); }
+        try {
+            try (OutputStream out = new FileOutputStream(part)) {
+                byte[] buf = new byte[1 << 16];
+                for (int r; (r = in.read(buf)) > 0; ) out.write(buf, 0, r);
+            }
+            IosFiles.shared(part);
+            synchronized (writing) {
+                File f = new File(dir, name);
+                for (int k = 2; f.exists(); k++) {
+                    int dot = name.lastIndexOf('.');
+                    f = new File(dir, (dot > 0 ? name.substring(0, dot) : name) + " (" + k + ")" + (dot > 0 ? name.substring(dot) : ""));
+                }
+                if (!part.renameTo(f)) throw new IOException("cannot rename " + part);
+                return f;
+            }
+        } finally {
+            part.delete();
+            synchronized (writing) { writing.remove(part.getName()); }
+        }
+    }
+
+    /** What an earlier process was ended in the middle of; not another send's of this one. */
+    static void discardParts(File dir) {
+        String[] names = dir.list();
+        if (names == null) return;
+        synchronized (writing) {
+            for (String n : names) if (n.matches("\\" + PART + UUID_PATTERN) && !writing.contains(n)) new File(dir, n).delete();
+        }
     }
 }
