@@ -4919,6 +4919,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (voucher_err) return Sys::fail(voucher_err);
           return Sys::ok();
         }
+        case 0x4000: {  // WORKQ_ALLOW_SIGMASK: (signals)
+          const int err = threads::allow_worker_signals(static_cast<uint32_t>(a[1]));
+          return err ? Sys::fail(err) : Sys::ok();
+        }
         default:
           return Sys::ok();
       }

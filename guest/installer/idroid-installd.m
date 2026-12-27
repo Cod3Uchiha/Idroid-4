@@ -151,7 +151,7 @@ static int orientationLockHelper(const char *what) {
 static int runOrientationHelper(const char *what) {
   char *argv[] = {(char *)kSelf, (char *)kOrientationHelper, (char *)what, NULL};
   pid_t pid;
-  int err = posix_spawn(&pid, kSelf, NULL, NULL, argv, *_NSGetEnviron());
+  int err = pkgSpawn(&pid, kSelf, NULL, argv, *_NSGetEnviron());
   if (err != 0) {
     NSLog(@"orientation-lock helper: %s", strerror(err));
     return -1;
@@ -979,7 +979,7 @@ static void prepBootstrapOnce(void) {
             NULL,
         };
         pid_t pid = -1;
-        int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, envp);
+        int rc = pkgSpawn(&pid, argv[0], NULL, argv, envp);
         if (rc == 0) {
           int status = 0;
           while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
@@ -1344,7 +1344,7 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
   envp[ei] = NULL;
 
   pid_t child = -1;
-  int rc = posix_spawn(&child, binPath, &fa, NULL, argv, envp);
+  int rc = pkgSpawn(&child, binPath, &fa, argv, envp);
   posix_spawn_file_actions_destroy(&fa);
   close(outPipe[1]);
   close(errPipe[1]);

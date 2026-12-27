@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
@@ -22,7 +24,13 @@ void check(bool ok, const char* what) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "mask")) {  // the child of the last check
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigprocmask(SIG_BLOCK, nullptr, &mask);
+    return sigismember(&mask, SIGCHLD) || sigismember(&mask, SIGTERM);
+  }
   // Force pipe allocation into low descriptor slots (5 and 6) and verify relocation above 6
   // preserves pipe I/O and FD_CLOEXEC while freeing fds 5 and 6 for APT::Status-Fd=5 / Keep-Fds=6.
   close(5);
@@ -54,6 +62,21 @@ int main() {
         "finish fd 6 stream intact");
   close(p1[0]);
   close(p2[0]);
+
+  // Started from a thread that blocks signals, as a dispatch worker does, the child blocks none.
+  sigset_t block;
+  sigemptyset(&block);
+  sigaddset(&block, SIGCHLD);
+  sigaddset(&block, SIGTERM);
+  sigprocmask(SIG_BLOCK, &block, nullptr);
+  char self[] = "/proc/self/exe", mode[] = "mask";
+  char* args[] = {self, mode, nullptr};
+  char* env[] = {nullptr};
+  pid_t child = -1;
+  int status = -1;
+  check(pkgSpawn(&child, self, nullptr, args, env) == 0 && waitpid(child, &status, 0) == child &&
+            status == 0,
+        "a spawned program starts with no signal blocked");
 
   if (failures) {
     fprintf(stderr, "pkgspawntest: %d failed\n", failures);

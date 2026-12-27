@@ -126,6 +126,7 @@ EXPECTED_HOST_ORDER = [
     "dirstatstest",
     "methodreplytest",
     "mmaptailtest",
+    "workermasktest",
     "workqueue_pending",
     "sandboxtest",
     "owncontainertest",
