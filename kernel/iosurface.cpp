@@ -107,7 +107,8 @@ struct Table {
   // Whose references `refs` counts, for a process that ends with some: guest pid << 32 | how many
   // (guest pids are not used again), 0 for a free cell. A process's cells change under the lock,
   // by it alone while it lives, and never say more than it has. The references of ports, of
-  // a request to the GPU's host and of keep() are in `refs` only.
+  // a request to the GPU's host and of keep() are in `refs` only. A cell of a crowded surface may
+  // stay with none, for the uses it has.
   std::atomic<uint64_t> holders[kMaxSurfaces][kHolders];
   // How many of the surface's uses (kStUseCount) each of those processes added, never more than it
   // did: they go with its last reference. Under the lock.
@@ -577,21 +578,25 @@ void count_holder(Surface& s, int change) {
   std::atomic_signal_fence(std::memory_order_seq_cst);
   const uint64_t me = static_cast<uint64_t>(proc::self_pid());
   std::atomic<uint64_t>* cell = nullptr;
+  std::atomic<uint64_t>* uses = nullptr;
   uint32_t held = 0;
-  for (auto& h : g->holders[&s - g->s]) {
+  bool known = false;
+  for (int i = 0; i < kHolders && !known; ++i) {
+    auto& h = g->holders[&s - g->s][i];
+    auto& u = g->uses[&s - g->s][i];
     const uint64_t v = h.load(std::memory_order_relaxed);
-    if (v >> 32 == me) {
-      cell = &h;
-      held = static_cast<uint32_t>(v);
-      break;
-    }
-    if (!v && !cell) cell = &h;
+    known = v >> 32 == me;
+    if (known) held = static_cast<uint32_t>(v);
+    if (known || (!cell && (!v || (!static_cast<uint32_t>(v) && !u.load(std::memory_order_relaxed))))) cell = &h, uses = &u;
   }
   if (cell && (held || change > 0)) {
-    if (!held) g->uses[&s - g->s][cell - g->holders[&s - g->s]].store(0, std::memory_order_relaxed);
+    if (!known) uses->store(0, std::memory_order_relaxed);
     held += change;
     std::atomic_signal_fence(std::memory_order_seq_cst);  // a new cell has no uses
-    cell->store(held ? me << 32 | held : 0, std::memory_order_relaxed);
+    // Of a crowded surface the process may have a reference that is not counted, and its uses with it:
+    // the cell stays until they are given back, by it or at its end.
+    const bool stays = held || (s.crowded && uses->load(std::memory_order_relaxed));
+    cell->store(stays ? me << 32 | held : 0, std::memory_order_relaxed);
   }
   std::atomic_signal_fence(std::memory_order_seq_cst);
   if (!cell && change > 0) s.crowded = true;
@@ -997,6 +1002,8 @@ void drop_global(uint32_t id, bool counted = false) {
       --s->refs;
     } else if (s) {
       gone = true;
+      if (s->crowded)  // cells that stayed for their uses, which go with the surface
+        for (auto& h : g->holders[s - g->s]) h.store(0, std::memory_order_relaxed);
       in_ram = s->in_ram;
       if (in_ram) {
         // Publish before trying to open the backing fd. The last port can
@@ -1393,9 +1400,15 @@ void process_gone(int32_t pid) {
       bool in_ram = false;
       {  // its uses first, as in drop_global, and its last holder's too: one may look it up meanwhile
         shm::Hold h(g->lock);
-        const Surface& s = g->s[i];
-        if (static_cast<int32_t>(cell.load(std::memory_order_relaxed) >> 32) == pid)
-          uses = g->uses[i][&cell - g->holders[i]].exchange(0, std::memory_order_relaxed);
+        Surface& s = g->s[i];
+        const uint64_t v = cell.load(std::memory_order_relaxed);
+        if (static_cast<int32_t>(v >> 32) != pid) continue;
+        if (!static_cast<uint32_t>(v)) {  // it stayed for its uses: a reference keeps the surface meanwhile
+          ++s.refs;
+          std::atomic_signal_fence(std::memory_order_seq_cst);
+          cell.store(v | 1, std::memory_order_relaxed);
+        }
+        uses = g->uses[i][&cell - g->holders[i]].exchange(0, std::memory_order_relaxed);
         id = s.id, in_ram = s.in_ram, ram_at = s.ram_at;
       }
       if (uses) return_uses(id, in_ram, ram_at, uses);
@@ -1774,10 +1787,14 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
   switch (index) {
     case 0: case 1: {  // one use more / fewer (id, category), which IOSurfaceIsInUse reads
       const uint32_t category = static_cast<uint32_t>(p[1]);
-      Local l;
-      if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
+      // Held to the end: another thread's last release would unmap the surface, and the next one
+      // could get its address.
+      std::lock_guard<std::mutex> hold(g_local_lock);
+      const auto l = std::find_if(g_local.begin(), g_local.end(),
+                                  [&](const Local& l) { return l.id == id && l.refs > 0; });
+      if (l == g_local.end()) return static_cast<uint32_t>(kIOReturnNotFound);
       if (category > 1) return 0;
-      auto& all = *reinterpret_cast<std::atomic<uint64_t>*>(l.addr + kStUseCount);
+      auto& all = *reinterpret_cast<std::atomic<uint64_t>*>(l->addr + kStUseCount);
       shm::Hold h(g->lock);
       Surface* s = find(id);
       std::atomic<uint64_t>* mine = s ? uses_here(*s) : nullptr;
