@@ -298,6 +298,8 @@ Sys open_channel(bool server, const uint64_t* a) {
       return Sys::fail(d::err(errno));
     pipe->receiver = fileport::keep(ends[kClient]);
     close(ends[kClient]);
+    if (pipe->receiver && !fileport::share(pipe->receiver))
+      fileport::port_gone(std::exchange(pipe->receiver, 0));
     if (!pipe->receiver) {
       close(ends[kServer]);
       return Sys::fail(d::EIO_);

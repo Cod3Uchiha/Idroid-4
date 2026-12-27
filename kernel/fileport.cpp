@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <mutex>
@@ -42,6 +43,7 @@ struct Entry {
 };
 struct Table {
   shm::Lock lock;
+  std::atomic<bool> undropped;  // a Drop did not fit: the relay compares all it holds
   uint64_t next;
   Entry entries[kSlots];
 };
@@ -102,6 +104,11 @@ struct Packet {
   Op op;
   int error;
 };
+
+bool in_use(uint64_t key) {
+  shm::Hold hold(table->lock);
+  return key && table->entries[key % kSlots].key == key;
+}
 
 // A request carries a reply endpoint and, for Store, the reference to hold.
 // The reply to Copy carries one descriptor. Drop needs no reply, nor does Keep,
@@ -207,6 +214,20 @@ int peek_file(int socket, int slot) {
   return result;
 }
 
+// The port is gone. Whoever dropped its last right does not wait for the relay. If the
+// socket is full, the relay has requests to read yet and sees undropped after the next.
+// In case it has read them all by now, the second Drop wakes it.
+void drop(uint64_t key) {
+  if (client < 0 || send_packet(client, {key, Op::Drop, 0}, -1, -1, MSG_DONTWAIT)) return;
+  table->undropped = true;
+  send_packet(client, {key, Op::Drop, 0}, -1, -1, MSG_DONTWAIT);
+}
+
+void let_go(Held& h) {
+  close(h.fd);
+  h = {};
+}
+
 void* serve(void*) {
   pollfd p{server, POLLIN, 0};
   for (;;) {
@@ -217,7 +238,12 @@ void* serve(void*) {
     // Don't let fork inherit a received descriptor, including temporary ones.
     std::lock_guard<std::mutex> lock(server_lock);
     Received req;
-    if (!req.read(server, MSG_CMSG_CLOEXEC | MSG_DONTWAIT)) {
+    const bool read = req.read(server, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    const int read_error = errno;
+    if (table->undropped.exchange(false))
+      for (auto& h : held) if (h.key && !in_use(h.key)) let_go(h);
+    if (!read) {
+      errno = read_error;
       if (errno == EAGAIN || errno == EMSGSIZE) continue;
       break;
     }
@@ -225,19 +251,20 @@ void* serve(void*) {
     Held& h = held[key % kSlots];
     int reply = req.fds[0], result = -1;
     if (op == Op::Drop) {
-      if (h.key == key && key) {
-        close(h.fd);
-        h = {};
-      }
+      if (h.key == key && key) let_go(h);
       continue;
     }
     if (reply < 0) continue;
     if (op == Op::Store || op == Op::Keep) {
-      int fd = fcntl(req.fds[op == Op::Store], F_DUPFD_CLOEXEC, kPrivate);
-      if (fd < 0) error = errno;
-      else {
-        if (h.key) close(h.fd);
-        h = {key, fd};
+      // Its port can be gone already and the Drop read, as the sender's other threads run while
+      // it exits. The slot can be another port's by then, whose file must stay.
+      if (in_use(key)) {
+        int fd = fcntl(req.fds[op == Op::Store], F_DUPFD_CLOEXEC, kPrivate);
+        if (fd < 0) error = errno;
+        else {
+          if (h.key) close(h.fd);
+          h = {key, fd};
+        }
       }
       if (op == Op::Keep) continue;
     } else if (op == Op::Copy && h.key == key && key) {
@@ -450,17 +477,9 @@ uint64_t keep(int fd) {
       break;
     }
   }
-  // With direct, nobody has to hear that it is held: the owner answers while it lives.
-  if (key && client >= 0 && direct) send_packet(client, {key, Op::Keep, 0}, copy);
-  if (!key || (client >= 0 && !direct && request(key, Op::Store, copy) < 0)) {
-    int error = key ? errno : ENFILE;
-    if (key) {
-      send_packet(client, {key, Op::Drop, 0});
-      shm::Hold hold(table->lock);
-      table->entries[key % kSlots] = {};
-    }
+  if (!key) {
     close(copy);
-    errno = error;
+    errno = ENFILE;
     return 0;
   }
   owned.emplace(key, copy);
@@ -471,6 +490,16 @@ uint64_t keep(int fd) {
   return key;
 }
 
+bool share(uint64_t key) {
+  std::lock_guard<std::mutex> lock(local_lock);
+  auto it = owned.find(key);
+  if (client < 0 || it == owned.end()) return true;  // in an inherited queue: every task has it
+  if (!direct) return request(key, Op::Store, it->second) == 0;
+  // Nobody has to hear that it is held: the owner answers while it lives.
+  send_packet(client, {key, Op::Keep, 0}, it->second);
+  return true;
+}
+
 int copy(uint64_t key, bool* duplicated, int exec_slot) {
   if (duplicated) *duplicated = false;
   std::lock_guard<std::mutex> lock(local_lock);
@@ -478,6 +507,8 @@ int copy(uint64_t key, bool* duplicated, int exec_slot) {
     if (fd >= 0 && trap::record_exec_cloexec) trap::record_exec_cloexec(fd);
     return fd;
   };
+  // Not by the owner's pid, which can be this process's by now.
+  const bool mine = owned.contains(key);
   Entry e;
   int remote = -1;
   int shared_fd = -1;
@@ -490,10 +521,11 @@ int copy(uint64_t key, bool* duplicated, int exec_slot) {
     }
     if (!e.owner) shared_fd = peek_file(e.fd, exec_slot);
     // Keep the owner from recycling e.fd until the host has taken a reference.
-    else if (e.owner != getpid() && direct) remote = pidfd::duplicate(e.owner, e.fd);
+    else if (!mine && e.owner == getpid()) errno = EBADF;
+    else if (!mine && (direct || client < 0)) remote = pidfd::duplicate(e.owner, e.fd);
   }
   if (!e.owner) return finish(shared_fd);
-  if (e.owner != getpid()) {
+  if (!mine) {
     // The owner has exited, or its pid is another process's by now.
     struct stat st;
     if (remote >= 0 && (fstat(remote, &st) < 0 || st.st_dev != e.dev || st.st_ino != e.ino)) {
@@ -545,7 +577,7 @@ void port_gone(uint64_t key) {
     }
     slot = {};
   }
-  if (client >= 0) send_packet(client, {key, Op::Drop, 0});
+  drop(key);
   if (e.owner != getpid()) {
     ipc::notify_fileport_drop(e.task);
   } else {

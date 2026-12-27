@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cassert>
@@ -32,7 +33,9 @@ extern "C" int idroid_guest_write(void* dst, const void* src, size_t n) {
   memcpy(dst, src, n);
   return 0;
 }
+static bool no_threads;
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
+  if (no_threads) return EAGAIN;
   return pthread_create(t, attr, fn, arg);
 }
 namespace kevent {
@@ -78,6 +81,37 @@ extern "C" int __wrap_open(const char* path, int flags, ...) {
   return __real_open(path, flags, mode);
 }
 
+// Called once: before the next message that may wait is sent, and when one that may not finds the
+// socket to the relay full, before its sender hears of it.
+static void (*on_send)(), (*on_full)();
+extern "C" ssize_t __real_sendmsg(int socket, const msghdr* msg, int flags);
+extern "C" ssize_t __wrap_sendmsg(int socket, const msghdr* msg, int flags) {
+  if (on_send && !(flags & MSG_DONTWAIT)) {
+    auto f = on_send;
+    on_send = nullptr;
+    f();
+  }
+  const ssize_t n = __real_sendmsg(socket, msg, flags);
+  if (n >= 0 || errno != EAGAIN || !(flags & MSG_DONTWAIT) || !on_full) return n;
+  auto f = on_full;
+  on_full = nullptr;
+  f();
+  errno = EAGAIN;
+  return n;
+}
+
+// What getpid says while it is not zero.
+static pid_t other_pid;
+extern "C" pid_t __real_getpid();
+extern "C" pid_t __wrap_getpid() { return other_pid ? other_pid : __real_getpid(); }
+
+// As fileport_makeport, without the Mach port.
+static uint64_t keep(int fd) {
+  const uint64_t key = fileport::keep(fd);
+  assert(!key || fileport::share(key));
+  return key;
+}
+
 static pid_t child_process() {
   int task = ipc::task_create_for_spawn(101, ipc::current_task());
   assert(task >= 0);
@@ -100,7 +134,7 @@ static void sender_exit(int fd) {
   auto* key = shm::make<uint64_t>();
   pid_t child = child_process();
   if (!child) {
-    *key = fileport::keep(fd);
+    *key = keep(fd);
     _exit(!*key);
   }
   reap(child);
@@ -108,7 +142,7 @@ static void sender_exit(int fd) {
   fd = fileport::copy(*key);
   assert(fd >= 0 && lseek(fd, 0, SEEK_CUR) == 42);
   fileport::port_gone(*key);
-  auto next = fileport::keep(fd);
+  auto next = keep(fd);
   assert(next && next != *key);
   assert(fileport::copy(*key) < 0 && errno == EBADF);
   fileport::port_gone(*key);
@@ -125,7 +159,7 @@ static void sender_exit(int fd) {
 static void reuse_relay_slots() {
   int p[2];
   assert(!pipe(p));
-  auto key = fileport::keep(p[1]);
+  auto key = keep(p[1]);
   assert(key);
   int limit = fcntl(p[1], F_DUPFD_CLOEXEC, fileport::kPrivate);
   assert(limit >= 0);
@@ -162,7 +196,7 @@ static void read_only() {
   // Exercise both the inherited queues and a private overflow queue.
   uint64_t keys[32];
   for (auto& key : keys) {
-    key = fileport::keep(fd);
+    key = keep(fd);
     assert(key);
   }
   pid_t child = child_process();
@@ -191,12 +225,12 @@ static void lifetime(bool child_sends) {
   assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
   auto* key = shm::make<uint64_t>();
   if (!child_sends) {
-    *key = fileport::keep(pair[0]);
+    *key = keep(pair[0]);
     assert(*key);
   }
   pid_t child = child_process();
   if (child_sends && !child) {
-    *key = fileport::keep(pair[0]);
+    *key = keep(pair[0]);
     _exit(!*key);
   }
   close(pair[0]);
@@ -221,22 +255,30 @@ static void lifetime(bool child_sends) {
 }
 
 // The number a sender's reference has can be another file's by the time a receiver asks: the
-// sender closed all its descriptors, or exited and its pid was given again.
-static void number_reused() {
+// sender closed all its descriptors, or exited and its pid was given again, perhaps to the
+// receiver itself.
+static void number_reused(bool to_receiver) {
   int pair[2], other[2];
   assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair) && !pipe(other));
-  auto* key = shm::make<uint64_t>();
+  auto* key = shm::make<uint64_t>(2);
   pid_t child = child_process();
   if (!child) {
-    const uint64_t made = fileport::keep(pair[0]);
+    // The receiver's low numbers are in use.
+    for (int i = 0; to_receiver && i < 64; ++i) assert(fcntl(pair[0], F_DUPFD, fileport::kPrivate) >= 0);
+    if (to_receiver) other_pid = getppid();
+    const uint64_t made = keep(pair[0]);
+    other_pid = 0;
     assert(made);
     int fd = fileport::kPrivate;
     while (fileport::is_endpoint(fd) || !fileport::is_internal_fd(fd)) ++fd;
     assert(dup2(other[1], fd) == fd);
+    key[1] = fd;
     __atomic_store_n(key, made, __ATOMIC_RELEASE);
     pause();
   }
   while (!__atomic_load_n(key, __ATOMIC_ACQUIRE)) usleep(1000);
+  const int number = static_cast<int>(key[1]);
+  if (to_receiver) assert(fcntl(number, F_GETFD) < 0 && dup2(other[1], number) == number);
   int fd = fileport::copy(*key);
   assert(fd >= 0 && write(fd, "a", 1) == 1);
   char buf[1];
@@ -244,7 +286,168 @@ static void number_reused() {
   fileport::port_gone(*key);
   kill(child, SIGKILL);
   assert(waitpid(child, nullptr, 0) == child);
+  if (to_receiver) close(number);
   for (int f : {fd, pair[0], pair[1], other[0], other[1]}) close(f);
+  shm::free(key);
+}
+
+static void assert_closed(int read_end) {
+  char c;
+  pollfd p{read_end, POLLIN, 0};
+  assert(poll(&p, 1, 3000) == 1 && read(read_end, &c, 1) == 0);
+}
+
+// A sender can be killed before its port exists, when nobody could drop the file. Or it exits
+// and drops the port while another of its threads shares the file.
+static void ends_before_share(bool killed) {
+  int p[2];
+  assert(!pipe(p));
+  pid_t child = child_process();
+  if (!child) {
+    const uint64_t key = fileport::keep(p[1]);
+    assert(key);
+    if (killed) raise(SIGKILL);
+    other_pid = getppid();  // leaves this process its reference for now
+    fileport::port_gone(key);
+    other_pid = 0;
+    fileport::share(key);
+    _exit(0);
+  }
+  close(p[1]);
+  assert(waitpid(child, nullptr, 0) == child);
+  assert_closed(p[0]);
+  close(p[0]);
+}
+
+static double now() {
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_nsec) / 1e9;
+}
+
+// A port can end, and another get its slot, while the first one's file is being sent. The
+// other port's file must stay.
+static void late_share() {
+  static int old[2], pair[2], sending[2], reused[2];
+  assert(!pipe(old) && !socketpair(AF_UNIX, SOCK_STREAM, 0, pair) && !pipe(sending) && !pipe(reused));
+  auto* key = shm::make<uint64_t>(2);
+  pid_t late = child_process();
+  if (!late) {
+    key[1] = fileport::keep(old[1]);
+    assert(key[1]);
+    on_send = [] {
+      char c;
+      assert(write(sending[1], "", 1) == 1 && read(reused[0], &c, 1) == 1);
+    };
+    fileport::share(key[1]);
+    assert(!on_send);
+    _exit(0);
+  }
+  pid_t next = child_process();
+  if (!next) {
+    char c;
+    close(sending[1]);
+    assert(read(sending[0], &c, 1) == 1);
+    fileport::port_gone(key[1]);
+    while (!*key) {
+      const uint64_t made = fileport::keep(pair[0]);
+      assert(made);
+      if (made % 4096 == key[1] % 4096) *key = made;  // the table has 4096 slots
+      else fileport::port_gone(made);
+    }
+    assert(fileport::share(*key));
+    assert(write(reused[1], "", 1) == 1);
+    _exit(0);
+  }
+  close(old[1]);
+  close(pair[0]);
+  close(sending[1]);
+  reap(next);
+  reap(late);
+  int fd = fileport::copy(*key);
+  assert(fd >= 0 && write(fd, "a", 1) == 1);
+  char c;
+  assert(recv(pair[1], &c, 1, MSG_DONTWAIT) == 1 && c == 'a');
+  close(fd);
+  fileport::port_gone(*key);
+  assert_closed(old[0]);
+  assert_closed(pair[1]);
+  for (int f : {old[0], pair[1], sending[0], reused[0], reused[1]}) close(f);
+  shm::free(key);
+}
+
+// The last right to a port can go while the socket to the relay is full. The relay may read
+// all there is before it is told to look at the table (caught_up).
+static void full_relay(bool caught_up) {
+  static int p[2], stopped[2], go_on[2];
+  static uint64_t* key;
+  assert(!pipe(p) && !pipe(stopped) && !pipe(go_on));
+  key = shm::make<uint64_t>(3);
+  *key = keep(p[1]);
+  assert(*key);
+  int other = open("/dev/null", O_RDONLY);
+  pid_t child = child_process();
+  if (!child) {
+    key[2] = keep(other);  // only the relay has this one's file soon
+    _exit(!key[2]);
+  }
+  reap(child);
+  child = child_process();
+  if (!child) {
+    char c;
+    assert(read(stopped[0], &c, 1) == 1);
+    double start;
+    do {
+      start = now();
+      assert(keep(other));
+    } while (now() - start < 1);  // the last one waited, in vain
+    if (caught_up) on_full = [] {
+      assert(write(go_on[1], "", 1) == 1);
+      assert(fileport::copy(key[2]) >= 0);  // its answer comes after all before it
+    };
+    start = now();
+    fileport::port_gone(*key);
+    key[1] = now() - start < 1;
+    assert(!on_full);
+    if (!caught_up) assert(write(go_on[1], "", 1) == 1);
+    _exit(0);
+  }
+  close(p[1]);
+  fileport::before_fork();  // the relay stands still
+  assert(write(stopped[1], "", 1) == 1);
+  close(go_on[1]);
+  char c;
+  assert(read(go_on[0], &c, 1) == 1);
+  fileport::after_fork(false);
+  reap(child);
+  assert_closed(p[0]);
+  if (!caught_up) assert(key[1]);  // without waiting for the relay
+  fileport::port_gone(key[2]);
+  for (int fd : {p[0], stopped[0], stopped[1], go_on[0], other}) close(fd);
+  shm::free(key);
+}
+
+// Without the relay a parent can still take its child's files, also under Yama.
+static void no_relay() {
+  int pair[2];
+  assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+  auto* key = shm::make<uint64_t>();
+  pid_t child = child_process();
+  if (!child) {
+    const uint64_t made = keep(pair[0]);
+    assert(made);
+    __atomic_store_n(key, made, __ATOMIC_RELEASE);
+    pause();
+  }
+  while (!__atomic_load_n(key, __ATOMIC_ACQUIRE)) usleep(1000);
+  int fd = fileport::copy(*key);
+  assert(fd >= 0 && write(fd, "a", 1) == 1);
+  char c;
+  assert(recv(pair[1], &c, 1, MSG_DONTWAIT) == 1 && c == 'a');
+  fileport::port_gone(*key);
+  kill(child, SIGKILL);
+  assert(waitpid(child, nullptr, 0) == child);
+  for (int f : {fd, pair[0], pair[1]}) close(f);
   shm::free(key);
 }
 
@@ -305,7 +508,7 @@ static void record_lock(bool relay = false) {
   assert(!fcntl(fd, F_SETLK, &lock));
   uint64_t keys[32];
   for (auto& key : keys) {
-    key = fileport::keep(fd);
+    key = keep(fd);
     assert(key);
   }
   check_lock(fd);
@@ -358,7 +561,7 @@ static void limits(rlim_t soft, rlim_t hard) {
       read_only();
     } else {
       int fd = open("/dev/null", O_RDONLY);
-      assert(fd >= 0 && !fileport::keep(fd) && errno == EINVAL);
+      assert(fd >= 0 && !keep(fd) && errno == EINVAL);
     }
     _exit(0);
   }
@@ -385,7 +588,24 @@ int main() {
     record_lock();
     lifetime(false);
     lifetime(true);  // pidfd_getfd has no owner to ask: the first process keeps the file
-    number_reused();
+    number_reused(false);
+    number_reused(true);
+    ends_before_share(true);
+    ends_before_share(false);
+    late_share();
+    full_relay(false);
+    full_relay(true);
+    _exit(0);
+  }
+  reap(child);
+  child = fork();
+  assert(child >= 0);
+  if (!child) {
+    ipc::init(100);
+    no_threads = true;
+    fileport::init(false);
+    no_threads = false;
+    no_relay();
     _exit(0);
   }
   reap(child);
@@ -395,14 +615,17 @@ int main() {
   read_only();
   lifetime(false);
   lifetime(true);
+  ends_before_share(true);
+  ends_before_share(false);
+  late_share();
   record_lock(true);
 
   // A long-lived port must survive more creations than the table has slots.
   int fd = open("/dev/null", O_RDONLY);
-  auto first = fileport::keep(fd);
+  auto first = keep(fd);
   assert(first);
   for (int i = 0; i < 4100; ++i) {
-    auto key = fileport::keep(fd);
+    auto key = keep(fd);
     assert(key && key != first);
     fileport::port_gone(key);
   }

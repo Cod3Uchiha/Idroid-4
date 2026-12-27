@@ -25,8 +25,12 @@ void before_fork();
 void after_fork(bool child);
 void collect();
 
-// Keep an open file description for a Mach fileport, or return 0 with errno set.
+// Keep an open file description for a Mach fileport, or return 0 with errno set. Until
+// share it lasts only as long as this process (but for a regular file in an inherited queue).
+// Call share once the port exists: a process killed before has then left nothing for ever, and
+// one killed later leaves a port, whose end is port_gone. If share fails (errno set), end the port.
 uint64_t keep(int fd);
+bool share(uint64_t key);
 // During single-threaded SETEXEC, receive queued regular files directly
 // into the already vacated slot to preserve POSIX record locks.
 int copy(uint64_t key, bool* duplicated = nullptr, int exec_slot = -1);
