@@ -4894,6 +4894,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok();
     case B___pthread_markcancel:
       return thread_markcancel_port(static_cast<uint32_t>(a[0])) ? Sys::ok() : Sys::fail(d::ESRCH_);
+    case B___disable_threadsignal:
+      // A thread on its way out (pthread_exit) calls this before its cleanup handlers run: XNU
+      // then sets UT_CANCELDISABLE, or a cancellation point in a handler would cancel the thread
+      // again. (Its UT_NO_SIGMASK, no more signals for the thread, is not kept here.)
+      if (c.th) pthread_cancel::canceled(&c.th->cancel_flags, pthread_cancel::kActionDisable);
+      return Sys::ok();
     case B___pthread_canceled:
       return (c.th && pthread_cancel::canceled(&c.th->cancel_flags, static_cast<int32_t>(a[0])))
                  ? Sys::ok()

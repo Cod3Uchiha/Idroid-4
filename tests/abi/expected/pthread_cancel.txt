@@ -13,6 +13,7 @@ raw canceled(2) after canceled: 0
 raw canceled(1) after canceled: 0
 raw canceled(3) marked: first=0 second=-22
 raw canceled(-1) marked: first=0 second=-22
+disable_threadsignal on a marked thread: mark=0 disable=0 read=-9 canceled(0)=-22 mark=0 canceled(0)=-22 canceled(1)=0 canceled(0)=0
 markcancel null port: -3
 markcancel -1 port: -3
 markcancel task port: -3

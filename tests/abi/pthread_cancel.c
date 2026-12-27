@@ -28,6 +28,7 @@
 
 extern int __pthread_markcancel(int thread_port);
 extern int __pthread_canceled(int action);
+extern int __disable_threadsignal(int value);
 
 struct RawRes {
   int64_t x0;
@@ -110,6 +111,25 @@ static void* default_action_worker(void* arg) {
   (void)call_markcancel(self);
   res->first = call_canceled(res->action);
   res->second = call_canceled(0);
+  mach_port_deallocate(mach_task_self(), (mach_port_t)self);
+  return NULL;
+}
+
+// 2b. __disable_threadsignal, which pthread_exit calls before the cleanup handlers: a thread
+// marked before or after it is not canceled any more, until canceled(1).
+static void* disable_threadsignal_worker(void* arg) {
+  int* out = (int*)arg;
+  int self = (int)mach_thread_self();
+  char b;
+  out[0] = call_markcancel(self);
+  errno = 0;
+  out[1] = __disable_threadsignal(1) == 0 ? 0 : -errno;
+  out[2] = (int)raw_bsd(SYS_read, (uint64_t)-1, (uint64_t)&b, 1, 0, 0, 0);  // EBADF, not EINTR
+  out[3] = call_canceled(0);
+  out[4] = call_markcancel(self);
+  out[5] = call_canceled(0);
+  out[6] = call_canceled(1);
+  out[7] = call_canceled(0);
   mach_port_deallocate(mach_task_self(), (mach_port_t)self);
   return NULL;
 }
@@ -204,6 +224,22 @@ static void* ulock_no_errno_entry_worker(void* arg) {
   (void)raw_bsd(SYS___pthread_canceled, 0, 0, 0, 0, 0, 0);
   mach_port_deallocate(mach_task_self(), self);
   return NULL;
+}
+
+// Waits (5 s at most) until the thread sleeps in the kernel.
+static int wait_asleep(mach_port_t thread) {
+  int waiting = 0;
+  for (int i = 0; i < 1000 && waiting < 3; ++i) {
+    struct thread_basic_info info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&info, &count) == KERN_SUCCESS &&
+        info.run_state == TH_STATE_WAITING)
+      ++waiting;
+    else
+      waiting = 0;
+    usleep(5000);
+  }
+  return waiting >= 3;
 }
 
 struct UlockNoErrnoBlockedCtx {
@@ -365,10 +401,12 @@ struct CondCancelCtx {
   int cleanup_ran;
 };
 
+// The handlers here end in a cancellation point: a thread that could still be canceled
+// there would run them again.
 static void cond_cleanup(void* arg) {
   struct CondCancelCtx* c = (struct CondCancelCtx*)arg;
-  c->cleanup_ran = 1;
-  pthread_mutex_unlock(&c->mu);
+  if (++c->cleanup_ran == 1) pthread_mutex_unlock(&c->mu);
+  usleep(1000);
 }
 
 static void* cond_worker(void* arg) {
@@ -413,7 +451,8 @@ static void* join_waiter(void* arg) {
 
 // 5g. Self-cancellation with cleanup handler.
 static void self_cleanup(void* arg) {
-  *(int*)arg = 1;
+  ++*(int*)arg;
+  usleep(1000);
 }
 
 static void* self_cancel_worker(void* arg) {
@@ -458,6 +497,13 @@ int main(void) {
   pthread_join(t, NULL);
   REC("raw canceled(-1) marked", "first=%d second=%d", dm1.first, dm1.second);
 
+  int dt[8] = {0};
+  pthread_create(&t, NULL, disable_threadsignal_worker, dt);
+  pthread_join(t, NULL);
+  REC("disable_threadsignal on a marked thread",
+      "mark=%d disable=%d read=%d canceled(0)=%d mark=%d canceled(0)=%d canceled(1)=%d canceled(0)=%d",
+      dt[0], dt[1], dt[2], dt[3], dt[4], dt[5], dt[6], dt[7]);
+
   // 3. Raw __pthread_markcancel invalid ports.
   REC("markcancel null port", "%d", call_markcancel(0));
   REC("markcancel -1 port", "%d", call_markcancel(-1));
@@ -471,7 +517,10 @@ int main(void) {
   uint32_t dead_port = MACH_PORT_NULL;
   pthread_create(&t, NULL, dead_port_worker, &dead_port);
   pthread_join(t, NULL);
-  REC("markcancel exited thread port", "%d", call_markcancel((int)dead_port));
+  // pthread_join can return a moment before the thread's port is dead.
+  int dead = 0;
+  for (int i = 0; i < 500 && (dead = call_markcancel((int)dead_port)) == 0; ++i) usleep(10000);
+  REC("markcancel exited thread port", "%d", dead);
   mach_port_deallocate(mach_task_self(), dead_port);
 
   // 4. Raw cancelable vs _nocancel syscalls on a marked thread.
@@ -510,7 +559,7 @@ int main(void) {
     pthread_create(&t, NULL, ulock_no_errno_blocked_worker, &uctx);
     uint32_t port = 0;
     while ((port = atomic_load_explicit(&uctx.port, memory_order_acquire)) == 0) sched_yield();
-    usleep(20000);
+    if (!wait_asleep(port)) REC("raw blocked ulock_wait no_errno", "never seen asleep");
     (void)call_markcancel((int)port);
     pthread_join(t, NULL);
     REC("raw blocked ulock_wait no_errno", "x0=%lld c=%d",
