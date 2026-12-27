@@ -1052,6 +1052,22 @@ int main() {
       check(!home.partial && has_exact_cpus(fake.mask, {0, 2, 4}),
             "Home abandons a pending restore on an external change");
 
+      fake.mask = fake.online = full;
+      home.start(het44, sys);
+      fake.set_online(reduced);
+      fake.on_after_set = clip;
+      home.restore(sys);
+      fake.set_online(full);
+      auto unreadable = sys;
+      unreadable.stored = [](cpu_set_t*) { return false; };
+      n = fake.set_calls;
+      home.restore(unreadable);
+      check(home.partial && fake.set_calls == n && CPU_EQUAL(&fake.mask, &reduced),
+            "Home keeps a pending restore without writing when reading the stored mask fails");
+      home.restore(sys);
+      check(!home.partial && CPU_EQUAL(&fake.mask, &full),
+            "Home completes the pending restore once the stored mask is readable again");
+
       // A CPU disappears during placement. The kernel first stores a
       // smaller mask, then brings back the exact fast request before end.
       fake.mask = set_mask({0, 1, 2, 3, 4, 6, 7});

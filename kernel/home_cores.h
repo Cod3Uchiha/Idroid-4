@@ -121,10 +121,9 @@ struct Placement {
     cpu_set_t current{};
     // An external change, even one hidden by an inactive CPU, takes
     // precedence. Never retry a clipped write on effective affinity alone.
-    if (!sys.stored(&current) && (partial || sys.get(main, sizeof current, &current))) {
-      partial = false;
-      return;
-    }
+    // A failed read does not establish a change. Keep a pending restore
+    // for the next timed check without writing on this one.
+    if (!sys.stored(&current) && (partial || sys.get(main, sizeof current, &current))) return;
     // Android can reinstate our exact request after initially storing a
     // clipped mask. Recognize both while placed, never an arbitrary subset.
     if (!CPU_EQUAL(&current, &installed) && !(placed && CPU_EQUAL(&current, &requested_fast))) {
