@@ -23,6 +23,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -4054,6 +4055,150 @@ int main() {
         trap::net_fd_closed(raw_tcp);
         close(raw_tcp);
       }
+
+      // Connect-refused TCP socket: connect() fails with ECONNREFUSED and clears
+      // g_tcp_unconnected / marks connect_attempted, so subsequent sends return EPIPE
+      // and raise SIGPIPE when unsuppressed (matching XNU).
+      int probe = socket(AF_INET, SOCK_STREAM, 0);
+      if (probe >= 0) {
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t sl = sizeof sa;
+        uint16_t closed_port = 0;
+        if (bind(probe, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0 &&
+            getsockname(probe, reinterpret_cast<sockaddr*>(&sa), &sl) == 0) {
+          closed_port = sa.sin_port;
+        }
+        close(probe);
+        if (closed_port != 0) {
+          auto rts = call(B_socket, {2, SOCK_STREAM, 0});
+          check("refused tcp socket opens", !rts.err);
+          if (!rts.err) {
+            int rfd = static_cast<int>(rts.v0);
+            darwin_in(kAddr, closed_port, htonl(INADDR_LOOPBACK));
+            auto cr = call(B_connect, {uint64_t(rfd), G(kAddr), 16});
+            check("refused tcp connect returns ECONNREFUSED", cr.err == darwin::ECONNREFUSED_);
+            check("refused tcp net_tcp_unconnected is false", !trap::net_tcp_unconnected(rfd));
+            check("refused tcp sendto with SO_NOSIGPIPE=1 returns EPIPE",
+                  !set_nosig(rfd, 1).err &&
+                  call(B_sendto, {uint64_t(rfd), G(kData), 1, 0, 0, 0}).err == darwin::EPIPE_);
+            check("refused tcp clear SO_NOSIGPIPE to 0", !set_nosig(rfd, 0).err);
+            fflush(stdout);
+            pid_t rchild = fork();
+            if (rchild == 0) {
+              signal(SIGPIPE, SIG_DFL);
+              (void)call(B_sendto, {uint64_t(rfd), G(kData), 1, 0, 0, 0});
+              _exit(0);
+            }
+            int rst = 0;
+            check("refused tcp sendto with SO_NOSIGPIPE=0 raises SIGPIPE",
+                  rchild > 0 && waitpid(rchild, &rst, 0) == rchild &&
+                  WIFSIGNALED(rst) && WTERMSIG(rst) == SIGPIPE);
+            trap::net_fd_closed(rfd);
+            close(rfd);
+          }
+        }
+      }
+
+      // Blocking suppressed send while another thread closes or replaces the descriptor
+      // with a fresh unconnected TCP socket (without SO_NOSIGPIPE): finish_socket_epipe()
+      // must use the state captured before entering the host send, returning EPIPE without
+      // raising SIGPIPE or misclassifying the in-flight send as ENOTCONN.
+      auto run_blocking_fd_race = [&](bool replace_with_unconnected_tcp, bool use_sendmsg) -> bool {
+        fflush(stdout);
+        pid_t child = fork();
+        if (child == 0) {
+          signal(SIGPIPE, SIG_DFL);
+          int sp[2] = {-1, -1};
+          if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) _exit(10);
+          int small_buf = 4096;
+          setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &small_buf, sizeof small_buf);
+          setsockopt(sp[1], SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof small_buf);
+          if (set_nosig(sp[0], 1).err) _exit(11);
+          char fill[4096];
+          memset(fill, 'f', sizeof fill);
+          while (send(sp[0], fill, sizeof fill, MSG_DONTWAIT) > 0) {}
+          while (send(sp[0], fill, 1, MSG_DONTWAIT) > 0) {}
+          gmem[kData] = 'r';
+          iovec riov{gmem + kData, 1};
+          memcpy(gmem + kAddr, &riov, sizeof riov);
+          MsgHdr rmh{};
+          rmh.iov = reinterpret_cast<iovec*>(gmem + kAddr);
+          rmh.count = 1;
+          memcpy(gmem + kPeer, &rmh, sizeof rmh);
+
+          std::atomic<int> send_err{-1};
+          static std::atomic<bool> entered_blocking{false};
+          entered_blocking.store(false, std::memory_order_release);
+          std::atomic<long> sender_tid{0};
+          auto prev_enter = idroid::threads::g_blocking_enter;
+          auto prev_leave = idroid::threads::g_blocking_leave;
+          idroid::threads::g_blocking_enter = [](bool* active) {
+            entered_blocking.store(true, std::memory_order_release);
+            *active = false;
+          };
+          idroid::threads::g_blocking_leave = nullptr;
+          std::thread sender([&] {
+            sender_tid.store(static_cast<long>(syscall(SYS_gettid)), std::memory_order_release);
+            idroid::threads::t_constrained_worker = true;
+            trap::Sys r = use_sendmsg
+                              ? call(B_sendmsg, {uint64_t(sp[0]), G(kPeer), 0})
+                              : call(B_sendto, {uint64_t(sp[0]), G(kData), 1, 0, 0, 0});
+            idroid::threads::t_constrained_worker = false;
+            send_err.store(r.err, std::memory_order_release);
+          });
+          while (!entered_blocking.load(std::memory_order_acquire)) sched_yield();
+          long tid = sender_tid.load(std::memory_order_acquire);
+          char stat_path[64];
+          snprintf(stat_path, sizeof stat_path, "/proc/self/task/%ld/stat", tid);
+          for (int tries = 0; tries < 200; ++tries) {
+            FILE* sf = fopen(stat_path, "r");
+            if (sf) {
+              char buf[256] = {};
+              size_t n = fread(buf, 1, sizeof buf - 1, sf);
+              fclose(sf);
+              if (n > 0) {
+                const char* rparen = strrchr(buf, ')');
+                if (rparen && rparen[1] == ' ' && rparen[2] == 'S') break;
+              }
+            }
+            usleep(1000);
+          }
+          if (replace_with_unconnected_tcp) {
+            auto fresh = call(B_socket, {2, SOCK_STREAM, 0});
+            if (fresh.err) _exit(12);
+            int ffd = static_cast<int>(fresh.v0);
+            if (dup2(ffd, sp[0]) < 0) _exit(13);
+            trap::necp_duplicated(ffd, sp[0]);
+            trap::net_fd_closed(ffd);
+            close(ffd);
+          } else {
+            trap::net_fd_closed(sp[0]);
+            close(sp[0]);
+          }
+          close(sp[1]);
+          sender.join();
+          idroid::threads::g_blocking_enter = prev_enter;
+          idroid::threads::g_blocking_leave = prev_leave;
+          if (replace_with_unconnected_tcp) {
+            trap::net_fd_closed(sp[0]);
+            close(sp[0]);
+          }
+          _exit(send_err.load(std::memory_order_acquire) == darwin::EPIPE_ ? 0 : 20);
+        }
+        int st = 0;
+        return child > 0 && waitpid(child, &st, 0) == child &&
+               WIFEXITED(st) && WEXITSTATUS(st) == 0;
+      };
+      check("blocking suppressed sendto survives concurrent close without SIGPIPE",
+            run_blocking_fd_race(false, false));
+      check("blocking suppressed sendto survives concurrent dup2(unconnected tcp) without SIGPIPE or ENOTCONN",
+            run_blocking_fd_race(true, false));
+      check("blocking suppressed sendmsg survives concurrent close without SIGPIPE",
+            run_blocking_fd_race(false, true));
+      check("blocking suppressed sendmsg survives concurrent dup2(unconnected tcp) without SIGPIPE or ENOTCONN",
+            run_blocking_fd_race(true, true));
     }
 
     // AF_UNIX SOCK_DGRAM after shutdown(SHUT_WR): respects SO_NOSIGPIPE and MSG_NOSIGNAL,

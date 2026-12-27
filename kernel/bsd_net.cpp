@@ -1659,24 +1659,40 @@ bool tcp_never_connected(int fd) {
   return !saw_segments;
 }
 
+bool check_tcp_unconnected(int fd) {
+  if (!is_tcp_unconnected_bit(fd)) return false;
+  if (tcp_never_connected(fd)) return true;
+  set_tcp_unconnected(fd, false);
+  return false;
+}
+
 struct SocketSendMode {
   int host_flags = 0;
   bool suppress_sigpipe = false;
   bool may_block = false;
+  bool tcp_never_connected = false;
 };
 
-// Centralize host send flags and SIGPIPE suppression across sendto, sendmsg, and
-// net_dgram_write. Always pass MSG_NOSIGNAL to the host syscall so finish_socket_epipe()
-// can uniformly map never-connected TCP EPIPE -> ENOTCONN without SIGPIPE and deliver
-// SIGPIPE on unsuppressed EPIPE (including AF_UNIX SOCK_DGRAM after shutdown(SHUT_WR),
-// where Linux unix_dgram_sendmsg returns EPIPE without generating SIGPIPE).
+// Centralize host send flags, SIGPIPE suppression, and never-connected TCP
+// classification across sendto, sendmsg, and net_dgram_write. Capture all
+// fd-derived state BEFORE entering the host send so a concurrent close/dup2 on
+// the descriptor during a blocking send cannot alter SIGPIPE suppression or
+// ENOTCONN classification on return. Always pass MSG_NOSIGNAL to the host
+// syscall so finish_socket_epipe() can uniformly map never-connected TCP
+// EPIPE -> ENOTCONN without SIGPIPE and deliver SIGPIPE on unsuppressed EPIPE
+// (including AF_UNIX SOCK_DGRAM after shutdown(SHUT_WR), where Linux
+// unix_dgram_sendmsg returns EPIPE without generating SIGPIPE).
 SocketSendMode prepare_socket_send(int fd, int darwin_host_flags, bool dgram) {
   const bool inert = is_inert_ctl(fd);
   const int host_flags =
       darwin_host_flags | MSG_NOSIGNAL | ((inert || dgram) ? MSG_DONTWAIT : 0);
-  const bool suppress_sigpipe = inert || (darwin_host_flags & MSG_NOSIGNAL) != 0;
-  const bool may_block = !(host_flags & MSG_DONTWAIT) && threads::fd_may_block(fd);
-  return {host_flags, suppress_sigpipe, may_block};
+  const int fl = inert ? -1 : fcntl(fd, F_GETFL);
+  const bool suppress_sigpipe =
+      inert || (darwin_host_flags & MSG_NOSIGNAL) != 0 || (fl >= 0 && (fl & O_NOATIME) != 0);
+  const bool may_block =
+      !(host_flags & MSG_DONTWAIT) && (fl >= 0 ? !(fl & O_NONBLOCK) : threads::fd_may_block(fd));
+  const bool unconnected_tcp = !inert && !dgram && check_tcp_unconnected(fd);
+  return {host_flags, suppress_sigpipe, may_block, unconnected_tcp};
 }
 
 void raise_thread_sigpipe() {
@@ -1685,16 +1701,13 @@ void raise_thread_sigpipe() {
   errno = saved;
 }
 
-void finish_socket_epipe(int fd, bool suppress_sigpipe, long r) {
+void finish_socket_epipe(const SocketSendMode& send_mode, long r) {
   if (r >= 0 || errno != EPIPE) return;
-  if (tcp_never_connected(fd)) {
+  if (send_mode.tcp_never_connected) {
     errno = ENOTCONN;
     return;
   }
-  if (!suppress_sigpipe) {
-    const int fl = fcntl(fd, F_GETFL);
-    if (fl < 0 || !(fl & O_NOATIME)) raise_thread_sigpipe();
-  }
+  if (!send_mode.suppress_sigpipe) raise_thread_sigpipe();
   errno = EPIPE;
 }
 
@@ -3236,7 +3249,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
                                             static_cast<size_t>(h.count), send_mode.host_flags,
                                             &mdns_r, &mdns_e);
       if (mdns_out == CarPlayMdnsOutcome::kHandledSend) {
-        finish_socket_epipe(fd, send_mode.suppress_sigpipe, mdns_r);
+        finish_socket_epipe(send_mode, mdns_r);
         return send_result(fd, peer, true, false, mdns_r, size);
       }
       if (mdns_out == CarPlayMdnsOutcome::kFallbackReady) {
@@ -3253,7 +3266,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       r = sendmsg(fd, &msg, send_mode.host_flags);
       if (r < 0 && !h.name && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, send_mode.host_flags);
     }
-    finish_socket_epipe(fd, send_mode.suppress_sigpipe, r);
+    finish_socket_epipe(send_mode, r);
     return send_result(fd, peer, h.name != 0, dgram, r, size);
   }
   if (is_icmp_v4_fd(fd)) {
@@ -5484,16 +5497,11 @@ Sys net_dgram_write(int fd, iovec* iov, int count) {
   const SocketSendMode send_mode = prepare_socket_send(fd, 0, true);
   long r = sendmsg(fd, &msg, send_mode.host_flags);
   if (r < 0 && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, send_mode.host_flags);
-  finish_socket_epipe(fd, send_mode.suppress_sigpipe, r);
+  finish_socket_epipe(send_mode, r);
   return sent(true, r);
 }
 
-bool net_tcp_unconnected(int fd) {
-  if (!is_tcp_unconnected_bit(fd)) return false;
-  if (tcp_never_connected(fd)) return true;
-  set_tcp_unconnected(fd, false);
-  return false;
-}
+bool net_tcp_unconnected(int fd) { return check_tcp_unconnected(fd); }
 
 bool necp_has_route_watch() { return g_has_necp.load(std::memory_order_acquire); }
 
@@ -6128,7 +6136,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         auto mdns_out = try_send_carplay_mdns(fd, addr, control, &vec, 1, send_mode.host_flags,
                                               &mdns_r, &mdns_e);
         if (mdns_out == CarPlayMdnsOutcome::kHandledSend) {
-          finish_socket_epipe(fd, send_mode.suppress_sigpipe, mdns_r);
+          finish_socket_epipe(send_mode, mdns_r);
           *out = send_result(fd, addr, true, false, mdns_r, a[2]);
           return true;
         }
@@ -6160,7 +6168,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
           r = send();
           if (r < 0 && !a[4] && net_lo_reconnect(fd)) r = send();
         }
-        finish_socket_epipe(fd, send_mode.suppress_sigpipe, r);
+        finish_socket_epipe(send_mode, r);
       }
       *out = e ? Sys::fail(e) : send_result(fd, addr, a[4] != 0, dgram, r, a[2]);
       return true;
