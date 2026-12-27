@@ -318,6 +318,8 @@ bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
 Sys resolve4(const uint64_t* a);
 bool local_dgram(int fd);
+Sys net_dgram_write(int fd, iovec* iov, int count);
+bool net_tcp_unconnected(int fd);
 bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* stage,
                             size_t stage_cap, size_t* out_len);
 int net_lo_closing(int fd);
@@ -3944,29 +3946,193 @@ int main() {
       close(sp[0]);
     }
 
-    // AF_UNIX SOCK_DGRAM after shutdown(SHUT_WR): respects SO_NOSIGPIPE and MSG_NOSIGNAL.
+    // Never-connected and listening TCP sockets return ENOTCONN without raising SIGPIPE,
+    // while a broken established TCP socket still raises SIGPIPE when SO_NOSIGPIPE=0.
+    {
+      auto fs = call(B_socket, {2, SOCK_STREAM, 0});
+      check("fresh tcp socket opens", !fs.err);
+      if (!fs.err) {
+        int fd = static_cast<int>(fs.v0);
+        gmem[kData] = 't';
+        iovec iov{gmem + kData, 1};
+        memcpy(gmem + kAddr, &iov, sizeof iov);
+        MsgHdr mh{};
+        mh.iov = reinterpret_cast<iovec*>(gmem + kAddr);
+        mh.count = 1;
+        memcpy(gmem + kPeer, &mh, sizeof mh);
+        check("fresh tcp net_tcp_unconnected is true", trap::net_tcp_unconnected(fd));
+        fflush(stdout);
+        pid_t child = fork();
+        if (child == 0) {
+          signal(SIGPIPE, SIG_DFL);
+          auto r1 = call(B_sendto, {uint64_t(fd), G(kData), 1, 0, 0, 0});
+          auto r2 = call(B_sendmsg, {uint64_t(fd), G(kPeer), 0});
+          _exit((r1.err == darwin::err(ENOTCONN) && r2.err == darwin::err(ENOTCONN)) ? 0 : 1);
+        }
+        int st = 0;
+        check("fresh tcp sendto/sendmsg returns ENOTCONN without SIGPIPE",
+              child > 0 && waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
+        bool listening = !call(B_bind, {uint64_t(fd), G(kAddr), 16}).err &&
+                         !call(B_listen, {uint64_t(fd), 4}).err;
+        check("listening tcp bind/listen succeeds", listening);
+        if (listening) {
+          check("listening tcp net_tcp_unconnected is true", trap::net_tcp_unconnected(fd));
+          iovec liov{gmem + kData, 1};
+          memcpy(gmem + kAddr, &liov, sizeof liov);
+          fflush(stdout);
+          pid_t lchild = fork();
+          if (lchild == 0) {
+            signal(SIGPIPE, SIG_DFL);
+            auto r1 = call(B_sendto, {uint64_t(fd), G(kData), 1, 0, 0, 0});
+            auto r2 = call(B_sendmsg, {uint64_t(fd), G(kPeer), 0});
+            _exit((r1.err == darwin::err(ENOTCONN) && r2.err == darwin::err(ENOTCONN)) ? 0 : 1);
+          }
+          int lst = 0;
+          check("listening tcp sendto/sendmsg returns ENOTCONN without SIGPIPE",
+                lchild > 0 && waitpid(lchild, &lst, 0) == lchild && WIFEXITED(lst) && WEXITSTATUS(lst) == 0);
+
+          // Connect a client to the listener, shut down its write half, and verify
+          // established broken TCP still honors SO_NOSIGPIPE and raises SIGPIPE when 0.
+          *P<uint32_t>(kLen) = 16;
+          if (!call(B_getsockname, {uint64_t(fd), G(kPeer), G(kLen)}).err) {
+            uint16_t port = 0;
+            memcpy(&port, gmem + kPeer + 2, 2);
+            auto cs = call(B_socket, {2, SOCK_STREAM, 0});
+            if (!cs.err) {
+              int cfd = static_cast<int>(cs.v0);
+              darwin_in(kAddr, port, htonl(INADDR_LOOPBACK));
+              if (!call(B_connect, {uint64_t(cfd), G(kAddr), 16}).err) {
+                auto ar = call(B_accept, {uint64_t(fd), 0, 0});
+                int afd = ar.err ? -1 : static_cast<int>(ar.v0);
+                check("connected tcp net_tcp_unconnected is false", !trap::net_tcp_unconnected(cfd));
+                check("connected tcp shutdown(SHUT_WR) succeeds", shutdown(cfd, SHUT_WR) == 0);
+                check("broken tcp sendto with SO_NOSIGPIPE=1 returns EPIPE",
+                      !set_nosig(cfd, 1).err &&
+                      call(B_sendto, {uint64_t(cfd), G(kData), 1, 0, 0, 0}).err == darwin::EPIPE_);
+                check("broken tcp clear SO_NOSIGPIPE to 0", !set_nosig(cfd, 0).err);
+                fflush(stdout);
+                pid_t tchild = fork();
+                if (tchild == 0) {
+                  signal(SIGPIPE, SIG_DFL);
+                  (void)call(B_sendto, {uint64_t(cfd), G(kData), 1, 0, 0, 0});
+                  _exit(0);
+                }
+                int tst = 0;
+                check("broken tcp sendto with SO_NOSIGPIPE=0 raises SIGPIPE",
+                      tchild > 0 && waitpid(tchild, &tst, 0) == tchild &&
+                      WIFSIGNALED(tst) && WTERMSIG(tst) == SIGPIPE);
+                if (afd >= 0) {
+                  trap::net_fd_closed(afd);
+                  close(afd);
+                }
+              }
+              trap::net_fd_closed(cfd);
+              close(cfd);
+            }
+          }
+        }
+        trap::net_fd_closed(fd);
+        close(fd);
+      }
+
+      // Raw/received TCP socket (no prior B_socket): net_fd_received() and B_listen
+      // initialize g_tcp_unconnected / SocketMeta so write/writev and connect() track state.
+      int raw_tcp = socket(AF_INET, SOCK_STREAM, 0);
+      check("raw tcp socket opens", raw_tcp >= 0);
+      if (raw_tcp >= 0) {
+        trap::net_fd_received(raw_tcp);
+        check("received unconnected tcp sets net_tcp_unconnected", trap::net_tcp_unconnected(raw_tcp));
+        trap::net_fd_closed(raw_tcp);
+        check("after net_fd_closed net_tcp_unconnected is false", !trap::net_tcp_unconnected(raw_tcp));
+        darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
+        bool raw_listening = !call(B_bind, {uint64_t(raw_tcp), G(kAddr), 16}).err &&
+                             !call(B_listen, {uint64_t(raw_tcp), 4}).err;
+        check("raw tcp B_listen sets net_tcp_unconnected",
+              raw_listening && trap::net_tcp_unconnected(raw_tcp));
+        trap::net_fd_closed(raw_tcp);
+        close(raw_tcp);
+      }
+    }
+
+    // AF_UNIX SOCK_DGRAM after shutdown(SHUT_WR): respects SO_NOSIGPIPE and MSG_NOSIGNAL,
+    // raises SIGPIPE across sendto/sendmsg/net_dgram_write when unsuppressed, and returns
+    // EPIPE when SIGPIPE is ignored or blocked.
     int dp[2] = {-1, -1};
     bool dpaired = socketpair(AF_UNIX, SOCK_DGRAM, 0, dp) == 0;
     check("broken unix dgram socketpair opens", dpaired);
     if (dpaired) {
       check("unix dgram shutdown(SHUT_WR) succeeds", shutdown(dp[0], SHUT_WR) == 0);
       gmem[kData] = 'd';
+      iovec diov{gmem + kData, 1};
+      memcpy(gmem + kAddr, &diov, sizeof diov);
+      MsgHdr dmh{};
+      dmh.iov = reinterpret_cast<iovec*>(gmem + kAddr);
+      dmh.count = 1;
+      memcpy(gmem + kPeer, &dmh, sizeof dmh);
       check("unix dgram sendto with Darwin MSG_NOSIGNAL returns EPIPE",
             call(B_sendto, {uint64_t(dp[0]), G(kData), 1, kDarwinMsgNoSignal, 0, 0}).err == darwin::EPIPE_);
+      check("unix dgram sendmsg with Darwin MSG_NOSIGNAL returns EPIPE",
+            call(B_sendmsg, {uint64_t(dp[0]), G(kPeer), kDarwinMsgNoSignal}).err == darwin::EPIPE_);
       check("unix dgram sendto with SO_NOSIGPIPE=1 returns EPIPE",
             !set_nosig(dp[0], 1).err &&
             call(B_sendto, {uint64_t(dp[0]), G(kData), 1, 0, 0, 0}).err == darwin::EPIPE_);
+      check("unix dgram net_dgram_write with SO_NOSIGPIPE=1 returns EPIPE",
+            trap::net_dgram_write(dp[0], &diov, 1).err == darwin::EPIPE_);
       check("unix dgram clear SO_NOSIGPIPE to 0", !set_nosig(dp[0], 0).err);
+
+      auto expect_dgram_sigpipe = [&](const char* label, auto&& op) {
+        fflush(stdout);
+        pid_t child = fork();
+        if (child == 0) {
+          signal(SIGPIPE, SIG_DFL);
+          (void)op();
+          _exit(0);
+        }
+        int st = 0;
+        check(label,
+              child > 0 && waitpid(child, &st, 0) == child && WIFSIGNALED(st) && WTERMSIG(st) == SIGPIPE);
+      };
+      expect_dgram_sigpipe("unix dgram sendto with SO_NOSIGPIPE=0 raises SIGPIPE",
+                           [&] { return call(B_sendto, {uint64_t(dp[0]), G(kData), 1, 0, 0, 0}); });
+      expect_dgram_sigpipe("unix dgram sendmsg with SO_NOSIGPIPE=0 raises SIGPIPE",
+                           [&] { return call(B_sendmsg, {uint64_t(dp[0]), G(kPeer), 0}); });
+      expect_dgram_sigpipe("unix dgram net_dgram_write with SO_NOSIGPIPE=0 raises SIGPIPE",
+                           [&] { return trap::net_dgram_write(dp[0], &diov, 1); });
+
       fflush(stdout);
-      pid_t child = fork();
-      if (child == 0) {
-        signal(SIGPIPE, SIG_DFL);
-        (void)call(B_sendto, {uint64_t(dp[0]), G(kData), 1, 0, 0, 0});
-        _exit(0);
+      pid_t ign_child = fork();
+      if (ign_child == 0) {
+        signal(SIGPIPE, SIG_IGN);
+        auto r1 = call(B_sendto, {uint64_t(dp[0]), G(kData), 1, 0, 0, 0});
+        auto r2 = call(B_sendmsg, {uint64_t(dp[0]), G(kPeer), 0});
+        auto r3 = trap::net_dgram_write(dp[0], &diov, 1);
+        _exit((r1.err == darwin::EPIPE_ && r2.err == darwin::EPIPE_ && r3.err == darwin::EPIPE_) ? 0 : 1);
       }
-      int st = 0;
-      check("unix dgram sendto with SO_NOSIGPIPE=0 raises SIGPIPE",
-            child > 0 && waitpid(child, &st, 0) == child && WIFSIGNALED(st) && WTERMSIG(st) == SIGPIPE);
+      int ist = 0;
+      check("unix dgram sends with SIG_IGN return EPIPE",
+            ign_child > 0 && waitpid(ign_child, &ist, 0) == ign_child &&
+            WIFEXITED(ist) && WEXITSTATUS(ist) == 0);
+
+      fflush(stdout);
+      pid_t blk_child = fork();
+      if (blk_child == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        sigset_t set, pend;
+        sigemptyset(&set);
+        sigaddset(&set, SIGPIPE);
+        sigprocmask(SIG_BLOCK, &set, nullptr);
+        auto r1 = call(B_sendto, {uint64_t(dp[0]), G(kData), 1, 0, 0, 0});
+        sigemptyset(&pend);
+        sigpending(&pend);
+        _exit((r1.err == darwin::EPIPE_ && sigismember(&pend, SIGPIPE)) ? 0 : 1);
+      }
+      int bst = 0;
+      check("unix dgram sendto with blocked SIGPIPE returns EPIPE and leaves SIGPIPE pending",
+            blk_child > 0 && waitpid(blk_child, &bst, 0) == blk_child &&
+            WIFEXITED(bst) && WEXITSTATUS(bst) == 0);
+
       trap::net_fd_closed(dp[0]);
       trap::net_fd_closed(dp[1]);
       close(dp[0]);

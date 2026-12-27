@@ -102,6 +102,7 @@ int net_lo_closing(int fd);
 void net_lo_closed(int port);
 bool local_dgram(int fd);
 Sys net_dgram_write(int fd, iovec* iov, int count);
+bool net_tcp_unconnected(int fd);
 bool net_route_fd(int fd);
 Sys net_route_write(int fd, uint64_t buf, size_t len);
 bool net_ctl_fd(int fd);
@@ -3863,6 +3864,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         iovec iov{buf, len};
         return net_dgram_write(fd, &iov, 1);
       }
+      if (net_tcp_unconnected(fd)) return Sys::fail(d::err(ENOTCONN));
       long r = nosigpipe_write(
           fd, [&] { return write(fd, buf, len); },
           [&] { return send(fd, buf, len, MSG_NOSIGNAL); },
@@ -3967,6 +3969,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (dgram) return net_dgram_write(fd, iovs, count);
+      if (net_tcp_unconnected(fd)) return Sys::fail(d::err(ENOTCONN));
       auto short_write = [&](size_t written) {
         for (int i = 0; i < count; ++i) {
           if (iovs[i].iov_len > written) return true;

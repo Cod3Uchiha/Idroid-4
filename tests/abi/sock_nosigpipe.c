@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -173,6 +174,32 @@ static void check_accept_inherit(void) {
     close(c);
     close(s);
   }
+
+  // Listener sets SO_NOSIGPIPE=1, queues an incoming connection, then clears
+  // SO_NOSIGPIPE=0 before accept(). XNU snapshots SOF_NOSIGPIPE in sonewconn.
+  int l = socket(AF_INET, SOCK_STREAM, 0);
+  if (l < 0) _exit(2);
+  int one = 1, zero = 0;
+  if (setsockopt(l, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one)) _exit(3);
+  struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET};
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t alen = sizeof a;
+  if (bind(l, (struct sockaddr*)&a, sizeof a) || listen(l, 4) ||
+      getsockname(l, (struct sockaddr*)&a, &alen))
+    _exit(4);
+  int c = socket(AF_INET, SOCK_STREAM, 0);
+  if (c < 0 || connect(c, (struct sockaddr*)&a, sizeof a)) _exit(5);
+  struct pollfd pfd = {.fd = l, .events = POLLIN};
+  if (poll(&pfd, 1, 5000) != 1 || !(pfd.revents & POLLIN)) _exit(6);
+  if (setsockopt(l, SOL_SOCKET, SO_NOSIGPIPE, &zero, sizeof zero)) _exit(7);
+  int s = accept(l, NULL, NULL);
+  if (s < 0) _exit(8);
+  int val = -1;
+  get_so(s, sizeof val, NULL, &val, NULL);
+  REC("accept queued before clear", "fg=%d so=%d", fcntl(s, F_GETNOSIGPIPE), val);
+  close(c);
+  close(s);
+  close(l);
 }
 
 static void record_five_ops(const char* prefix, int fd) {
@@ -367,6 +394,78 @@ static void broken_unix_dgram_send_sig(void) {
   (void)send(sp[0], &byte, 1, 0);
 }
 
+static void broken_unix_dgram_writev_sig(void) {
+  signal(SIGPIPE, SIG_DFL);
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sp)) _exit(1);
+  if (shutdown(sp[0], SHUT_WR)) _exit(2);
+  char byte = 'x';
+  struct iovec iov = {&byte, 1};
+  (void)writev(sp[0], &iov, 1);
+}
+
+static void broken_unix_dgram_sendmsg_sig(void) {
+  signal(SIGPIPE, SIG_DFL);
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sp)) _exit(1);
+  if (shutdown(sp[0], SHUT_WR)) _exit(2);
+  char byte = 'x';
+  struct iovec iov = {&byte, 1};
+  struct msghdr mh;
+  memset(&mh, 0, sizeof mh);
+  mh.msg_iov = &iov;
+  mh.msg_iovlen = 1;
+  (void)sendmsg(sp[0], &mh, 0);
+}
+
+static void broken_unix_dgram_sig_ign_and_blocked(void) {
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sp)) _exit(1);
+  if (shutdown(sp[0], SHUT_WR)) _exit(2);
+  signal(SIGPIPE, SIG_IGN);
+  record_five_ops("unix dgram SIG_IGN", sp[0]);
+
+  signal(SIGPIPE, SIG_DFL);
+  sigset_t set, pend;
+  sigemptyset(&set);
+  sigaddset(&set, SIGPIPE);
+  if (sigprocmask(SIG_BLOCK, &set, NULL)) _exit(3);
+  char byte = 'x';
+  errno = 0;
+  ssize_t n = send(sp[0], &byte, 1, 0);
+  int err = n < 0 ? errno : 0;
+  sigemptyset(&pend);
+  if (sigpending(&pend)) _exit(4);
+  REC("unix dgram blocked send", "%zd errno %d pending=%d", n, err,
+      sigismember(&pend, SIGPIPE) ? 1 : 0);
+  close(sp[0]);
+  close(sp[1]);
+}
+
+static void fresh_tcp_unconnected(void) {
+  signal(SIGPIPE, SIG_DFL);
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) _exit(1);
+  record_five_ops("fresh tcp4 SO(0)", fd);
+  int one = 1;
+  if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one)) _exit(2);
+  record_five_ops("fresh tcp4 SO(1)", fd);
+  close(fd);
+
+  int lfd = socket(AF_INET, SOCK_STREAM, 0);
+  if (lfd < 0) _exit(3);
+  struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET};
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (bind(lfd, (struct sockaddr*)&a, sizeof a) || listen(lfd, 4)) _exit(4);
+  record_five_ops("listen tcp4 SO(0)", lfd);
+  close(lfd);
+
+  int fd6 = socket(AF_INET6, SOCK_STREAM, 0);
+  if (fd6 < 0) _exit(5);
+  record_five_ops("fresh tcp6 SO(0)", fd6);
+  close(fd6);
+}
+
 static void concurrent_flags(void) {
   int sp[2], start[2], done[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) || pipe(start) || pipe(done)) _exit(1);
@@ -448,6 +547,20 @@ static void external_sigpipe(void) {
   REC("external signal", "%d", (int)got_sigpipe);
 }
 
+static void broken_unix_dgram_sig_caught(void) {
+  got_sigpipe = 0;
+  signal(SIGPIPE, on_sigpipe);
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sp)) _exit(1);
+  if (shutdown(sp[0], SHUT_WR)) _exit(2);
+  char byte = 'x';
+  errno = 0;
+  ssize_t n = send(sp[0], &byte, 1, 0);
+  REC("unix dgram caught send", "%zd errno %d caught=%d", n, n < 0 ? errno : 0, (int)got_sigpipe);
+  close(sp[0]);
+  close(sp[1]);
+}
+
 int main(void) {
   if (geteuid() == 0 && (setgid(501) != 0 || setuid(501) != 0)) return 1;
   check_socket_kind("inet stream", AF_INET, SOCK_STREAM);
@@ -456,6 +569,7 @@ int main(void) {
   check_socket_kind("unix dgram", AF_UNIX, SOCK_DGRAM);
   check_optlen_and_closed();
   check_accept_inherit();
+  abi_child("fresh tcp unconnected", fresh_tcp_unconnected);
   abi_child("unix write after clear", broken_unix);
   abi_child("unix default writev", broken_unix_writev_sig);
   abi_child("unix default send", broken_unix_send_sig);
@@ -465,6 +579,10 @@ int main(void) {
   abi_child("MSG_NOSIGNAL with SO(0)", broken_msg_nosignal);
   abi_child("unix dgram write after clear", broken_unix_dgram_nosig);
   abi_child("unix dgram default send", broken_unix_dgram_send_sig);
+  abi_child("unix dgram default writev", broken_unix_dgram_writev_sig);
+  abi_child("unix dgram default sendmsg", broken_unix_dgram_sendmsg_sig);
+  abi_child("unix dgram SIG_IGN and blocked", broken_unix_dgram_sig_ign_and_blocked);
+  abi_child("unix dgram caught SIGPIPE", broken_unix_dgram_sig_caught);
   abi_child("concurrent socket flags", concurrent_flags);
   abi_child("live socket external signal", external_sigpipe);
   ABI_END();

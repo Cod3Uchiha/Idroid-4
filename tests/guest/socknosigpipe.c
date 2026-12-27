@@ -88,6 +88,64 @@ static void broken_tcp_default_writev(void) {
   (void)writev(c, &v, 1);
 }
 
+static void broken_unix_dgram_default_write(void) {
+  int sp[2];
+  assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
+  assert(shutdown(sp[0], SHUT_WR) == 0);
+  char b = 'd';
+  (void)write(sp[0], &b, 1);
+}
+
+static void broken_unix_dgram_default_writev(void) {
+  int sp[2];
+  assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
+  assert(shutdown(sp[0], SHUT_WR) == 0);
+  char b = 'd';
+  struct iovec v = {&b, 1};
+  (void)writev(sp[0], &v, 1);
+}
+
+static void broken_unix_dgram_default_send(void) {
+  int sp[2];
+  assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
+  assert(shutdown(sp[0], SHUT_WR) == 0);
+  char b = 'd';
+  (void)send(sp[0], &b, 1, 0);
+}
+
+static void broken_unix_dgram_default_sendmsg(void) {
+  int sp[2];
+  assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
+  assert(shutdown(sp[0], SHUT_WR) == 0);
+  char b = 'd';
+  struct iovec v = {&b, 1};
+  struct msghdr mh;
+  memset(&mh, 0, sizeof mh);
+  mh.msg_iov = &v;
+  mh.msg_iovlen = 1;
+  (void)sendmsg(sp[0], &mh, 0);
+}
+
+static void test_unconnected_tcp_enotconn(int fd) {
+  char buf[4] = "abc";
+  struct iovec v[2] = {{buf, 1}, {buf + 1, 2}};
+  struct msghdr mh;
+  memset(&mh, 0, sizeof mh);
+  mh.msg_iov = v;
+  mh.msg_iovlen = 2;
+
+  errno = 0;
+  assert(write(fd, buf, 3) == -1 && errno == ENOTCONN);
+  errno = 0;
+  assert(writev(fd, v, 2) == -1 && errno == ENOTCONN);
+  errno = 0;
+  assert(send(fd, buf, 3, 0) == -1 && errno == ENOTCONN);
+  errno = 0;
+  assert(sendto(fd, buf, 3, 0, NULL, 0) == -1 && errno == ENOTCONN);
+  errno = 0;
+  assert(sendmsg(fd, &mh, 0) == -1 && errno == ENOTCONN);
+}
+
 static void test_interop_and_preservation(int domain, int type) {
   int fd = socket(domain, type, 0);
   assert(fd >= 0);
@@ -222,10 +280,64 @@ int main(void) {
     close(sp[0]);
   }
 
-  // Default SO_NOSIGPIPE=0 raises SIGPIPE on broken socket write/writev/send.
+  // Never-connected and listening TCP sockets return ENOTCONN without SIGPIPE.
+  {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    test_unconnected_tcp_enotconn(fd);
+    set_so(fd, 1);
+    test_unconnected_tcp_enotconn(fd);
+    close(fd);
+
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    assert(l >= 0);
+    struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET};
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(l, (struct sockaddr*)&a, sizeof a) == 0);
+    assert(listen(l, 4) == 0);
+    test_unconnected_tcp_enotconn(l);
+    close(l);
+  }
+
+  // AF_UNIX SOCK_DGRAM after shutdown(SHUT_WR): SO_NOSIGPIPE/MSG_NOSIGNAL return EPIPE,
+  // default raises SIGPIPE across write/writev/send/sendmsg, and SIG_IGN / blocked SIGPIPE
+  // preserve EPIPE (with SIGPIPE pending when blocked).
+  {
+    int sp[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
+    assert(shutdown(sp[0], SHUT_WR) == 0);
+    char b = 'd';
+    errno = 0;
+    assert(send(sp[0], &b, 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+    set_so(sp[0], 1);
+    test_broken_socket_epipe(sp[0]);
+    set_so(sp[0], 0);
+    signal(SIGPIPE, SIG_IGN);
+    test_broken_socket_epipe(sp[0]);
+    signal(SIGPIPE, SIG_DFL);
+    sigset_t set, old, pend;
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    assert(sigprocmask(SIG_BLOCK, &set, &old) == 0);
+    errno = 0;
+    assert(send(sp[0], &b, 1, 0) == -1 && errno == EPIPE);
+    sigemptyset(&pend);
+    assert(sigpending(&pend) == 0 && sigismember(&pend, SIGPIPE));
+    int sig = 0;
+    assert(sigwait(&set, &sig) == 0 && sig == SIGPIPE);
+    assert(sigprocmask(SIG_SETMASK, &old, NULL) == 0);
+    close(sp[0]);
+    close(sp[1]);
+  }
+
+  // Default SO_NOSIGPIPE=0 raises SIGPIPE on broken socket write/writev/send/sendmsg.
   expect_sigpipe(broken_unix_default_write);
   expect_sigpipe(broken_unix_default_send);
   expect_sigpipe(broken_tcp_default_writev);
+  expect_sigpipe(broken_unix_dgram_default_write);
+  expect_sigpipe(broken_unix_dgram_default_writev);
+  expect_sigpipe(broken_unix_dgram_default_send);
+  expect_sigpipe(broken_unix_dgram_default_sendmsg);
 
   // Regular files and directories return EINVAL for F_SETNOSIGPIPE / F_GETNOSIGPIPE in ikernel.
   {
