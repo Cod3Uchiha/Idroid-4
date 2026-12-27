@@ -1,0 +1,939 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:06:41 +0800
+Subject: [PATCH] Runtime: omit unread scratch from input passes
+
+Compositing attaches up to two unused memoryless targets to many
+full screen passes. Even with no load or store, the Adreno 750
+still spent time on them. Leave holes in the colour and input
+references of a dense pass when the encoder has proved no draw
+uses those scratch slots. Keep colour zero and the reference
+indices. Make matching pipelines lazily by mask and subpass.
+
+Record inline when only the unused targets can be discarded.
+Allow ordered reads to advance those inline subpasses. Restore
+the original form for more general draws and recover if a new
+pipeline runs short of device memory. Version the command stream.
+
+Check the contents of each pixel with and without input reads,
+including a live third colour after an omitted second colour.
+The old path recorded a secondary with the unused attachment on
+the M4. Check that the new path omits it across restarts and that
+injected failures still draw. A paired S24 probe saved GPU time
+in 1044 of 1163 matched passes.
+
+Upstream-Status: Pending
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  18 +-
+ crates/metal2vulkan-runtime/src/device.rs     |   6 +-
+ crates/metal2vulkan-runtime/src/render.rs     |  97 +++++++---
+ .../src/render_encoder.rs                     | 168 ++++++++++++------
+ .../metal2vulkan-runtime/src/render_pass.rs   |  59 +++++-
+ .../metal2vulkan-runtime/src/tests/layouts.rs | 160 +++++++++++++++--
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ 7 files changed, 409 insertions(+), 101 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 7063ff2ef3ce14209bffcb3e00e027a26df7b3ef..01d2a0b9dd5c27dd2ddd74a701a3143c19c5f19b 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -3790,10 +3790,16 @@ same colour with the larger mantissas.
+   textures with other usages or views, or after a transient allocation fallback, it holds device
+   memory, a Private texture's image, where Metal's on an Apple GPU holds none: Metal keeps its
+   contents in tile memory for its render pass. A pass with persistent output can also omit
+-final stores of memoryless colour, depth and stencil scratch. This works for dynamic rendering
+-and render pass objects. The first draws record in a secondary so an interruption can retain
+-all stores needed by the resumed rendering. Visibility queries and late stores keep them too. A rendering interrupted mid-encoder stores every
+-  attachment so the next rendering can load it. Even a transient lazily allocated attachment
++  final stores of memoryless colour, depth and stencil scratch. This works for dynamic rendering
++  and render pass objects. When an interruption might require a discarded colour later, the
++  first draws record in a secondary so the resumed rendering can load every live attachment.
++  With separate input stores and no raster ordering, a pass can instead record inline when the
++  caller knows none of its discardable colours is used. In a dense single-sample colour pass
++  with at most four own inputs and no feedback loop, an unused memoryless colour after the
++  first can leave its slot empty in the framebuffer. Pipelines for each such mask and drawing
++  subpass are made on demand. The colour and input indices of other slots stay unchanged.
++  Visibility queries, resolves, and unknown store actions exclude this omission.
++  Even a transient lazily allocated attachment
+   may then need backing. An uninterrupted colour resolve can omit the final store of the
+   transient colours, depth and stencil (Render encoders below). Each non-transient memoryless
+   texture alive holds its image's bytes. At 1920 x 1080, one sample and `RenderTarget`
+@@ -9335,8 +9341,8 @@ cache is answered compile-required on both.
+   streams of guest programs begin 5.74 and 4.72 passes a frame with a `DontCare` store (6,401 of
+   80,906 passes over 1,115 frames, 7.9%, and 4,886 of 73,212 over 1,036 frames, 6.7%); each of
+   those passes stores one colour attachment and does not care about a second one or its stencil
+-  attachment. The secondary command buffer above (Render encoders) is confined to transient colour
+-  resolves, with or without transient depth and stencil. Its contributor measured it on an Adreno
++  attachment. For transient colour resolves, with or without transient depth and stencil, the
++  contributor measured the secondary command buffer above (Render encoders) on an Adreno
+   840; those figures are theirs, and we have not repeated them. A pass that resolves one
+   `Memoryless` 4-sample `BGRA8Unorm_sRGB` colour of 1170 x 2532, with no depth or stencil,
+   took 1.687 ms of GPU time against 2.986 ms with the samples stored for one draw, and 1.838
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index afc16c23288250b128b8b3d2efad97d805d29413..91b9f925c9ab89667e3ca0e3383d7503da5b5277 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -459,9 +459,9 @@ pub(crate) struct Core {
+     /// For the device tests: how many more ends of one (`record::end_secondary`) do.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fail_secondary_ends: std::sync::atomic::AtomicU32,
+-    /// For device tests: fail this many later drawing subpass pipeline makes out of memory.
++    /// For device tests: fail this many optional subpass pipeline makes out of memory.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+-    pub(crate) fail_following_pipelines: std::sync::atomic::AtomicU32,
++    pub(crate) fail_subpass_pipelines: std::sync::atomic::AtomicU32,
+     /// For the device tests: the segments' command buffers whose commands ended
+     /// (`command::Building::close`).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1619,7 +1619,7 @@ impl Device {
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             fail_secondary_ends: std::sync::atomic::AtomicU32::new(0),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+-            fail_following_pipelines: std::sync::atomic::AtomicU32::new(0),
++            fail_subpass_pipelines: std::sync::atomic::AtomicU32::new(0),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             segment_ends: std::sync::atomic::AtomicU64::new(0),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 8d664d4e57d829a79a978dc9d0d07cdc28fe02a9..45f4c5b971d40873ad7ac608017714faafcc542c 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -751,6 +751,9 @@ pub(crate) struct RenderCompiled {
+     /// Each later drawing subpass needs its own pipeline, but only for
+     /// draws recorded there. Leave the cells unallocated otherwise.
+     following: OnceLock<Box<[Cells; crate::render_pass::DRAW_SUBPASSES - 1]>>,
++    /// Same shaders, different render pass compatibility. Only allocate the
++    /// cells for masks the encoder actually uses (colour zero stays attached).
++    reduced: [OnceLock<Box<Reduced>>; (1 << (metal2vulkan::pipeline::IN_PLACE_COLORS - 1)) - 1],
+     /// The graphics pipeline libraries every `VkPipeline` of the content links, its words twin's
+     /// and its no inputs form's included, on a device with them (`Core::pipeline_libraries`);
+     /// none elsewhere.
+@@ -1016,6 +1019,14 @@ struct Cells {
+     later: Mutex<Vec<(vk::PrimitiveTopology, Raster, Arc<Main>)>>,
+ }
+ 
++/// Pipelines for one set of unused attachments. The no-inputs pass has a
++/// single subpass. The own-inputs pass can advance to later drawing subpasses.
++#[derive(Default)]
++struct Reduced {
++    bare: Cells,
++    inputs: OnceLock<Box<[Cells; crate::render_pass::DRAW_SUBPASSES]>>,
++}
++
+ impl Cells {
+     /// Every `VkPipeline` made: a cell no call or draw made, or whose make failed, holds none.
+     fn made(&mut self) -> Vec<vk::Pipeline> {
+@@ -3392,6 +3403,7 @@ impl RenderCompiled {
+             stages,
+             fixed,
+             following: OnceLock::new(),
++            reduced: Default::default(),
+             cells: Cells::default(),
+             parts: Parts::default(),
+             named,
+@@ -3645,19 +3657,8 @@ impl RenderCompiled {
+         words: bool,
+         inputs: bool,
+     ) -> Result<vk::Pipeline, Error> {
+-        if raster.positions && self.interpolates_at_sample {
+-            return Err(Error::Unsupported(Gap::Draw {
+-                kind: crate::DrawKind::SamplePositions,
+-            }));
+-        }
++        self.check_draw_form(raster, inputs)?;
+         let (class, raster) = self.draw_key(topology, raster);
+-        // A pass with no input attachments cannot run a shader reading the alpha plane
+-        // through one. Both direct and indirect draws select their pipeline here.
+-        if !inputs && self.needs_inputs() {
+-            return Err(Error::Unsupported(Gap::Draw {
+-                kind: crate::DrawKind::FetchedAttachment,
+-            }));
+-        }
+         let inputs = inputs || self.bare.is_none();
+         let (cells, word_cells) = self.cells_of(inputs);
+         let plain = self.found(cells, (class, raster), || {
+@@ -3671,31 +3672,67 @@ impl RenderCompiled {
+         }
+     }
+ 
+-    /// The regular pipeline for a direct or indexed draw in a later drawing subpass.
+-    /// The caller has checked the same draw against subpass zero, with
+-    /// inputs, and excluded texture buffer twins and memory writes.
+-    pub(crate) fn following(
++    /// Validate the draw even when a later resource transition can change its form.
++    pub(crate) fn check_draw_form(&self, raster: Raster, inputs: bool) -> Result<(), Error> {
++        if raster.positions && self.interpolates_at_sample {
++            return Err(Error::Unsupported(Gap::Draw {
++                kind: crate::DrawKind::SamplePositions,
++            }));
++        }
++        // A pass with no input attachments cannot run a shader reading the alpha plane
++        // through one. Both direct and indirect draws select their pipeline here.
++        if !inputs && self.needs_inputs() {
++            return Err(Error::Unsupported(Gap::Draw {
++                kind: crate::DrawKind::FetchedAttachment,
++            }));
++        }
++        Ok(())
++    }
++
++    /// A direct or indexed draw with omitted attachments or in a later
++    /// drawing subpass. The caller checked its form and excluded words twins
++    /// and memory writes. A reduced pass always starts from the same dense
++    /// formats. Only the omitted slots, input form and drawing subpass matter
++    /// for compatibility, regardless of loads, stores and render area.
++    pub(crate) fn subpass(
+         &self,
++        reduced: Option<(u8, &crate::render_pass::Object)>,
+         index: usize,
+         topology: vk::PrimitiveTopology,
+         raster: Raster,
++        inputs: bool,
+     ) -> Result<vk::Pipeline, Error> {
+         let (class, raster) = self.draw_key(topology, raster);
+-        let cells = &self.following.get_or_init(Box::default)[index - 1];
++        let (cells, pass) = if let Some((mask, pass)) = reduced {
++            let form = self.reduced[usize::from(mask >> 1) - 1].get_or_init(Box::default);
++            let cells = if inputs {
++                &form.inputs.get_or_init(Box::default)[index]
++            } else {
++                debug_assert_eq!(index, 0);
++                &form.bare
++            };
++            (cells, Some(pass))
++        } else if index == 0 {
++            // A restart may have restored every attachment.
++            return self.pipeline(topology, raster, false, inputs);
++        } else {
++            debug_assert!(inputs);
++            (&self.following.get_or_init(Box::default)[index - 1], None)
++        };
+         self.found(cells, (class, raster), || {
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+-            if crate::record::fails(&self.core.fail_following_pipelines) {
++            if crate::record::fails(&self.core.fail_subpass_pipelines) {
+                 return Err(Error::Vulkan {
+                     call: "vkCreateGraphicsPipelines",
+                     result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                 });
+             }
+             self.create(
+-                index as u32,
+-                &self.stages,
++                (index as u32, pass),
++                self.stages_of(inputs, false),
+                 class,
+                 raster,
+-                true,
++                inputs,
+                 vk::GraphicsPipelineLibraryFlagsEXT::empty(),
+             )
+         })
+@@ -4033,7 +4070,7 @@ impl RenderCompiled {
+         use vk::GraphicsPipelineLibraryFlagsEXT as L;
+         let stages = self.stages_of(inputs, words);
+         if !self.core.pipeline_libraries {
+-            return self.create(0, stages, topology, raster, inputs, L::empty());
++            return self.create((0, None), stages, topology, raster, inputs, L::empty());
+         }
+         let fragment = self.fragment();
+         let front = Part::Front {
+@@ -4114,7 +4151,7 @@ impl RenderCompiled {
+         };
+         let stages = self.stages_of(inputs, words);
+         let began = host_time();
+-        let library = self.create(0, stages, topology, raster, inputs, subset)?;
++        let library = self.create((0, None), stages, topology, raster, inputs, subset)?;
+         let counters = &self.core.counters;
+         counters.library_made(part.counted(), host_time().saturating_sub(began));
+         counters.count(Metric::LibrariesMade);
+@@ -4189,7 +4226,7 @@ impl RenderCompiled {
+     /// A patch list takes the translator's control points per patch.
+     fn create(
+         &self,
+-        drawing_subpass: u32,
++        (drawing_subpass, reduced): (u32, Option<&crate::render_pass::Object>),
+         stages: &[Module],
+         topology: vk::PrimitiveTopology,
+         raster: Raster,
+@@ -4339,7 +4376,7 @@ impl RenderCompiled {
+         // Against the render pass object of its formats where the device renders through them, else
+         // for dynamic rendering of its formats.
+         let (pass, reads_inputs) = self.form(inputs);
+-        info = match pass {
++        info = match reduced.or(pass.map(Arc::as_ref)) {
+             Some(pass) => {
+                 // A pipeline that reads input attachments, in a subpass that orders their reads
+                 // within a draw (`render_pass::Object::ordered`), takes the blend flag that orders
+@@ -5268,6 +5305,16 @@ impl Drop for RenderCompiled {
+         // it retired.
+         self.core.counters.fall(Gauge::RenderContents);
+         // Only what was made: a main pipeline no call or draw made, or whose make failed, is none.
++        for reduced in self.reduced.iter_mut().filter_map(OnceLock::get_mut) {
++            let inputs = reduced
++                .inputs
++                .get_mut()
++                .into_iter()
++                .flat_map(|cells| cells.iter_mut());
++            for pipeline in inputs.chain([&mut reduced.bare]).flat_map(Cells::made) {
++                (self.core.reaper).give(Job::Free(Free::Pipeline(pipeline)));
++            }
++        }
+         if let Some(following) = self.following.get_mut() {
+             for pipeline in following.iter_mut().flat_map(Cells::made) {
+                 (self.core.reaper).give(Job::Free(Free::Pipeline(pipeline)));
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 54ea17d130011f4329a13e0a79f90ad73a817310..678fac3750baa1bcc3e39b99fb6fb82d213a6cba 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1415,8 +1415,8 @@ impl Depths {
+     }
+ }
+ 
+-/// The completed secondaries whose draws precede the current drawing
+-/// subpass. Keep one slot for the current secondary when it ends.
++/// The drawing subpass index. A deferred rendering keeps every completed
++/// secondary too, with one slot for the current secondary when it ends.
+ #[derive(Default)]
+ struct DrawingGroup {
+     commands: [vk::CommandBuffer; crate::render_pass::DRAW_SUBPASSES],
+@@ -4570,7 +4570,13 @@ impl RenderCommandEncoder {
+     /// rendering has already begun, store and load across a global barrier. No attachment
+     /// changes layout. Make the new objects first so a failure leaves the old ones usable.
+     fn use_inputs(&mut self, before_fetch: bool) -> Result<(), Error> {
+-        let objects = crate::render_pass::begun(&self.core, &self.pass, false)?;
++        self.full_pass(false, before_fetch)
++    }
++
++    /// Restore an unreduced pass. When only the optional pipeline ran
++    /// out of memory, preserve the input form already chosen for this draw.
++    fn full_pass(&mut self, defer: bool, before_fetch: bool) -> Result<(), Error> {
++        let objects = crate::render_pass::begun(&self.core, &self.pass, defer)?;
+         if self.begun {
+             objects.resume(&self.core)?;
+         }
+@@ -4602,7 +4608,6 @@ impl RenderCommandEncoder {
+     /// Every secondary contributes to the same scissors and write mask.
+     fn next_drawing(&mut self) -> Result<bool, Error> {
+         if !self.drew_here
+-            || self.secondary.is_none()
+             || self.owed
+             || self.wrote
+             || !self.moved.is_empty()
+@@ -4613,27 +4618,33 @@ impl RenderCommandEncoder {
+         {
+             return Ok(false);
+         }
+-        let Some(inheritance) = self
+-            .pass
+-            .objects
+-            .as_ref()
+-            .and_then(|p| p.next_drawing(self.group.index + 1))
+-        else {
++        let Some(objects) = &self.pass.objects else {
+             return Ok(false);
+         };
+-        // Keep recording the current secondary until the next one has
+-        // begun. On allocation failure the usual store and reload works.
+-        let Some(next) = self.building().secondary(&inheritance, true)? else {
++        let Some(inheritance) = objects.next_drawing(self.group.index + 1) else {
+             return Ok(false);
+         };
+-        let previous = std::mem::replace(&mut self.command, next);
+-        let (_, ready) = self.building().end_secondary(previous);
+-        self.group.commands[self.group.index] = previous;
++        if self.secondary.is_some() {
++            // Keep recording the current secondary until the next one has
++            // begun. On allocation failure the usual store and reload works.
++            let Some(next) = self.building().secondary(&inheritance, true)? else {
++                return Ok(false);
++            };
++            let previous = std::mem::replace(&mut self.command, next);
++            let (_, ready) = self.building().end_secondary(previous);
++            self.group.commands[self.group.index] = previous;
++            self.group.failed |= !ready;
++            self.inputs_bound = false;
++            self.push_filled = false;
++            self.dirty = ALL;
++        } else if self.inline_stores() {
++            // SAFETY: a draw began the inline rendering. Its discard mask excludes
++            // queries and we just checked the next subpass in this object.
++            unsafe { objects.next_inline(&self.core.device, self.command) };
++        } else {
++            return Ok(false);
++        }
+         self.group.index += 1;
+-        self.group.failed |= !ready;
+-        self.inputs_bound = false;
+-        self.push_filled = false;
+-        self.dirty = ALL;
+         // The dependency to the new subpass already orders the earlier
+         // attachment writes, including clears, before its input reads.
+         // Nothing is loaded again here. The next draw in this subpass
+@@ -6252,16 +6263,27 @@ impl RenderCommandEncoder {
+         {
+             self.check_patched(binds);
+         }
+-        // Executions and other pipeline variants name subpass zero. A
+-        // shader writing memory requires more than a pixel dependency.
+-        if self.group.index != 0
+-            && (!matches!(call, Call::Direct { .. } | Call::Indexed { .. })
+-                || !self
+-                    .pipeline
+-                    .as_ref()
+-                    .is_some_and(|p| p.inner.compiled.can_follow()))
+-        {
+-            self.ordered()?;
++        // Executions, words twins and storage writes need the full barrier.
++        // A shader selecting inputs by texture can statically declare every
++        // input, so it also needs the original attachment references.
++        let reduced = self.pass.objects.as_ref().and_then(|p| p.reduced());
++        if self.group.index != 0 || reduced.is_some() {
++            let state = self
++                .pipeline
++                .as_ref()
++                .ok_or(Error::Refused(Refusal::NoPipeline))?;
++            let compiled = &state.inner.compiled;
++            let simple =
++                matches!(call, Call::Direct { .. } | Call::Indexed { .. }) && compiled.can_follow();
++            if reduced.is_some_and(|(mask, _)| {
++                !simple
++                    || !compiled.draws.in_place_textures.is_empty()
++                    || mask & state.memoryless_color_accesses() != 0
++            }) {
++                self.use_inputs(false)?;
++            } else if !simple {
++                self.ordered()?;
++            }
+         }
+         let Some(state) = &self.pipeline else {
+             return Err(Error::Refused(Refusal::NoPipeline));
+@@ -6449,19 +6471,32 @@ impl RenderCommandEncoder {
+         let building = (self.building.as_deref_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         let last = &mut building.last_draw;
+-        let pipeline = match last.pipeline {
+-            Some((of, pipeline)) if of == taken => pipeline,
+-            _ => {
+-                let made = compiled.pipeline(topology, self.raster, words, own_inputs)?;
+-                last.pipeline = Some((taken, made));
+-                made
+-            }
++        // Switching a deferred pass to inputs restores the full form. For
++        // a reduced pass, make only the subpass the draw actually reaches.
++        let reduced = self
++            .pass
++            .objects
++            .as_ref()
++            .and_then(|p| p.reduced())
++            .filter(|_| !deferred || !own_inputs);
++        let pipeline = if reduced.is_some() {
++            compiled.check_draw_form(self.raster, own_inputs)?;
++            None
++        } else {
++            Some(match last.pipeline {
++                Some((of, pipeline)) if of == taken => pipeline,
++                _ => {
++                    let made = compiled.pipeline(topology, self.raster, words, own_inputs)?;
++                    last.pipeline = Some((taken, made));
++                    made
++                }
++            })
+         };
+         // Validating the draw's resources can still force a restart.
+         // Keep subpass zero's pipeline for that case.
+         let following = if self.group.index != 0 {
+             debug_assert!(own_inputs && !words);
+-            match compiled.following(self.group.index, topology, self.raster) {
++            match compiled.subpass(reduced, self.group.index, topology, self.raster, true) {
+                 Ok(pipeline) => Some(pipeline),
+                 Err(Error::Vulkan { result, .. }) if crate::submit::short_of_memory(result) => None,
+                 Err(error) => return Err(error),
+@@ -6504,7 +6539,7 @@ impl RenderCommandEncoder {
+                 Some(kinds),
+             ) if !PLAIN => {
+                 let core = building.device.core();
+-                let of = (&**compiled, pipeline);
++                let of = (&**compiled, pipeline.expect("executions use the full pass"));
+                 match apart {
+                     None => {
+                         let commands = (buffer, sequences, buffer.size());
+@@ -6609,6 +6644,26 @@ impl RenderCommandEncoder {
+         }
+         self.render_still(still)?;
+         self.writes_ordered(written)?;
++        let pipeline = if self.group.index != 0 {
++            following.expect("the draw is still in its drawing subpass")
++        } else if let Some(pipeline) = pipeline {
++            pipeline
++        } else {
++            // A restart may have brought us back to subpass zero.
++            let state = self.pipeline.as_ref().expect("the draw has a pipeline");
++            let compiled = &state.inner.compiled;
++            let form = self.pass.objects.as_ref().and_then(|p| p.reduced());
++            debug_assert!(!words);
++            match compiled.subpass(form, 0, topology, self.raster, own_inputs) {
++                Ok(pipeline) => pipeline,
++                Err(Error::Vulkan { result, .. }) if crate::submit::short_of_memory(result) => {
++                    let pipeline = compiled.pipeline(topology, self.raster, false, own_inputs)?;
++                    self.full_pass(deferred, false)?;
++                    pipeline
++                }
++                Err(error) => return Err(error),
++            }
++        };
+         self.read_alone |= fetched;
+         self.sampled_alone |= sampled;
+         if inputs {
+@@ -6617,7 +6672,8 @@ impl RenderCommandEncoder {
+         // The rendering begins at the encoder's first draw, after what that draw records outside
+         // it first. Only a draw can need a secondary. An early interruption and a pass
+         // that only clears and resolves stay inline.
+-        if !self.begun && !self.discard.is_empty() {
++        let inline = !self.begun && self.inline_stores();
++        if !self.begun && !self.discard.is_empty() && !inline {
+             // The pass's first barrier goes into the primary, ahead of the rendering.
+             self.flush_away();
+             let secondary = if let Some(objects) = &self.pass.objects {
+@@ -6639,7 +6695,7 @@ impl RenderCommandEncoder {
+                 self.secondary = Some(Secondary::First);
+             }
+         }
+-        self.rendering();
++        self.begin_rendering(inline);
+         // A read in place through input attachments pays the barrier owed inside the rendering,
+         // which the pass's first draw began here: a colour its load cleared owes one too. Where
+         // the device orders such reads (`Core::raster_order`), the reading pipeline's blend flag is
+@@ -6792,11 +6848,6 @@ impl RenderCommandEncoder {
+             self.fetch_colors = fetch_colors;
+         }
+         self.fetch_tail = separate_fetches && !split_piece;
+-        let pipeline = if self.group.index != 0 {
+-            following.expect("the draw is still in its drawing subpass")
+-        } else {
+-            pipeline
+-        };
+         let (bind, first) =
+             building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
+         // Set 2 before the first draw of the command buffer whose pipeline reads it.
+@@ -8604,19 +8655,33 @@ impl RenderCommandEncoder {
+         self.begin_rendering(false);
+     }
+ 
+-    /// Only the end of a drawless pass knows its final stores up front.
+-    fn begin_rendering(&mut self, final_store: bool) {
++    /// When all discardable colours go unused across the whole encoder,
++    /// an interruption cannot require another store. A pass with deferred
++    /// inputs can still upgrade after ending this rendering.
++    fn inline_stores(&self) -> bool {
++        self.pass.unused_colors != 0
++            && self.discard.colors == self.pass.unused_colors
++            && self
++                .pass
++                .objects
++                .as_ref()
++                .is_some_and(|p| p.deferred_inputs || p.reduced().is_some())
++    }
++
++    /// Stores are known at the end of a drawless pass, and before the first draw
++    /// when the only discardable attachments go unused across all interruptions.
++    fn begin_rendering(&mut self, known_stores: bool) {
+         if self.begun {
+             return;
+         }
+         self.flush_away();
+         self.begun = true;
+         // A secondary inherits the rendering. Its primary begins it in execute_secondary.
+-        if final_store && !self.discard.is_empty() {
++        if known_stores && !self.discard.is_empty() {
+             self.count_rendering();
+             let device = &self.core.device;
+-            // SAFETY: the primary records inline outside rendering, the load layouts
+-            // are ready and no draw or interruption can follow this final begin.
++            // SAFETY: the primary records inline outside rendering. The load layouts
++            // are ready. Any later rendering only reloads colours we keep here.
+             let mask = unsafe {
+                 if let Some(objects) = &self.pass.objects {
+                     objects.execute(device, self.command, &self.pass, &[], self.discard, None)
+@@ -8813,6 +8878,7 @@ impl RenderCommandEncoder {
+             loop_ends(core, building, self.command);
+             self.pass.end(&core.device, self.command);
+         }
++        self.group.index = 0;
+         if let Some(trace) = building.pass_trace() {
+             trace.interrupt();
+         }
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index c7fb385e56a2a6c91da97368adbaa309d74c8d54..850a2fd27f802fa2913fe798726233c8cc061dc6 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -169,6 +169,9 @@ impl Described {
+ /// its place in `attachments`.
+ #[derive(Clone, PartialEq, Eq, Hash)]
+ pub(crate) struct Shape {
++    /// Unused scratch slots removed from a dense pass. Keep their positions in the
++    /// reference arrays and keep the drawing subpass count of the original pass.
++    omitted: u8,
+     attachments: Vec<Described>,
+     /// Each colour attachment's, by index, then each second plane's; `None` for an index the pass
+     /// does not attach.
+@@ -221,6 +224,7 @@ impl Shape {
+             attachments.len() as u32 - 1
+         });
+         Shape {
++            omitted: 0,
+             attachments,
+             colors,
+             inputs,
+@@ -469,7 +473,7 @@ impl Shape {
+             && !ordered
+             && !core.feedback_loop
+             && self.depth_stencil.is_none()
+-            && self.colors.iter().flatten().count() > 1
++            && (self.omitted != 0 || self.colors.iter().flatten().count() > 1)
+         {
+             DRAW_SUBPASSES
+         } else {
+@@ -835,6 +839,13 @@ impl RenderPasses {
+                         text.push_str(store(a.stencil_store));
+                     }
+                 }
++                if shape.omitted != 0 {
++                    for (i, color) in shape.colors.iter().enumerate() {
++                        assert_eq!(color.is_none(), shape.omitted & (1 << i) != 0);
++                    }
++                    assert!(shape.inputs_are_colors());
++                    text.push_str(&format!(" omitted={}", shape.omitted));
++                }
+                 text
+             })
+             .collect()
+@@ -1057,6 +1068,12 @@ pub(crate) struct BegunHeld {
+ }
+ 
+ impl Begun {
++    /// The drawing pipeline must match both the absent references and the input form.
++    pub(crate) fn reduced(&self) -> Option<(u8, &Object)> {
++        let mask = self.held.shape.omitted;
++        (mask != 0).then_some((mask, self.held.begin.as_ref()))
++    }
++
+     /// The objects its command buffer keeps until it retires.
+     pub(crate) fn held(&self) -> &Arc<BegunHeld> {
+         &self.held
+@@ -1157,6 +1174,24 @@ impl Begun {
+         unsafe { device.cmd_end_render_pass2(command, &end) };
+     }
+ 
++    /// Advance a primary recording. Keep the current subpass with the
++    /// open object so the end visits only the remaining subpasses.
++    ///
++    /// # Safety
++    ///
++    /// The command buffer is inside this pass, recording inline with no
++    /// query open. The next subpass is a drawing subpass.
++    pub(crate) unsafe fn next_inline(&self, device: &ash::Device, command: vk::CommandBuffer) {
++        let mut open = lock(&self.held.open);
++        let (object, last) = open.as_mut().expect("a rendering began");
++        let _recording = lock(&object.recording);
++        *last += 1;
++        debug_assert!(*last < object.draw_subpasses);
++        let begin = vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
++        // SAFETY: the caller checked the next index and the rendering is inline.
++        unsafe { device.cmd_next_subpass2(command, &begin, &vk::SubpassEndInfo::default()) };
++    }
++
+     /// The next drawing subpass can inherit the same framebuffer.
+     pub(crate) fn next_drawing(
+         &self,
+@@ -1373,7 +1408,27 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass, defer: bool) -> Result<Begun,
+     };
+     let metal = pass.colors.len();
+     let mut colors: Vec<Option<u32>> = Vec::with_capacity(metal + pass.planes.len());
++    // Only the initial object can omit attachments. An upgrade to inputs or
++    // a pipeline that needs the full set can always resume with all slots.
++    // Keep colour zero. Limit pipeline variants to masks of the other own inputs.
++    let inputs = own_inputs(pass);
++    let omitted = if pass.unused_colors != 0
++        && pass.objects.is_none()
++        && !core.feedback_loop
++        && metal <= IN_PLACE_COLORS as usize
++        && pass.colors.iter().all(Option::is_some)
++        && pass.planes.is_empty()
++        && inputs
++    {
++        pass.unused_colors & !1
++    } else {
++        0
++    };
+     for (i, t) in pass.colors.iter().enumerate() {
++        if omitted & (1 << i) != 0 {
++            colors.push(None);
++            continue;
++        }
+         colors.push(t.as_ref().map(|t| {
+             let mut laid = color(t);
+             if pass.unused_colors & (1 << i) != 0 {
+@@ -1458,10 +1513,10 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass, defer: bool) -> Result<Begun,
+         (push(into), mode(depth_resolve), mode(stencil_resolve))
+     });
+     // Of the own inputs form, each colour attachment (and second plane) below the bound is its own input.
+-    let inputs = own_inputs(pass);
+     let bound = colors.len().min(IN_PLACE_COLORS as usize);
+     let input_refs = inputs.then(|| colors[..bound].to_vec());
+     let mut shape = Shape {
++        omitted,
+         attachments: laid.iter().map(|l| l.described).collect(),
+         colors,
+         inputs: input_refs,
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index d8cb61cd06872a27af534f6dfba05f1177384e11..4ba65d86e2d99a4182ac8cd45c08b4d64c3cce15 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -3199,7 +3199,9 @@ mod on_device {
+                 });
+                 enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                     .unwrap();
+-                assert!(enc.stores_deferred(), "{name}: expected a deferred draw");
++                let core = device.core();
++                let inline = unused && core.separate_input_stores && !core.raster_order;
++                assert_eq!(enc.stores_deferred(), !inline, "{name}: unused={unused}");
+                 if late {
+                     enc.set_color_store_action(StoreAction::DontCare, 1)
+                         .unwrap();
+@@ -3209,11 +3211,10 @@ mod on_device {
+                 }
+                 enc.end_encoding();
+                 if unused {
+-                    let core = device.core();
+                     let begins = core.render_passes.begins();
+-                    let early = core.separate_input_stores && !core.raster_order;
+-                    let expected = match (early, interrupt) {
+-                        (true, _) => "secondary load/store any/discard",
++                    let expected = match (inline, interrupt) {
++                        (true, _) if !core.feedback_loop => "inline load/store omitted=2",
++                        (true, _) => "inline load/store any/discard",
+                         (false, true) => "secondary load/store clear/store",
+                         (false, false) => "secondary load/store clear/discard",
+                     };
+@@ -3221,12 +3222,12 @@ mod on_device {
+                 }
+                 let areas = super::record().areas[&handle].clone();
+                 assert!(!areas.is_empty(), "{name}");
+-                for (object, area) in areas {
++                for (i, (object, area)) in areas.into_iter().enumerate() {
+                     let mut expected = vk::Rect2D::default().extent(vk::Extent2D {
+                         width: 256,
+                         height: 128,
+                     });
+-                    if !late && !interrupt && load == LoadAction::Load {
++                    if !late && (!interrupt || inline && i == 0) && load == LoadAction::Load {
+                         // SAFETY: the unsubmitted command buffer keeps the pass alive.
+                         let grain =
+                             unsafe { device.core().device.get_render_area_granularity(object) };
+@@ -3280,11 +3281,12 @@ mod on_device {
+         };
+         use std::sync::atomic::Ordering;
+         let fixtures = metal2vulkan_devtools::engine_dir();
+-        let (Some(vertex), Some(step), Some(fold), Some(count)) = (
++        let (Some(vertex), Some(step), Some(fold), Some(count), Some(skip)) = (
+             examples(),
+             library(&fixtures.join("mli_memoryless_step.ll")),
+             library(&fixtures.join("exf2_fetch_unwritten.ll")),
+             library(&fixtures.join("exf_fetch_count.ll")),
++            library(&fixtures.join("exf2_skip_one.ll")),
+         ) else {
+             return;
+         };
+@@ -3295,6 +3297,17 @@ mod on_device {
+             d.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
+             d
+         };
++        let three = |fragment| {
++            let mut d = pipeline(fragment);
++            d.color_attachments[2] = Some(ColorAttachmentDescriptor::new(format));
++            d
++        };
++        let mut sparse = three(skip.function("exf2_skip_one").unwrap());
++        sparse.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
++        let seed_three = three(step.function("mli_count_seed").unwrap());
++        let step_three = three(step.function("mli_tag_step").unwrap());
++        let fold_three = three(fold.function("exf2_fetch_unwritten").unwrap());
++        let count_three = three(count.function("exf_fetch_count").unwrap());
+         let seed = pipeline(step.function("mli_count_seed").unwrap());
+         let step = pipeline(step.function("mli_tag_step").unwrap());
+         let fold = pipeline(fold.function("exf2_fetch_unwritten").unwrap());
+@@ -3459,7 +3472,7 @@ mod on_device {
+             let indices = buffers.of(&device, &[0, 0, 1, 0, 2, 0]);
+             for fail in [true, false] {
+                 let steps = crate::render_pass::DRAW_SUBPASSES;
+-                core.fail_following_pipelines
++                core.fail_subpass_pipelines
+                     .store(u32::from(fail), Ordering::Relaxed);
+                 crate::render_pass::log_begins();
+                 let cb = queue.command_buffer().unwrap();
+@@ -3485,7 +3498,7 @@ mod on_device {
+                 enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                     .unwrap();
+                 enc.end_encoding();
+-                assert_eq!(core.fail_following_pipelines.load(Ordering::Relaxed), 0);
++                assert_eq!(core.fail_subpass_pipelines.load(Ordering::Relaxed), 0);
+                 let begins = core.render_passes.begins();
+                 if fail {
+                     assert!(
+@@ -3627,10 +3640,10 @@ mod on_device {
+             assert_eq!(
+                 core.render_passes.begins(),
+                 [
+-                    "secondary clear/store any/discard",
+-                    "secondary load/store any/discard",
++                    "inline clear/store omitted=2",
++                    "secondary load/store omitted=2",
+                 ],
+-                "{name}: unused scratch stays discarded across restarts"
++                "{name}: unused scratch stays absent across restarts"
+             );
+             run(name, &cb);
+             output.get_bytes(&mut texels, 4096, 0, whole, 0, 0).unwrap();
+@@ -3641,6 +3654,127 @@ mod on_device {
+             }
+             drop(cb);
+ 
++            // Reuse the same pipelines between full, packed and sparse forms.
++            // In the deferred case the first fetch has to restore the full form.
++            let seed_three = state(name, &device, &seed_three);
++            let step_three = state(name, &device, &step_three);
++            let fold_three = state(name, &device, &fold_three);
++            let count_three = state(name, &device, &count_three);
++            let mut three = desc.clone();
++            three.color_attachments[1].load_action = LoadAction::Clear;
++            three.color_attachments[1].clear_color = ClearColor::new(0.0, 0.0, 0.0, 0.0);
++            three.color_attachments[2].texture = Some(device.new_texture_for_views(&td).unwrap());
++            three.color_attachments[2].store_action = StoreAction::DontCare;
++            for (mask, prefer) in [
++                (6, true),
++                (0, true),
++                (2, true),
++                (4, true),
++                (6, false),
++                (6, true),
++            ] {
++                three.prefer_own_inputs = prefer;
++                three.unused_memoryless_colors = mask;
++                crate::render_pass::log_begins();
++                let cb = queue.command_buffer().unwrap();
++                let mut enc = cb.render_command_encoder(&three).unwrap();
++                enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
++                enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
++                let mut draw = |pipeline: &crate::RenderPipelineState| {
++                    enc.set_render_pipeline_state(pipeline).unwrap();
++                    enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                        .unwrap();
++                };
++                draw(&seed_three);
++                if mask & 2 == 0 {
++                    draw(&step_three);
++                    draw(&fold_three);
++                } else {
++                    draw(&count_three);
++                }
++                enc.end_encoding();
++                let starts = core.render_passes.begins();
++                assert_eq!(
++                    starts.len(),
++                    if prefer { 1 } else { 2 },
++                    "{name}: {starts:?}"
++                );
++                assert_eq!(
++                    starts[0].contains("omitted="),
++                    mask != 0,
++                    "{name}: {starts:?}"
++                );
++                if mask != 0 {
++                    assert!(
++                        starts[0].ends_with(&format!("omitted={mask}")),
++                        "{name}: {starts:?}"
++                    );
++                }
++                if !prefer {
++                    assert_eq!(starts[0], "inline clear/store omitted=6", "{name}");
++                    assert!(!starts[1].contains("omitted="), "{name}: {starts:?}");
++                }
++                run(name, &cb);
++                output.get_bytes(&mut texels, 4096, 0, whole, 0, 0).unwrap();
++                for px in texels.as_chunks::<16>().0 {
++                    for (i, lane) in px.as_chunks::<4>().0.iter().enumerate() {
++                        assert_eq!(
++                            u32::from_le_bytes(*lane),
++                            (i as u32 + 1) * 4,
++                            "{name}: omitted={mask}, inputs={prefer}"
++                        );
++                    }
++                }
++            }
++
++            // The second physical attachment must still receive colour two,
++            // both with input references and without. Check every coordinate.
++            let sparse = state(name, &device, &sparse);
++            assert_eq!(sparse.memoryless_color_accesses(), 0b101);
++            let mut td =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 256, 128);
++            td.storage_mode = StorageMode::Private;
++            td.usage = TextureUsage::RENDER_TARGET;
++            three.color_attachments[0].texture = Some(device.new_texture_for_views(&td).unwrap());
++            three.color_attachments[2].texture = Some(output.clone());
++            three.color_attachments[2].store_action = StoreAction::Store;
++            three.color_attachments[2].load_action = LoadAction::Clear;
++            three.unused_memoryless_colors = !sparse.memoryless_color_accesses();
++            for (prefer, fail) in [(true, true), (false, true), (true, false), (false, false)] {
++                core.fail_subpass_pipelines
++                    .store(u32::from(fail), Ordering::Relaxed);
++                three.prefer_own_inputs = prefer;
++                crate::render_pass::log_begins();
++                let cb = queue.command_buffer().unwrap();
++                let mut enc = cb.render_command_encoder(&three).unwrap();
++                enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
++                enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
++                enc.set_render_pipeline_state(&sparse).unwrap();
++                enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                    .unwrap();
++                enc.end_encoding();
++                let starts = core.render_passes.begins();
++                assert_eq!(starts.len(), 1, "{name}: {starts:?}");
++                assert_eq!(core.fail_subpass_pipelines.load(Ordering::Relaxed), 0);
++                assert_eq!(
++                    starts[0].ends_with("clear/store clear/store omitted=2"),
++                    !fail,
++                    "{name}: {starts:?}"
++                );
++                run(name, &cb);
++                output.get_bytes(&mut texels, 4096, 0, whole, 0, 0).unwrap();
++                for (i, px) in texels.as_chunks::<16>().0.iter().enumerate() {
++                    let expected = [i as u32 % 256, i as u32 / 256, 7, u32::MAX];
++                    for (lane, want) in px.as_chunks::<4>().0.iter().zip(expected) {
++                        assert_eq!(
++                            u32::from_le_bytes(*lane),
++                            want,
++                            "{name}: pixel {i}, inputs={prefer}"
++                        );
++                    }
++                }
++            }
++
+             // First fill several recorders so the quiet trim has work to do.
+             // A shorter run between two bursts must leave the buffers reusable.
+             let cap = crate::record::WARM_RESUMES;
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f45e395c9cba0082271c0300f4af7217982372f0..aca76a91767f79e10eda80472c75e9ee79950878 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2720;
++pub const RUNTIME_VERSION: u32 = 2721;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

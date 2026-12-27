@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:04:08 +0800
+Subject: [PATCH] Runtime: retain fetch buffers across shorter recordings
+
+A composition alternates runs of framebuffer fetches with much
+shorter recordings. Shrinking on each short one made the next
+run allocate the same secondary command buffers again. Retain
+what a warm take found beyond the primary count. Only a resumed
+fetch can raise that allowance. Keep the cold and quiet limits.
+
+Fill four recorders and check short, primary-only and idle use.
+On the M4 the previous reset missed the retention check. Changing
+only the recorder passed it, including the quiet trim. On the S24
+fewer fetches needed a fresh allocation in both directions of a
+Liquid Glass transition.
+
+Upstream-Status: Pending
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  5 ++-
+ crates/metal2vulkan-runtime/src/record.rs     | 35 +++++++++++--------
+ .../metal2vulkan-runtime/src/tests/layouts.rs | 30 ++++++++++++----
+ 3 files changed, 47 insertions(+), 23 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index fe6ab1b22b8daab23db10acad0b9beb106bb9491..7063ff2ef3ce14209bffcb3e00e027a26df7b3ef 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -458,7 +458,7 @@ in its memory.
+   every idle block past the first goes.
+ - A Metal command buffer, and an upload, records with a recorder: a command pool and its command
+   buffers, with the hazard table of what the command buffer's work touched, and, from its first
+-  secondary command buffer (a transient resolve's), a second pool that holds those alone and is
++  secondary command buffer, a second pool that holds those alone and is
+   reset only where one was recorded or where the first pool's reset releases memory. A submission's
+   hand-overs of memory another API shares (its making's release, each part's acquire and release)
+   record in one recorder for them all, taken at the first and reset once the submission
+@@ -471,6 +471,9 @@ in its memory.
+   table and the reset asks the driver to release the pool's memory, which Mesa's RADV does not do
+   (Mesa 26.3.2, by its source: it keeps a buffer of 80 KiB and one of 16 KiB or more, or what they
+   grew to, for each command buffer).
++  After a framebuffer fetch resumes, a warm pool can keep up to ten extra secondary command
++  buffers across shorter recordings. A cold reset drops the extras, and the quiet limit below
++  includes them.
+   A take takes one that kept its memory first. The 48 is the most recorders measured idle at once
+   in a steady play, 36, plus a third: 36 on an RTX 5080, 31 on a Radeon RX 7900 XTX and 28 on an
+   Iris Xe, so in those plays no recorder of steady use took the releasing reset. Its CPU cost per
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index cb9f83236806cbec21281eaf47596d726e2d2d7c..45c9f80fa6d48d44631b8e9a379b6e906d83c033 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -24,8 +24,8 @@ pub(crate) const IDLE_MAX: usize = 64;
+ pub(crate) const WARM: usize = 48;
+ 
+ /// A frame can restart the same drawing pass ten times for attachment reads.
+-/// Keep the secondaries of one such pass warm, in addition to the ordinary
+-/// secondary per primary. The device-wide quiet limit still counts them all.
++/// Keep the secondaries of one such pass warm across shorter recordings, in
++/// addition to the ordinary secondary per primary. The quiet limit counts both.
+ pub(crate) const WARM_RESUMES: usize = 10;
+ 
+ /// The most command buffers a quiet device's idle recorders keep past the first of each pool,
+@@ -181,8 +181,9 @@ impl Buffers {
+ pub(crate) struct Recorder {
+     primaries: Buffers,
+     secondaries: Option<Box<Buffers>>,
+-    /// Whether this recording has resumed a framebuffer fetch in a secondary.
+-    resumed: bool,
++    /// Extra secondaries a warm reset may keep. Only a resumed fetch can
++    /// raise the allowance above what the recorder took from the idle list.
++    fetch_spare: usize,
+     pub(crate) hazards: Hazards,
+ }
+ 
+@@ -286,7 +287,9 @@ pub(crate) fn next_secondary(
+         });
+     }
+     let buffer = recorder.secondary(core, inheritance)?;
+-    recorder.resumed |= resumed;
++    if resumed {
++        recorder.fetch_spare = WARM_RESUMES;
++    }
+     Ok(buffer)
+ }
+ 
+@@ -597,7 +600,14 @@ impl Recorders {
+             let mut idle = lock(&self.idle);
+             idle.warm.pop().or_else(|| idle.cold.pop())
+         };
+-        if let Some(recorder) = popped {
++        if let Some(mut recorder) = popped {
++            // Use the actual count after any quiet trim. A primary-only recording
++            // leaves the pool untouched, and a short one can reuse it as well.
++            recorder.fetch_spare = recorder.secondaries.as_ref().map_or(0, |s| {
++                s.buffers
++                    .len()
++                    .saturating_sub(recorder.primaries.buffers.len())
++            });
+             (core.counters).fall_by(Gauge::IdleRecorderCommandBuffers, recorder.held());
+             return Ok(recorder);
+         }
+@@ -607,7 +617,7 @@ impl Recorders {
+         Ok(Recorder {
+             primaries,
+             secondaries: None,
+-            resumed: false,
++            fetch_spare: 0,
+             hazards: Hazards::default(),
+         })
+     }
+@@ -659,14 +669,10 @@ impl Recorders {
+         // SAFETY: no command buffer of the recorder is pending.
+         let mut reset = unsafe { recorder.primaries.reset(&core.device, primaries) };
+         if let Some(secondaries) = &mut recorder.secondaries {
+-            // Follow the most recent recording's demand, even when it used
+-            // only primaries. A warm pool can retain one pass's extra buffers.
++            // Compositing alternates long runs of fetches with short passes.
++            // Keep an existing run warm. Cold pools still release the extras.
+             let ordinary = recorder.primaries.buffers.len();
+-            let keep = if warm && recorder.resumed {
+-                secondaries.used.clamp(ordinary, ordinary + WARM_RESUMES)
+-            } else {
+-                ordinary
+-            };
++            let keep = ordinary + if warm { recorder.fetch_spare } else { 0 };
+             if reset.is_ok() && (secondaries.used > 0 || !warm) {
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 (self.secondary_resets).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+@@ -679,7 +685,6 @@ impl Recorders {
+                 unsafe { secondaries.keep(core, keep) };
+             }
+         }
+-        recorder.resumed = false;
+         match warm {
+             // No write of the command buffers before is one of the next's.
+             true => recorder.hazards.restart(true),
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index 038d1239ef3d8d5f863277109b2f32ef1a0b2c85..d8cb61cd06872a27af534f6dfba05f1177384e11 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -3641,10 +3641,10 @@ mod on_device {
+             }
+             drop(cb);
+ 
+-            // Repeatedly returning a warm recorder keeps the secondaries of
+-            // the restarts, caps a burst and follows a shorter recording down.
++            // First fill several recorders so the quiet trim has work to do.
++            // A shorter run between two bursts must leave the buffers reusable.
+             let cap = crate::record::WARM_RESUMES;
+-            for count in [cap + 5, 3, 3, 1, cap + 5] {
++            let burst = |count| {
+                 crate::render_pass::log_begins();
+                 let cb = queue.command_buffer().unwrap();
+                 for _ in 0..count {
+@@ -3665,12 +3665,24 @@ mod on_device {
+                     count,
+                     "{name}: secondary renderings recorded"
+                 );
++                cb
++            };
++            let full: Vec<_> = (0..4).map(|_| burst(cap + 5)).collect();
++            for cb in full {
++                run(name, &cb);
++            }
++            let extras = |idle: &[[usize; 2]]| {
++                idle.iter()
++                    .map(|[p, s]| s.saturating_sub(*p))
++                    .sum::<usize>()
++            };
++            for count in [3, 1, cap + 5] {
++                let cb = burst(count);
+                 run(name, &cb);
+                 drop(cb);
+                 crate::tests::command::on_device::within("the resumed recorder", || {
+                     let idle = core.recorders.idle_buffers();
+-                    idle.iter()
+-                        .any(|&[primaries, secondaries]| secondaries == count.min(primaries + cap))
++                    idle.iter().all(|[p, s]| *s <= p + cap) && extras(&idle) >= 4 * cap
+                 });
+             }
+ 
+@@ -3693,9 +3705,13 @@ mod on_device {
+             }
+             assert_eq!(core.recorders.secondary_resets(), resets, "{name}");
+             let kept = core.recorders.idle_buffers();
++            assert_eq!(extras(&kept), extras(&idle), "{name}: primary-only work");
++            assert!(extras(&kept) > crate::record::QUIET_SPARE, "{name}");
++            while core.recorders.cut_idle(core) {}
++            let trimmed = core.recorders.idle_buffers();
+             assert!(
+-                kept.iter().all(|[p, s]| s <= p),
+-                "{name}: fetch secondaries after primary-only work: {kept:?}"
++                extras(&trimmed) <= crate::record::QUIET_SPARE,
++                "{name}: {trimmed:?}"
+             );
+         });
+     }
