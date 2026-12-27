@@ -685,15 +685,20 @@ mask. Only a complete pass can prove a slot unused. A draw with an unknown
 pipeline, an indirect command buffer, tile dispatch or late resolve or store
 change rules that out. For a single-sample colour pass with separate input
 stores and no rasterization order, the runtime can skip both the load
-and store of a confirmed unused memoryless colour. It keeps the attachment
-and its format across restarts. In an ordered subpass, including on
-Turnip, the initial zero clear stays in place and the last rendering can
-still discard scratch.
+and store of a confirmed unused memoryless colour. In a dense pass with
+up to four colour inputs and no feedback loop, the initial framebuffer can
+omit those attachments after slot zero. Empty references preserve the
+indices of the remaining colours and inputs. The runtime creates compatible
+pipelines on demand for each omission mask and drawing subpass. A draw
+that needs the full set can resume with all slots. An ordered subpass,
+including on Turnip, keeps the initial zero clear and can still discard
+scratch on the last rendering.
 
-When every discardable colour is unused, the original render pass object
-may already have all the requested discard operations. Reusing that object
-still allows the final rendering to use the scissor bounds. An interruption
-keeps full coverage for the next load.
+When every discardable colour is unused, a pass with deferred inputs or
+omitted attachments can record inline. An interruption cannot require a
+store of those colours. A deferred rendering whose initial object already
+has the requested discard operations can reuse that object and still limit
+the final rendering to the scissor bounds.
 
 For the framebuffer-fetch restarts below, a single-sample colour pass with
 discardable memoryless scratch can also defer the resumed draws. The first
@@ -777,6 +782,11 @@ See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-read
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
 
+On drivers with rasterization ordering, a draw using an input attachment
+can still miss a write by an earlier pipeline that lacks the ordering flag.
+This occurred on both Qualcomm's Adreno 840 driver and Turnip on Adreno 750.
+The runtime orders such reads with a by-region barrier on both drivers.
+
 On devices without rasterization ordering, eligible single-sample draws that use
 `[[color(n)]]`, or whose extended-range blend is computed in the shader, start
 a new drawing subpass or restart the render pass, then draw
@@ -808,8 +818,10 @@ both. Missing the second dependency hides the Back arrow in Settings.
 
 Single-sample colour passes with several targets and separate input stores
 can group up to twelve drawing subpasses before the final stores. This
-requires a deferred rendering with discardable memoryless scratch, no
-rasterization order or feedback loop, and no depth, stencil or resolves.
+requires discardable memoryless scratch, no rasterization order or
+feedback loop, and no depth, stencil or resolves. Eligible inline
+renderings advance on the primary. Deferred renderings record a secondary
+for each drawing subpass they use.
 A by-region dependency orders the previous subpass's attachment accesses at
 each pixel. The new subpass inherits the same framebuffer, without another
 store and load. Each later pipeline is created only on first use. The
@@ -825,12 +837,12 @@ invalidates the command buffer.
 In the Settings transition on Adreno 750 a pass can need ten or more of
 these boundaries. After GPU completion and a successful pool reset, a warm
 recorder that used a secondary for a restart or a later drawing subpass
-keeps up to ten extra secondary command buffers. The limit follows the last
-recording's demand. Ordinary resolve passes retain the original limit of
-one per cached primary. The device-wide idle trim still counts the extras.
+keeps up to ten extra secondary command buffers across shorter recordings.
+Only a resumed fetch can increase this allowance. A primary-only recording
+can keep the buffers without resetting the unused secondary pool. A cold
+reset drops the extras and the device-wide idle trim still counts them.
 
-A primary-only recording drops those extras without resetting an unused
-secondary pool. On Arm's proprietary driver the primary pool releases memory
+On Arm's proprietary driver the primary pool releases memory
 at the next reset after 64 dynamic renderings. The encoder counts each
 dynamic rendering when the primary begins it, including an inline fallback
 or a deferred begin. Drawing subpasses inside a render pass object do not

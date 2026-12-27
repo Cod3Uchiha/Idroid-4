@@ -196,7 +196,7 @@ even when the encoder fills only one subpass. A graphics pipeline names
 its actual subpass index. Later indices have separate, lazily populated
 pipeline caches.
 
-A deferred rendering can keep drawing in the next subpass when the only
+A rendering can keep drawing in the next subpass when the only
 required ordering is at the current pixel. Each subpass retains its two
 self-dependencies. A forward `BY_REGION` dependency orders colour reads,
 colour writes and input reads between adjacent subpasses in the colour
@@ -204,9 +204,14 @@ output and fragment shader stages. It covers the first read in the new
 subpass. There is no new load to order. Reads after draws within that
 subpass still require their normal barriers.
 
-The encoder records each used subpass in a separate secondary. The primary
-executes them in order, visits any unused subpasses empty and advances to
-the stores. It tracks one union of draw bounds and written colour slots.
+A deferred rendering records each used subpass in a separate secondary.
+The primary executes them in order. If the decoder proves that every
+discardable colour goes unused, the encoder can also advance an inline
+rendering on the primary. It can leave an unused slot after colour zero
+empty in both the colour and the input references. The remaining slots
+keep their indices. Both paths visit any unused subpasses empty and
+advance to the stores. Deferred draws share one union of draw bounds
+and written colour slots.
 An interruption that needs more than a pixel dependency, or the end of
 a full group, still stores live attachments and resumes across a global
 barrier. See [the current rendering rules](../../gpu/README.md) for the
@@ -215,8 +220,9 @@ eligibility checks and failure paths.
 The device test `a_resumed_fetch_preserves_scratch_until_the_last_read`
 checks a clear outside the previous scissor, a late store, alternating
 direct and indexed updates across two full groups, an intermediate
-read-only colour and an unused scratch attachment. It also forces failures
-of secondary allocation, pipeline creation and an earlier secondary's end.
+read-only colour and an unused scratch attachment. It also checks a live
+third colour after an omitted second colour, then exercises failures of
+secondary allocation, pipeline creation and an earlier secondary's end.
 
 ## Original two-subpass design and compatibility invariant
 
