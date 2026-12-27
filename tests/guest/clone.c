@@ -68,8 +68,8 @@ int main(void) {
   close(fd);
 
   // A clone takes no room of its own, so a mostly empty file must not grow by being cloned.
-  // Where the file system has no holes, or does not say where they are, the clone is a whole
-  // copy: a small file will do then.
+  // Where the file system has no holes, or does not say where they are, the whole file is read
+  // and may be written: a small file will do then.
   f = open("/tmp/clone-test/disk.img", O_CREAT | O_RDWR, 0644);
   bad += f < 0 || pwrite(f, "first", 5, 0) != 5 || ftruncate(f, 1 << 20) != 0;
   const off_t hole = lseek(f, 0, SEEK_HOLE);
