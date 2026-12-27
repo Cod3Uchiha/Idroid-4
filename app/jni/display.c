@@ -826,7 +826,7 @@ static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
 // filled.
 static void cursor_look(struct CursorLook* c) {
   memset(c, 0, sizeof *c);
-  const int can_show = g_layer && g_shown && g_on_screen && g_alpha > 0 &&
+  const int can_show = g_layer && g_shown && g_on_screen && !g_hidden && g_alpha > 0 &&
                        g_cursor_visible && g_width > 0 && g_height > 0 &&
                        g_cursor_panel_w > 0 && g_cursor_panel_h > 0 &&
                        g_cursor_w > 0 && g_cursor_h > 0 &&
