@@ -316,6 +316,7 @@ void wl_hash_insert(uint64_t id, int kq) {
 }
 
 int g_epoll = -1;
+int g_epoll_sync = -1;  // an eventfd never registered there (sync_epoll)
 constexpr int kSockBits = 65536;
 uint64_t g_sock_connecting[kSockBits / 64];
 uint64_t g_fd_in_epoll[kSockBits / 64];        // non-edge fds currently registered in g_epoll (g_lock)
@@ -770,72 +771,124 @@ void unwatch_edge(Knote& k) {
 // Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
 constexpr uint64_t kNetworkEvent = 1ull << 62;
 
-void* epoll_main(void*) {
-  epoll_event evs[64];
-  while (true) {
-    int n = epoll_wait(g_epoll, evs, 64, -1);
-    if (n < 0) continue;
-    KevHold h;
-    for (int i = 0; i < n; ++i) {
-      if (evs[i].data.u64 == kNetworkEvent) {
-        // The registration path takes the network lock before the kevent lock.
-        temp_unlock();
-        trap::necp_route_event();
-        g_lock.lock();
+// What epoll reported, told to the knotes (g_lock held throughout). Each report is one thread's
+// alone: descriptors are registered one-shot or edge-triggered. Whether the network's was among
+// them, which is the caller's to tell.
+bool take_epoll_events(const epoll_event* evs, int n) {
+  bool network = false;
+  for (int i = 0; i < n; ++i) {
+    if (evs[i].data.u64 == kNetworkEvent) {
+      network = true;
+      continue;
+    }
+    int fd = evs[i].data.fd;
+    uint32_t events = evs[i].events;
+    if (evs[i].data.u64 >> 63) {
+      int j = fd & 0xffff;
+      Knote& k = g_knotes[j];
+      if (k.edge_fd < 0 || k.watch_key != evs[i].data.u64) continue;
+      if (events & (EPOLLHUP | EPOLLRDHUP)) k.kev.flags |= EV_EOF;
+      activate(j);
+      continue;
+    }
+    // With g_lock held, only the current knote changes its interest. Collect
+    // the surviving mask here instead of scanning the table again for this fd.
+    uint32_t remaining = 0;
+    for (int j = 0; j < g_knote_end; ++j) {
+      auto& k = g_knotes[j];
+      if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
+      uint32_t ready = epoll_events(k);
+      if (!(events & (ready | EPOLLERR | EPOLLHUP))) {
+        remaining |= ready;
         continue;
       }
-      int fd = evs[i].data.fd;
-      uint32_t events = evs[i].events;
-      if (evs[i].data.u64 >> 63) {
-        int j = fd & 0xffff;
-        Knote& k = g_knotes[j];
-        if (k.edge_fd < 0 || k.watch_key != evs[i].data.u64) continue;
-        if (events & (EPOLLHUP | EPOLLRDHUP)) k.kev.flags |= EV_EOF;
-        activate(j);
-        continue;
-      }
-      // With g_lock held, only the current knote changes its interest. Collect
-      // the surviving mask here instead of scanning the table again for this fd.
-      uint32_t remaining = 0;
-      for (int j = 0; j < g_knote_end; ++j) {
-        auto& k = g_knotes[j];
-        if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
-        uint32_t ready = epoll_events(k);
-        if (!(events & (ready | EPOLLERR | EPOLLHUP))) {
-          remaining |= ready;
+      k.in_epoll = false;
+      if (k.kev.filter == EVFILT_SOCK) {
+        // A server may send the response and FIN together. Network.framework still
+        // needs to drain the response and may write to the other half. Never read
+        // SO_ERROR here: the pending error belongs to the guest.
+        uint32_t previous = k.sock_state;
+        if (events & (EPOLLERR | EPOLLHUP)) k.sock_state = kDisconnected | kReadClosed | kWriteClosed;
+        else {
+          k.sock_state |= kConnected;
+          if (events & EPOLLRDHUP) k.sock_state |= kReadClosed;
+        }
+        // A newly asserted flag triggers delivery of all requested current levels.
+        if (!(k.sock_state & ~previous & k.kev.fflags)) {
+          uint32_t next = epoll_events(k);
+          k.in_epoll = next != 0;
+          remaining |= next;
           continue;
         }
-        k.in_epoll = false;
-        if (k.kev.filter == EVFILT_SOCK) {
-          // A server may send the response and FIN together. Network.framework still
-          // needs to drain the response and may write to the other half. Never read
-          // SO_ERROR here: the pending error belongs to the guest.
-          uint32_t previous = k.sock_state;
-          if (events & (EPOLLERR | EPOLLHUP)) k.sock_state = kDisconnected | kReadClosed | kWriteClosed;
-          else {
-            k.sock_state |= kConnected;
-            if (events & EPOLLRDHUP) k.sock_state |= kReadClosed;
-          }
-          // A newly asserted flag triggers delivery of all requested current levels.
-          if (!(k.sock_state & ~previous & k.kev.fflags)) {
-            uint32_t next = epoll_events(k);
-            k.in_epoll = next != 0;
-            remaining |= next;
-            continue;
-          }
-        } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP)) : (events & EPOLLHUP)) {
-          k.kev.flags |= EV_EOF;
-        }
-        activate(j);
+      } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP)) : (events & EPOLLHUP)) {
+        k.kev.flags |= EV_EOF;
       }
-      // EPOLLONESHOT already disarmed fd; keep bitmap-tracked registrations so the next
-      // re-arm only needs EPOLL_CTL_MOD. Delete high fds immediately so none survive exec.
-      if (remaining) set_epoll_events(fd, remaining);
-      else if (fd >= 0 && fd < kSockBits) set_fd_disarmed_epoll(fd, true);
-      else set_epoll_events(fd, 0);
+      activate(j);
     }
+    // EPOLLONESHOT already disarmed fd; keep bitmap-tracked registrations so the next
+    // re-arm only needs EPOLL_CTL_MOD. Delete high fds immediately so none survive exec.
+    if (remaining) set_epoll_events(fd, remaining);
+    else if (fd >= 0 && fd < kSockBits) set_fd_disarmed_epoll(fd, true);
+    else set_epoll_events(fd, 0);
+  }
+  return network;
+}
+
+// Takes all that epoll has now (g_lock held; dropped at the end for a network event). Reports leave
+// epoll only here, under the lock, so that none is ever taken and not yet told: a caller that finds
+// nothing knows there was nothing.
+bool take_ready_fds() {
+  constexpr int kBatch = 64;
+  epoll_event evs[kBatch];
+  bool any = false, network = false;
+  // The descriptor asked about may come after a full batch of other queues'. Each comes once, but
+  // for one armed again that is ready again: no more batches than knotes fill.
+  for (int left = kMaxKnotes / kBatch + 1; left > 0; --left) {
+    const int n = epoll_wait(g_epoll, evs, kBatch, 0);
+    if (n <= 0) break;
+    any = true;
+    network |= take_epoll_events(evs, n);
+    if (n < kBatch) break;
+  }
+  if (network) {
+    // The registration path takes the network lock before the kevent lock.
+    temp_unlock();
+    trap::necp_route_event();
+    g_lock.lock();
+  }
+  return any;
+}
+
+void* epoll_main(void*) {
+  while (true) {
+    struct pollfd ready{g_epoll, POLLIN, 0};
+    if (poll(&ready, 1, -1) <= 0) continue;
+    KevHold h;
+    take_ready_fds();
   }
   return nullptr;
+}
+
+// Whether epoll has a descriptor armed for the queue: one that nothing is armed for has nothing to
+// find there (g_lock held).
+bool armed_in_epoll(int kq) {
+  for (uint16_t cur = g_kqs[kq].knote_head; cur; cur = g_knotes[cur - 1].kq_next) {
+    const Knote& k = g_knotes[cur - 1];
+    if (!k.dying && (k.in_epoll || (k.edge_fd >= 0 && k.watch_key))) return true;
+  }
+  return false;
+}
+
+// take_ready_fds for a caller of kevent, whose answer has to be exact where it will not wait and
+// saves a sleep where it will. epoll_wait with no timeout looks for reports without epoll's lock
+// and finds none while another thread, here the helper in poll, has them in hand to look through.
+// Removing a descriptor that was never there changes nothing and takes that lock: the helper is
+// done with them then, and in need of g_lock. The descriptor is one of ours, not the guest's:
+// epoll turns down one that cannot be polled (a file) before it takes the lock.
+bool take_ready_fds_now() {
+  if (take_ready_fds()) return true;
+  epoll_ctl(g_epoll, EPOLL_CTL_DEL, g_epoll_sync, nullptr);  // ENOENT
+  return take_ready_fds();
 }
 
 // A free knote slot, or -1. The caller attaches it via attach_knote().
@@ -1192,8 +1245,13 @@ bool start_threads(int* epoll_error = nullptr) {
     logf("ikernel: kevent: no epoll instance: %s", strerror(err));
     if (epoll_error) *epoll_error = err;
   }
+  if (g_epoll >= 0 && g_epoll_sync < 0 && (g_epoll_sync = eventfd(0, EFD_CLOEXEC)) < 0) {
+    const int err = errno;
+    logf("ikernel: kevent: no descriptor to order epoll by: %s", strerror(err));
+    if (epoll_error) *epoll_error = err;
+  }
   // Each on its own: watch_network makes do with those there are.
-  const bool epoll = g_epoll >= 0 && start_helper(g_epoll_started, "epoll", epoll_main);
+  const bool epoll = g_epoll >= 0 && start_helper(g_epoll_started, "epoll", epoll_main) && g_epoll_sync >= 0;
   const bool timer = start_helper(g_timer_started, "timer", timer_main);
   const bool proc = start_helper(g_proc_started, "process watcher", proc_main);
   return g_threads_started = epoll && timer && proc;
@@ -2698,7 +2756,8 @@ void reset_after_fork() {
   g_busy_waiters = 0;
   reset_queues(false);
   if (g_epoll >= 0) close(g_epoll);
-  g_epoll = -1;
+  if (g_epoll_sync >= 0) close(g_epoll_sync);
+  g_epoll = g_epoll_sync = -1;
   g_threads_started = g_epoll_started = g_timer_started = g_proc_started = false;
 }
 
@@ -2774,7 +2833,7 @@ trap::Sys kqueue_create() {
 bool is_internal_fd(int fd) {
   if (fd < 0) return false;
   KevHold h;
-  if (fd == g_epoll) return true;
+  if (fd == g_epoll || fd == g_epoll_sync) return true;
   if (fd >= kEdgeFdMin) {
     for (int i = 0; i < g_knote_end; ++i)
       if (g_knotes[i].used && g_knotes[i].edge_fd == fd) return true;
@@ -2983,6 +3042,15 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
         seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
         n = collect(kq, evs, max, data_top ? &data_top : nullptr,
                     data_top ? &data_bottom : nullptr, flags & KEVENT_FLAG_STACK_DATA);
+        // A caller about to find its queue empty looks at epoll itself. What is ready by now is
+        // then delivered by this call, without waiting for the helper thread to be woken for it
+        // and to wake this one in turn; and a poll with a zero timeout sees it at all, as XNU's.
+        if (n == 0 && g_kqs[kq].fd != -2 && armed_in_epoll(kq) && take_ready_fds_now() &&
+            g_kqs[kq].fd != -2) {
+          seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
+          n = collect(kq, evs, max, data_top ? &data_top : nullptr,
+                      data_top ? &data_bottom : nullptr, flags & KEVENT_FLAG_STACK_DATA);
+        }
         if (n == 0) {
           if (g_kqs[kq].fd == -2) {
             is_closed = true;
