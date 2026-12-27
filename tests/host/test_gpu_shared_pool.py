@@ -44,6 +44,10 @@ class GpuSharedPoolLifecycleTest(unittest.TestCase):
         exchange = extract_function(gpu, "bool exchange(")
         take_connection = extract_function(gpu, "int take_connection(")
         take_ordered = extract_function(gpu, "int take_ordered(")
+        pool_watch_host_step = extract_function(gpu, "uint32_t pool_watch_host_step()")
+        pool_watch_drain_inflight = extract_function(gpu, "void pool_watch_drain_inflight()")
+        pool_watch_unprotect = extract_function(gpu, "void pool_watch_unprotect_run_locked(")
+        pool_watch_reset = extract_function(gpu, "void pool_watch_reset_locked(")
 
         source = r'''
 #include <algorithm>
@@ -78,8 +82,19 @@ class GpuSharedPoolLifecycleTest(unittest.TestCase):
 
 namespace idroid {
 namespace gpulink {
-struct ShmRpc { uint8_t pad[64]; };
+inline constexpr uint32_t kShmRpcVersion = 1;
+inline constexpr uint32_t kShmRpcWatchVersion = 2;
+inline constexpr uint64_t kPoolWatchMaxBytes = 1024ull << 20;
+inline constexpr uint32_t kPoolWatchPages = static_cast<uint32_t>(kPoolWatchMaxBytes >> 12);
+inline constexpr uint32_t kPoolWatchWords = kPoolWatchPages / 64;
+struct ShmRpc { uint32_t magic; uint32_t version; uint8_t pad[56]; };
+struct ShmRpcWatch {
+  ShmRpc base;
+  std::atomic<uint64_t> pool_prot[kPoolWatchWords];
+  std::atomic<uint64_t> pool_dirty[kPoolWatchWords];
+};
 inline void shm_rpc_close(ShmRpc*) {}
+inline void shm_rpc_pause() { std::atomic_signal_fence(std::memory_order_seq_cst); }
 }  // namespace gpulink
 void logf(const char*, ...) {}
 namespace fileport { constexpr int kPrivate = 64; }
@@ -109,6 +124,7 @@ gpulink::ShmRpc* g_ordered_rpc = nullptr;
 bool g_ordered_busy = false;
 bool g_one_way = false;
 bool g_shm_rpc_supported = false;
+bool g_shm_rpc_watch_supported = false;
 std::atomic<bool> g_ordered_dirty{false};
 uint64_t g_context = 0;
 std::vector<uint64_t> g_queues;
@@ -124,18 +140,46 @@ int g_opens = 0;
 std::atomic<uint32_t> g_refusals_val{0};
 std::atomic<uint32_t>* g_refusals = &g_refusals_val;
 
+constexpr size_t kMaxWatchBlocks = 256;
+enum PoolPageState : uint8_t {
+  kPoolPageNone = 0, kPoolPageProtecting = 1, kPoolPagePublishing = 2,
+  kPoolPageProtected = 3, kPoolPageRestoring = 4, kPoolPageRestored = 5,
+  kPoolPageGuestBlocked = 6,
+};
+struct WatchBlock { std::atomic<uint32_t> active{0}; uint64_t va = 0, end = 0, pool_offset = 0; };
+struct PoolHeapInfo { uint64_t pool_offset = 0, size = 0; };
+struct PoolBufferInfo { uint64_t pool_offset = 0, offset = 0, length = 0; };
+struct PoolTextureWatch { uint64_t block_va = 0, block_pool_offset = 0; uint32_t first_page = 0, end_page = 0; };
+WatchBlock g_watch_blocks[kMaxWatchBlocks];
+std::atomic<gpulink::ShmRpcWatch*> g_watch_rpc{nullptr};
+std::atomic<uint32_t> g_pool_watch_active{0};
+std::atomic<uint32_t> g_watch_fault_inflight{0};
+std::atomic<bool> g_pool_watch_need_reprotect{false};
+std::atomic<uint8_t> g_watch_page_faults[gpulink::kPoolWatchPages];
+std::atomic<uint8_t> g_watch_page_state[gpulink::kPoolWatchPages];
+std::atomic<uint32_t> g_watch_host_step{0};
+uint16_t g_pool_page_refs[gpulink::kPoolWatchPages];
+std::map<uint64_t, PoolHeapInfo> g_pool_heaps;
+std::map<uint64_t, PoolBufferInfo> g_pool_buffers;
+std::map<uint64_t, PoolTextureWatch> g_pool_textures;
+std::vector<uint64_t> g_pool_pending_protect;
+
 int g_dial_calls = 0;
 int dial() { ++g_dial_calls; return -1; }
 bool thread_ending() { return false; }
 void close_plain() {}
 bool owns_low_ram_fd() { return false; }
 void give_back() {}
+inline size_t shm_rpc_map_bytes(const gpulink::ShmRpc* rpc) {
+  return (rpc && rpc->version == gpulink::kShmRpcWatchVersion) ? sizeof(gpulink::ShmRpcWatch)
+                                                               : sizeof(gpulink::ShmRpc);
+}
 enum class ShmUpgrade { kOk, kFallback, kBroken };
-ShmUpgrade attach_shm_rpc(int, gpulink::ShmRpc**) { return ShmUpgrade::kFallback; }
-int g_pool_watch_resets = 0;
-void pool_watch_set_rpc_locked(gpulink::ShmRpc*) {}
-void pool_watch_reset_locked(bool) { ++g_pool_watch_resets; }
-''' + "\n" + close_pending_locked + "\n" + close_pending + "\n" + send_only + "\n" + exchange + "\n" + take_connection + "\n" + take_ordered + "\n" + before_fork + "\n" + after_fork + "\n" + reset_after_fork + r'''
+ShmUpgrade attach_shm_rpc(int, bool, bool, gpulink::ShmRpc**, gpulink::ShmRpcWatch**) {
+  return ShmUpgrade::kFallback;
+}
+void pool_watch_set_rpc_locked(gpulink::ShmRpcWatch*) {}
+''' + "\n" + pool_watch_host_step + "\n" + pool_watch_drain_inflight + "\n" + pool_watch_unprotect + "\n" + pool_watch_reset + "\n" + close_pending_locked + "\n" + close_pending + "\n" + send_only + "\n" + exchange + "\n" + take_connection + "\n" + take_ordered + "\n" + before_fork + "\n" + after_fork + "\n" + reset_after_fork + r'''
 }  // namespace gpu
 }  // namespace idroid
 
@@ -189,6 +233,12 @@ int main() {
   words[0] = 0x11223344u;
   g_pool_blocks[0x20000] = {reinterpret_cast<uint64_t>(va), kLen};
 
+  // Simulate an active parent fault-handler thread (nonzero inherited g_watch_fault_inflight)
+  // plus a texture stuck in kPoolPageRestoring at the moment of fork: child must not hang!
+  g_watch_fault_inflight.store(2, std::memory_order_relaxed);
+  g_pool_textures[42] = {reinterpret_cast<uint64_t>(va), 0x20000, 32, 36};
+  g_watch_page_state[32].store(kPoolPageRestoring, std::memory_order_relaxed);
+
   before_fork();
   pid_t pid = fork();
   assert(pid >= 0);
@@ -196,6 +246,9 @@ int main() {
   if (pid == 0) {
     idroid::vm::g_releases.clear();
     reset_after_fork();
+    assert(g_watch_fault_inflight.load() == 0);
+    assert(g_pool_textures.empty());
+    assert(g_watch_page_state[32].load() == kPoolPageNone);
     assert(g_pool_blocks.empty());
     assert(idroid::vm::g_releases.size() == 1);
     assert(idroid::vm::g_releases[0].va == reinterpret_cast<uint64_t>(va));
@@ -218,6 +271,9 @@ int main() {
   assert(waitpid(pid, &status, 0) == pid);
   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   // Parent still holds its intact mapping and pool block entry.
+  g_watch_fault_inflight.store(0, std::memory_order_relaxed);
+  g_pool_textures.clear();
+  g_watch_page_state[32].store(kPoolPageNone, std::memory_order_relaxed);
   assert(words[0] == 0x11223344u);
   assert(g_pool_blocks.size() == 1);
   // 3. Fork between PoolTake descriptor receipt (exchange with track_pool_fd=true) and
@@ -336,6 +392,9 @@ int main() {
                 "void pool_watch_note_message_locked(",
                 "bool handle_pool_write_fault(",
                 "bool prepare_write(",
+                "void pool_watch_invalidate_guest_range(",
+                "void on_protect(",
+                "void on_unmap(",
             ]
         )
         source = r'''
@@ -351,12 +410,26 @@ int main() {
 #include <unistd.h>
 #include <vector>
 
+static void (*g_after_mprotect_ro_hook)(void*, size_t) = nullptr;
+static int test_mprotect(void* addr, size_t len, int prot) {
+  int r = ::mprotect(addr, len, prot);
+  if (r == 0 && prot == PROT_READ && g_after_mprotect_ro_hook) {
+    auto hook = g_after_mprotect_ro_hook;
+    g_after_mprotect_ro_hook = nullptr;
+    hook(addr, len);
+  }
+  return r;
+}
+#define mprotect test_mprotect
+
 namespace idroid {
 namespace gpulink {
 inline constexpr uint64_t kPoolWatchMaxBytes = 1024ull << 20;
 inline constexpr uint32_t kPoolWatchPages = static_cast<uint32_t>(kPoolWatchMaxBytes >> 12);
 inline constexpr uint32_t kPoolWatchWords = kPoolWatchPages / 64;
-struct ShmRpc {
+struct ShmRpc { uint32_t magic; uint32_t version; uint8_t pad[56]; };
+struct ShmRpcWatch {
+  ShmRpc base;
   std::atomic<uint64_t> pool_prot[kPoolWatchWords];
   std::atomic<uint64_t> pool_dirty[kPoolWatchWords];
 };
@@ -381,6 +454,11 @@ std::map<uint64_t, PoolBlock> g_pool_blocks;
 
 constexpr size_t kMaxWatchBlocks = 256;
 constexpr uint8_t kPoolWatchMaxFaults = 4;
+enum PoolPageState : uint8_t {
+  kPoolPageNone = 0, kPoolPageProtecting = 1, kPoolPagePublishing = 2,
+  kPoolPageProtected = 3, kPoolPageRestoring = 4, kPoolPageRestored = 5,
+  kPoolPageGuestBlocked = 6,
+};
 struct WatchBlock {
   std::atomic<uint32_t> active{0};
   uint64_t va = 0;
@@ -392,12 +470,12 @@ struct PoolBufferInfo { uint64_t pool_offset = 0; uint64_t offset = 0; uint64_t 
 struct PoolTextureWatch { uint64_t block_va = 0; uint64_t block_pool_offset = 0; uint32_t first_page = 0; uint32_t end_page = 0; };
 
 WatchBlock g_watch_blocks[kMaxWatchBlocks];
-std::atomic<gpulink::ShmRpc*> g_watch_rpc{nullptr};
+std::atomic<gpulink::ShmRpcWatch*> g_watch_rpc{nullptr};
 std::atomic<uint32_t> g_pool_watch_active{0};
 std::atomic<uint32_t> g_watch_fault_inflight{0};
 std::atomic<bool> g_pool_watch_need_reprotect{false};
 std::atomic<uint8_t> g_watch_page_faults[gpulink::kPoolWatchPages];
-std::atomic<uint8_t> g_watch_page_ever_prot[gpulink::kPoolWatchPages];
+std::atomic<uint8_t> g_watch_page_state[gpulink::kPoolWatchPages];
 std::atomic<uint32_t> g_watch_host_step{0};
 uint16_t g_pool_page_refs[gpulink::kPoolWatchPages];
 std::map<uint64_t, PoolHeapInfo> g_pool_heaps;
@@ -407,6 +485,7 @@ std::vector<uint64_t> g_pool_pending_protect;
 ''' + "\n" + funcs + r'''
 }  // namespace gpu
 }  // namespace idroid
+#undef mprotect
 
 static void segv_handler(int sig, siginfo_t* si, void*) {
 #ifdef __APPLE__
@@ -429,8 +508,8 @@ int main() {
   const size_t blk_size = std::max<size_t>(64 * 1024, hp * 4);
   void* mem = mmap(nullptr, blk_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   assert(mem != MAP_FAILED);
-  auto* rpc = static_cast<idroid::gpulink::ShmRpc*>(
-      mmap(nullptr, sizeof(idroid::gpulink::ShmRpc), PROT_READ | PROT_WRITE,
+  auto* rpc = static_cast<idroid::gpulink::ShmRpcWatch*>(
+      mmap(nullptr, sizeof(idroid::gpulink::ShmRpcWatch), PROT_READ | PROT_WRITE,
            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   assert(rpc != MAP_FAILED);
 
@@ -444,7 +523,6 @@ int main() {
   const uint64_t poff = 0x10000;  // 64 KiB -> page 16
   g_pool_blocks[poff] = {va, blk_size};
   pool_watch_add_block_locked(poff, va, blk_size);
-  pool_watch_set_rpc_locked(rpc);
 
   // Create heap at poff and two buffers sharing host page 1 (offset hp..2*hp).
   uint8_t heap_msg[kRgfxHeapOverPoolSize] = {};
@@ -478,11 +556,15 @@ int main() {
     pool_watch_note_message_locked(m, sizeof m);
   };
 
-  // tex 10 covers [0, 2*hp); tex 11 covers [hp, 2*hp) -> shared second host page!
+  // Socket fallback (no watch RPC yet): creating textures must NOT accumulate pending IDs,
+  // and attaching the watch RPC later must rebuild pending work from live textures.
   make_buf(2, 0, hp * 2);
   make_buf(3, hp, hp);
   make_tex(10, 2, hp * 2);
   make_tex(11, 3, hp);
+  assert(g_pool_pending_protect.empty());
+  pool_watch_set_rpc_locked(rpc);
+  assert(g_pool_pending_protect.size() == 2);
   pool_watch_flush_pending_locked();
 
   const uint32_t p_shared = static_cast<uint32_t>((poff + hp) >> 12);
@@ -527,8 +609,55 @@ int main() {
   assert(g_pool_page_refs[p_shared] == 0);
   assert(g_watch_page_faults[p_shared].load() == 0);
 
+  // Concurrent race regression: force a real write fault RIGHT AFTER mprotect(PROT_READ)
+  // and BEFORE pool_watch_protect_tex_locked publishes pool_prot.
+  // The writable page must NOT end up marked protected (pool_prot must stay 0, dirty == 1)!
+  make_buf(4, 0, hp);
+  make_tex(12, 4, hp);
+  rpc->pool_prot[p_only10 >> 6].store(0);
+  rpc->pool_dirty[p_only10 >> 6].store(0);
+  g_after_mprotect_ro_hook = [](void* addr, size_t) {
+    // Fault right in the window between mprotect(PROT_READ) and bitmap publication!
+    *reinterpret_cast<volatile uint32_t*>(addr) = 0x55AA55AAu;
+  };
+  pool_watch_flush_pending_locked();
+  assert(*reinterpret_cast<volatile uint32_t*>(va) == 0x55AA55AAu);
+  assert(((rpc->pool_prot[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 0);
+  assert(((rpc->pool_dirty[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 1);
+  assert(g_watch_page_state[p_only10].load() == kPoolPageRestored);
+  // Subsequent store succeeds without faulting (fault count stays 1).
+  const uint8_t fc_before = g_watch_page_faults[p_only10].load();
+  *reinterpret_cast<volatile uint32_t*>(va) = 0x66BB66BBu;
+  assert(g_watch_page_faults[p_only10].load() == fc_before);
+
+  // Guest protection change (on_protect) must invalidate watch state, clear pool_prot,
+  // and prevent handle_pool_write_fault from overriding guest PROT_NONE / PROT_READ.
+  pool_watch_flush_pending_locked();
+  assert(((rpc->pool_prot[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 1);
+  assert(mprotect(reinterpret_cast<void*>(va), hp, PROT_NONE) == 0);
+  on_protect(va, hp, PROT_NONE);
+  assert(((rpc->pool_prot[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 0);
+  assert(((rpc->pool_dirty[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 1);
+  assert(!handle_pool_write_fault(SIGSEGV, SEGV_ACCERR, 0, va));
+  // Re-flushing or destroying the texture must NOT re-protect or override guest PROT_NONE.
+  g_pool_watch_need_reprotect.store(true);
+  pool_watch_flush_pending_locked();
+  assert(((rpc->pool_prot[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 0);
+  destroy_obj(12);
+  assert(!handle_pool_write_fault(SIGSEGV, SEGV_ACCERR, 0, va));
+  assert(mprotect(reinterpret_cast<void*>(va), hp, PROT_READ | PROT_WRITE) == 0);
+
+  // Guest unmap (on_unmap) also invalidates watch state and clears pool_prot.
+  make_buf(5, hp, hp);
+  make_tex(13, 5, hp);
+  pool_watch_flush_pending_locked();
+  assert(((rpc->pool_prot[p_shared >> 6].load() >> (p_shared & 63)) & 1) == 1);
+  on_unmap(va + hp, hp);
+  assert(((rpc->pool_prot[p_shared >> 6].load() >> (p_shared & 63)) & 1) == 0);
+  assert(!handle_pool_write_fault(SIGSEGV, SEGV_ACCERR, 0, va + hp));
+
   pool_watch_reset_locked(false);
-  munmap(rpc, sizeof(idroid::gpulink::ShmRpc));
+  munmap(rpc, sizeof(idroid::gpulink::ShmRpcWatch));
   munmap(mem, blk_size);
   printf("pool watch ok\n");
   return 0;
@@ -546,11 +675,105 @@ int main() {
             self.assertIn("pool watch ok", res.stdout)
 
     def test_gpu_host_pool_watch_uses_64k_slices(self):
+        compiler = shutil.which("c++")
+        if not compiler:
+            self.skipTest("requires a host C++ compiler")
         text = GPU_HOST.read_text(encoding="utf-8")
-        self.assertIn("kPoolWatchSliceBytes = 64ull << 10", text)
+        reset_fn = extract_function(text, "void reset_pool_watch_words_locked(")
+        set_fn = extract_function(text, "void set_pool_watch_range(")
+        clear_fn = extract_function(text, "void clear_pool_watch_range(")
         on_sync = extract_function(text, "static uint32_t on_pool_watch_sync(")
-        self.assertIn("for (uint32_t q = 0; q < 4; ++q)", on_sync)
-        self.assertIn("rpc->pool_dirty[global_word].fetch_and(~clear", on_sync)
+
+        source = r'''
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <mutex>
+
+namespace idroid::gpulink {
+inline constexpr uint64_t kPoolWatchMaxBytes = 1024ull << 20;
+inline constexpr uint32_t kPoolWatchPages = static_cast<uint32_t>(kPoolWatchMaxBytes >> 12);
+inline constexpr uint32_t kPoolWatchWords = kPoolWatchPages / 64;
+struct ShmRpcWatch {
+  std::atomic<uint64_t> pool_prot[kPoolWatchWords];
+  std::atomic<uint64_t> pool_dirty[kPoolWatchWords];
+};
+}  // namespace idroid::gpulink
+
+namespace gpulink = idroid::gpulink;
+
+struct Client {
+  gpulink::ShmRpcWatch* watch_rpc = nullptr;
+};
+
+struct Host {
+  uint64_t pool_base_ = 0x100000000ull;
+  static constexpr uint64_t kPoolWatchSliceBytes = 64ull << 10;
+  static constexpr uint32_t kPoolWatchSlices =
+      static_cast<uint32_t>(gpulink::kPoolWatchMaxBytes / kPoolWatchSliceBytes);
+  std::mutex pool_watch_lock_;
+  gpulink::ShmRpcWatch* pool_watch_owner_[kPoolWatchSlices] = {};
+''' + "\n" + reset_fn + "\n" + set_fn + "\n" + clear_fn + "\n" + on_sync + r'''
+};
+
+int main() {
+  static Host host;
+  static gpulink::ShmRpcWatch rpc_a{};
+  static gpulink::ShmRpcWatch rpc_b{};
+  Client ca{&rpc_a}, cb{&rpc_b};
+
+  // Client A owns slice 0 [0, 64 KiB); Client B owns slice 1 [64 KiB, 128 KiB) in the same 256 KiB word.
+  host.set_pool_watch_range(ca, 0, 64ull << 10);
+  // Client A protects all 16 pages in slice 0 (bits 0..15) and has dirty=0 on pages 0..15.
+  rpc_a.pool_prot[0].store(0xFFFFull);
+  rpc_a.pool_dirty[0].store(0);
+
+  // Client B takes slice 1 [64 KiB, 128 KiB): must NOT clear Client A's slice 0 ownership or bits!
+  host.set_pool_watch_range(cb, 64ull << 10, 64ull << 10);
+  // Client B protects pages 16..31 (bits 16..31) with page 18 (bit 18) dirty.
+  rpc_b.pool_prot[0].store(0xFFFFull << 16);
+  rpc_b.pool_dirty[0].store(1ull << 18);
+
+  // Sync a 192 KiB texture spanning slice 0 (A, clean), slice 1 (B, 1 dirty page), slice 2 (unowned).
+  const uint64_t mask[1] = {0xFFFFFFFFFFFFull};  // pages 0..47 (slices 0, 1, 2)
+  uint64_t runs[16] = {};
+  uint32_t n = Host::on_pool_watch_sync(&host, host.pool_base_, mask, 1, runs, 8);
+  // Expected:
+  //   - Slice 0 (pages 0..15): protected & clean -> NO dirty run!
+  //   - Slice 1 (pages 16..31): page 18 dirty -> [18*4K, 19*4K), and bit 18 cleared in rpc_b.pool_dirty[0]!
+  //   - Slice 2 (pages 32..47): unowned -> conservative [32*4K, 48*4K)!
+  assert(n == 2);
+  assert(runs[0] == (18ull << 12) && runs[1] == (19ull << 12));
+  assert(runs[2] == (32ull << 12) && runs[3] == (48ull << 12));
+  assert(rpc_b.pool_dirty[0].load() == 0);
+  assert(rpc_a.pool_prot[0].load() == 0xFFFFull);
+
+  // Second sync on slices 0..1 only: both A and B are now protected and clean -> 0 runs!
+  const uint64_t mask_ab[1] = {0xFFFFFFFFull};
+  uint32_t n2 = Host::on_pool_watch_sync(&host, host.pool_base_, mask_ab, 1, runs, 8);
+  assert(n2 == 0);
+
+  // Clearing Client B's slice 1 must leave Client A's slice 0 intact and mark slice 1 dirty conservatively.
+  host.clear_pool_watch_range(64ull << 10, 64ull << 10);
+  uint32_t n3 = Host::on_pool_watch_sync(&host, host.pool_base_, mask_ab, 1, runs, 8);
+  assert(n3 == 1);
+  assert(runs[0] == (16ull << 12) && runs[1] == (32ull << 12));
+  printf("host 64k slice sync ok\n");
+  return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "host_slice_sync.cpp"
+            exe = Path(tmp) / "host_slice_sync"
+            src.write_text(source, encoding="utf-8")
+            subprocess.run(
+                [compiler, "-std=c++20", "-O2", str(src), "-o", str(exe)],
+                check=True,
+            )
+            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+            self.assertIn("host 64k slice sync ok", res.stdout)
 
 
 if __name__ == "__main__":

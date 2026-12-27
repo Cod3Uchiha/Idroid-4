@@ -70,6 +70,9 @@ void reset_after_fork();
 bool handle_pool_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr);
 // Restores writability on any write-protected Shared pool pages overlapping [addr, addr + len).
 bool prepare_write(uint64_t addr, uint64_t len);
+// Invalidates GPU pool watch tracking when the guest changes protections or unmaps a range.
+void on_protect(uint64_t addr, uint64_t len, int new_prot);
+void on_unmap(uint64_t addr, uint64_t len);
 
 // A user-client method on a connection of `type`. struct_out_max is the size the caller
 // gave for its struct output. Returns an IOReturn; out keeps the count asked for,

@@ -394,7 +394,7 @@ struct Client {
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
   std::map<uint64_t, uint64_t> pool_blocks;  // pool offset -> bytes
-  gpulink::ShmRpc* watch_rpc = nullptr;  // guarded by Host::pool_watch_lock_
+  gpulink::ShmRpcWatch* watch_rpc = nullptr;  // guarded by Host::pool_watch_lock_
   // Under blocks_lock_. A guest can retry a failed allocation thousands of times a second.
   uint64_t block_misses = 0, last_miss_log_ns = 0;
   std::vector<Queue> queues;
@@ -696,7 +696,7 @@ class Host {
           rp.client = client->id;
           rp.key = client->key;
           rp.scalars_out = 1;
-          rp.out[0] = gpulink::kOpenOneWay | gpulink::kOpenShmRpc;
+          rp.out[0] = gpulink::kOpenOneWay | gpulink::kOpenShmRpc | gpulink::kOpenShmRpcWatch;
           pass_fd = region_fd_;
           break;
         case gpulink::kAttach:
@@ -944,15 +944,19 @@ class Host {
             continue;
           }
           break;
-        case gpulink::kAttachShmRpc: {
+        case gpulink::kAttachShmRpc:
+        case gpulink::kAttachShmRpcWatch: {
           if (!client) {
             rp.result = kIOReturnNotOpen;
             break;
           }
+          const bool with_watch = (rq.op == gpulink::kAttachShmRpcWatch);
+          const size_t map_bytes =
+              with_watch ? sizeof(gpulink::ShmRpcWatch) : sizeof(gpulink::ShmRpc);
           const int rpc_fd = static_cast<int>(syscall(SYS_memfd_create, "idroid-gpu-rpc", MFD_CLOEXEC));
           void* mapped = MAP_FAILED;
-          if (rpc_fd >= 0 && ftruncate(rpc_fd, static_cast<off_t>(sizeof(gpulink::ShmRpc))) == 0) {
-            mapped = mmap(nullptr, sizeof(gpulink::ShmRpc), PROT_READ | PROT_WRITE, MAP_SHARED, rpc_fd, 0);
+          if (rpc_fd >= 0 && ftruncate(rpc_fd, static_cast<off_t>(map_bytes)) == 0) {
+            mapped = mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, rpc_fd, 0);
           }
           if (mapped == MAP_FAILED) {
             if (rpc_fd >= 0) close(rpc_fd);
@@ -960,25 +964,31 @@ class Host {
             break;
           }
           auto* rpc = static_cast<gpulink::ShmRpc*>(mapped);
-          gpulink::shm_rpc_init(rpc);
+          gpulink::ShmRpcWatch* watch = nullptr;
+          if (with_watch) {
+            watch = static_cast<gpulink::ShmRpcWatch*>(mapped);
+            gpulink::shm_rpc_watch_init(watch);
+          } else {
+            gpulink::shm_rpc_init(rpc);
+          }
           if (peer) {
             std::lock_guard<std::mutex> hold(lock_);
             shm_rpcs_[peer->id] = {rpc, peer};
           }
-          attach_pool_watch_rpc(*client, rpc);
+          if (watch) attach_pool_watch_rpc(*client, watch);
           rp.scalars_out = 1;
-          rp.out[0] = sizeof(gpulink::ShmRpc);
+          rp.out[0] = map_bytes;
           rp.struct_out_size = 0;
           const bool sent = send_packet(fd, rp, struct_out, rpc_fd);
           close(rpc_fd);
           if (sent) serve_shm_rpc(*client, fd, peer.get(), rpc);
           gpulink::shm_rpc_close(rpc);
-          detach_pool_watch_rpc(*client, rpc);
+          if (watch) detach_pool_watch_rpc(*client, watch);
           if (peer) {
             std::lock_guard<std::mutex> hold(lock_);
             shm_rpcs_.erase(peer->id);
           }
-          munmap(rpc, sizeof(gpulink::ShmRpc));
+          munmap(mapped, map_bytes);
           goto serve_done;
         }
         default:
@@ -5064,7 +5074,8 @@ class Host {
   static constexpr uint32_t kPoolWatchSlices =
       static_cast<uint32_t>(gpulink::kPoolWatchMaxBytes / kPoolWatchSliceBytes);
 
-  void reset_pool_watch_words_locked(gpulink::ShmRpc* rpc, uint64_t pool_offset, uint64_t length) {
+  void reset_pool_watch_words_locked(gpulink::ShmRpcWatch* rpc, uint64_t pool_offset,
+                                     uint64_t length) {
     if (!rpc || pool_offset >= gpulink::kPoolWatchMaxBytes) return;
     const uint64_t end = std::min(pool_offset + length, gpulink::kPoolWatchMaxBytes);
     const uint32_t p0 = static_cast<uint32_t>(pool_offset >> 12);
@@ -5082,7 +5093,7 @@ class Host {
     }
   }
 
-  void attach_pool_watch_rpc(Client& c, gpulink::ShmRpc* rpc) {
+  void attach_pool_watch_rpc(Client& c, gpulink::ShmRpcWatch* rpc) {
     std::vector<std::pair<uint64_t, uint64_t>> owned;
     {
       std::lock_guard<std::mutex> hold(lock_);
@@ -5100,7 +5111,7 @@ class Host {
     }
   }
 
-  void detach_pool_watch_rpc(Client& c, gpulink::ShmRpc* rpc) {
+  void detach_pool_watch_rpc(Client& c, gpulink::ShmRpcWatch* rpc) {
     std::lock_guard<std::mutex> whold(pool_watch_lock_);
     if (c.watch_rpc == rpc) c.watch_rpc = nullptr;
     for (uint32_t i = 0; i < kPoolWatchSlices; ++i) {
@@ -5110,7 +5121,7 @@ class Host {
 
   void set_pool_watch_range(Client& c, uint64_t pool_offset, uint64_t length) {
     std::lock_guard<std::mutex> whold(pool_watch_lock_);
-    gpulink::ShmRpc* rpc = c.watch_rpc;
+    gpulink::ShmRpcWatch* rpc = c.watch_rpc;
     if (!rpc || pool_offset >= gpulink::kPoolWatchMaxBytes) return;
     reset_pool_watch_words_locked(rpc, pool_offset, length);
     const uint64_t end = std::min(pool_offset + length, gpulink::kPoolWatchMaxBytes);
@@ -5174,7 +5185,7 @@ class Host {
           const uint64_t qmask = mask & (uint64_t{0xFFFF} << shift);
           if (!qmask) continue;
           const uint64_t slice = (word_off >> 16) + q;
-          gpulink::ShmRpc* rpc =
+          gpulink::ShmRpcWatch* rpc =
               (global_word < gpulink::kPoolWatchWords && slice < kPoolWatchSlices)
                   ? h->pool_watch_owner_[slice]
                   : nullptr;
@@ -5207,7 +5218,7 @@ class Host {
   }
 
   std::mutex pool_watch_lock_;
-  gpulink::ShmRpc* pool_watch_owner_[kPoolWatchSlices] = {};
+  gpulink::ShmRpcWatch* pool_watch_owner_[kPoolWatchSlices] = {};
 
   static void on_pool_add_fd(void* ctx, uint64_t gpa, void* /*host_ptr*/, uint64_t len,
                              int dmabuf_fd, uint64_t fd_offset) {

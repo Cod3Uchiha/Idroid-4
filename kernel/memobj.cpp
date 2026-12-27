@@ -1996,6 +1996,7 @@ void note_fresh(uint64_t addr, uint64_t len) { g_fresh.add(addr, addr + vm::roun
 
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
+  gpu::on_unmap(addr, len);
   bump_maps_gen(addr, addr + len);
   g_regions.forget(addr, addr + len);
   g_fresh.forget(addr, addr + len);
@@ -2074,6 +2075,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len) return;
+  gpu::on_protect(addr, len, new_prot);
   bump_maps_gen();
   g_regions.forget(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
   g_fresh.forget(addr, addr + len);
@@ -2223,6 +2225,11 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   if (size < kCowMinSize || ((src | dst | size) & (vm::kPage - 1)) ||
       (src < dst + size && dst < src + size))
     return copy_bytes(src, size, dst, /*dst_checked=*/false);
+
+  // Restore writability on any watch-protected GPU Shared pool pages before classifying the
+  // destination, otherwise classify_copy_target sees PROT_READ and fails with
+  // KERN_PROTECTION_FAILURE.
+  gpu::prepare_write(dst, size);
 
   CopyTarget target;
   int dst_prot;

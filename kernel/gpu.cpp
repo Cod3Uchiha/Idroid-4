@@ -323,6 +323,7 @@ gpulink::ShmRpc* g_ordered_rpc = nullptr;
 bool g_ordered_busy = false;
 bool g_one_way = false;
 bool g_shm_rpc_supported = false;
+bool g_shm_rpc_watch_supported = false;
 std::atomic<bool> g_ordered_dirty{false};
 uint64_t g_context = 0;
 std::vector<uint64_t> g_queues;
@@ -372,13 +373,23 @@ struct PoolTextureWatch {
   uint32_t end_page = 0;
 };
 
+enum PoolPageState : uint8_t {
+  kPoolPageNone = 0,         // unwatched; fault handler returns false
+  kPoolPageProtecting = 1,   // protector calling mprotect(PROT_READ)
+  kPoolPagePublishing = 2,   // protector publishing pool_dirty/pool_prot (~20 ns, no syscalls)
+  kPoolPageProtected = 3,    // PTE is PROT_READ and pool_prot == 1
+  kPoolPageRestoring = 4,    // writer/unprotect clearing pool_prot and calling mprotect(RW)
+  kPoolPageRestored = 5,     // watch-restored RW; delayed faults retry without mprotect
+  kPoolPageGuestBlocked = 6, // guest called mprotect/munmap; never watch-protect or handle faults
+};
+
 WatchBlock g_watch_blocks[kMaxWatchBlocks];
-std::atomic<gpulink::ShmRpc*> g_watch_rpc{nullptr};
+std::atomic<gpulink::ShmRpcWatch*> g_watch_rpc{nullptr};
 std::atomic<uint32_t> g_pool_watch_active{0};
 std::atomic<uint32_t> g_watch_fault_inflight{0};
 std::atomic<bool> g_pool_watch_need_reprotect{false};
 std::atomic<uint8_t> g_watch_page_faults[gpulink::kPoolWatchPages];
-std::atomic<uint8_t> g_watch_page_ever_prot[gpulink::kPoolWatchPages];
+std::atomic<uint8_t> g_watch_page_state[gpulink::kPoolWatchPages];
 std::atomic<uint32_t> g_watch_host_step{0};  // host page size in 4 KiB units (1 on 4K, 4 on 16K)
 
 uint32_t pool_watch_host_step() {
@@ -413,75 +424,117 @@ void pool_watch_update_active_locked() {
   g_pool_watch_active.store(count, std::memory_order_release);
 }
 
-void pool_watch_unprotect_run_locked(gpulink::ShmRpc* rpc, uint64_t va_start, uint32_t first_page,
-                                     uint32_t end_page, bool restore_rw) {
+void pool_watch_unprotect_run_locked(gpulink::ShmRpcWatch* rpc, uint64_t va_start,
+                                     uint32_t first_page, uint32_t end_page, bool restore_rw) {
   if (first_page >= end_page || end_page > gpulink::kPoolWatchPages) return;
-  if (rpc) {
-    for (uint32_t p = first_page; p < end_page;) {
-      const uint32_t w = p >> 6;
-      const uint32_t b0 = p & 63u;
-      const uint32_t take = std::min<uint32_t>(64u - b0, end_page - p);
-      const uint64_t bits = (take == 64u) ? ~uint64_t{0} : (((uint64_t{1} << take) - 1u) << b0);
-      rpc->pool_prot[w].fetch_and(~bits, std::memory_order_seq_cst);
-      rpc->pool_dirty[w].fetch_or(bits, std::memory_order_seq_cst);
-      p += take;
+  const uint32_t step = pool_watch_host_step();
+  const uint64_t host_page = static_cast<uint64_t>(step) << 12;
+  const uint64_t step_mask = (step == 64u) ? ~uint64_t{0} : ((uint64_t{1} << step) - 1u);
+  const uint32_t aligned_first = first_page & ~(step - 1u);
+  const uint64_t aligned_va_start =
+      va_start ? (va_start - (static_cast<uint64_t>(first_page - aligned_first) << 12)) : 0;
+  for (uint32_t p = aligned_first; p < end_page; p += step) {
+    const uint32_t w = p >> 6;
+    const uint64_t bits = step_mask << (p & 63u);
+    const uint64_t va =
+        aligned_va_start ? (aligned_va_start + (static_cast<uint64_t>(p - aligned_first) << 12)) : 0;
+    for (;;) {
+      uint8_t st = g_watch_page_state[p].load(std::memory_order_acquire);
+      if (st == kPoolPagePublishing || st == kPoolPageRestoring) {
+        gpulink::shm_rpc_pause();
+        continue;
+      }
+      if (!restore_rw) {
+        if (rpc) {
+          rpc->pool_prot[w].fetch_and(~bits, std::memory_order_seq_cst);
+          rpc->pool_dirty[w].fetch_or(bits, std::memory_order_seq_cst);
+        }
+        g_watch_page_state[p].store(kPoolPageNone, std::memory_order_seq_cst);
+        break;
+      }
+      if (st == kPoolPageGuestBlocked || st == kPoolPageNone || st == kPoolPageRestored) {
+        if (rpc) {
+          rpc->pool_prot[w].fetch_and(~bits, std::memory_order_seq_cst);
+          rpc->pool_dirty[w].fetch_or(bits, std::memory_order_seq_cst);
+        }
+        break;
+      }
+      // st is kPoolPageProtecting or kPoolPageProtected.
+      if (!g_watch_page_state[p].compare_exchange_weak(
+              st, kPoolPageRestoring, std::memory_order_seq_cst, std::memory_order_acquire))
+        continue;
+      if (rpc) {
+        rpc->pool_prot[w].fetch_and(~bits, std::memory_order_seq_cst);
+        rpc->pool_dirty[w].fetch_or(bits, std::memory_order_seq_cst);
+      }
+      bool ok = true;
+      if (va) {
+        ok = mprotect(reinterpret_cast<void*>(va), static_cast<size_t>(host_page),
+                      PROT_READ | PROT_WRITE) == 0;
+      }
+      g_watch_page_state[p].store(ok ? kPoolPageRestored : kPoolPageNone,
+                                  std::memory_order_seq_cst);
+      break;
     }
-  }
-  if (restore_rw && va_start) {
-    (void)mprotect(reinterpret_cast<void*>(va_start),
-                   static_cast<size_t>(end_page - first_page) << 12, PROT_READ | PROT_WRITE);
   }
 }
 
-void pool_watch_protect_tex_locked(gpulink::ShmRpc* rpc, const PoolTextureWatch& tw) {
+void pool_watch_protect_tex_locked(gpulink::ShmRpcWatch* rpc, const PoolTextureWatch& tw) {
   if (!rpc || !tw.block_va || tw.first_page >= tw.end_page || tw.end_page > gpulink::kPoolWatchPages)
     return;
   const uint32_t step = pool_watch_host_step();
+  const uint64_t step_mask = (step == 64u) ? ~uint64_t{0} : ((uint64_t{1} << step) - 1u);
+  auto claim_page = [&](uint32_t p) -> bool {
+    if (g_pool_page_refs[p] == 0 ||
+        g_watch_page_faults[p].load(std::memory_order_relaxed) >= kPoolWatchMaxFaults)
+      return false;
+    uint8_t st = g_watch_page_state[p].load(std::memory_order_acquire);
+    while (st == kPoolPageNone || st == kPoolPageRestored) {
+      if (g_watch_page_state[p].compare_exchange_weak(
+              st, kPoolPageProtecting, std::memory_order_seq_cst, std::memory_order_acquire))
+        return true;
+    }
+    return false;
+  };
   uint32_t p = tw.first_page;
   while (p < tw.end_page) {
-    const uint32_t w = p >> 6;
-    const uint64_t bit = uint64_t{1} << (p & 63u);
-    const bool eligible = g_pool_page_refs[p] > 0 &&
-                          g_watch_page_faults[p].load(std::memory_order_relaxed) < kPoolWatchMaxFaults &&
-                          (rpc->pool_prot[w].load(std::memory_order_acquire) & bit) == 0;
-    if (!eligible) {
+    if (!claim_page(p)) {
       p += step;
       continue;
     }
     const uint32_t run_start = p;
     p += step;
-    while (p < tw.end_page) {
-      const uint32_t pw = p >> 6;
-      const uint64_t pbit = uint64_t{1} << (p & 63u);
-      if (g_pool_page_refs[p] == 0 ||
-          g_watch_page_faults[p].load(std::memory_order_relaxed) >= kPoolWatchMaxFaults ||
-          (rpc->pool_prot[pw].load(std::memory_order_acquire) & pbit) != 0)
-        break;
-      p += step;
-    }
+    while (p < tw.end_page && claim_page(p)) p += step;
     const uint32_t run_end = std::min(p, tw.end_page);
     const uint64_t va =
         tw.block_va + ((static_cast<uint64_t>(run_start) << 12) - tw.block_pool_offset);
-    for (uint32_t ep = run_start; ep < run_end; ++ep)
-      g_watch_page_ever_prot[ep].store(1, std::memory_order_release);
     if (mprotect(reinterpret_cast<void*>(va), static_cast<size_t>(run_end - run_start) << 12,
-                 PROT_READ) != 0)
+                 PROT_READ) != 0) {
+      for (uint32_t q = run_start; q < run_end; q += step) {
+        uint8_t exp = kPoolPageProtecting;
+        g_watch_page_state[q].compare_exchange_strong(exp, kPoolPageNone, std::memory_order_acq_rel,
+                                                      std::memory_order_relaxed);
+      }
       continue;
-    for (uint32_t q = run_start; q < run_end;) {
+    }
+    for (uint32_t q = run_start; q < run_end; q += step) {
+      uint8_t exp = kPoolPageProtecting;
+      if (!g_watch_page_state[q].compare_exchange_strong(
+              exp, kPoolPagePublishing, std::memory_order_seq_cst, std::memory_order_acquire))
+        continue;
       const uint32_t qw = q >> 6;
-      const uint32_t b0 = q & 63u;
-      const uint32_t take = std::min<uint32_t>(64u - b0, run_end - q);
-      const uint64_t bits = (take == 64u) ? ~uint64_t{0} : (((uint64_t{1} << take) - 1u) << b0);
+      const uint64_t bits = step_mask << (q & 63u);
       rpc->pool_dirty[qw].fetch_or(bits, std::memory_order_seq_cst);
       rpc->pool_prot[qw].fetch_or(bits, std::memory_order_seq_cst);
-      q += take;
+      g_watch_page_state[q].store(kPoolPageProtected, std::memory_order_seq_cst);
     }
   }
 }
 
 void pool_watch_flush_pending_locked() {
-  gpulink::ShmRpc* rpc = g_watch_rpc.load(std::memory_order_acquire);
+  gpulink::ShmRpcWatch* rpc = g_watch_rpc.load(std::memory_order_acquire);
   if (!rpc) return;
+  const bool need_reprotect = g_pool_watch_need_reprotect.exchange(false, std::memory_order_acq_rel);
   if (!g_pool_pending_protect.empty()) {
     for (uint64_t tex_id : g_pool_pending_protect) {
       auto it = g_pool_textures.find(tex_id);
@@ -489,7 +542,7 @@ void pool_watch_flush_pending_locked() {
     }
     g_pool_pending_protect.clear();
   }
-  if (g_pool_watch_need_reprotect.exchange(false, std::memory_order_acq_rel)) {
+  if (need_reprotect) {
     for (const auto& [id, tw] : g_pool_textures) pool_watch_protect_tex_locked(rpc, tw);
   }
 }
@@ -502,7 +555,7 @@ void pool_watch_add_block_locked(uint64_t pool_offset, uint64_t va, uint64_t siz
   for (uint32_t p = p0; p < p1; ++p) {
     g_pool_page_refs[p] = 0;
     g_watch_page_faults[p].store(0, std::memory_order_relaxed);
-    g_watch_page_ever_prot[p].store(0, std::memory_order_relaxed);
+    g_watch_page_state[p].store(kPoolPageNone, std::memory_order_relaxed);
   }
   for (auto& b : g_watch_blocks) {
     if (b.active.load(std::memory_order_relaxed) == 0) {
@@ -517,7 +570,7 @@ void pool_watch_add_block_locked(uint64_t pool_offset, uint64_t va, uint64_t siz
 }
 
 void pool_watch_remove_block_locked(uint64_t pool_offset, bool restore_rw) {
-  gpulink::ShmRpc* rpc = g_watch_rpc.load(std::memory_order_acquire);
+  gpulink::ShmRpcWatch* rpc = g_watch_rpc.load(std::memory_order_acquire);
   for (auto& b : g_watch_blocks) {
     if (b.active.load(std::memory_order_relaxed) == 1 && b.pool_offset == pool_offset) {
       const uint64_t va = b.va;
@@ -531,7 +584,7 @@ void pool_watch_remove_block_locked(uint64_t pool_offset, bool restore_rw) {
       for (uint32_t p = p0; p < p1; ++p) {
         g_pool_page_refs[p] = 0;
         g_watch_page_faults[p].store(0, std::memory_order_relaxed);
-        g_watch_page_ever_prot[p].store(0, std::memory_order_relaxed);
+        g_watch_page_state[p].store(kPoolPageNone, std::memory_order_relaxed);
       }
       break;
     }
@@ -544,15 +597,24 @@ void pool_watch_remove_block_locked(uint64_t pool_offset, bool restore_rw) {
     it = (it->second.pool_offset == pool_offset) ? g_pool_heaps.erase(it) : ++it;
 }
 
-void pool_watch_set_rpc_locked(gpulink::ShmRpc* rpc) {
+void pool_watch_set_rpc_locked(gpulink::ShmRpcWatch* rpc) {
   if (rpc) {
     g_watch_rpc.store(rpc, std::memory_order_release);
     pool_watch_update_active_locked();
+    if (!g_pool_textures.empty()) {
+      g_pool_pending_protect.clear();
+      g_pool_pending_protect.reserve(g_pool_textures.size());
+      for (const auto& [id, tw] : g_pool_textures) {
+        (void)tw;
+        g_pool_pending_protect.push_back(id);
+      }
+    }
     return;
   }
-  gpulink::ShmRpc* old = g_watch_rpc.exchange(nullptr, std::memory_order_acq_rel);
+  gpulink::ShmRpcWatch* old = g_watch_rpc.exchange(nullptr, std::memory_order_acq_rel);
   pool_watch_update_active_locked();
   pool_watch_drain_inflight();
+  g_pool_pending_protect.clear();
   if (old) {
     for (const auto& [poff, pb] : g_pool_blocks) {
       if (poff + pb.size <= gpulink::kPoolWatchMaxBytes) {
@@ -563,14 +625,19 @@ void pool_watch_set_rpc_locked(gpulink::ShmRpc* rpc) {
   }
 }
 
-void pool_watch_reset_locked(bool unmapped) {
-  gpulink::ShmRpc* old = g_watch_rpc.exchange(nullptr, std::memory_order_acq_rel);
+void pool_watch_reset_locked(bool unmapped, bool after_fork = false) {
+  gpulink::ShmRpcWatch* old = g_watch_rpc.exchange(nullptr, std::memory_order_acq_rel);
   for (auto& b : g_watch_blocks) b.active.store(0, std::memory_order_release);
   g_pool_watch_active.store(0, std::memory_order_release);
   g_pool_watch_need_reprotect.store(false, std::memory_order_relaxed);
-  pool_watch_drain_inflight();
+  if (after_fork) {
+    // Single-threaded fork child: no parent fault-handler thread exists to decrement this.
+    g_watch_fault_inflight.store(0, std::memory_order_relaxed);
+  } else {
+    pool_watch_drain_inflight();
+  }
   for (const auto& [id, tw] : g_pool_textures) {
-    if (!unmapped) {
+    if (!unmapped && !after_fork) {
       const uint64_t va =
           tw.block_va + ((static_cast<uint64_t>(tw.first_page) << 12) - tw.block_pool_offset);
       pool_watch_unprotect_run_locked(old, va, tw.first_page, tw.end_page, true);
@@ -578,7 +645,7 @@ void pool_watch_reset_locked(bool unmapped) {
     for (uint32_t p = tw.first_page; p < tw.end_page && p < gpulink::kPoolWatchPages; ++p) {
       g_pool_page_refs[p] = 0;
       g_watch_page_faults[p].store(0, std::memory_order_relaxed);
-      g_watch_page_ever_prot[p].store(0, std::memory_order_relaxed);
+      g_watch_page_state[p].store(kPoolPageNone, std::memory_order_relaxed);
     }
   }
   g_pool_textures.clear();
@@ -594,7 +661,7 @@ void pool_watch_destroy_object_locked(uint64_t obj_id) {
   if (it == g_pool_textures.end()) return;
   const PoolTextureWatch tw = it->second;
   g_pool_textures.erase(it);
-  gpulink::ShmRpc* rpc = g_watch_rpc.load(std::memory_order_acquire);
+  gpulink::ShmRpcWatch* rpc = g_watch_rpc.load(std::memory_order_acquire);
   for (uint32_t p = tw.first_page; p < tw.end_page; ++p) {
     if (g_pool_page_refs[p] > 0) --g_pool_page_refs[p];
   }
@@ -652,7 +719,8 @@ void pool_watch_note_texture_locked(uint64_t tex_obj_id, uint64_t buf_obj_id, ui
     if (g_pool_page_refs[p] < UINT16_MAX) ++g_pool_page_refs[p];
   }
   g_pool_textures[tex_obj_id] = {pb.va, blk_poff, p0, p1};
-  g_pool_pending_protect.push_back(tex_obj_id);
+  if (g_watch_rpc.load(std::memory_order_acquire) != nullptr)
+    g_pool_pending_protect.push_back(tex_obj_id);
 }
 
 void pool_watch_note_message_locked(const uint8_t* msg, size_t size) {
@@ -1004,6 +1072,7 @@ int take_connection(uint32_t* generation, uint64_t* owner, bool require_open,
     g_region_fd = region;
     g_one_way = rp.scalars_out >= 1 && (rp.out[0] & gpulink::kOpenOneWay) != 0;
     g_shm_rpc_supported = rp.scalars_out >= 1 && (rp.out[0] & gpulink::kOpenShmRpc) != 0;
+    g_shm_rpc_watch_supported = rp.scalars_out >= 1 && (rp.out[0] & gpulink::kOpenShmRpcWatch) != 0;
   } else if (region >= 0) {
     ::close(region);
   }
@@ -1026,42 +1095,64 @@ void give_connection(int fd, uint32_t generation, bool good) {
   else ::close(fd);
 }
 
+inline size_t shm_rpc_map_bytes(const gpulink::ShmRpc* rpc) {
+  return (rpc && rpc->version == gpulink::kShmRpcWatchVersion) ? sizeof(gpulink::ShmRpcWatch)
+                                                               : sizeof(gpulink::ShmRpc);
+}
+
 enum class ShmUpgrade { kOk, kFallback, kBroken };
 
 // Upgrades a newly acquired ordered client connection to a shared-memory SPSC RPC ring.
+// Negotiates v2 (kAttachShmRpcWatch, with pool watch bitmaps) when advertised and falls
+// back cleanly to v1 (kAttachShmRpc) or ordered socket mode for older hosts.
 // Returns kFallback only when the host cleanly declined before leaving socket mode.
-ShmUpgrade attach_shm_rpc(int fd, gpulink::ShmRpc** out_rpc) {
+ShmUpgrade attach_shm_rpc(int fd, bool try_watch, bool try_v1, gpulink::ShmRpc** out_rpc,
+                          gpulink::ShmRpcWatch** out_watch) {
   *out_rpc = nullptr;
-  gpulink::Request rq{};
-  rq.magic = gpulink::kMagic;
-  rq.op = gpulink::kAttachShmRpc;
-  rq.scalars_out = 1;
-  gpulink::Reply rp{};
-  std::vector<uint8_t> none;
-  int rpc_fd = -1;
-  if (!exchange(fd, rq, nullptr, rp, none, &rpc_fd)) {
-    if (rpc_fd >= 0) ::close(rpc_fd);
-    return ShmUpgrade::kBroken;
+  *out_watch = nullptr;
+  auto try_one = [&](gpulink::Op op, uint32_t want_ver, size_t map_bytes) -> ShmUpgrade {
+    gpulink::Request rq{};
+    rq.magic = gpulink::kMagic;
+    rq.op = op;
+    rq.scalars_out = 1;
+    gpulink::Reply rp{};
+    std::vector<uint8_t> none;
+    int rpc_fd = -1;
+    if (!exchange(fd, rq, nullptr, rp, none, &rpc_fd)) {
+      if (rpc_fd >= 0) ::close(rpc_fd);
+      return ShmUpgrade::kBroken;
+    }
+    if (rp.result != 0) {
+      if (rpc_fd >= 0) ::close(rpc_fd);
+      return ShmUpgrade::kFallback;
+    }
+    if (rpc_fd < 0 || rp.scalars_out < 1 || rp.out[0] != map_bytes) {
+      if (rpc_fd >= 0) ::close(rpc_fd);
+      return ShmUpgrade::kBroken;
+    }
+    void* mapped = mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, rpc_fd, 0);
+    ::close(rpc_fd);
+    if (mapped == MAP_FAILED) return ShmUpgrade::kBroken;
+    auto* rpc = static_cast<gpulink::ShmRpc*>(mapped);
+    if (rpc->magic != gpulink::kShmRpcMagic || rpc->version != want_ver ||
+        rpc->ring_bytes != gpulink::kShmRpcRingBytes) {
+      munmap(rpc, map_bytes);
+      return ShmUpgrade::kBroken;
+    }
+    *out_rpc = rpc;
+    if (want_ver == gpulink::kShmRpcWatchVersion)
+      *out_watch = reinterpret_cast<gpulink::ShmRpcWatch*>(mapped);
+    return ShmUpgrade::kOk;
+  };
+  if (try_watch) {
+    const ShmUpgrade up =
+        try_one(gpulink::kAttachShmRpcWatch, gpulink::kShmRpcWatchVersion, sizeof(gpulink::ShmRpcWatch));
+    if (up != ShmUpgrade::kFallback || !try_v1) return up;
   }
-  if (rp.result != 0) {
-    if (rpc_fd >= 0) ::close(rpc_fd);
-    return ShmUpgrade::kFallback;
+  if (try_v1) {
+    return try_one(gpulink::kAttachShmRpc, gpulink::kShmRpcVersion, sizeof(gpulink::ShmRpc));
   }
-  if (rpc_fd < 0 || rp.scalars_out < 1 || rp.out[0] != sizeof(gpulink::ShmRpc)) {
-    if (rpc_fd >= 0) ::close(rpc_fd);
-    return ShmUpgrade::kBroken;
-  }
-  void* mapped = mmap(nullptr, sizeof(gpulink::ShmRpc), PROT_READ | PROT_WRITE, MAP_SHARED, rpc_fd, 0);
-  ::close(rpc_fd);
-  if (mapped == MAP_FAILED) return ShmUpgrade::kBroken;
-  auto* rpc = static_cast<gpulink::ShmRpc*>(mapped);
-  if (rpc->magic != gpulink::kShmRpcMagic || rpc->version != gpulink::kShmRpcVersion ||
-      rpc->ring_bytes != gpulink::kShmRpcRingBytes) {
-    munmap(rpc, sizeof(gpulink::ShmRpc));
-    return ShmUpgrade::kBroken;
-  }
-  *out_rpc = rpc;
-  return ShmUpgrade::kOk;
+  return ShmUpgrade::kFallback;
 }
 
 // Dedicated ordered socket (and optional shared-memory RPC ring) for one-way calls and ordered
@@ -1072,6 +1163,7 @@ int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rp
   *out_rpc = nullptr;
   int fd = -1;
   bool try_shm = false;
+  bool try_watch = false;
   {
     std::lock_guard<std::mutex> hold(g_lock);
     if (only_gen &&
@@ -1092,6 +1184,7 @@ int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rp
       g_ordered_busy = true;
       *owner = g_client;
       try_shm = g_shm_rpc_supported;
+      try_watch = g_shm_rpc_watch_supported;
     }
   }
   if (fd < 0) {
@@ -1110,15 +1203,18 @@ int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rp
     g_ordered_fd = fd;
     g_ordered_busy = true;
     try_shm = g_shm_rpc_supported;
+    try_watch = g_shm_rpc_watch_supported;
   }
-  if (try_shm) {
+  if (try_shm || try_watch) {
     gpulink::ShmRpc* rpc = nullptr;
-    const ShmUpgrade up = attach_shm_rpc(fd, &rpc);
+    gpulink::ShmRpcWatch* watch = nullptr;
+    const ShmUpgrade up = attach_shm_rpc(fd, try_watch, try_shm, &rpc, &watch);
     std::lock_guard<std::mutex> hold(g_lock);
     if (*generation != g_generation) {
       if (rpc) {
+        const size_t bytes = shm_rpc_map_bytes(rpc);
         gpulink::shm_rpc_close(rpc);
-        munmap(rpc, sizeof(gpulink::ShmRpc));
+        munmap(rpc, bytes);
       }
       ::close(fd);
       return -2;
@@ -1130,7 +1226,7 @@ int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rp
       return -1;
     }
     g_ordered_rpc = rpc;
-    pool_watch_set_rpc_locked(rpc);
+    pool_watch_set_rpc_locked(watch);
     *out_rpc = rpc;
   }
   return fd;
@@ -1139,7 +1235,7 @@ int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rp
 void give_ordered(int fd, gpulink::ShmRpc* rpc, uint32_t generation, bool good) {
   std::lock_guard<std::mutex> hold(g_lock);
   if (generation != g_generation) {
-    if (rpc) munmap(rpc, sizeof(gpulink::ShmRpc));
+    if (rpc) munmap(rpc, shm_rpc_map_bytes(rpc));
     ::close(fd);
     return;
   }
@@ -1152,8 +1248,9 @@ void give_ordered(int fd, gpulink::ShmRpc* rpc, uint32_t generation, bool good) 
     }
     g_ordered_dirty.store(false, std::memory_order_relaxed);
     if (rpc) {
+      const size_t bytes = shm_rpc_map_bytes(rpc);
       gpulink::shm_rpc_close(rpc);
-      munmap(rpc, sizeof(gpulink::ShmRpc));
+      munmap(rpc, bytes);
     }
     ::close(fd);
   }
@@ -1273,8 +1370,9 @@ void end_client() {
   g_connecting.clear();
   pool_watch_reset_locked(/*unmapped=*/true);
   if (g_ordered_rpc) {
+    const size_t bytes = shm_rpc_map_bytes(g_ordered_rpc);
     gpulink::shm_rpc_close(g_ordered_rpc);
-    if (!g_ordered_busy) munmap(g_ordered_rpc, sizeof(gpulink::ShmRpc));
+    if (!g_ordered_busy) munmap(g_ordered_rpc, bytes);
     g_ordered_rpc = nullptr;
   }
   if (g_ordered_fd >= 0) {
@@ -1285,6 +1383,7 @@ void end_client() {
   }
   g_one_way = false;
   g_shm_rpc_supported = false;
+  g_shm_rpc_watch_supported = false;
   g_ordered_dirty.store(false, std::memory_order_relaxed);
   g_context = 0;
   g_queues.clear();
@@ -1944,7 +2043,7 @@ void reset_after_fork() {
     for (int fd : g_idle) ::close(fd);
     for (int fd : g_busy) ::close(fd);
     for (int fd : g_connecting) ::close(fd);
-    if (g_ordered_rpc) munmap(g_ordered_rpc, sizeof(gpulink::ShmRpc));
+    if (g_ordered_rpc) munmap(g_ordered_rpc, shm_rpc_map_bytes(g_ordered_rpc));
     if (g_ordered_fd >= 0) ::close(g_ordered_fd);
     g_idle.clear();
     g_busy.clear();
@@ -1954,6 +2053,7 @@ void reset_after_fork() {
     g_ordered_busy = false;
     g_one_way = false;
     g_shm_rpc_supported = false;
+    g_shm_rpc_watch_supported = false;
     g_ordered_dirty.store(false, std::memory_order_relaxed);
     g_context = 0;
     g_queues.clear();
@@ -1964,7 +2064,7 @@ void reset_after_fork() {
   }
   // Drop inherited in-flight PoolTake fds and writable Shared pool mappings without sending
   // PoolGive for the parent's blocks.
-  pool_watch_reset_locked(/*unmapped=*/true);
+  pool_watch_reset_locked(/*unmapped=*/true, /*after_fork=*/true);
   for (int fd : g_pending_pool_fds) ::close(fd);
   g_pending_pool_fds.clear();
   for (const auto& [offset, b] : g_pool_blocks) vm::release(b.va, b.size);
@@ -1982,7 +2082,7 @@ bool handle_pool_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr) {
     Guard() { g_watch_fault_inflight.fetch_add(1, std::memory_order_acq_rel); }
     ~Guard() { g_watch_fault_inflight.fetch_sub(1, std::memory_order_release); }
   } inflight;
-  gpulink::ShmRpc* rpc = g_watch_rpc.load(std::memory_order_acquire);
+  gpulink::ShmRpcWatch* rpc = g_watch_rpc.load(std::memory_order_acquire);
   if (!rpc) return false;
   const uint32_t step = pool_watch_host_step();
   const uint64_t host_page = static_cast<uint64_t>(step) << 12;
@@ -1995,23 +2095,36 @@ bool handle_pool_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr) {
     if (pool_page + step > gpulink::kPoolWatchPages) return false;
     const uint32_t w = static_cast<uint32_t>(pool_page >> 6);
     const uint64_t bits = step_mask << (pool_page & 63u);
-    const uint64_t prev = rpc->pool_prot[w].fetch_and(~bits, std::memory_order_seq_cst);
-    rpc->pool_dirty[w].fetch_or(bits, std::memory_order_seq_cst);
-    if ((prev & bits) != 0) {
+    for (;;) {
+      uint8_t st = g_watch_page_state[pool_page].load(std::memory_order_acquire);
+      if (st == kPoolPageNone || st == kPoolPageGuestBlocked) return false;
+      if (st == kPoolPagePublishing || st == kPoolPageRestoring) {
+        gpulink::shm_rpc_pause();
+        continue;
+      }
+      if (st == kPoolPageRestored) {
+        // Another thread already completed mprotect(RW) while logically writable; retry the
+        // faulting store without calling mprotect so a concurrent guest mprotect is preserved.
+        return true;
+      }
+      // st is kPoolPageProtecting or kPoolPageProtected.
+      if (!g_watch_page_state[pool_page].compare_exchange_weak(
+              st, kPoolPageRestoring, std::memory_order_seq_cst, std::memory_order_acquire))
+        continue;
+      rpc->pool_prot[w].fetch_and(~bits, std::memory_order_seq_cst);
+      rpc->pool_dirty[w].fetch_or(bits, std::memory_order_seq_cst);
       const uint8_t fc = g_watch_page_faults[pool_page].load(std::memory_order_relaxed);
       const uint8_t next_fc = fc < 255 ? static_cast<uint8_t>(fc + 1) : 255;
       for (uint32_t s = 0; s < step; ++s)
         g_watch_page_faults[pool_page + s].store(next_fc, std::memory_order_relaxed);
       if (next_fc < kPoolWatchMaxFaults)
         g_pool_watch_need_reprotect.store(true, std::memory_order_release);
-      return mprotect(reinterpret_cast<void*>(page_va), static_cast<size_t>(host_page),
-                      PROT_READ | PROT_WRITE) == 0;
+      const bool ok = mprotect(reinterpret_cast<void*>(page_va), static_cast<size_t>(host_page),
+                               PROT_READ | PROT_WRITE) == 0;
+      g_watch_page_state[pool_page].store(ok ? kPoolPageRestored : kPoolPageNone,
+                                          std::memory_order_seq_cst);
+      return ok;
     }
-    if (g_watch_page_ever_prot[pool_page].load(std::memory_order_acquire) != 0) {
-      return mprotect(reinterpret_cast<void*>(page_va), static_cast<size_t>(host_page),
-                      PROT_READ | PROT_WRITE) == 0;
-    }
-    return false;
   }
   return false;
 }
@@ -2024,7 +2137,7 @@ bool prepare_write(uint64_t addr, uint64_t len) {
     Guard() { g_watch_fault_inflight.fetch_add(1, std::memory_order_acq_rel); }
     ~Guard() { g_watch_fault_inflight.fetch_sub(1, std::memory_order_release); }
   } inflight;
-  gpulink::ShmRpc* rpc = g_watch_rpc.load(std::memory_order_acquire);
+  gpulink::ShmRpcWatch* rpc = g_watch_rpc.load(std::memory_order_acquire);
   if (!rpc) return false;
   const uint32_t step = pool_watch_host_step();
   const uint64_t host_page = static_cast<uint64_t>(step) << 12;
@@ -2040,7 +2153,16 @@ bool prepare_write(uint64_t addr, uint64_t len) {
       if (pool_page + step > gpulink::kPoolWatchPages) break;
       const uint32_t w = static_cast<uint32_t>(pool_page >> 6);
       const uint64_t bits = step_mask << (pool_page & 63u);
-      if ((rpc->pool_prot[w].load(std::memory_order_acquire) & bits) != 0) {
+      for (;;) {
+        uint8_t st = g_watch_page_state[pool_page].load(std::memory_order_acquire);
+        if (st == kPoolPageNone || st == kPoolPageRestored || st == kPoolPageGuestBlocked) break;
+        if (st == kPoolPagePublishing || st == kPoolPageRestoring) {
+          gpulink::shm_rpc_pause();
+          continue;
+        }
+        if (!g_watch_page_state[pool_page].compare_exchange_weak(
+                st, kPoolPageRestoring, std::memory_order_seq_cst, std::memory_order_acquire))
+          continue;
         rpc->pool_prot[w].fetch_and(~bits, std::memory_order_seq_cst);
         rpc->pool_dirty[w].fetch_or(bits, std::memory_order_seq_cst);
         const uint8_t fc = g_watch_page_faults[pool_page].load(std::memory_order_relaxed);
@@ -2049,14 +2171,65 @@ bool prepare_write(uint64_t addr, uint64_t len) {
           g_watch_page_faults[pool_page + s].store(next_fc, std::memory_order_relaxed);
         if (next_fc < kPoolWatchMaxFaults)
           g_pool_watch_need_reprotect.store(true, std::memory_order_release);
-        if (mprotect(reinterpret_cast<void*>(va), static_cast<size_t>(host_page),
-                     PROT_READ | PROT_WRITE) == 0)
-          changed = true;
+        const bool ok = mprotect(reinterpret_cast<void*>(va), static_cast<size_t>(host_page),
+                                 PROT_READ | PROT_WRITE) == 0;
+        g_watch_page_state[pool_page].store(ok ? kPoolPageRestored : kPoolPageNone,
+                                            std::memory_order_seq_cst);
+        if (ok) changed = true;
+        break;
       }
     }
   }
   return changed;
 }
+
+void pool_watch_invalidate_guest_range(uint64_t addr, uint64_t len) {
+  if (!len || g_pool_watch_active.load(std::memory_order_relaxed) == 0) return;
+  const uint64_t hi = addr + len;
+  if (hi < addr) return;
+  struct Guard {
+    Guard() { g_watch_fault_inflight.fetch_add(1, std::memory_order_acq_rel); }
+    ~Guard() { g_watch_fault_inflight.fetch_sub(1, std::memory_order_release); }
+  } inflight;
+  gpulink::ShmRpcWatch* rpc = g_watch_rpc.load(std::memory_order_acquire);
+  const uint32_t step = pool_watch_host_step();
+  const uint64_t host_page = static_cast<uint64_t>(step) << 12;
+  const uint64_t step_mask = (step == 64u) ? ~uint64_t{0} : ((uint64_t{1} << step) - 1u);
+  for (const auto& b : g_watch_blocks) {
+    if (b.active.load(std::memory_order_acquire) != 1) continue;
+    if (hi <= b.va || addr >= b.end) continue;
+    const uint64_t lo_va = std::max(addr, b.va) & ~(host_page - 1ull);
+    const uint64_t hi_va = std::min<uint64_t>((hi + host_page - 1ull) & ~(host_page - 1ull), b.end);
+    for (uint64_t va = lo_va; va < hi_va; va += host_page) {
+      const uint64_t pool_page = (b.pool_offset + (va - b.va)) >> 12;
+      if (pool_page + step > gpulink::kPoolWatchPages) break;
+      const uint32_t w = static_cast<uint32_t>(pool_page >> 6);
+      const uint64_t bits = step_mask << (pool_page & 63u);
+      for (;;) {
+        uint8_t st = g_watch_page_state[pool_page].load(std::memory_order_acquire);
+        if (st == kPoolPageGuestBlocked) break;
+        if (st == kPoolPagePublishing || st == kPoolPageRestoring) {
+          gpulink::shm_rpc_pause();
+          continue;
+        }
+        if (!g_watch_page_state[pool_page].compare_exchange_weak(
+                st, kPoolPageGuestBlocked, std::memory_order_seq_cst, std::memory_order_acquire))
+          continue;
+        if (rpc) {
+          rpc->pool_prot[w].fetch_and(~bits, std::memory_order_seq_cst);
+          rpc->pool_dirty[w].fetch_or(bits, std::memory_order_seq_cst);
+        }
+        break;
+      }
+    }
+  }
+}
+
+void on_protect(uint64_t addr, uint64_t len, int /*new_prot*/) {
+  pool_watch_invalidate_guest_range(addr, len);
+}
+
+void on_unmap(uint64_t addr, uint64_t len) { pool_watch_invalidate_guest_range(addr, len); }
 
 int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
                const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
