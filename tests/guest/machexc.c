@@ -231,13 +231,21 @@ int main(void) {
     fault();
     _exit(1);
   }
-  usleep(500000);
-  check(waitpid(p, &st, WNOHANG) == 0, "no answer: the thread waits");
-  kill(p, SIGKILL);
-  check(waitpid(p, &st, 0) == p && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "and its process can be killed");
+  if (p < 0) {
+    check(0, "fork");
+  } else {
+    usleep(500000);
+    check(waitpid(p, &st, WNOHANG) == 0, "no answer: the thread waits");
+    kill(p, SIGKILL);
+    check(waitpid(p, &st, 0) == p && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "and its process can be killed");
+  }
 
+  set(1, EXC_MASK_BAD_ACCESS, STATE | CODES, STATE64);
+  set(0, EXC_MASK_BAD_ACCESS, STATE | CODES, STATE64);
   mach_port_mod_refs(mach_task_self(), g_thread_h.port, MACH_PORT_RIGHT_RECEIVE, -1);
-  check(fault() == 42 && g_signals == 1, "the handler's port is gone: the signal");
+  check(fault() == 4711 && g_task_h.calls == 1 && !g_signals, "the thread's handler's port is gone: the task's is asked");
+  set(0, EXC_MASK_BAD_ACCESS, 0, 0);
+  check(fault() == 42 && g_signals == 1, "no other handler: the signal");
   if (g_bad) printf("%d FAILED\n", g_bad);
   else printf("done\n");
   return g_bad != 0;

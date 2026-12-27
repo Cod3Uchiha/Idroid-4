@@ -3056,12 +3056,14 @@ constexpr uint32_t kArmThreadState = 1, kArmThreadState64 = 6;
 // left to the caller; null for a behavior or a state flavor that is not known here.
 Msg* exc_request(const ExcAction& act, uint32_t dest, uint32_t tid, uint64_t thread_id, uint32_t type,
                  const int64_t code[2], const uint32_t* state) {
-  const bool codes64 = (static_cast<uint32_t>(act.behavior) & kMachExcCodes) != 0;
   const uint32_t base = static_cast<uint32_t>(act.behavior) & ~kMachExcMask;
   const bool with_state = base == kExcBehState || base == kExcBehStateIdentity ||
                           base == kExcBehStateIdentityProtected;
   const bool with_ports = base == kExcBehDefault || base == kExcBehStateIdentity;
   const bool with_token = base == kExcBehIdentityProtected || base == kExcBehStateIdentityProtected;
+  // The protected requests exist with 64-bit codes only. XNU takes EXCEPTION_STATE_IDENTITY_PROTECTED
+  // without MACH_EXCEPTION_CODES all the same (and panics when it comes to send it).
+  const bool codes64 = with_token || (static_cast<uint32_t>(act.behavior) & kMachExcCodes);
   const uint32_t flavor = static_cast<uint32_t>(act.flavor);
   if (!with_state && !with_ports && !with_token) return nullptr;
   if (with_state && flavor != kArmThreadState && flavor != kArmThreadState64) return nullptr;
@@ -3147,18 +3149,16 @@ bool exc_handled(const Msg* m, uint32_t id, bool with_state, uint32_t state[kThr
   if (!with_state) return true;
   if (m->body_len < 20) return false;
   const uint32_t count = w[4];
-  if (!count) return true;  // no new state: the thread goes on with its own
   if (count > (m->body_len - 20) / 4) return false;
   const uint32_t* s = w + 5;
-  uint32_t have = count;
-  if (w[3] == kArmThreadState) {
+  // The counts as XNU's machine_thread_set_state wants them. A reply without a state (count 0) has
+  // not handled the exception, whatever its RetCode.
+  if (w[3] == kArmThreadState) {  // the count in its header does not matter, as on XNU
     if (count < 2 + kThreadState64Words || s[0] != kArmThreadState64) return false;
     s += 2;
-    have -= 2;
-  } else if (w[3] != kArmThreadState64) {
+  } else if (w[3] != kArmThreadState64 || count != kThreadState64Words) {
     return false;
   }
-  if (have < kThreadState64Words) return false;
   memcpy(state, s, kThreadState64Words * 4);
   return true;
 }
@@ -3167,9 +3167,10 @@ bool exc_handled(const Msg* m, uint32_t id, bool with_state, uint32_t state[kThr
 
 bool exception_has_handler(uint64_t thread_key, uint32_t type) {
   if (!g || g_task < 0 || !type || type >= kExcSlots) return false;
+  IpcHold h;  // a thread's table goes with its port
   for (int level = 0; level < 3; ++level) {
     const ExcAction* table = exc_table(level, thread_key);
-    if (table && __atomic_load_n(&table[type].port_key, __ATOMIC_RELAXED)) return true;
+    if (table && table[type].port_key) return true;
   }
   return false;
 }
@@ -3189,7 +3190,8 @@ bool exception_raise(uint64_t thread_key, uint64_t thread_id, uint32_t type, con
       if (!table) continue;
       const ExcAction act = table[type];
       const uint32_t dest = act.port_key ? port_for_key(act.port_key) : 0;
-      if (!dest) continue;
+      // Nobody receives from a kernel object's port: the kernel would answer with an error.
+      if (!dest || g->ports[dest].kind == Kind::kKobj) continue;
       Msg* m = exc_request(act, dest, port_for_key(thread_key), thread_id, type, code, state);
       if (!m) {
         ILOG(kMissing, "ikernel: exception %u: behavior %#x flavor %d not known", type,

@@ -87,7 +87,7 @@ int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_
 inline constexpr uint32_t kThreadState64Words = 68;  // ARM_THREAD_STATE64_COUNT
 bool exception_raise(uint64_t thread_key, uint64_t thread_id, uint32_t type, const int64_t code[2],
                      uint32_t state[kThreadState64Words]);
-// Whether a handler is set for it, without a lock: a fault of a program with none stays cheap.
+// Whether a handler is set for it: a fault of a program with none needs no more than this.
 bool exception_has_handler(uint64_t thread_key, uint32_t type);
 
 // Per-thread adopted Mach voucher (bsdthread_ctl SET_SELF, workqueue return,
