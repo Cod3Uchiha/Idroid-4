@@ -445,6 +445,7 @@ void release_process_state(int32_t pid) {
 void finish_cleanup(int slot, int task, int32_t pid) {
   // A reaping parent must see SEM_UNDO even if task destruction is deferred.
   release_process_state(pid);
+  fileport::finish_ended();
   if (g_self != 0) {
     int32_t lost_initial = 0;
     Wakes w;  // the initial process's EVFILT_PROC watchers, if this finds it gone

@@ -861,6 +861,40 @@ void exit_with_fileport() {
   _exit(31);
 }
 
+// A process can be killed after it dropped the last right to a file port and before it said so.
+// Whoever collects it closes the file.
+void killed_dropping_fileport() {
+  fflush(stdout);
+  pid_t host = ::fork();
+  check(host >= 0, "fork for file port cleanup");
+  if (!host) {
+    alarm(10);
+    namespace fp = idroid::fileport;
+    shm::init(); p::init_first(100); ipc::init(100);
+    rlimit was{}, now{};
+    check(fp::raise_open_files(was, now), "fileport descriptor limit");
+    fp::init();
+    int ends[2];
+    check(!pipe(ends), "file port's pipe");
+    Child c = child(false, false);
+    auto key = fp::keep(ends[1]);
+    check(key && fp::share(key), "file port");
+    close(ends[1]);
+    fp::ending(key);
+    check(!::kill(c.host, SIGKILL), "kill the process that drops the port");
+    host_ended(c);
+    p::poll_children();
+    pollfd end{ends[0], POLLIN, 0};
+    char b;
+    check(poll(&end, 1, 3000) == 1 && !::read(ends[0], &b, 1), "the pipe's reader sees the end");
+    check(waitpid(c.host, nullptr, 0) == c.host, "collect the killed child");
+    _exit(0);
+  }
+  int status;
+  check(waitpid(host, &status, 0) == host && !status, "a collected process's file port is ended");
+  puts("ok the file port a killed process was dropping");
+}
+
 // During detached teardown, a survivor can run finish_cleanup after the
 // owner publishes exit_ready but before it parks its sibling threads.
 void detached_undo_waiter() {
@@ -1906,6 +1940,7 @@ int main(int argc, char** argv) {
     detached_undo_waiter();
     guest_abort();
     silent_termination();
+    killed_dropping_fileport();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
   }
   if (!strcmp(group, "all") || !strcmp(group, "dyld")) {

@@ -35,5 +35,9 @@ bool share(uint64_t key);
 // into the already vacated slot to preserve POSIX record locks.
 int copy(uint64_t key, bool* duplicated = nullptr, int exec_slot = -1);
 void port_gone(uint64_t key);
+// The last right to a port goes, and port_gone will follow. Should this process be killed before
+// that is done, whoever collects it does the rest (finish_ended).
+void ending(uint64_t key);
+void finish_ended();
 
 }  // namespace idroid::fileport

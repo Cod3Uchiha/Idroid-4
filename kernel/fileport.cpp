@@ -45,6 +45,7 @@ struct Table {
   shm::Lock lock;
   std::atomic<bool> undropped;  // a Drop did not fit: the relay compares all it holds
   uint64_t next;
+  std::atomic<uint64_t> ended[kSlots];  // keys of ports without a right, until their slot is free
   Entry entries[kSlots];
 };
 Table* table;
@@ -105,9 +106,14 @@ struct Packet {
   int error;
 };
 
+// Under the table's lock.
+bool in_use_locked(uint64_t key) {
+  return key && table->entries[key % kSlots].key == key && table->ended[key % kSlots] != key;
+}
+
 bool in_use(uint64_t key) {
   shm::Hold hold(table->lock);
-  return key && table->entries[key % kSlots].key == key;
+  return in_use_locked(key);
 }
 
 // A request carries a reply endpoint and, for Store, the reference to hold.
@@ -428,7 +434,7 @@ void collect() {
     auto [key, fd] = item;
     {
       shm::Hold hold(table->lock);
-      if (table->entries[key % kSlots].key == key) return false;
+      if (in_use_locked(key)) return false;
     }
     release(fd);
     return true;
@@ -515,7 +521,7 @@ int copy(uint64_t key, bool* duplicated, int exec_slot) {
   {
     shm::Hold hold(table->lock);
     e = table->entries[key % kSlots];
-    if (!key || e.key != key) {
+    if (!in_use_locked(key)) {
       errno = EBADF;
       return -1;
     }
@@ -559,34 +565,51 @@ int copy(uint64_t key, bool* duplicated, int exec_slot) {
   return finish(fd);
 }
 
-void port_gone(uint64_t key) {
+void ending(uint64_t key) { table->ended[key % kSlots] = key; }
+
+// Ends a port and returns its owner, if nobody else has yet. Whoever does it can be killed at any
+// point: the slot goes last, and until then finish_ended does it all again.
+static pid_t finish(uint64_t key, bool tell_self) {
   Entry e;
+  auto clear = [key] {
+    table->entries[key % kSlots] = {};
+    table->ended[key % kSlots] = 0;
+  };
   {
     shm::Hold hold(table->lock);
-    auto& slot = table->entries[key % kSlots];
-    if (!key || slot.key != key) return;
-    e = slot;
+    e = table->entries[key % kSlots];
+    if (!key || e.key != key) return 0;
+    ending(key);
     if (!e.owner) {
       // Discard the message *without* requesting the SCM_RIGHTS descriptor.
       // The last reference goes away without ever closing a guest file.
       Packet packet;
       ssize_t n;
       do n = recv(e.fd, &packet, sizeof packet, MSG_DONTWAIT); while (n < 0 && errno == EINTR);
-      if (n == sizeof packet) slot = {};
-      return;
+      if (n == sizeof packet || (n < 0 && errno == EAGAIN)) clear();
+      return 0;
     }
-    slot = {};
   }
   drop(key);
-  if (e.owner != getpid()) {
-    ipc::notify_fileport_drop(e.task);
-  } else {
-    std::lock_guard<std::mutex> lock(local_lock);
-    if (auto it = owned.find(key); it != owned.end()) {
-      release(it->second);
-      owned.erase(it);
-    }
+  if (tell_self || e.owner != getpid()) ipc::notify_fileport_drop(e.task);
+  shm::Hold hold(table->lock);
+  if (table->entries[key % kSlots].key == key) clear();
+  return e.owner;
+}
+
+void port_gone(uint64_t key) {
+  if (finish(key, false) != getpid()) return;
+  std::lock_guard<std::mutex> lock(local_lock);
+  if (auto it = owned.find(key); it != owned.end()) {
+    release(it->second);
+    owned.erase(it);
   }
+}
+
+void finish_ended() {
+  if (!table) return;
+  for (auto& ended : table->ended)
+    if (const uint64_t key = ended) finish(key, true);
 }
 
 }  // namespace idroid::fileport

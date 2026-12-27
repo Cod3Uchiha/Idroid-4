@@ -22,6 +22,8 @@
 #include "../../kernel/fileport.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/log.h"
+#include "../../kernel/mig.h"
+#include "../../kernel/pidfd.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
 
@@ -44,6 +46,12 @@ void fd_gone(int) {}
 }
 namespace iosurface {
 void port_gone(uint32_t) {}
+}
+namespace memobj {
+void port_gone(uint64_t) {}
+}
+namespace gpu {
+void event_port_gone(uint64_t) {}
 }
 namespace trap {
 void necp_duplicated(int, int, bool, bool) {}
@@ -81,6 +89,17 @@ extern "C" int __wrap_open(const char* path, int flags, ...) {
   return __real_open(path, flags, mode);
 }
 
+// Where a process that drops the last right to a port kills itself.
+enum class Dies { No, BeforePortGone, BeforeDrop, AfterDrop };
+static Dies dies;
+// --wrap of idroid::fileport::port_gone(uint64_t).
+void real_port_gone(uint64_t key) __asm__("__real__ZN6idroid8fileport9port_goneEm");
+void wrap_port_gone(uint64_t key) __asm__("__wrap__ZN6idroid8fileport9port_goneEm");
+void wrap_port_gone(uint64_t key) {
+  if (dies == Dies::BeforePortGone) raise(SIGKILL);
+  real_port_gone(key);
+}
+
 // Called once: before the next message that may wait is sent, and when one that may not finds the
 // socket to the relay full, before its sender hears of it.
 static void (*on_send)(), (*on_full)();
@@ -91,7 +110,9 @@ extern "C" ssize_t __wrap_sendmsg(int socket, const msghdr* msg, int flags) {
     on_send = nullptr;
     f();
   }
+  if (dies == Dies::BeforeDrop) raise(SIGKILL);
   const ssize_t n = __real_sendmsg(socket, msg, flags);
+  if (dies == Dies::AfterDrop) raise(SIGKILL);
   if (n >= 0 || errno != EAGAIN || !(flags & MSG_DONTWAIT) || !on_full) return n;
   auto f = on_full;
   on_full = nullptr;
@@ -317,6 +338,37 @@ static void ends_before_share(bool killed) {
   assert(waitpid(child, nullptr, 0) == child);
   assert_closed(p[0]);
   close(p[0]);
+}
+
+// The process that drops the last right to a port can be killed before it has told anybody. The
+// one that collects it does the rest. The port's maker has exited, or still has its own reference.
+static void ends_before_drop(Dies at, bool maker_lives) {
+  int p[2];
+  assert(!pipe(p));
+  auto* key = shm::make<uint64_t>();
+  if (maker_lives) *key = keep(p[1]);
+  pid_t child = child_process();
+  if (!child) {
+    if (!maker_lives) *key = keep(p[1]);
+    const uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, *key);
+    assert(name);
+    dies = at;
+    ipc::port_deallocate(name);
+    _exit(1);
+  }
+  close(p[1]);
+  int status;
+  assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status));
+  fileport::finish_ended();
+  assert_closed(p[0]);
+  assert(fileport::copy(*key) < 0 && errno == EBADF);
+  close(p[0]);
+  shm::free(key);
+}
+
+static void ends_before_drop() {
+  for (Dies at : {Dies::BeforePortGone, Dies::BeforeDrop, Dies::AfterDrop})
+    for (bool maker_lives : {false, true}) ends_before_drop(at, maker_lives);
 }
 
 static double now() {
@@ -578,6 +630,11 @@ int main() {
   if (now.rlim_max >= 4096) limits(512, 4096);
   if (now.rlim_max >= fileport::kOpenFiles) limits(1024, fileport::kOpenFiles);
   log_init();
+  // Hosts before Linux 5.6 and Android 12 have no pidfd_getfd.
+  const int probe = pidfd::duplicate(getpid(), kLogFd);
+  const bool has_pidfd = probe >= 0;
+  if (has_pidfd) close(probe);
+  else puts("fileporttest: no pidfd_getfd, only the relay is tested");
   pid_t child = fork();
   assert(child >= 0);
   if (!child) {
@@ -592,23 +649,28 @@ int main() {
     number_reused(true);
     ends_before_share(true);
     ends_before_share(false);
+    ends_before_drop();
     late_share();
-    full_relay(false);
-    full_relay(true);
+    if (has_pidfd) {
+      full_relay(false);
+      full_relay(true);
+    }
     _exit(0);
   }
   reap(child);
-  child = fork();
-  assert(child >= 0);
-  if (!child) {
-    ipc::init(100);
-    no_threads = true;
-    fileport::init(false);
-    no_threads = false;
-    no_relay();
-    _exit(0);
+  if (has_pidfd) {
+    child = fork();
+    assert(child >= 0);
+    if (!child) {
+      ipc::init(100);
+      no_threads = true;
+      fileport::init(false);
+      no_threads = false;
+      no_relay();
+      _exit(0);
+    }
+    reap(child);
   }
-  reap(child);
   ipc::init(100);
   fileport::init(false);
   reuse_relay_slots();
@@ -617,6 +679,7 @@ int main() {
   lifetime(true);
   ends_before_share(true);
   ends_before_share(false);
+  ends_before_drop();
   late_share();
   record_lock(true);
 

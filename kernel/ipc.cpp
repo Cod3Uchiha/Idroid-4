@@ -1176,6 +1176,7 @@ void drop_send(uint32_t id) {
       if ((p.kobj == mig::Kobj::kIoSurface || p.kobj == mig::Kobj::kFileport) && p.alive) {
         uint64_t handle = p.kobj == mig::Kobj::kFileport ? GoneHandles::kFileport | p.kobj_data
                                                          : static_cast<uint32_t>(p.kobj_data);
+        if (p.kobj == mig::Kobj::kFileport) fileport::ending(p.kobj_data);
         if (g_gone_handles) g_gone_handles->push(handle);
         else GoneHandles::release(handle);
       }
