@@ -51,7 +51,8 @@ public final class SendActivity extends Activity {
             finish();
             return;
         }
-        File storage = IosFiles.localStorage(this);
+        Device device = Device.current(this);
+        File storage = IosFiles.localStorage(this, device);
         if (storage == null) {
             Toast.makeText(this, R.string.send_no_files_app, Toast.LENGTH_LONG).show();
             finish();
@@ -63,9 +64,11 @@ public final class SendActivity extends Activity {
             File dir = new File(storage, getString(R.string.send_folder));
             dir.mkdirs();
             IosFiles.shared(dir);
-            discardParts(dir);
+            File parts = new File(device.home(this), PARTS);
+            parts.mkdirs();
+            discardParts(parts);
             int done = 0;
-            for (Uri u : files) if (copy(u, dir)) done++;
+            for (Uri u : files) if (copy(u, parts, dir)) done++;
             int n = done;
             main.post(() -> {
                 Toast.makeText(this, getResources().getQuantityString(R.plurals.send_files_done, n, n, files.size()),
@@ -75,35 +78,40 @@ public final class SendActivity extends Activity {
         }, "send").start();
     }
 
-    private boolean copy(Uri u, File dir) {
+    private boolean copy(Uri u, File parts, File dir) {
         String name = Installer.displayName(this, u);
         if (name == null || name.isEmpty()) name = u.getLastPathSegment();
         if (name == null || name.isEmpty()) name = "file";
         name = name.replace('/', '_');
         if (name.startsWith(".")) name = "_" + name;
-        try (InputStream in = getContentResolver().openInputStream(u)) {
+        try {
+            InputStream in = getContentResolver().openInputStream(u);
             if (in == null) throw new IOException("no stream");
-            receive(in, dir, name);
+            receive(in, parts, dir, name);
             return true;
         } catch (IOException | SecurityException e) {
             return false;
         }
     }
 
-    // iOS's Files app leaves out names that start with a dot.
-    private static final String PART = ".send-", UUID_PATTERN = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+    /**
+     * Where files are until they are whole: beside the device's root, so that neither iOS nor
+     * IosFiles shows them, and on its file system, so that a rename takes them in. Kernel.deleteSystem
+     * takes it away with the root.
+     */
+    static final String PARTS = "sending";
     private static final Set<String> writing = new HashSet<>();
 
     /**
-     * The stream's file in `dir`, under its own name only once it is whole: while iOS is off
-     * nothing keeps this process after the user has left, so Android can end it half way, and a
-     * short file would look like the one that was shared.
+     * The stream's file in `dir`, there only once it is whole and the stream closed without an
+     * error: while iOS is off nothing keeps this process after the user has left, so Android can
+     * end it half way, and a short file would look like the one that was shared. Closes the stream.
      */
-    static File receive(InputStream in, File dir, String name) throws IOException {
-        File part = new File(dir, PART + UUID.randomUUID());
+    static File receive(InputStream stream, File parts, File dir, String name) throws IOException {
+        File part = new File(parts, UUID.randomUUID().toString());
         synchronized (writing) { writing.add(part.getName()); }
         try {
-            try (OutputStream out = new FileOutputStream(part)) {
+            try (InputStream in = stream; OutputStream out = new FileOutputStream(part)) {
                 byte[] buf = new byte[1 << 16];
                 for (int r; (r = in.read(buf)) > 0; ) out.write(buf, 0, r);
             }
@@ -124,11 +132,11 @@ public final class SendActivity extends Activity {
     }
 
     /** What an earlier process was ended in the middle of; not another send's of this one. */
-    static void discardParts(File dir) {
-        String[] names = dir.list();
+    static void discardParts(File parts) {
+        String[] names = parts.list();
         if (names == null) return;
         synchronized (writing) {
-            for (String n : names) if (n.matches("\\" + PART + UUID_PATTERN) && !writing.contains(n)) new File(dir, n).delete();
+            for (String n : names) if (!writing.contains(n)) new File(parts, n).delete();
         }
     }
 }
