@@ -1578,7 +1578,7 @@ void* volume_main(void* arg) {
         }
         // Never wait on the app: a record it cannot take now is the app's to miss, not the
         // driver's to stall on.
-        if (magic == kVolumeMagic) {
+        if (magic == kVolumeMagic || magic == kHeadphonesMagic) {
           if (send(client, record, sizeof record, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
               memcpy(pending, record, sizeof pending);  // sent when the socket takes it
@@ -1607,6 +1607,8 @@ void* volume_main(void* arg) {
             // level from before the phone set its own.
             memcpy(last, inrec, sizeof last);
             have_last = true;
+          } else if (magic == kHeadphonesMagic) {
+            send(in, inrec, sizeof inrec, MSG_DONTWAIT | MSG_NOSIGNAL);
           }
           have_in = 0;
         }

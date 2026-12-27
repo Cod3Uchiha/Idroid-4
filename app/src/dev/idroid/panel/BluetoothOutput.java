@@ -45,6 +45,7 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     // permission as through the speaker, see BackgroundService.
     static volatile boolean hidden;
     private static final int SETTLE_MS = 1500;
+    private static volatile String linked;
     private static volatile boolean ownVolume;
     private static volatile long ownVolumeUntil;
     private volatile boolean stopped;
@@ -154,6 +155,9 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     /** True if this link outlives the panel's focus and its Activity. */
     boolean stays() { return car == null; }
 
+    /** The address of the headset the guest plays to by itself, or null. */
+    static String linked() { return linked; }
+
     /**
      * Whether the guest sets Android's media volume through its headset. The
      * level it reports for its own speaker is then not the one that is heard.
@@ -217,6 +221,7 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
                     } else if (keySize(context, device) == 0) break;
                     checkAt = now + 250;
                     controlsVolume(sink.controlsVolume());
+                    if (car == null && sink.opened()) linked = device.getAddress();
                     sink.volumeChanged();
                 }
                 if (now >= discoverAt) {
@@ -254,7 +259,10 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
         } finally {
             sink.close();
             if (headset != null) headset.release();
-            if (car == null) controlsVolume(false);
+            if (car == null) {
+                controlsVolume(false);
+                linked = null;
+            }
             stop();
         }
     }

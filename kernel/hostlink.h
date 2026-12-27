@@ -340,6 +340,10 @@ inline constexpr uint32_t kVolumeMagic = 0x4C564449;  // 'IDVL'
 // that answer's replay, to drop when the phone's was changed outside. A level of iOS's own
 // is never marked.
 inline constexpr uint32_t kVolumeReplayMagic = 0x52564449;  // 'IDVR'
+// Headphones on the host, on the same link and in the same form: u32 'IDHP' and f32, their level
+// in decibels, 0 or less; above 0 there are none. The app says when they come, go or change
+// their level, and the driver, which shows them to iOS as a device of its own, the level iOS sets.
+inline constexpr uint32_t kHeadphonesMagic = 0x50484449;  // 'IDHP'
 extern const char* g_volume_socket;
 int volume_open(bool cloexec);
 void volume_before_fork();

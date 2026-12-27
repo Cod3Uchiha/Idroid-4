@@ -219,6 +219,11 @@ tag = "IDVR"
 link = "volume"
 dir = "out"
 what = "the volume kept while the host was away"
+[[magic]]
+tag = "IDHP"
+link = "volume"
+dir = "both"
+what = "headphones on the Android device: their level in decibels, above 0 for none"
 
 # The battery link (kernel/hostlink.h, battery.h, sensors.h, cellular.h).
 [[magic]]

@@ -1606,7 +1606,10 @@ public class MainActivity extends Activity {
         if (!isInPictureInPictureMode()) openCameraLink();
         haptics = HapticLink.open(this, startSound::outputLatencyMs);
         volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
-                this::onGuestVolume, mac ? this::syncMacVolume : this::decideReturn);
+                new VolumeLink.Listener() {
+                    @Override public void onVolume(float v, boolean replay) { onGuestVolume(v, replay); }
+                    @Override public void onHeadphones(float db) { Headphones.level(app, db); }
+                }, mac ? this::syncMacVolume : this::decideReturn);
         linkDecided = false;  // the answer comes with this connection, before one of its records
         volume.start();
         // Android remembers each output's volume. On iOS, let volumePoll report
@@ -1705,7 +1708,9 @@ public class MainActivity extends Activity {
             // Not before the answer to whose volume is newer: until then the phone's step is
             // not the one iOS is to get.
             // A headset takes the volume itself. iOS's own follows once that has gone.
-            if (linkDecided && volumeAtHide < 0 && !landing && !BluetoothOutput.controlsVolume()
+            // Headphones have a level of their own in iOS, apart from its speaker's.
+            boolean headphones = updateHeadphones();
+            if (linkDecided && volumeAtHide < 0 && !landing && !headphones && !BluetoothOutput.controlsVolume()
                     && (sentVolume < 0 || Math.abs(v - sentVolume) > 0.5f / maxVolume)) {
                 sentVolume = v;
                 saveSentVolume(v);
@@ -1719,12 +1724,21 @@ public class MainActivity extends Activity {
         }
     };
 
+    /** True if iOS is to have headphones. What it plays goes where that says. */
+    private boolean updateHeadphones() {
+        if (mac || watch) return false;
+        boolean present = linkDecided ? Headphones.update(this, volume) : Headphones.present(this);
+        if (sound != null) sound.devicesChanged(this);
+        return present;
+    }
+
     /** Retain the existing route-change policy on macOS and watchOS. */
     private final android.media.AudioDeviceCallback deviceCallback = new android.media.AudioDeviceCallback() {
         @Override public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] added) { update(); }
         @Override public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] removed) { update(); }
         private void update() {
-            if (!watch && !mac && sound != null) sound.devicesChanged(MainActivity.this);
+            Headphones.devicesChanged();
+            updateHeadphones();
             if (mac || watch) applyGuestVolume();
         }
     };
@@ -1781,6 +1795,8 @@ public class MainActivity extends Activity {
         int atHide = volumeAtHide;
         volumeAtHide = -1;  // the question is answered once, for this link
         try {
+            Headphones.connected();
+            if (!watch && Headphones.present(this)) return;
             if (BluetoothOutput.controlsVolume()) return;  // what iOS replays is its speaker's
             // The phone's level when iOS's was last the one applied: the step at iDroid
             // going behind, or — after a process that died there has no such field — the
@@ -1821,6 +1837,7 @@ public class MainActivity extends Activity {
             muteReplay = false;  // no replay came: a record of iOS's own is not one to drop
         }
         if (BluetoothOutput.controlsVolume()) return;  // its speaker's, not the headset's
+        if (!mac && !watch && Headphones.present(this)) return;
         guestVolume = v;
         guestAt = android.os.SystemClock.uptimeMillis();
         sentVolume = v;  // what the phone has now came from iOS

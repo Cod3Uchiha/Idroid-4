@@ -50,9 +50,10 @@ enum { kSpeaker, kDeviceCount };
 #else
 enum {
   kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjActuator, kObjActuatorStream,
-  kObjMic, kObjInput, kObjSource, kObjJack
+  kObjMic, kObjInput, kObjSource, kObjJack, kObjHeadphones, kObjHeadphonesStream,
+  kObjHeadphonesVolume
 };
-enum { kSpeaker, kActuator, kInput, kDeviceCount };  // the devices, as the arrays below have them
+enum { kSpeaker, kActuator, kInput, kHeadphones, kDeviceCount };  // the devices, as the arrays below have them
 #endif
 
 #define kDeviceUID CFSTR("Speaker")
@@ -60,6 +61,7 @@ enum { kSpeaker, kActuator, kInput, kDeviceCount };  // the devices, as the arra
 #define kHDMIUID CFSTR("HDMI")
 #define kActuatorUID CFSTR("Actuator")
 #define kMicUID CFSTR("DigitalMic")
+#define kHeadphonesUID CFSTR("iDroidHeadphones")
 #endif
 #define kSampleRate 48000.0
 #define kChannels 2
@@ -156,6 +158,29 @@ static bool is_apple_tv(void) {
   pthread_once(&gSpeakerFormatOnce, init_speaker_format);
   return gIsAppleTV;
 }
+
+// Headphones on the Android device. iOS has no fixed device for these: a USB one with a headphone
+// terminal is headphones to it, whatever the model, and it plays there without the tuning for
+// the built-in speaker. The device is there only while the app says so.
+static atomic_bool gHeadphones;
+// What iOS asks a USB device for besides: where it is plugged in, without which it takes none,
+// and the category of its audio function, without which it is a line output with no volume. Both
+// are CFNumbers. The HAL passes on a property it does not know only if the device lists it.
+#define kLocationID 'lcID'
+#define kFunctionCategory 'uAFC'
+#define kCategoryHeadset 4  // USB Audio 2.0, A.7
+static const AudioStreamBasicDescription* headphones_format(void) {  // the link has one sample width
+  return speaker_format()->mBitsPerChannel == 32 ? &kFormat : &kStereoFormat;
+}
+static bool headphones_object(AudioObjectID object) {
+  return object == kObjHeadphones || object == kObjHeadphonesStream || object == kObjHeadphonesVolume;
+}
+// Their volume, which iOS sets as decibels. The app applies it on the Android device.
+#define kHeadphonesMinDB (-64.0f)
+static _Atomic float gHeadphonesDB = kHeadphonesMinDB;
+static atomic_bool gHeadphonesRunning;  // iOS plays to them
+static float headphones_scalar(float db) { return 1 - db / kHeadphonesMinDB; }
+static float headphones_db(float scalar) { return (1 - scalar) * kHeadphonesMinDB; }
 
 // Publish the input only if the host prepared both endpoints for this boot.
 static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }
@@ -324,12 +349,85 @@ static void haptic_retry(void) {
   pthread_mutex_unlock(&gLock);
 }
 
+// Headphones on the Android device: 'IDHP' and their level in decibels, above 0 for none. It
+// comes from the app, and goes to it as iOS sets the level.
+#define kHeadphonesMagic 0x50484449  // 'IDHP'
+
+static void headphones_report(void) {
+  if (gVolumeDev < 0) return;
+  uint8_t r[8];
+  uint32_t magic = kHeadphonesMagic;
+  float db = atomic_load(&gHeadphonesDB);
+  memcpy(r, &magic, sizeof magic);
+  memcpy(r + 4, &db, sizeof db);
+  write(gVolumeDev, r, sizeof r);
+}
+
+// The volume at which iOS plays `db` through headphones. Measured: iOS lowers the device to
+// -30 dB, and what is below that the samples themselves, down to -76 dB.
+static float headphones_volume(float db) {
+  static const float kLevels[][2] = {{0, -76}, {0.5f, -30.4f}, {1, 0}};
+  if (db <= kLevels[0][1]) return 0;
+  for (int i = 1; i < 3; ++i)
+    if (db < kLevels[i][1])
+      return kLevels[i - 1][0] + (kLevels[i][0] - kLevels[i - 1][0]) * (db - kLevels[i - 1][1]) /
+                                     (kLevels[i][1] - kLevels[i - 1][1]);
+  return 1;
+}
+
+// The volume goes to the output iOS has at the moment, so not before that is the headphones.
+static bool headphones_active(void) {
+  if (!av_ready()) return false;
+  id value = ((id(*)(id, SEL, id))objc_msgSend)(gAVController, sel_registerName("attributeForKey:"),
+                                                (id)CFSTR("AVSystemController_HeadphoneJackIsConnectedAttribute"));
+  return value && ((BOOL(*)(id, SEL))objc_msgSend)(value, sel_registerName("boolValue"));
+}
+
+static void headphones_set(bool on) {
+  if (is_apple_tv() || atomic_exchange(&gHeadphones, on) == on) return;
+  static const AudioObjectPropertyAddress list[2] = {
+      {kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+      {kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+  };
+  os_log(gLog, "headphones %{public}s", on ? "connected" : "gone");
+  gHost->PropertiesChanged(gHost, kObjPlugIn, 2, list);
+}
+
+// volume_reader's own: the level the app gave, until iOS has it.
+static float gHeadphonesLevel;
+static int gHeadphonesWait;  // tries left, 0 for no level to give
+static bool gHeadphonesAnswer;
+
+static void headphones_message(float db) {
+  if (db > 0) {
+    gHeadphonesWait = 0;
+    gHeadphonesAnswer = false;
+    headphones_set(false);
+    return;
+  }
+  gHeadphonesLevel = db;
+  gHeadphonesWait = 10;
+  headphones_set(true);
+}
+
+static void headphones_level(void) {
+  // iOS says nothing if only the samples get quieter. The app has the device's own level then
+  // from here. Without a sound from iOS the level is Android's alone.
+  if (gHeadphonesAnswer && atomic_load(&gHeadphonesRunning)) headphones_report();
+  gHeadphonesAnswer = false;
+  if (!gHeadphonesWait || !--gHeadphonesWait || !headphones_active()) return;
+  gHeadphonesWait = 0;
+  gHeadphonesAnswer = true;
+  system_volume_set(headphones_volume(gHeadphonesLevel));
+}
+
 // Half a second's pace: the HUD and the players change it, no notification comes to a HAL
 // plug-in.
 static void* volume_reader(void* arg) {
   (void)arg;
   while (true) {
     haptic_retry();
+    headphones_level();
     if (gVolumeDev >= 0) {
       struct pollfd p = {gVolumeDev, POLLIN, 0};
       int ready = poll(&p, 1, 500);  // half a second's pace for the preference too
@@ -351,6 +449,8 @@ static void* volume_reader(void* arg) {
               gVolume = v;
               system_volume_set(v);  // iOS's own volume, the HUD's included
             }
+          } else if (magic == kHeadphonesMagic) {
+            headphones_message(v);
           }
         }
       }
@@ -416,22 +516,26 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 #else
   const bool tv = is_apple_tv();
   const CFStringRef output_uid = tv ? kHDMIUID : kDeviceUID;
-  static const AudioObjectID kAllDevices[kDeviceCount] = {kObjDevice, kObjActuator, kObjInput};
+  static const AudioObjectID kAllDevices[kDeviceCount] = {kObjDevice, kObjActuator, kObjInput, kObjHeadphones};
   AudioObjectID devices[kDeviceCount];
   UInt32 count = 0;
   devices[count++] = kObjDevice;
   if (!tv) devices[count++] = kObjActuator;
   if (mic_available()) devices[count++] = kObjInput;
+  const bool headphones = headphones_object(object);
+  const bool plugged = !tv && atomic_load(&gHeadphones);
+  if (plugged) devices[count++] = kObjHeadphones;
+  if (headphones && tv) return kAudioHardwareBadObjectError;
   const bool input = object == kObjInput || object == kObjMic || object == kObjSource;
   if (input && !mic_available()) return kAudioHardwareBadObjectError;
   if (tv && (object == kObjActuator || object == kObjActuatorStream)) return kAudioHardwareBadObjectError;
-  const int index = input ? kInput : object == kObjActuator || object == kObjActuatorStream ? kActuator : kSpeaker;
-  const CFStringRef uid = input ? kMicUID : index == kActuator ? kActuatorUID : output_uid;
+  const int index = input ? kInput : headphones ? kHeadphones : object == kObjActuator || object == kObjActuatorStream ? kActuator : kSpeaker;
+  const CFStringRef uid = input ? kMicUID : headphones ? kHeadphonesUID : index == kActuator ? kActuatorUID : output_uid;
   const AudioStreamBasicDescription* format =
-      input ? &kStereoFormat : index == kActuator ? &kActuatorFormat : speaker_format();
+      input ? &kStereoFormat : headphones ? headphones_format() : index == kActuator ? &kActuatorFormat : speaker_format();
   const UInt32 channels = format->mChannelsPerFrame;
   const AudioObjectID device[1] = {kAllDevices[index]};
-  const AudioObjectID stream[1] = {input ? kObjMic : index == kActuator ? kObjActuatorStream : kObjStream};
+  const AudioObjectID stream[1] = {input ? kObjMic : headphones ? kObjHeadphonesStream : index == kActuator ? kObjActuatorStream : kObjStream};
 #endif
   const bool present = input ? a->mScope == kAudioObjectPropertyScopeInput || a->mScope == kAudioObjectPropertyScopeGlobal
                              : output_side;
@@ -460,6 +564,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
           if (wanted && CFEqual(wanted, output_uid)) found = kObjDevice;
           if (!tv && wanted && CFEqual(wanted, kActuatorUID)) found = kObjActuator;
           if (wanted && mic_available() && CFEqual(wanted, kMicUID)) found = kObjInput;
+          if (wanted && plugged && CFEqual(wanted, kHeadphonesUID)) found = kObjHeadphones;
 #endif
           PUT(AudioObjectID, found);
         }
@@ -479,6 +584,31 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioBooleanControlPropertyValue: PUT(UInt32, 1);
       }
       break;
+    case kObjHeadphonesVolume:
+      switch (a->mSelector) {
+        case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioLevelControlClassID);
+        case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioVolumeControlClassID);
+        case kAudioObjectPropertyOwner: PUT(AudioObjectID, kObjHeadphones);
+        case kAudioObjectPropertyOwnedObjects: return put_array(stream, 0, sizeof(AudioObjectID), inSize, outSize, out);
+        case kAudioControlPropertyScope: PUT(AudioObjectPropertyScope, kAudioObjectPropertyScopeOutput);
+        case kAudioControlPropertyElement: PUT(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
+        case kAudioLevelControlPropertyScalarValue: PUT(Float32, headphones_scalar(atomic_load(&gHeadphonesDB)));
+        case kAudioLevelControlPropertyDecibelValue: PUT(Float32, atomic_load(&gHeadphonesDB));
+        case kAudioLevelControlPropertyDecibelRange: {
+          static const AudioValueRange kRange = {kHeadphonesMinDB, 0};
+          PUT(AudioValueRange, kRange);
+        }
+        case kAudioLevelControlPropertyConvertScalarToDecibels:
+        case kAudioLevelControlPropertyConvertDecibelsToScalar:
+          *outSize = sizeof(Float32);
+          if (out) {
+            if (inSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+            Float32* v = out;
+            *v = a->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ? headphones_db(*v) : headphones_scalar(*v);
+          }
+          return kAudioHardwareNoError;
+      }
+      break;
     case kObjSource:
       switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioSelectorControlClassID);
@@ -495,6 +625,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
       break;
     case kObjInput:
     case kObjActuator:
+    case kObjHeadphones:
 #endif
     case kObjDevice:
       switch (a->mSelector) {
@@ -504,7 +635,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 #if IDROID_AUDIO_MAC
         case kAudioObjectPropertyName: PUT(CFStringRef, CFSTR("iDroid Speakers"));
 #else
-        case kAudioObjectPropertyName: PUT(CFStringRef, uid);
+        case kAudioObjectPropertyName: PUT(CFStringRef, headphones ? CFSTR("Headphones") : uid);
 #endif
         case kAudioObjectPropertyManufacturer: PUT(CFStringRef, CFSTR("iDroid"));
         case kAudioDevicePropertyDeviceUID: PUT(CFStringRef, uid);
@@ -513,11 +644,31 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioDevicePropertyTransportType: PUT(UInt32, kAudioDeviceTransportTypeBuiltIn);
 #else
         case kAudioDevicePropertyTransportType:
-          PUT(UInt32, tv && index == kSpeaker ? kAudioDeviceTransportTypeHDMI : kAudioDeviceTransportTypeBuiltIn);
+          PUT(UInt32, tv && index == kSpeaker ? kAudioDeviceTransportTypeHDMI :
+                      headphones ? kAudioDeviceTransportTypeUSB : kAudioDeviceTransportTypeBuiltIn);
 #endif
         case kAudioDevicePropertyRelatedDevices: return put_array(device, 1, sizeof(AudioObjectID), inSize, outSize, out);
+#if !IDROID_AUDIO_MAC
+        case kAudioObjectPropertyCustomPropertyInfoList: {
+          static const AudioServerPlugInCustomPropertyInfo kUSB[] = {
+              {kLocationID, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone},
+              {kFunctionCategory, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone},
+          };
+          return put_array(kUSB, headphones ? 2 : 0, sizeof kUSB[0], inSize, outSize, out);
+        }
+        case kLocationID:
+        case kFunctionCategory: {
+          if (!headphones) break;
+          const SInt32 n = a->mSelector == kLocationID ? 1 : kCategoryHeadset;
+          PUT(CFNumberRef, out ? CFNumberCreate(NULL, kCFNumberSInt32Type, &n) : NULL);  // the caller's to release
+        }
+#endif
         case kAudioDevicePropertyClockDomain: PUT(UInt32, 0);
+#if IDROID_AUDIO_MAC
         case kAudioDevicePropertyDeviceIsAlive: PUT(UInt32, 1);
+#else
+        case kAudioDevicePropertyDeviceIsAlive: PUT(UInt32, !headphones || plugged);
+#endif
         case kAudioDevicePropertyDeviceIsRunning: {
           pthread_mutex_lock(&gLock);
           UInt32 running = gIOClients[index] > 0;
@@ -526,7 +677,11 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         }
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-          PUT(UInt32, present && (input || index == kSpeaker));  // no sound on the motor
+#if IDROID_AUDIO_MAC
+          PUT(UInt32, present);
+#else
+          PUT(UInt32, present && index != kActuator);  // no sound on the motor
+#endif
         case kAudioDevicePropertyLatency:
         case kAudioDevicePropertySafetyOffset: PUT(UInt32, 0);
 #if IDROID_AUDIO_MAC
@@ -557,12 +712,20 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
             static const AudioObjectID children[] = {kObjStream, kObjJack};
             return put_array(children, present ? 2 : 0, sizeof(AudioObjectID), inSize, outSize, out);
           }
+          if (headphones) {
+            static const AudioObjectID children[] = {kObjHeadphonesStream, kObjHeadphonesVolume};
+            return put_array(children, present ? 2 : 0, sizeof(AudioObjectID), inSize, outSize, out);
+          }
           // fall through
         case kAudioDevicePropertyStreams: return put_array(stream, present, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioObjectPropertyControlList: {
           if (tv && index == kSpeaker) {
             static const AudioObjectID jack = kObjJack;
             return put_array(&jack, present, sizeof(AudioObjectID), inSize, outSize, out);
+          }
+          if (headphones) {
+            static const AudioObjectID volume = kObjHeadphonesVolume;
+            return put_array(&volume, present, sizeof(AudioObjectID), inSize, outSize, out);
           }
           static const AudioObjectID source = kObjSource;
           return put_array(&source, input && present, sizeof(AudioObjectID), inSize, outSize, out);
@@ -614,6 +777,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 #if !IDROID_AUDIO_MAC
     case kObjActuatorStream:
     case kObjMic:
+    case kObjHeadphonesStream:
 #endif
       switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
@@ -628,6 +792,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 #else
           PUT(UInt32, input ? kAudioStreamTerminalTypeMicrophone :
                       index == kActuator ? kAudioStreamTerminalTypeUnknown :
+                      headphones ? kAudioStreamTerminalTypeHeadphones :
                       tv ? kAudioStreamTerminalTypeHDMI : kAudioStreamTerminalTypeSpeaker);
 #endif
         case kAudioStreamPropertyStartingChannel: PUT(UInt32, 1);
@@ -715,9 +880,12 @@ static bool settable(AudioObjectID object, AudioObjectPropertySelector selector)
 #else
   if ((object == kObjInput || object == kObjMic) && !mic_available()) return false;
   if (is_apple_tv() && (object == kObjActuator || object == kObjActuatorStream)) return false;
-  if (object == kObjDevice || object == kObjActuator || object == kObjInput)
+  if (is_apple_tv() && headphones_object(object)) return false;
+  if (object == kObjHeadphonesVolume)
+    return selector == kAudioLevelControlPropertyScalarValue || selector == kAudioLevelControlPropertyDecibelValue;
+  if (object == kObjDevice || object == kObjActuator || object == kObjInput || object == kObjHeadphones)
     return selector == kAudioDevicePropertyNominalSampleRate;
-  if (object == kObjStream || object == kObjActuatorStream || object == kObjMic)
+  if (object == kObjStream || object == kObjActuatorStream || object == kObjMic || object == kObjHeadphonesStream)
     return selector == kAudioStreamPropertyIsActive || selector == kAudioStreamPropertyVirtualFormat ||
            selector == kAudioStreamPropertyPhysicalFormat;
 #endif
@@ -762,14 +930,16 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef driver, AudioObjec
 static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
                                     const AudioObjectPropertyAddress* address, UInt32 qualifierSize,
                                     const void* qualifier, UInt32* outDataSize) {
-  return property(object, address, qualifierSize, qualifier, 0, outDataSize, NULL);
+  OSStatus err = property(object, address, qualifierSize, qualifier, 0, outDataSize, NULL);
+  return err;
 }
 
 static OSStatus GetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
                                 const AudioObjectPropertyAddress* address, UInt32 qualifierSize, const void* qualifier,
                                 UInt32 inDataSize, UInt32* outDataSize, void* outData) {
   if (!outData) return kAudioHardwareIllegalOperationError;
-  return property(object, address, qualifierSize, qualifier, inDataSize, outDataSize, outData);
+  OSStatus err = property(object, address, qualifierSize, qualifier, inDataSize, outDataSize, outData);
+  return err;
 }
 
 static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
@@ -823,6 +993,23 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       if (prev != muted) notify_mute_changed();
       return kAudioHardwareNoError;
     }
+#else
+    case kAudioLevelControlPropertyScalarValue:
+    case kAudioLevelControlPropertyDecibelValue: {
+      if (inDataSize != sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+      float db = *(const Float32*)inData;
+      if (address->mSelector == kAudioLevelControlPropertyScalarValue) db = headphones_db(db);
+      if (!(db > kHeadphonesMinDB)) db = kHeadphonesMinDB;
+      if (db > 0) db = 0;
+      atomic_store(&gHeadphonesDB, db);
+      headphones_report();
+      static const AudioObjectPropertyAddress changed[2] = {
+          {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+          {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+      };
+      gHost->PropertiesChanged(gHost, kObjHeadphonesVolume, 2, changed);
+      return kAudioHardwareNoError;
+    }
 #endif
     default: {  // the stream's format: there is one
       if (inDataSize != sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
@@ -831,7 +1018,8 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       const AudioStreamBasicDescription* own = &kFormat;
 #else
       const AudioStreamBasicDescription* own =
-          object == kObjMic ? &kStereoFormat : object == kObjActuatorStream ? &kActuatorFormat : speaker_format();
+          object == kObjMic ? &kStereoFormat : object == kObjActuatorStream ? &kActuatorFormat :
+          object == kObjHeadphonesStream ? headphones_format() : speaker_format();
 #endif
       bool same = f->mSampleRate == own->mSampleRate && f->mFormatID == own->mFormatID &&
                   f->mFormatFlags == own->mFormatFlags && f->mChannelsPerFrame == own->mChannelsPerFrame &&
@@ -859,6 +1047,7 @@ static ULONG Release(void* driver) {
   pthread_mutex_unlock(&gLock);
   return n;
 }
+
 
 static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef host) {
   gHost = host;
@@ -947,6 +1136,7 @@ static int device_index(AudioObjectID device) {
 #else
   if (device == kObjInput) return mic_available() ? kInput : -1;
   if (device == kObjActuator) return is_apple_tv() ? -1 : kActuator;
+  if (device == kObjHeadphones) return is_apple_tv() ? -1 : kHeadphones;
   return device == kObjDevice ? kSpeaker : -1;
 #endif
 }
@@ -964,6 +1154,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device,
       char stale[4096];
       for (int j = 0; j < 16 && read(gMic, stale, sizeof stale) > 0; ++j) {}
     }
+    if (i == kHeadphones) atomic_store(&gHeadphonesRunning, true);
     if (i == kActuator) haptic_open();  // anew: the app that was there may be gone, or back
 #endif
   }
@@ -979,6 +1170,9 @@ static OSStatus StopIO(AudioServerPlugInDriverRef driver, AudioObjectID device, 
   pthread_mutex_lock(&gLock);
   if (gIOClients[i]) --gIOClients[i];
   UInt32 n = gIOClients[i];
+#if !IDROID_AUDIO_MAC
+  if (i == kHeadphones && !n) atomic_store(&gHeadphonesRunning, false);
+#endif
   pthread_mutex_unlock(&gLock);
   os_log(gLog, "device %u: IO stopped (client %u, %u running)", device, client, n);
   return kAudioHardwareNoError;
@@ -1055,8 +1249,19 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
     return kAudioHardwareNoError;
   }
 #endif
+#if !IDROID_AUDIO_MAC
+  if (stream == kObjHeadphonesStream) {
+    if (gSpeaker >= 0 && mainBuffer && frames)
+      write(gSpeaker, mainBuffer, (size_t)frames * headphones_format()->mBytesPerFrame);
+    return kAudioHardwareNoError;
+  }
+#endif
   if (stream != kObjStream) return kAudioHardwareNoError;
   if (gSpeaker < 0) return kAudioHardwareNoError;
+#if !IDROID_AUDIO_MAC
+  // The link has room for one: a sound iOS plays on both, such as an alarm, is not sent twice.
+  if (atomic_load(&gHeadphonesRunning)) return kAudioHardwareNoError;
+#endif
 #if IDROID_AUDIO_MAC
   if (atomic_load(&gMuted) || !mainBuffer || frames == 0) return kAudioHardwareNoError;
   const Float32* src = (const Float32*)mainBuffer;

@@ -196,7 +196,7 @@ final class AudioLink {
     // Hold the same lock when detaching a track, so callbacks never race release().
     void devicesChanged(Context context) {
         if (!running) return;
-        AudioDeviceInfo device = GamepadAudio.headset(context);
+        AudioDeviceInfo device = Headphones.output(context);
         synchronized (this) {
             if (!running) return;
             headset = device;

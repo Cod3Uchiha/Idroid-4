@@ -18,18 +18,22 @@ import java.util.concurrent.LinkedBlockingQueue;
  */
 final class VolumeLink {
     private static final int MAGIC = 0x4C564449;  // 'IDVL'
+    private static final int HEADPHONES = 0x50484449;  // 'IDHP': the level of headphones, in decibels
     private static final int REPLAY = 0x52564449;  // 'IDVR': the level from before the link went
 
     interface Listener {
         /** iOS's volume, 0..1, and whether it is a replay of the level from before the link
          *  went (which is not an update: it may be older than the phone's own). */
         void onVolume(float volume, boolean replay);
+
+        /** iOS set the level of its headphones, in decibels. */
+        default void onHeadphones(float db) { }
     }
 
     private final String path;  // ikernel's socket, in this app's files directory
     private final Listener listener;
     private final Runnable onConnected;  // optional: the answer said before a record is read
-    private final LinkedBlockingQueue<Float> outgoing = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<Long> outgoing = new LinkedBlockingQueue<>();
     private volatile boolean running = true;
     private volatile LocalSocket socket;
     private volatile Thread writer;
@@ -47,7 +51,16 @@ final class VolumeLink {
 
     /** The phone's media volume, 0..1: iOS's own follows it. */
     void set(float volume) {
-        outgoing.offer(volume);
+        send(MAGIC, volume);
+    }
+
+    /** Headphones on this device and their level in decibels, or Headphones.NONE. */
+    void headphones(float db) {
+        send(HEADPHONES, db);
+    }
+
+    private void send(int magic, float value) {
+        outgoing.offer((long) Float.floatToRawIntBits(value) << 32 | magic);  // as it goes out
     }
 
     void start() {
@@ -89,6 +102,7 @@ final class VolumeLink {
                     float volume = b.getFloat();
                     if (magic == MAGIC) listener.onVolume(volume, false);
                     else if (magic == REPLAY) listener.onVolume(volume, true);
+                    else if (magic == HEADPHONES) listener.onHeadphones(volume);
                 }
             } catch (IOException e) {
                 // Not up yet, or gone: try again.
@@ -112,10 +126,10 @@ final class VolumeLink {
         try {
             OutputStream out = s.getOutputStream();
             while (running && socket == s) {
-                Float v = outgoing.take();
+                long record = outgoing.take();
                 if (!running || socket != s) break;
                 java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                b.putInt(MAGIC).putFloat(v);
+                b.putLong(record);
                 out.write(b.array());
                 out.flush();
             }
