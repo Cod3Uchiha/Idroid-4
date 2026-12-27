@@ -784,10 +784,10 @@ static void check_suspend_signal_rate() {
         "callers waiting for one thread do not each send it a signal every 2 ms");
 }
 
-// A caller that is itself to end (exec, thread_terminate) does not wait on for another thread, and
-// takes back its own suspend only: not a newer one, made after the thread was resumed meanwhile.
-// thread_get_state and a thread_terminate that fails do the same with theirs. A second caller then
-// still gets the thread to stop.
+// A caller that is itself to end (exec, thread_terminate) does not wait on for another thread. Its
+// suspend stays, as in XNU, and a second caller still gets the thread to stop. The holds of
+// thread_get_state and thread_terminate are not the guest's suspends: thread_resume does not take
+// them, thread_info does not count them, and as they go they leave the guest's alone.
 static void check_ending_suspender() {
   constexpr uint32_t kPort = 0x5c09;
   static std::atomic<ThreadHost*> target;
@@ -837,73 +837,101 @@ static void check_ending_suspender() {
       fatal("create_host_thread");
   };
   auto count = [] { return __atomic_load_n(&target.load()->suspend_count, __ATOMIC_SEQ_CST); };
+  auto reach = [&](int32_t n) {
+    for (int i = 0; i < 3000 && count() != n; ++i) usleep(1000);
+  };
   auto end = [](Caller& c) {
     __atomic_store_n(&c.th.load()->terminating, 1, __ATOMIC_SEQ_CST);
-    for (int i = 0; i < 1000 && c.answer.load() < 0; ++i) usleep(2000);
-    check(c.answer.load() == 5, "thread_suspend gives up when its caller is to end");
     pthread_join(c.t, nullptr);
+    check(c.answer.load() == 5, "a call stops waiting for a thread when its caller is to end");
   };
-
-  Caller undone, old, fresh, first, second;
-  start(undone);
-  while (count() != 1) usleep(1000);
-  check(thread_resume_port(kPort) == 0 && count() == 0, "another thread resumes the thread meanwhile");
-  end(undone);
-  check(count() == 0, "a suspend already undone is not taken back again");
-  __atomic_store_n(&target.load()->suspend_count, 0, __ATOMIC_SEQ_CST);
-
-  start(old);
-  while (count() != 1) usleep(1000);
-  thread_resume_port(kPort);
-  start(fresh);
-  while (count() != 1) usleep(1000);
-  end(old);
-  check(count() == 1, "a caller that gives up leaves a newer suspend alone");
-  end(fresh);
-  check(count() == 0, "the newer suspend's own caller takes it back");
-  __atomic_store_n(&target.load()->suspend_count, 0, __ATOMIC_SEQ_CST);
-
-  start(first);
-  while (count() != 1) usleep(1000);
-  start(second);
-  while (count() != 2) usleep(1000);
-  end(first);
-  check(count() == 1, "the caller that gives up takes back its own suspend");
-  step = 1;
-  pthread_join(second.t, nullptr);
-  check(signalled.load() == 1 && second.answer.load() == 0,
-        "the second caller stops the thread when the first has given up");
-
-  // The same with the suspends of thread_get_state (which succeeds) and thread_terminate (which
-  // fails, as the thread does not end within its second).
+  auto resumes = [] {
+    int n = 0;
+    while (thread_resume_port(kPort) == 0) ++n;
+    return n;
+  };
   auto stands = [](int32_t in_call) {
     __atomic_store_n(&target.load()->call_state, in_call, __ATOMIC_SEQ_CST);
   };
-  for (const bool state : {true, false}) {
+  auto get_state = [] {
+    uint32_t st[68] = {}, n = 68;
+    return thread_get_state_port(kPort, 6, st, &n);
+  };
+
+  Caller undone, first, second;
+  start(undone);
+  reach(1);
+  check(thread_resume_port(kPort) == 0, "another thread resumes the thread meanwhile");
+  pthread_join(undone.t, nullptr);
+  check(undone.answer.load() == 0 && count() == 0, "thread_suspend does not wait for a thread resumed meanwhile");
+
+  start(first);
+  reach(1);
+  start(second);
+  reach(2);
+  end(first);
+  check(count() == 2, "the suspend of a caller that is to end stays");
+  step = 1;
+  pthread_join(second.t, nullptr);
+  check(signalled.load() == 1 && second.answer.load() == 0,
+        "the second caller stops the thread when the first waits no more");
+  check(resumes() == 2 && count() == 0, "a thread is resumed as often as it was suspended");
+
+  // thread_get_state, which succeeds or whose caller is to end, and a thread_terminate that fails,
+  // as the thread does not end within its second.
+  enum { kState, kStateEnds, kTerminate };
+  for (const int kind : {kState, kStateEnds, kTerminate}) {
     stands(0);
-    __atomic_store_n(&target.load()->suspend_count, 0, __ATOMIC_SEQ_CST);
-    Caller other, newer;
-    if (state)
-      other.call = [] {
-        uint32_t st[68] = {}, n = 68;
-        return thread_get_state_port(kPort, 6, st, &n);
-      };
+    Caller hold, newer;
+    if (kind == kTerminate)
+      hold.call = [] { return thread_terminate_port(kPort); };
     else
-      other.call = [] { return thread_terminate_port(kPort); };
-    start(other);
-    while (count() != 1) usleep(1000);
-    thread_resume_port(kPort);
+      hold.call = get_state;
+    start(hold);
+    reach(1);
+    uint32_t info[10] = {}, n = 10;
+    check(thread_info_port(kPort, 3, info, &n) == 0 && info[8] == 0, "thread_info does not count ikernel's hold");
+    check(thread_resume_port(kPort) == 5 && count() == 1, "thread_resume does not take ikernel's hold");
     start(newer);
-    while (count() != 1) usleep(1000);
-    if (state) stands(1);
-    pthread_join(other.t, nullptr);
+    reach(2);
+    if (kind == kState) stands(1);
+    if (kind == kStateEnds) end(hold);
+    else pthread_join(hold.t, nullptr);
     stands(1);
     pthread_join(newer.t, nullptr);
-    check(other.answer.load() == (state ? 0 : 5) && newer.answer.load() == 0 && count() == 1,
-          state ? "thread_get_state leaves a newer suspend alone"
-                : "a thread_terminate that fails leaves a newer suspend alone");
+    check(hold.answer.load() == (kind == kState ? 0 : 5) && newer.answer.load() == 0 && count() == 1,
+          kind == kTerminate ? "a thread_terminate that fails leaves the guest's suspend alone"
+                             : "thread_get_state leaves the guest's suspend alone");
+    check(resumes() == 1 && count() == 0, "one thread_resume undoes the one suspend");
   }
-  __atomic_store_n(&target.load()->suspend_count, 0, __ATOMIC_SEQ_CST);
+
+  // Suspended, resumed while thread_get_state holds the thread, and suspended anew; then the first
+  // caller is to end.
+  stands(0);
+  Caller old, state, fresh;
+  state.call = get_state;
+  start(old);
+  reach(1);
+  start(state);
+  reach(2);
+  check(thread_resume_port(kPort) == 0, "a suspended thread that ikernel holds too can be resumed");
+  start(fresh);
+  reach(2);
+  end(old);
+  stands(1);
+  pthread_join(state.t, nullptr);
+  pthread_join(fresh.t, nullptr);
+  check(state.answer.load() == 0 && fresh.answer.load() == 0 && count() == 1,
+        "a suspend made while thread_get_state holds the thread outlives an older caller's end");
+  check(resumes() == 1 && count() == 0, "and one thread_resume undoes it");
+
+  // Forked while thread_get_state holds it and another thread has suspended it.
+  __atomic_store_n(&target.load()->suspend_count, 2, __ATOMIC_SEQ_CST);
+  target.load()->suspend_holds = 1;
+  guest_signals_on_fork(target.load());
+  check(count() == 0, "a forked child's thread is not suspended");
+  check(thread_suspend_port(kPort) == 0 && resumes() == 1 && count() == 0,
+        "a forked child's thread is resumed as often as it was suspended");
   step = 2;
   pthread_join(t, nullptr);
   ipc::owned_thread = was;
@@ -1668,6 +1696,7 @@ int main() {
     check(thread_terminate_port(PeerState::kPort) == 37, "a second thread_terminate is KERN_TERMINATED");
     __atomic_store_n(&self->terminating, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&self->suspend_count, self_count, __ATOMIC_SEQ_CST);
+    self->suspend_holds = 0;
     // A pthread's thread (bsdthread_create's, a workqueue thread's) is refused, as XNU does.
     ipc::remap_from = ipc::remap_to = 0;
     ipc::owned_thread = PeerState::kPort;

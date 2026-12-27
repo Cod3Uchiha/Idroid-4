@@ -705,18 +705,30 @@ void wait_task_hold() {
   }
 }
 
-int thread_resume_locked(ThreadHost* th);
-
 namespace {
 
-// Takes back a suspend of ikernel's own, or one that failed, made when `suspend_zeros` was `zeros`.
-// If thread_resume calls have brought the count to 0 since, that suspend is gone, and what the count
-// holds now is other callers'. In XNU this cannot arise: thread_suspend never takes its suspend
-// back, and thread_get_state's is in a count that thread_resume does not touch.
-// Caller must hold RetiredHold, and have held it as it read `zeros` and raised the count.
-void take_back_suspend(ThreadHost* th, uint32_t zeros) {
-  if (th->suspend_zeros == zeros) thread_resume_locked(th);
+// Lowers suspend_count, and lets the thread go on at 0. Caller must hold RetiredHold: without it
+// the count only rises.
+void lower_suspend_count(ThreadHost* th) {
+  if (__atomic_fetch_sub(&th->suspend_count, 1, __ATOMIC_SEQ_CST) == 1)
+    futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
 }
+
+// ikernel's own holds, as XNU's thread_hold and thread_release: they are in suspend_count beside
+// the guest's suspends, and thread_resume does not take them. Caller must hold RetiredHold.
+// thread_hold returns whether the thread was not held before.
+bool thread_hold(ThreadHost* th) {
+  ++th->suspend_holds;
+  return __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) == 0;
+}
+
+void thread_release(ThreadHost* th) {
+  --th->suspend_holds;
+  lower_suspend_count(th);
+}
+
+// The guest's own suspends (XNU's user_stop_count). Caller must hold RetiredHold.
+int32_t guest_suspends(ThreadHost* th) { return load(&th->suspend_count) - th->suspend_holds; }
 
 // Waits for a peer thread whose `suspend_count` was just incremented to reach
 // a stopped state (`stopped != 0` or `call_state == 2`), revalidating `(th, tid)` under
@@ -726,16 +738,17 @@ void take_back_suspend(ThreadHost* th, uint32_t zeros) {
 // once 100 ms are over; the others only every 100 ms, should the first give up: a thread caught
 // in ikernel's own code goes on between two signals, and on few CPUs it would not if every
 // waiting caller sent as many.
-// `zeros`: suspend_zeros as the caller raised the count.
-// XNU waits as long as it takes. A page fault can take seconds when memory is short, so this
-// gives up only after 10 s, or when the caller itself is to end (exec waits 4 s for it).
-int wait_thread_suspended(ThreadHost* th, int32_t tid, bool first, uint32_t zeros, bool fail_if_gone) {
+// XNU has no time limit: it waits until the thread is off its CPU. Here the thread must first reach
+// a place where it can stand, and a page fault on the way can take seconds when memory is short.
+// The wait ends early if the thread has been resumed meanwhile, with 0, and if the caller itself is
+// to end (exec waits 4 s for it), with 5. The guest's suspend stays then, as in XNU.
+int wait_thread_suspended(ThreadHost* th, int32_t tid, bool first, bool fail_if_gone) {
   auto gone = [&] { return !live_has(th) || th->host_tid != tid; };
-  for (int tries = 0; tries < 5000 && !thread_ending(); ++tries) {
+  for (int tries = 0; !thread_ending(); ++tries) {
     {
       RetiredHold h;
       if (gone()) return fail_if_gone ? 4 : 0;
-      if (load(&th->stopped)) return 0;
+      if (load(&th->stopped) || load(&th->suspend_count) == 0) return 0;
       int32_t in = 1;
       if (__atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
           in == 2)
@@ -746,13 +759,8 @@ int wait_thread_suspended(ThreadHost* th, int32_t tid, bool first, uint32_t zero
     }
     struct timespec ts = {0, 2 * 1000 * 1000};
     futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
+    if (tries == 5000) logf("ikernel: thread_suspend: thread %d has not stopped in 10 seconds", tid);
   }
-  {
-    RetiredHold h;
-    if (gone()) return fail_if_gone ? 4 : 0;
-    take_back_suspend(th, zeros);
-  }
-  logf("ikernel: thread_suspend: thread %d did not stop", tid);
   return 5;  // KERN_FAILURE
 }
 
@@ -762,7 +770,6 @@ int thread_suspend_port(uint32_t port) {
   ThreadHost* th = nullptr;
   int32_t tid = 0;
   bool first = false;
-  uint32_t zeros = 0;
   {
     RetiredHold h;
     th = live_find_locked(port);
@@ -775,8 +782,7 @@ int thread_suspend_port(uint32_t port) {
       }
       // Suspended already or not, it may still be on its way to a stop: XNU's thread_suspend
       // returns once the thread stands (thread_wait), for every caller.
-      first = __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) <= 0;
-      zeros = th->suspend_zeros;
+      first = __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) == 0;
       tid = th->host_tid;
     }
   }
@@ -784,13 +790,12 @@ int thread_suspend_port(uint32_t port) {
     logf("ikernel: thread_suspend: no thread of port %#x", port);
     return 4;  // KERN_INVALID_ARGUMENT
   }
-  return wait_thread_suspended(th, tid, first, zeros, /*fail_if_gone=*/false);
+  return wait_thread_suspended(th, tid, first, /*fail_if_gone=*/false);
 }
 
 int thread_terminate_port(uint32_t port) {
   ThreadHost* th;
   int32_t tid;
-  uint32_t zeros;
   {
     // Held while the block is looked at: a thread that ends meanwhile keeps its block (no new
     // thread takes it over), so the request is the thread's that the port names.
@@ -803,9 +808,8 @@ int thread_terminate_port(uint32_t port) {
     if (!__atomic_compare_exchange_n(&th->terminating, &none, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
       return 37;  // KERN_TERMINATED
     // Where a suspended thread would stand, it ends instead (one parked already, now).
-    __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+    thread_hold(th);
     futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
-    zeros = th->suspend_zeros;
     tid = th->host_tid;
   }
   if (th == g_tls_th) return 0;  // ends as this call returns
@@ -832,7 +836,7 @@ int thread_terminate_port(uint32_t port) {
     int32_t asked = 1;
     if (__atomic_compare_exchange_n(&th->terminating, &asked, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
       // Taken back: a wait it is in did not end when interrupted. The thread goes on as before.
-      take_back_suspend(th, zeros);
+      thread_release(th);
       logf("ikernel: thread_terminate: thread %d did not stop in a second", tid);
       return 5;  // KERN_FAILURE
     }
@@ -869,7 +873,7 @@ bool stop_exec_siblings() {
     alone = false;
     int32_t none = 0;
     if (__atomic_compare_exchange_n(&th->terminating, &none, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-      __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+      thread_hold(th);
       futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
     }
     if (load(&th->terminating) == 2) continue;
@@ -880,34 +884,17 @@ bool stop_exec_siblings() {
   return alone;
 }
 
-int thread_resume_locked(ThreadHost* th) {
-  for (int32_t c = load(&th->suspend_count);;) {
-    if (c <= 0) return 5;  // KERN_FAILURE: not suspended
-    if (c == 1) {
-      // Serialize the final startup resume with peer thread_set_mach_voucher so
-      // peer voucher eligibility closes before thread_resume returns to its caller.
-      while (__atomic_exchange_n(&th->startup_lock, 1, __ATOMIC_ACQUIRE) != 0) sched_yield();
-      const bool resumed = __atomic_compare_exchange_n(&th->suspend_count, &c, 0, false,
-                                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-      if (resumed) {
-        ++th->suspend_zeros;
-        __atomic_store_n(&th->unstarted, 0, __ATOMIC_RELEASE);
-      }
-      __atomic_store_n(&th->startup_lock, 0, __ATOMIC_RELEASE);
-      if (!resumed) continue;
-      futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
-      return 0;
-    }
-    if (__atomic_compare_exchange_n(&th->suspend_count, &c, c - 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-      return 0;
-  }
-}
-
 int thread_resume_port(uint32_t port) {
   RetiredHold h;
   ThreadHost* th = live_find_locked(port);
   if (!th) return 4;
-  return thread_resume_locked(th);
+  const int32_t suspends = guest_suspends(th);
+  if (suspends <= 0) return 5;  // KERN_FAILURE: not suspended
+  // Serialize the final startup resume with peer thread_set_mach_voucher so
+  // peer voucher eligibility closes before thread_resume returns to its caller.
+  if (suspends == 1) thread_mark_started(th);
+  lower_suspend_count(th);
+  return 0;
 }
 
 static void wait_cancel_wake(uint32_t* cancel_flags, uint32_t expected) {
@@ -1042,7 +1029,6 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   ThreadHost* target_th = nullptr;
   int32_t target_tid = 0;
   bool first = false;
-  uint32_t zeros = 0;
   {
     RetiredHold h;
     ThreadHost* th = live_find_locked(port);
@@ -1073,8 +1059,7 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
       // Acquire the temporary suspend on this exact (ThreadHost*, host_tid) during the first
       // locked lookup so a concurrent port rebind can never substitute another thread.
       // A thread someone else is suspending may not stand yet, so it is waited for too.
-      first = __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) <= 0;
-      zeros = th->suspend_zeros;
+      first = thread_hold(th);
       target_th = th;
       target_tid = th->host_tid;
     }
@@ -1090,12 +1075,11 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   uint32_t written = 0;
   int rc;
   do {
-    int sr = wait_thread_suspended(target_th, target_tid, first, zeros, /*fail_if_gone=*/true);
-    if (sr != 0) return sr == 4 ? 4 : 5;
+    const int sr = wait_thread_suspended(target_th, target_tid, first, /*fail_if_gone=*/true);
     RetiredHold h;
     if (!live_has(target_th) || target_th->host_tid != target_tid) return 4;
-    rc = copy_state(target_th, false, &written);
-    if (rc != kNoFrame) take_back_suspend(target_th, zeros);
+    rc = sr != 0 ? sr : copy_state(target_th, false, &written);
+    if (rc != kNoFrame) thread_release(target_th);
   } while (rc == kNoFrame);
   if (rc != 0) return rc;
   *count = written;
@@ -1194,7 +1178,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     self = (th == g_tls_th);
     host_tid = th->host_tid;
     tsd = __atomic_load_n(&th->tsd, __ATOMIC_RELAXED);
-    susp = load(&th->suspend_count);
+    susp = guest_suspends(th);
   }
 
   if (flavor == 4) {  // THREAD_IDENTIFIER_INFO (6 words)
@@ -1386,7 +1370,7 @@ ThreadHost* thread_prepare() {
   asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
   th->host_tpidr = tpidr;
   th->host_tid = static_cast<int32_t>(gettid());
-  th->suspend_count = 0;
+  th->suspend_count = th->suspend_holds = 0;
   th->terminating = 0;
   th->pthread_made = 0;
   th->stopped = 0;
@@ -2775,7 +2759,7 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->pthread_made = 0;  // the child's one thread is its main thread
     // A sibling may have begun exec around the host fork. Its stop request
     // belongs to the parent and cannot be completed in this process.
-    th->terminating = th->suspend_count = th->stopped = 0;
+    th->terminating = th->suspend_count = th->suspend_holds = th->stopped = 0;
     th->stopped_uc = nullptr;
     th->call_state = th->in_call ? 1 : 0;
     th->location_wait = nullptr;

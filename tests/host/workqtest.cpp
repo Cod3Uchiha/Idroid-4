@@ -2098,14 +2098,32 @@ bool test_stop_signal_burst() {
     while (step.load() == 0) usleep(1000);
     pthread_sigmask(SIG_UNBLOCK, &held, nullptr);
     step = 2;
+    // As in a system call: here thread_suspend finds it standing.
+    th->in_call = &th->fast_uc;
+    __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
     for (;;) pause();
   });
   t.detach();
   while (!port.load()) usleep(1000);
+  // thread_suspend waits for as long as it takes, thread_terminate gives up after a second.
+  constexpr bool kSuspend = kStop == thread_suspend_port;
+  static std::atomic<bool> answered;
+  std::thread late;
+  if (kSuspend)
+    late = std::thread([] {
+      usleep(1200000);
+      step = 1;
+      for (int i = 0; i < 1000 && !answered.load(); ++i) usleep(10000);
+      if (answered.load()) return;
+      fprintf(stderr, "stop signal burst: thread_suspend does not return, step=%d\n", step.load());
+      _exit(1);
+    });
   const int rc = kStop(port.load());
-  step = 1;
+  answered = true;
+  if (kSuspend) late.join();
+  else step = 1;
   for (int i = 0; i < 500 && step.load() != 2; ++i) usleep(10000);
-  if (rc != 5 || step.load() != 2) {
+  if (rc != (kSuspend ? 0 : 5) || step.load() != 2) {
     fprintf(stderr, "stop signal burst: rc=%d step=%d\n", rc, step.load());
     return false;
   }
