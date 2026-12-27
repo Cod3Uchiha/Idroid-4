@@ -28,7 +28,7 @@ int main(int argc, char** argv) {
     sigset_t mask;
     sigemptyset(&mask);
     sigprocmask(SIG_BLOCK, nullptr, &mask);
-    return sigismember(&mask, SIGCHLD) || sigismember(&mask, SIGTERM);
+    return sigismember(&mask, SIGCHLD) || sigismember(&mask, SIGTERM) || getpgrp() != getpid();
   }
   // Started from a thread that blocks signals, as a dispatch worker does, the child blocks none.
   sigset_t block;
@@ -41,9 +41,9 @@ int main(int argc, char** argv) {
   char* env[] = {nullptr};
   pid_t child = -1;
   int status = -1;
-  check(pkgSpawn(&child, self, nullptr, args, env) == 0 && waitpid(child, &status, 0) == child &&
-            status == 0,
-        "a spawned program starts with no signal blocked");
+  check(pkgSpawn(&child, self, nullptr, POSIX_SPAWN_SETPGROUP, args, env) == 0 &&
+            waitpid(child, &status, 0) == child && status == 0,
+        "a spawned program starts with no signal blocked, and with the caller's flags");
 
   if (failures) {
     fprintf(stderr, "pkgspawntest: %d failed\n", failures);
