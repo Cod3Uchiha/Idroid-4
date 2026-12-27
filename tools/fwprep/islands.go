@@ -3,12 +3,15 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -252,89 +255,190 @@ type islandGap struct{ lo, hi, next uint64 }
 
 type islandPatch struct {
 	off  uint64
+	orig uint32
 	word uint32
 }
 
 type fileIslandPatches struct {
 	name    string
+	uuid    [16]byte
 	patches []islandPatch
 }
 
-// Injectable hooks for failure-and-retry tests of island persistence and branch replacement.
+type islandPending struct {
+	mainUUID [16]byte
+	files    []fileIslandPatches
+}
+
+// Injectable hooks for failure-and-retry tests of island persistence, directory sync,
+// and branch replacement.
 var (
 	islandWriteFile = writeFileAtomic
+	islandSyncDir   = syncDir
 	islandApplyFile = applyIslandFile
 )
 
-func encodeIslandPending(plan []fileIslandPatches) []byte {
-	n := 12
-	for _, f := range plan {
-		n += 8 + len(f.name) + len(f.patches)*12
+func syncDir(path string) error {
+	d, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func readCacheUUID(path string) ([16]byte, error) {
+	var uuid [16]byte
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return uuid, err
+	}
+	defer f.Close()
+	var hdr [0x68]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return uuid, err
+	}
+	if !strings.HasPrefix(string(hdr[:7]), "dyld_v1") {
+		return uuid, fmt.Errorf("%s: not a dyld shared cache", filepath.Base(path))
+	}
+	copy(uuid[:], hdr[0x58:0x68])
+	return uuid, nil
+}
+
+func encodeIslandPending(pending islandPending) []byte {
+	n := 28
+	for _, f := range pending.files {
+		n += 24 + len(f.name) + len(f.patches)*16
 	}
 	out := make([]byte, 0, n)
 	out = append(out, islandPendingMagic...)
 	out = le.AppendUint32(out, islandPendingVer)
-	out = le.AppendUint32(out, uint32(len(plan)))
-	for _, f := range plan {
+	out = append(out, pending.mainUUID[:]...)
+	out = le.AppendUint32(out, uint32(len(pending.files)))
+	for _, f := range pending.files {
 		out = le.AppendUint32(out, uint32(len(f.name)))
 		out = append(out, f.name...)
+		out = append(out, f.uuid[:]...)
 		out = le.AppendUint32(out, uint32(len(f.patches)))
 		for _, p := range f.patches {
 			out = le.AppendUint64(out, p.off)
+			out = le.AppendUint32(out, p.orig)
 			out = le.AppendUint32(out, p.word)
 		}
 	}
 	return out
 }
 
-func readIslandPending(path string) ([]fileIslandPatches, error) {
+func readIslandPending(path string) (islandPending, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return islandPending{}, err
 	}
-	if len(b) < 12 || string(b[:4]) != islandPendingMagic || le.Uint32(b[4:]) != islandPendingVer {
-		return nil, errors.New("corrupt pending island patch journal")
+	if len(b) < 28 || string(b[:4]) != islandPendingMagic || le.Uint32(b[4:]) != islandPendingVer {
+		return islandPending{}, errors.New("corrupt pending island patch journal")
 	}
-	nfiles := le.Uint32(b[8:])
-	pos := 12
-	plan := make([]fileIslandPatches, 0, nfiles)
+	var pending islandPending
+	copy(pending.mainUUID[:], b[8:24])
+	nfiles := le.Uint32(b[24:])
+	pos := 28
+	// Each file entry needs at least 4 (nameLen) + 1 (name) + 16 (uuid) + 4 (npatches) bytes.
+	if uint64(nfiles) > uint64(len(b)-pos)/25 {
+		return islandPending{}, errors.New("truncated pending island patch journal")
+	}
+	pending.files = make([]fileIslandPatches, 0, nfiles)
 	for i := uint32(0); i < nfiles; i++ {
 		if len(b)-pos < 4 {
-			return nil, errors.New("truncated pending island patch journal")
+			return islandPending{}, errors.New("truncated pending island patch journal")
 		}
 		nameLen := int(le.Uint32(b[pos:]))
 		pos += 4
-		if nameLen <= 0 || len(b)-pos < nameLen+4 {
-			return nil, errors.New("truncated pending island patch journal")
+		if nameLen <= 0 || len(b)-pos < nameLen+20 {
+			return islandPending{}, errors.New("truncated pending island patch journal")
 		}
 		name := string(b[pos : pos+nameLen])
 		pos += nameLen
-		if !cacheFileName.MatchString(name) {
-			return nil, fmt.Errorf("invalid cache file %q in pending island journal", name)
+		if !isCacheFamilyFile(name, "dyld_shared_cache_arm64e_x1") {
+			return islandPending{}, fmt.Errorf("invalid cache file %q in pending island journal", name)
 		}
+		var fileUUID [16]byte
+		copy(fileUUID[:], b[pos:pos+16])
+		pos += 16
 		npatches := int(le.Uint32(b[pos:]))
 		pos += 4
-		if npatches < 0 || npatches > (len(b)-pos)/12 {
-			return nil, errors.New("truncated pending island patch journal")
+		if npatches < 0 || npatches > (len(b)-pos)/16 {
+			return islandPending{}, errors.New("truncated pending island patch journal")
 		}
 		patches := make([]islandPatch, npatches)
 		for j := 0; j < npatches; j++ {
 			patches[j] = islandPatch{
 				off:  le.Uint64(b[pos:]),
-				word: le.Uint32(b[pos+8:]),
+				orig: le.Uint32(b[pos+8:]),
+				word: le.Uint32(b[pos+12:]),
 			}
-			pos += 12
+			pos += 16
 		}
-		plan = append(plan, fileIslandPatches{name: name, patches: patches})
+		pending.files = append(pending.files, fileIslandPatches{name: name, uuid: fileUUID, patches: patches})
 	}
 	if pos != len(b) {
-		return nil, errors.New("trailing bytes in pending island patch journal")
+		return islandPending{}, errors.New("trailing bytes in pending island patch journal")
 	}
-	return plan, nil
+	return pending, nil
+}
+
+// validateIslandPending checks that the main cache UUID, every affected cache file's UUID,
+// and every recorded patch site match the pending journal before any replay write occurs.
+func validateIslandPending(dir, mainPath string, pending islandPending) error {
+	gotMain, err := readCacheUUID(mainPath)
+	if err != nil {
+		return fmt.Errorf("stale %s: cannot verify %s: %w", islandPendingFile, filepath.Base(mainPath), err)
+	}
+	if gotMain != pending.mainUUID {
+		return fmt.Errorf("stale %s: %s UUID %x does not match pending journal %x",
+			islandPendingFile, filepath.Base(mainPath), gotMain, pending.mainUUID)
+	}
+	for _, f := range pending.files {
+		p := filepath.Join(dir, f.name)
+		checked := false
+		err := mapFileReadOnly(p, func(b []byte) error {
+			checked = true
+			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
+				return fmt.Errorf("stale %s: %s is not a dyld shared cache", islandPendingFile, f.name)
+			}
+			if !bytes.Equal(b[0x58:0x68], f.uuid[:]) {
+				return fmt.Errorf("stale %s: %s UUID %x does not match pending journal %x",
+					islandPendingFile, f.name, b[0x58:0x68], f.uuid)
+			}
+			for _, patch := range f.patches {
+				if patch.off > uint64(len(b)) || uint64(len(b))-patch.off < 4 {
+					return fmt.Errorf("stale %s: %s patch offset %#x out of range",
+						islandPendingFile, f.name, patch.off)
+				}
+				have := le.Uint32(b[patch.off:])
+				if have != patch.orig && have != patch.word {
+					return fmt.Errorf("stale %s: %s+%#x has %#08x, expected %#08x or %#08x",
+						islandPendingFile, f.name, patch.off, have, patch.orig, patch.word)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if !checked {
+			return fmt.Errorf("stale %s: %s is too small to be a dyld shared cache", islandPendingFile, f.name)
+		}
+	}
+	return nil
 }
 
 func applyIslandFile(path string, patches []islandPatch) error {
-	return mapFile(path, func(b []byte) error {
+	applied := false
+	err := mapFile(path, func(b []byte) error {
+		applied = true
 		for _, p := range patches {
 			if p.off > uint64(len(b)) || uint64(len(b))-p.off < 4 {
 				return fmt.Errorf("patch offset %#x out of range", p.off)
@@ -343,6 +447,13 @@ func applyIslandFile(path string, patches []islandPatch) error {
 		}
 		return unix.Msync(b, unix.MS_SYNC)
 	})
+	if err != nil {
+		return err
+	}
+	if !applied {
+		return fmt.Errorf("file is too small to be a dyld shared cache")
+	}
+	return nil
 }
 
 func applyIslandPlan(dir string, plan []fileIslandPatches) error {
@@ -358,13 +469,16 @@ func applyIslandPlan(dir string, plan []fileIslandPatches) error {
 // islands is not there yet (cloneCache removes it with the files it replaces). Only instruction
 // sections are looked at, and not corecrypto's.
 //
-// Islands are persisted before any cache instruction is replaced with a branch:
-//  1. Scan cache files read-only and collect every replacement and island body.
-//  2. Persist the pending replacement plan and the complete islands file atomically.
-//  3. Apply the branches/NOPs to the cache files and msync them, then remove the pending plan.
+// Islands are durably published before any cache instruction is replaced with a branch:
+//  1. Scan cache files read-only and collect every replacement, UUID, and island body.
+//  2. Persist the pending replacement journal (with cache UUIDs and original words) and sync dir,
+//     then persist the complete islands file and sync dir again.
+//  3. Apply the branches/NOPs to the cache files and msync them, then remove the pending journal
+//     and sync dir.
 //
 // If step 2 fails, no cache file has been modified. If step 3 is interrupted, both the islands
-// file and the pending plan remain on disk so the next run replays and finishes the replacements.
+// file and the pending journal remain durably on disk so the next run validates the cache UUIDs
+// and replays the remaining replacements.
 func islandCSSC(dir string) error {
 	main := mainCacheFile(dir)
 	if !strings.HasSuffix(main, "_x1") {
@@ -376,17 +490,23 @@ func islandCSSC(dir string) error {
 		if !fileExists(pendingPath) {
 			return nil
 		}
-		plan, err := readIslandPending(pendingPath)
+		pending, err := readIslandPending(pendingPath)
 		if err != nil {
 			return fmt.Errorf("%s: %w", islandPendingFile, err)
 		}
-		if err := applyIslandPlan(dir, plan); err != nil {
+		if err := validateIslandPending(dir, main, pending); err != nil {
+			return err
+		}
+		if err := islandSyncDir(dir); err != nil {
+			return err
+		}
+		if err := applyIslandPlan(dir, pending.files); err != nil {
 			return err
 		}
 		if err := os.Remove(pendingPath); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		return nil
+		return islandSyncDir(dir)
 	}
 	if err := os.Remove(pendingPath); err != nil && !os.IsNotExist(err) {
 		return err
@@ -399,6 +519,9 @@ func islandCSSC(dir string) error {
 	sort.Strings(all)
 	var files []string
 	var maps []mapping
+	var mainUUID [16]byte
+	mainSeen := false
+	fileUUIDs := map[string][16]byte{}
 	var base, regionEnd, dynLo, dynHi uint64
 	for _, p := range all {
 		if !isCacheFamilyFile(filepath.Base(p), mainBase) {
@@ -414,14 +537,19 @@ func islandCSSC(dir string) error {
 			if err != nil {
 				return err
 			}
+			var u [16]byte
+			copy(u[:], b[0x58:0x68])
 			if p == main {
 				if len(m) == 0 {
 					return fmt.Errorf("%s: empty mapping table", filepath.Base(p))
 				}
+				mainSeen = true
+				mainUUID = u
 				base = m[0].addr
 				regionEnd = base + le.Uint64(b[0xE8:])
 				dynLo, dynHi = base+le.Uint64(b[0x1F0:]), base+le.Uint64(b[0x1F0:])+le.Uint64(b[0x1F8:])
 			}
+			fileUUIDs[p] = u
 			maps = append(maps, m...)
 			files = append(files, p)
 			return nil
@@ -429,6 +557,9 @@ func islandCSSC(dir string) error {
 		if err != nil {
 			return err
 		}
+	}
+	if !mainSeen {
+		return nil
 	}
 	sort.Slice(maps, func(i, j int) bool { return maps[i].addr < maps[j].addr })
 	var gaps []*islandGap
@@ -496,7 +627,7 @@ func islandCSSC(dir string) error {
 						}
 						code, nop := islandCode(w, pc, g.next, dead)
 						if nop {
-							patches = append(patches, islandPatch{off: off, word: insnNop})
+							patches = append(patches, islandPatch{off: off, orig: w, word: insnNop})
 							nops++
 							continue
 						}
@@ -505,7 +636,7 @@ func islandCSSC(dir string) error {
 							continue
 						}
 						words[g] = append(words[g], code...)
-						patches = append(patches, islandPatch{off: off, word: branch(pc, g.next)})
+						patches = append(patches, islandPatch{off: off, orig: w, word: branch(pc, g.next)})
 						g.next += uint64(len(code)) * 4
 						made++
 					}
@@ -517,7 +648,7 @@ func islandCSSC(dir string) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 		if len(patches) > 0 {
-			plan = append(plan, fileIslandPatches{name: filepath.Base(p), patches: patches})
+			plan = append(plan, fileIslandPatches{name: filepath.Base(p), uuid: fileUUIDs[p], patches: patches})
 		}
 	}
 	// The file: a header of 0x4000 bytes (magic, mapping table at 0x200), then each used gap's
@@ -555,7 +686,12 @@ func islandCSSC(dir string) error {
 		si++
 	}
 	if len(plan) > 0 {
-		if err := islandWriteFile(pendingPath, encodeIslandPending(plan)); err != nil {
+		pending := islandPending{mainUUID: mainUUID, files: plan}
+		if err := islandWriteFile(pendingPath, encodeIslandPending(pending)); err != nil {
+			return err
+		}
+		if err := islandSyncDir(dir); err != nil {
+			_ = os.Remove(pendingPath)
 			return err
 		}
 	}
@@ -565,11 +701,17 @@ func islandCSSC(dir string) error {
 		}
 		return err
 	}
+	if err := islandSyncDir(dir); err != nil {
+		return err
+	}
 	if len(plan) > 0 {
 		if err := applyIslandPlan(dir, plan); err != nil {
 			return err
 		}
 		if err := os.Remove(pendingPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err := islandSyncDir(dir); err != nil {
 			return err
 		}
 	}

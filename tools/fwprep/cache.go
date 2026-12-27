@@ -2190,6 +2190,7 @@ func cloneCache(src, dir string) error {
 	}
 	var srcFiles []string
 	hasPlain, hasX1 := false, false
+	hasPlainMain, hasX1Main := false, false
 	for _, name := range all {
 		if !cacheFileName.MatchString(name) {
 			continue
@@ -2197,8 +2198,14 @@ func cloneCache(src, dir string) error {
 		srcFiles = append(srcFiles, name)
 		if strings.HasPrefix(name, "dyld_shared_cache_arm64e_x1") {
 			hasX1 = true
+			if name == "dyld_shared_cache_arm64e_x1" {
+				hasX1Main = true
+			}
 		} else {
 			hasPlain = true
+			if name == "dyld_shared_cache_arm64e" {
+				hasPlainMain = true
+			}
 		}
 	}
 	if len(srcFiles) == 0 {
@@ -2206,6 +2213,13 @@ func cloneCache(src, dir string) error {
 	}
 	if hasPlain && hasX1 {
 		return fmt.Errorf("mixed arm64e and arm64e_x1 caches in %s", src)
+	}
+	wantMain, hasMain := "dyld_shared_cache_arm64e", hasPlainMain
+	if hasX1 {
+		wantMain, hasMain = "dyld_shared_cache_arm64e_x1", hasX1Main
+	}
+	if !hasMain {
+		return fmt.Errorf("missing %s in %s", wantMain, src)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err

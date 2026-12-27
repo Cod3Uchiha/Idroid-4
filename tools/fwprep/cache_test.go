@@ -1966,13 +1966,14 @@ func TestIslandCSSCPersistBeforePatchAndRetry(t *testing.T) {
 		csscUmax = 0x9AC26420 // umax x0, x1, x2
 		csscCtz  = 0x5AC01883 // ctz w3, w4
 		csscNop  = 0x5AC0189F // ctz wzr, w4 -> NOP
-		x1UUID   = "1112131415161718191a1b1c1d1e1f20"
+		mainUUID = "1112131415161718191a1b1c1d1e1f20"
+		subUUID  = "a1a2a3a4a5a6a7a8a9aaabacadaeafb0"
 	)
 	makeDir := func(t *testing.T) (dir, mainPath, subPath string, mainOff, subOff uint64) {
 		t.Helper()
 		dir = t.TempDir()
-		mb, moff := syntheticX1Cache(mainBase, gapEnd, x1UUID, []uint32{csscUmax, insnRet})
-		sb, soff := syntheticX1Cache(subBase, 0, x1UUID, []uint32{csscCtz, csscNop, insnRet})
+		mb, moff := syntheticX1Cache(mainBase, gapEnd, mainUUID, []uint32{csscUmax, insnRet})
+		sb, soff := syntheticX1Cache(subBase, 0, subUUID, []uint32{csscCtz, csscNop, insnRet})
 		mainPath = filepath.Join(dir, "dyld_shared_cache_arm64e_x1")
 		subPath = filepath.Join(dir, "dyld_shared_cache_arm64e_x1.01")
 		if err := os.WriteFile(mainPath, mb, 0o644); err != nil {
@@ -2078,6 +2079,137 @@ func TestIslandCSSCPersistBeforePatchAndRetry(t *testing.T) {
 			t.Fatalf("idempotent patchCache: %v", err)
 		}
 	})
+
+	t.Run("dir sync failure before apply leaves cache untouched and retries", func(t *testing.T) {
+		oldPatches, oldSync, oldApply := activePatches, islandSyncDir, islandApplyFile
+		defer func() { activePatches, islandSyncDir, islandApplyFile = oldPatches, oldSync, oldApply }()
+		dir, mainPath, subPath, mainOff, subOff := makeDir(t)
+		syncCalls := 0
+		applyCalls := 0
+		islandSyncDir = func(p string) error {
+			syncCalls++
+			// Fail the sync immediately after publishing the islands file.
+			if syncCalls == 2 {
+				return errors.New("simulated directory sync failure")
+			}
+			return syncDir(p)
+		}
+		islandApplyFile = func(path string, patches []islandPatch) error {
+			applyCalls++
+			return applyIslandFile(path, patches)
+		}
+		if err := islandCSSC(dir); err == nil || !strings.Contains(err.Error(), "directory sync failure") {
+			t.Fatalf("islandCSSC with dir sync failure = %v, want sync error", err)
+		}
+		if applyCalls != 0 {
+			t.Fatalf("applied %d cache files despite directory sync failure", applyCalls)
+		}
+		if got := wordAt(t, mainPath, mainOff); got != csscUmax {
+			t.Fatalf("main cache mutated after dir sync failure: %#08x", got)
+		}
+		if got := wordAt(t, subPath, subOff); got != csscCtz {
+			t.Fatalf("subcache mutated after dir sync failure: %#08x", got)
+		}
+		// Retry once directory sync succeeds: must sync dir again before applying branches.
+		events := []string{}
+		islandSyncDir = func(p string) error {
+			events = append(events, "sync")
+			return syncDir(p)
+		}
+		islandApplyFile = func(path string, patches []islandPatch) error {
+			events = append(events, "apply")
+			return applyIslandFile(path, patches)
+		}
+		if err := patchCache(dir); err != nil {
+			t.Fatalf("retry patchCache after dir sync failure: %v", err)
+		}
+		if len(events) < 3 || events[0] != "sync" || events[1] != "apply" || events[len(events)-1] != "sync" {
+			t.Fatalf("unexpected retry durability order: %v", events)
+		}
+		if fileExists(filepath.Join(dir, islandPendingFile)) {
+			t.Fatal("pending journal still present after retry")
+		}
+		if got := wordAt(t, mainPath, mainOff); got>>26 != 0x05 {
+			t.Fatalf("main branch missing after retry: %#08x", got)
+		}
+		if got := wordAt(t, subPath, subOff); got>>26 != 0x05 {
+			t.Fatalf("subcache branch missing after retry: %#08x", got)
+		}
+	})
+
+	t.Run("stale pending journal rejected when cache is replaced in place", func(t *testing.T) {
+		oldPatches, oldApply := activePatches, islandApplyFile
+		defer func() { activePatches, islandApplyFile = oldPatches, oldApply }()
+		dir, mainPath, subPath, mainOff, subOff := makeDir(t)
+		islandApplyFile = func(path string, patches []islandPatch) error {
+			if filepath.Base(path) == "dyld_shared_cache_arm64e_x1.01" {
+				return errors.New("simulated interruption before subcache")
+			}
+			return applyIslandFile(path, patches)
+		}
+		if err := islandCSSC(dir); err == nil {
+			t.Fatal("expected error on simulated interruption")
+		}
+		islandApplyFile = applyIslandFile
+
+		// Replace both cache files in place with a different x1 build (different UUIDs and code).
+		const (
+			otherMainUUID = "2122232425262728292a2b2c2d2e2f30"
+			otherSubUUID  = "b1b2b3b4b5b6b7b8b9babbbcbdbebfc0"
+			otherInsn0    = 0xAA0003E0 // mov x0, x0
+			otherInsn1    = 0xAA0103E1 // mov x1, x1
+		)
+		otherMain, otherMainOff := syntheticX1Cache(mainBase, gapEnd, otherMainUUID, []uint32{otherInsn0, insnRet})
+		otherSub, otherSubOff := syntheticX1Cache(subBase, 0, otherSubUUID, []uint32{otherInsn1, otherInsn0, insnRet})
+		if err := os.WriteFile(mainPath, otherMain, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(subPath, otherSub, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := prepareCache(dir, Options{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "UUID") {
+			t.Fatalf("prepareCache with stale pending journal = %v, want UUID mismatch error", err)
+		}
+		if got := wordAt(t, mainPath, otherMainOff); got != otherInsn0 {
+			t.Fatalf("replaced main cache was overwritten by stale replay: %#08x, want %#08x", got, otherInsn0)
+		}
+		if got := wordAt(t, subPath, otherSubOff); got != otherInsn1 {
+			t.Fatalf("replaced subcache was overwritten by stale replay: %#08x, want %#08x", got, otherInsn1)
+		}
+
+		// Also reject when main UUID matches but an affected subcache UUID changed.
+		origMain, _ := syntheticX1Cache(mainBase, gapEnd, mainUUID, []uint32{csscUmax, insnRet})
+		if err := os.WriteFile(mainPath, origMain, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err = patchCache(dir)
+		if err == nil || !strings.Contains(err.Error(), "dyld_shared_cache_arm64e_x1.01") || !strings.Contains(err.Error(), "UUID") {
+			t.Fatalf("patchCache with mismatched subcache UUID = %v, want subcache UUID mismatch error", err)
+		}
+		if got := wordAt(t, mainPath, mainOff); got != csscUmax {
+			t.Fatalf("main cache was modified despite subcache UUID mismatch: %#08x", got)
+		}
+		if got := wordAt(t, subPath, otherSubOff); got != otherInsn1 {
+			t.Fatalf("subcache was modified despite subcache UUID mismatch: %#08x", got)
+		}
+
+		// Also reject when UUIDs match but a recorded site holds an unexpected instruction.
+		mutSub, _ := syntheticX1Cache(subBase, 0, subUUID, []uint32{otherInsn1, csscNop, insnRet})
+		if err := os.WriteFile(subPath, mutSub, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err = patchCache(dir)
+		if err == nil || !strings.Contains(err.Error(), "stale") {
+			t.Fatalf("patchCache with unexpected instruction at pending site = %v, want stale journal error", err)
+		}
+		if got := wordAt(t, mainPath, mainOff); got != csscUmax {
+			t.Fatalf("main cache was modified despite stale site instruction: %#08x", got)
+		}
+		if got := wordAt(t, subPath, subOff); got != otherInsn1 {
+			t.Fatalf("subcache was modified despite stale site instruction: %#08x", got)
+		}
+	})
 }
 
 func TestCloneCacheReplacesFamily(t *testing.T) {
@@ -2146,5 +2278,31 @@ func TestCloneCacheReplacesFamily(t *testing.T) {
 	}
 	if !fileExists(filepath.Join(dst, "dyld_shared_cache_arm64e")) {
 		t.Fatal("destination was modified when mixed source was rejected")
+	}
+
+	// Subcache-only sources (missing the family's main file) are rejected before modifying destination.
+	for _, tc := range []struct {
+		name     string
+		subcache string
+		wantMain string
+	}{
+		{"x1 subcache only", "dyld_shared_cache_arm64e_x1.01", "dyld_shared_cache_arm64e_x1"},
+		{"plain subcache only", "dyld_shared_cache_arm64e.01", "dyld_shared_cache_arm64e"},
+	} {
+		srcSubOnly := t.TempDir()
+		write(t, srcSubOnly, map[string]string{tc.subcache: "incomplete subcache"})
+		err := cloneCache(srcSubOnly, dst)
+		if err == nil || !strings.Contains(err.Error(), tc.wantMain) {
+			t.Fatalf("%s: cloneCache = %v, want error naming %s", tc.name, err, tc.wantMain)
+		}
+		if b, err := os.ReadFile(filepath.Join(dst, "dyld_shared_cache_arm64e")); err != nil || string(b) != "new plain main" {
+			t.Fatalf("%s: destination main changed: %q, %v", tc.name, b, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dst, "dyld_shared_cache_arm64e.01")); err != nil || string(b) != "new plain 01" {
+			t.Fatalf("%s: destination subcache changed: %q, %v", tc.name, b, err)
+		}
+		if fileExists(filepath.Join(dst, "dyld_shared_cache_arm64e_x1.01")) {
+			t.Fatalf("%s: incomplete x1 subcache was copied into destination", tc.name)
+		}
 	}
 }
