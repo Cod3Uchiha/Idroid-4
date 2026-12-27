@@ -1794,19 +1794,24 @@ int lo_convert(int fd, uint32_t port) {
   g_has_loopback = true;
   aliases.insert(aliases.begin(), fd);
   for (size_t i = 0; i < aliases.size(); ++i) {
-    int flags = fcntl(aliases[i], F_GETFD);
-    struct stat current{};
-    bool same = flags >= 0 && !fstat(aliases[i], &current) &&
-                current.st_dev == old.st_dev && current.st_ino == old.st_ino;
-    // Invalidate before replacement so converted aliases (including private kevent
-    // duplicates closed outside net_fd_closed) fall back to live probing cleanly.
-    if (same) clear_local_dgram(aliases[i]);
-    if (!same || dup3(s, aliases[i], (flags & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0) {
+    int error = EBADF;
+    {
+      // A disconnect of it (dissolve) in another thread sees one socket throughout.
+      Hold slot(guest_slot(aliases[i]));
+      int flags = fcntl(aliases[i], F_GETFD);
+      struct stat current{};
+      if (flags >= 0 && !fstat(aliases[i], &current) && current.st_dev == old.st_dev && current.st_ino == old.st_ino) {
+        // Invalidate before replacement so converted aliases (including private kevent
+        // duplicates closed outside net_fd_closed) fall back to live probing cleanly.
+        clear_local_dgram(aliases[i]);
+        error = dup3(s, aliases[i], (flags & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0 ? errno : 0;
+      }
+    }
+    if (error) {
       if (i) continue;  // an alias closed meanwhile
-      int e = same ? errno : EBADF;
       unlink(un.sun_path);
       close(s);
-      return d::err(e);
+      return d::err(error);
     }
     kevent::fd_replaced(aliases[i]);
   }
@@ -2054,14 +2059,18 @@ Sys lo_sent(const Address& dst, bool dgram, long r, size_t size) {
 
 // A connect to a private port: a port with no server is refused at once (Darwin's UDP
 // connect succeeds, and the first answer after it is the refusal); the socket keeps the port
-// for its sends all the same (net_lo_reconnect).
-Sys lo_connected(int fd, const Address& dst, Sys r) {
-  if (!lo_routed(dst)) return r;
+// for its sends all the same (net_lo_reconnect). Both are one step for the socket's other
+// holders, or one could dissolve the association in between and the port come back after it.
+// The host's connect of a local datagram socket does not wait, not for a full receiver either.
+Sys lo_connect(int fd, Address& dst) {
+  Hold slot(guest_slot(fd));  // before lo_lock, as in dissolve
+  shm::Hold hold(lo_lock());
   int own = lo_bound_port(fd);
   int port = lo_port(reinterpret_cast<const sockaddr_un&>(dst.storage).sun_path, sizeof(sockaddr_un::sun_path));
+  // First, so that a process that ends here leaves no peer that a disconnect does not see.
   if (own >= 0 && port > 0) lo_shared().peers[own] = static_cast<uint16_t>(port);
-  if (r.err == d::err(ENOENT)) return Sys::fail(d::err(ECONNREFUSED));
-  return r;
+  Sys r = host(connect(fd, dst.ptr(), dst.len));
+  return r.err == d::err(ENOENT) ? Sys::fail(d::err(ECONNREFUSED)) : r;
 }
 
 int message_flags(uint32_t flags) {
@@ -3586,7 +3595,9 @@ Sys connect_socket(int fd, Address& dst) {
     return Sys::fail(d::err(ENETUNREACH));
   }
   Sys result;
-  {
+  if (lo_routed(dst)) {
+    result = lo_connect(fd, dst);
+  } else {
     threads::BlockingGuard bg(threads::fd_may_block(fd));
     result = host(connect(fd, dst.ptr(), dst.len));
   }
@@ -5863,7 +5874,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       bool done;
       if (!e) e = lo_route(fd, dst, false, &done);
-      *out = e ? Sys::fail(e) : lo_connected(fd, dst, connect_socket(fd, dst));
+      *out = e ? Sys::fail(e) : connect_socket(fd, dst);
       if (!out->err || out->err == d::EINPROGRESS_) {
         size_t sent = 0;
         uint32_t cid = 1;
@@ -5897,7 +5908,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
         else if (done) *out = Sys::ok();
         else if (n == B_bind) *out = bind_guest(fd, addr);
-        else *out = lo_connected(fd, addr, connect_socket(fd, addr));
+        else *out = connect_socket(fd, addr);
       }
       return true;
     }

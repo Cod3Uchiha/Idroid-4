@@ -3,6 +3,8 @@
 // Host test of FIOASYNC, F_SETOWN and F_GETOWN (and their ioctls) on a socket: what nginx asks
 // of the channel to each worker before it forks one, and gives the worker up if refused.
 //   scripts/test-host.sh
+#include <sys/un.h>
+
 #include "syscalls.h"
 
 int main() {
@@ -38,12 +40,27 @@ int main() {
   expect("F_SETOWN of no process", result(call(B_fcntl, fd, f_setown, 99999)), 0);
   expect("F_SETOWN of the lowest number", result(call(B_fcntl, fd, f_setown, static_cast<uint64_t>(INT64_C(-2147483648)))), 0);
 
-  // A datagram socket that connects to a private loopback port is another one on the host.
+  // A datagram socket that connects to a private loopback port is another one on the host, one
+  // with a path, which Android can deny its shell. Asked of the host, so that a conversion the
+  // kernel gets wrong still fails.
+  sockaddr_un un{};
+  un.sun_family = AF_UNIX;
+  snprintf(un.sun_path, sizeof un.sun_path, "%s/probe", path::root());
+  const int probe = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (bind(probe, reinterpret_cast<sockaddr*>(&un), sizeof un) != 0 && (errno == EACCES || errno == EPERM)) {
+    puts("skip: no private port here");
+    return finish();
+  }
+  close(probe);
   const long long udp = result(call(B_socket, 2, SOCK_DGRAM, 0));
   expect("F_SETOWN of a UDP socket", result(call(B_fcntl, udp, f_setown, self)), 0);
   uint8_t* address = reinterpret_cast<uint8_t*>(mem + 64);
   address[0] = 16, address[1] = 2, address[3] = 53, address[4] = 127, address[7] = 1;
-  call(B_connect, udp, mem + 64, 16);
+  expect("connect to a private port nobody has", result(call(B_connect, udp, mem + 64, 16)), -61 /*ECONNREFUSED*/);
+  int domain = 0;
+  socklen_t size = sizeof domain;
+  getsockopt(static_cast<int>(udp), SOL_SOCKET, SO_DOMAIN, &domain, &size);
+  expect("the host's socket is a local one", domain, AF_UNIX);
   expect("its owner after a connect", result(call(B_fcntl, udp, f_getown)), self);
   return finish();
 }

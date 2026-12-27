@@ -14,6 +14,20 @@
 
 #include "syscalls.h"
 
+// The next connect of the host stops here once it is made: it tells the other end of this socket
+// and goes on when that answers, or after a while, as the other may have to wait for it.
+static std::atomic<int> g_gate{-1};
+extern "C" int __real_connect(int, const sockaddr*, socklen_t);
+extern "C" int __wrap_connect(int fd, const sockaddr* to, socklen_t size) {
+  const int r = __real_connect(fd, to, size), error = errno;
+  if (const int gate = g_gate.exchange(-1); gate >= 0) {
+    pollfd answer{gate, POLLIN, 0};
+    if (write(gate, "x", 1) != 1 || poll(&answer, 1, 500) < 0) _exit(2);
+  }
+  errno = error;
+  return r;
+}
+
 namespace {
 
 // A Darwin IPv4 address, at `at` in guest memory.
@@ -94,6 +108,53 @@ void replaced(uint64_t mem) {
   for (int s : {l, tcp, udp, fd}) close(s);
 }
 
+// A disconnect that starts while another holder of the socket is in its connect, to the private
+// port at `mem`: it is the later of the two, and the socket stays without a peer.
+void overlapping(uint64_t mem, int fd) {
+  int gate[2];
+  expect("socketpair", socketpair(AF_UNIX, SOCK_STREAM, 0, gate), 0);
+  expect("connect again", result(call(B_connect, fd, mem, 16)), 0);
+  const pid_t child = fork();
+  if (!child) {
+    close(gate[1]);
+    g_gate = gate[0];
+    _exit(result(call(B_connect, fd, mem, 16)) != 0);
+  }
+  close(gate[0]);
+  char c;
+  expect("the child is in its connect", read(gate[1], &c, 1), 1);
+  expect("disconnectx meanwhile", result(call(B_disconnectx, fd, 0, 0)), 0);
+  (void)!send(gate[1], "x", 1, MSG_NOSIGNAL);
+  int status = -1;
+  waitpid(child, &status, 0);
+  expect("the child's connect", status, 0);
+  strcpy(reinterpret_cast<char*>(mem + 64), "x");
+  expect("a send without a peer", result(call(B_sendto, fd, mem + 64, 1, 0, 0, 0)) == 1, 0);
+  close(gate[1]);
+}
+
+// A connect to the private port at `mem`, which puts another socket in the descriptor's place,
+// while another thread disconnects it: the disconnect is of the first one.
+void converted(uint64_t mem) {
+  const int fd = udp_socket();
+  ipv4(mem + 64, 9999);
+  expect("connect", result(call(B_connect, fd, mem + 64, 16)), 0);
+  int gate[2];
+  expect("socketpair", socketpair(AF_UNIX, SOCK_STREAM, 0, gate), 0);
+  long long connected = -1;
+  std::thread other([&] {
+    char c;
+    (void)!read(gate[1], &c, 1);
+    connected = result(call(B_connect, fd, mem, 16));
+    (void)!write(gate[1], "x", 1);
+  });
+  g_gate = gate[0];
+  expect("disconnectx during a connect", result(call(B_disconnectx, fd, 0, 0)), 0);
+  other.join();
+  expect("the connect", connected, 0);
+  for (int s : {fd, gate[0], gate[1]}) close(s);
+}
+
 // A private loopback port's socket, held by a child too: what one of them dissolves, the
 // other's send does not connect again.
 void shared(uint64_t mem) {
@@ -123,6 +184,8 @@ void shared(uint64_t mem) {
   int status = -1;
   waitpid(child, &status, 0);
   expect("the child's send", status, 0);
+  overlapping(mem, fd);
+  converted(mem);
   for (int s : {server, fd, go[0], go[1]}) close(s);
 }
 
