@@ -3352,7 +3352,7 @@ Sys open_socket(int domain, int type, int protocol) {
         return Sys::ok(fd);
       }
     }
-    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    int fd = eventfd(0, EFD_NONBLOCK);
     if (fd >= 0) {
       set_inert_ctl(fd, false);
       set_local_dgram(fd, false);
@@ -3363,7 +3363,7 @@ Sys open_socket(int domain, int type, int protocol) {
   if (domain == 32 && protocol == 2) {
     // Keep the other end of the inert kernel control socket outside the guest's fd range.
     int pair[2];
-    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair)) return Sys::fail(d::err(errno));
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return Sys::fail(d::err(errno));
     int keep = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
     close(pair[1]);
     if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
@@ -5526,7 +5526,10 @@ void necp_reset(NecpReset how) {
     start_route_watch();
     refresh_route();
   }
-  for (int fd : closing) close(fd);
+  for (int fd : closing) {
+    if (trap::forget_exec_fd) trap::forget_exec_fd(fd, 0);
+    close(fd);
+  }
 }
 
 // A private loopback socket's name goes when its last descriptor does (in any process: a
