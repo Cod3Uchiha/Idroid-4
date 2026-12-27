@@ -3318,6 +3318,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   int32_t spawn_jetsam_priority = 0;
   idroid::cred::SpawnPosixCred spawn_pcred;
   bool have_pcred = false;
+  uint32_t persona[4] = {};
+  bool have_persona = false;
   std::vector<uint8_t> fa_actions;
   if (a[2]) {
     if (!trap::copy_in(desc, a[2], sizeof desc)) return trap::Sys::fail(d::EFAULT_);
@@ -3360,6 +3362,16 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
              spawn_pcred.flags, spawn_pcred.uid, spawn_pcred.gid, spawn_pcred.ngroups);
       }
     }
+    if (desc[10] >= 16 && desc[11]) {
+      // _posix_spawn_persona_info: id, flags, uid, gid, ...
+      if (!trap::copy_in(persona, desc[11], sizeof persona)) return trap::Sys::fail(d::EFAULT_);
+      // As on XNU, an exec in place takes none: a process keeps the persona it was spawned with,
+      // and self_persona() reads it without a lock.
+      if (flags & 0x40) return trap::Sys::fail(d::ENOTSUP_);
+      have_persona = true;
+      ILOG(kLoad, "posix_spawn %s: persona id %u flags %#x uid %u gid %u", gpath, persona[0], persona[1],
+           persona[2], persona[3]);
+    }
   }
   bool resolved = false;
   if (!may_fork()) {
@@ -3398,8 +3410,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (int e = validate_exec_image(canonical, effective_cwd[0] ? effective_cwd : nullptr))
     return trap::Sys::fail(e);
 
-  uint32_t persona[4] = {};
-  bool have_persona = false;
   uint64_t spawn_coal[2] = {};
   bool spawn_sandbox = false;
   char spawn_container[512] = {};
@@ -3461,13 +3471,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           }
         }
       }
-    }
-    if (desc[10] >= 16 && desc[11]) {
-      // _posix_spawn_persona_info: id, flags, uid, gid, ...
-      if (!trap::copy_in(persona, desc[11], sizeof persona)) return trap::Sys::fail(d::EFAULT_);
-      have_persona = true;
-      ILOG(kLoad, "posix_spawn %s: persona id %u flags %#x uid %u gid %u", gpath, persona[0], persona[1],
-           persona[2], persona[3]);
     }
   }
   struct SpawnPortAction {
@@ -3581,10 +3584,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     pid = self().pid;
     slot = self().task;
     pslot = g_self;
-    if (have_persona) {
-      shm::Hold h(g->lock);
-      adopt_persona(self(), persona);
-    }
     if (spawn_sandbox) self().sandboxed = true;
     if (spawn_container[0]) {
       shm::Hold h(g->lock);

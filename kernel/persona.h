@@ -26,7 +26,7 @@ inline uint32_t persona_for_receiver(const uint8_t (*info)[348], int n, uint32_t
   // here too, and goes on getting what was sent. The system persona is no one user's.
   if (own == sent || own == proc::kNoPersona || own == proc::kSystemPersona) return sent;
   constexpr uint32_t kNoUser = 0xffffffffu;
-  bool may_adopt = false;
+  bool own_found = false, sent_found = false, may_adopt = false;
   uint32_t own_uid = kNoUser, sent_uid = kNoUser;
   for (int i = 0; i < n; ++i) {
     uint32_t version, id, uid;
@@ -37,10 +37,13 @@ inline uint32_t persona_for_receiver(const uint8_t (*info)[348], int n, uint32_t
     memcpy(&uid, info[i] + 344, 4);
     // PERSONA_INFO_V1 ends before the uid; XNU keeps KAUTH_UID_NONE (-101) then.
     if (version < 2 || uid == 0xffffff9bu || (id == kPresetProxyPersona && uid == 0)) uid = kNoUser;
-    if (id == own) {
+    // Two records can have one id here (XNU refuses the second). The first counts, as for persona(2).
+    if (id == own && !own_found) {
+      own_found = true;
       may_adopt = type == 4 /*PERSONA_SYSTEM*/ || type == 6 /*PERSONA_SYSTEM_PROXY*/;
       own_uid = uid;
-    } else if (id == sent) {
+    } else if (id == sent && !sent_found) {
+      sent_found = true;
       sent_uid = uid;
     }
   }

@@ -12,7 +12,7 @@
 using idroid::persona_for_receiver;
 
 static int failures;
-static uint8_t table[16][348];
+static uint8_t table[32][348];
 static int n;
 
 static void add(uint32_t id, int32_t type, uint32_t uid, uint32_t version = 2) {
@@ -69,6 +69,13 @@ int main() {
   check(1000, kNone, 1000, "a sender in no persona: a user's process keeps its own");
   check(200, kNone, 200, "and so does a user's system proxy");
   check(999, 1000, 999, "a receiver whose persona is gone keeps it");
+
+  // A second record of an id does not count, as for persona(2)'s GET and INFO.
+  add(200, 5, 502);
+  add(1000, 5, 502);
+  check(200, 1000, 1000, "the first record of an id counts, the receiver's and the sender's");
+  add(1000, 6, 501);
+  check(1000, 100, 1000, "a later record does not let its persona take on another");
   if (failures) {
     fprintf(stderr, "personatest: %d failed\n", failures);
     return 1;
