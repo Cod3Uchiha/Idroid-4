@@ -3204,6 +3204,40 @@ int sem_host_path(const char* nm, char* hp, size_t cap) {
 }
 }  // namespace
 
+Sys file_sync(int fd, bool data_only) {
+  struct stat st;
+  if (fstat(fd, &st)) return Sys::fail(d::EBADF_);
+  // A descriptor that is no file's (a pipe, a socket) has nothing to write out.
+  if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(fd))) return Sys::fail(d::EINVAL_);
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return Sys::ok();
+  // The disk can take its time: a thread pool's worker lets the next one run meanwhile.
+  threads::BlockingGuard bg;
+  auto flush = [data_only](int f) {
+    int r;
+    do r = data_only ? fdatasync(f) : fsync(f);
+    while (r != 0 && errno == EINTR);
+    return r;
+  };
+  int r = flush(fd);
+  if (r != 0 && errno == EBADF && S_ISDIR(st.st_mode)) {
+    // An O_EVTONLY descriptor is O_PATH here, and Linux flushes nothing through one. Not for a
+    // file, which stays unflushed: closing a second descriptor of it would drop the process's
+    // F_SETLK locks on it.
+    char name[32];
+    path::format_proc_self_fd(name, sizeof name, fd);
+    const int again = open(name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (again >= 0) {
+      r = flush(again);
+      const int e = errno;
+      close(again);
+      errno = e;
+    }
+  }
+  // Anything else (EINVAL and EROFS of a file system that has nothing to write) is no loss of data.
+  if (r != 0 && (errno == EIO || errno == ENOSPC || errno == EDQUOT)) return Sys::fail(d::err(errno));
+  return Sys::ok();
+}
+
 // freadlink: the target of the link an O_SYMLINK descriptor holds. Validate the open
 // descriptor with fstat first so non-link descriptors return EINVAL (Linux readlinkat
 // with an empty path returns ENOENT on regular files) and read directly from the fd.
@@ -3673,17 +3707,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
       return true;
-    // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
-    // installs from stalling on host block-device flushes during boot.
-    // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
-    // fdatasync asks for less than fsync and is answered the same way.
-    case B_fsync: case B_fsync_nocancel: case B_fdatasync: {
-      struct stat st;
-      if (fstat(static_cast<int>(a[0]), &st)) *out = Sys::fail(d::EBADF_);
-      else if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(static_cast<int>(a[0])))) *out = Sys::fail(d::EINVAL_);
-      else *out = Sys::ok();
+    case B_fsync: case B_fsync_nocancel: case B_fdatasync:
+      *out = file_sync(static_cast<int>(a[0]), n == B_fdatasync);
       return true;
-    }
     case B_sync: *out = Sys::ok(); return true;
     case B_chroot: {
       // XNU chroot(2): only the super-user may move the root, and the name must be a
