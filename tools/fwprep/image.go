@@ -703,6 +703,10 @@ func copyFile(from, to string) error {
 // and modification time. Extended attributes are applied via Fsetxattr before Chmod so
 // read-only guest modes (e.g. 0444) do not fail Linux/Android MAY_WRITE checks.
 func copyFileMeta(from, to string) error {
+	return copyFileMetaWith(from, to, copyUserXattrs)
+}
+
+func copyFileMetaWith(from, to string, copyXattrs func(srcFd, dstFd int) error) error {
 	in, err := os.Open(from)
 	if err != nil {
 		return err
@@ -725,7 +729,7 @@ func copyFileMeta(from, to string) error {
 	if _, err := io.Copy(out, in); err != nil {
 		return fail(err)
 	}
-	if err := copyUserXattrs(int(in.Fd()), int(out.Fd())); err != nil {
+	if err := copyXattrs(int(in.Fd()), int(out.Fd())); err != nil {
 		return fail(err)
 	}
 	if err := out.Chmod(mode); err != nil {
