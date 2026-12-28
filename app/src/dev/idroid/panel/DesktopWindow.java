@@ -43,11 +43,12 @@ final class DesktopWindow {
     private DesktopWindow() {}
 
     /**
-     * Whether the activity is in a desktop window: on a display not the device's own (Samsung
-     * DeX, or Android's desktop on a monitor). Split screen, picture-in-picture and a phone's
-     * pop-up windows are not. A free-form window on the device's own screen (Android's desktop
-     * windowing on a tablet or a Googlebook) is not counted yet: Android has no public call for
-     * a window's mode, and it has not been tried on such a device.
+     * Whether the activity is in a desktop window: any window but picture-in-picture on a
+     * display not the device's own (Samsung DeX, or Android's desktop on a monitor), split
+     * screen there included. Split screen and a phone's pop-up windows on the device's own
+     * screen are not. A free-form window there (Android's desktop windowing on a tablet or a
+     * Googlebook) is not counted yet: Android has no public call for a window's mode, and it has
+     * not been tried on such a device.
      */
     static boolean onDesktop(Activity a) {
         if (Build.VERSION.SDK_INT < 30 || !a.isInMultiWindowMode() || a.isInPictureInPictureMode()) return false;
