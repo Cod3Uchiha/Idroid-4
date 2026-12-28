@@ -862,6 +862,7 @@ bool g_color_unsupported = false;
 bool g_color_sent = false;
 bool g_color_in_flight = false;
 bool g_color_pending = false;
+uint64_t g_color_gen = 0;
 float g_color_last[9] = {};
 float g_color_next[9] = {};
 
@@ -2088,6 +2089,7 @@ void reset_after_fork() {
   g_color_sent = false;
   g_color_in_flight = false;
   g_color_pending = false;
+  g_color_gen = 0;
   if (g_host.empty()) {
     // Exec retains the PID and must release its record slot. A fork child
     // only forgets its local reference (give_back checks the holder PID).
@@ -2609,12 +2611,14 @@ bool frame_thread(bool compositor, bool launch) {
   return r == 0;
 }
 
-bool color_matrix(const float m[9]) {
+bool color_matrix(const float m[9], uint64_t generation) {
   if (g_host.empty()) return false;
   float cur[9];
   {
     std::lock_guard<std::mutex> hold(g_color_lock);
     if (g_color_unsupported) return false;
+    if (generation != 0 && generation < g_color_gen) return true;
+    if (generation != 0) g_color_gen = generation;
     if (g_color_in_flight) {
       // Another thread is delivering a matrix on the GPU link; hand it the latest matrix so
       // gpu-host receives updates in order without racing concurrent pooled connections.

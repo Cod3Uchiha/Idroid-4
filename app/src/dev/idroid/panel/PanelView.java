@@ -1662,6 +1662,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         color.setGpuBaked(DisplayLink.bakedColor(this));
     }
 
+    /** Commits a GPU buffer/visibility transaction atomically with any parent colour transform change. */
+    boolean applyWithColor(float[] baked, long nativeCtx) {
+        return color.applyGpuBakedAtomic(baked, tx -> DisplayLink.commitNativeTx(nativeCtx, tx));
+    }
+
     /** Clears the CPU fallback bitmap and its staging buffer once the GPU layer has completed on screen. */
     void onLayerShown() {
         syncColorTransform();

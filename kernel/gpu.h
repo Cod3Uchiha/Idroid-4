@@ -139,8 +139,10 @@ bool frame_thread(bool compositor = false, bool launch = false);
 
 // Sets the display's 3x3 linear-RGB colour matrix (IOMobileFramebufferSetMatrix, nine floats
 // row-major) on the GPU host so its presenter can apply Night Shift and True Tone in the display
-// pass. Returns false when there is no host or the host does not support kDisplayColor.
-bool color_matrix(const float m[9]);
+// pass. When `generation` is nonzero, submissions older than a generation already accepted are
+// skipped so GPU delivery stays ordered with hostlink::color_matrix(). Returns false when there
+// is no host or the host does not support kDisplayColor.
+bool color_matrix(const float m[9], uint64_t generation = 0);
 
 // The single-layer case with no outstanding release from the previous swap. `swap` and
 // `not_before_ns` as present_surface's.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Verifies gpu-host display colour staging, baked-matrix reporting, and kernel RPC ordering."""
+"""Verifies gpu-host display colour staging, per-frame snapshots, atomic JNI commit, and cross-link ordering."""
 import os
 from pathlib import Path
 import subprocess
@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 HOST = (ROOT / 'gpu/host/gpu-host.cpp').read_text()
 GPU_CPP = (ROOT / 'kernel/gpu.cpp').read_text()
+DISPLAY_C = (ROOT / 'app/jni/display.c').read_text()
 
 
 def extract_method(source: str, signature: str) -> str:
@@ -34,6 +35,8 @@ HOST_SETUP = r"""
 #include <mutex>
 #include <vector>
 
+#include "gpu/host/swap_images.hpp"
+
 constexpr int32_t kIOReturnSuccess = 0;
 constexpr int32_t kIOReturnUnsupported = -1;
 constexpr uint64_t RGFX_FEATURE_DISPLAY_COLOR = 1ull << 0;
@@ -57,15 +60,11 @@ template <class T> ControlMessage bytes_of(const T& v) {
 struct FakeDisplayOut {
   bool visible = true;
   bool defers = true;
-  bool color_applied = false;
-  float baked_matrix[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-  int state_updates = 0;
+  SwapImages presents;
   bool showing() const { return visible; }
   bool defers_color() const { return defers; }
-  void set_color_state(bool v, const float m[9]) {
-    color_applied = v;
-    memcpy(baked_matrix, m, sizeof baked_matrix);
-    ++state_updates;
+  void note_presented(uint32_t swap, int64_t now_ns, const DisplayColorState& color) {
+    presents.posted(swap, now_ns, 0, color);
   }
 };
 
@@ -113,95 +112,101 @@ int main() {
   const float kIdentity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 
   // 1. Mixed-version safety: before any matrix is received (color_have_ == false), GPU must
-  // never advertise kDisplayColorApplied, even when defers_color() is true.
+  // return applied=false, even when defers_color() is true.
   {
     Host h;
     h.on_display_showing(true, true);
-    assert(!h.out.color_applied);
+    DisplayColorState st;
     {
       std::lock_guard<std::mutex> hold(h.present_lock_);
-      h.sync_display_color_locked(/*claim_now=*/true);
+      st = h.sync_display_color_locked();
     }
-    assert(!h.out.color_applied);
-    assert(same_mat(h.out.baked_matrix, kIdentity));
+    assert(!st.applied);
+    assert(same_mat(st.matrix, kIdentity));
     assert(h.posted_types.empty());
   }
 
-  // 2. Stage-only delivery & baked matrix reporting: set_display_color stages PRE_GAMMA,
-  // POST_GAMMA, and MATRIX for the next guest swap without mutating DisplayOut's baked
-  // matrix until post_present claims it (`claim_now=true`).
+  // 2. Per-present colour snapshots: Frame A (neutral) posted at t=100, then set_display_color
+  // stages kWarm and Frame B (warm) is posted at t=1000. When Frame A's image (queued at t=500)
+  // arrives AFTER Frame B is posted (and even if Frame B is refused!), Frame A receives its own
+  // neutral snapshot, never Frame B's warm matrix.
   {
     Host h;
-    assert(h.set_display_color(kWarm) == kIOReturnSuccess);
-    assert(h.color_have_);
-    assert(h.color_pushed_active_);
-    assert(!h.out.color_applied);
-    assert(same_mat(h.out.baked_matrix, kIdentity));
-    assert(!h.posted_types.empty());
-    for (uint32_t t : h.posted_types) assert(t == RGFX_CMD_DISPLAY_COLOR);
+    assert(h.set_display_color(kIdentity) == kIOReturnSuccess);
+    DisplayColorState stA;
+    {
+      std::lock_guard<std::mutex> hold(h.present_lock_);
+      stA = h.sync_display_color_locked();
+    }
+    assert(stA.applied && same_mat(stA.matrix, kIdentity));
+    h.out.note_presented(1, 100, stA);
+    h.out.presents.drawn(1, 600);
 
-    // Identical matrix does not restage.
+    // CoreBrightness switches to warm and guest posts Frame B before Frame A's image arrives.
+    assert(h.set_display_color(kWarm) == kIOReturnSuccess);
+    assert(h.color_pushed_active_);
+    for (uint32_t t : h.posted_types) assert(t == RGFX_CMD_DISPLAY_COLOR);
     const size_t after_first = h.posted_types.size();
     assert(h.set_display_color(kWarm) == kIOReturnSuccess);
     assert(h.posted_types.size() == after_first);
 
-    // Next guest swap posts with claim_now=true: DisplayOut receives kWarm as baked matrix.
+    DisplayColorState stB;
     {
       std::lock_guard<std::mutex> hold(h.present_lock_);
-      h.sync_display_color_locked(/*claim_now=*/true);
+      stB = h.sync_display_color_locked();
     }
-    assert(h.out.color_applied);
-    assert(same_mat(h.out.baked_matrix, kWarm));
+    assert(stB.applied && same_mat(stB.matrix, kWarm));
+    h.out.note_presented(2, 1000, stB);
 
-    // Updating to kWarm2 stages only the MATRIX stage and leaves DisplayOut's baked matrix on
-    // kWarm until the next guest present claims it (so in-flight frames stay accurate and
-    // idle SurfaceFlinger relative fallback computes kWarm2 * kWarm^-1).
+    // Frame A arrives late (after B was posted) -> gets A's neutral snapshot!
+    uint64_t nb = 0;
+    bool sure = false;
+    DisplayColorState gotA;
+    assert(h.out.presents.image(500, 1200, &nb, &sure, &gotA) == 1);
+    assert(sure && gotA.applied && same_mat(gotA.matrix, kIdentity));
+
+    // Replacement Frame B is refused (never produces a displayed image).
+    h.out.presents.refused(2);
+
+    // Updating to kWarm2 stages only the MATRIX stage (reuses LUTs).
     h.posted_stages.clear();
-    const int updates_before = h.out.state_updates;
     assert(h.set_display_color(kWarm2) == kIOReturnSuccess);
     assert(h.posted_stages.size() == 1);
     assert(h.posted_stages[0].first == RGFX_COLOR_MATRIX && h.posted_stages[0].second == 3);
-    assert(h.out.state_updates == updates_before);
-    assert(same_mat(h.out.baked_matrix, kWarm));
 
-    // Next guest swap claims kWarm2.
+    DisplayColorState stC;
     {
       std::lock_guard<std::mutex> hold(h.present_lock_);
-      h.sync_display_color_locked(/*claim_now=*/true);
+      stC = h.sync_display_color_locked();
     }
-    assert(same_mat(h.out.baked_matrix, kWarm2));
+    assert(stC.applied && same_mat(stC.matrix, kWarm2));
+    h.out.note_presented(3, 2000, stC);
+    DisplayColorState gotC;
+    assert(h.out.presents.image(2500, 2600, &nb, &sure, &gotC) == 3);
+    assert(sure && gotC.applied && same_mat(gotC.matrix, kWarm2));
 
-    // Returning to neutral clears all three stages, leaves baked_matrix on kWarm2 until the
-    // next swap, then reports kIdentity once that neutral frame is posted.
+    // Returning to neutral clears all three stages and reports kIdentity for the next present.
     h.posted_stages.clear();
     assert(h.set_display_color(kIdentity) == kIOReturnSuccess);
     assert(!h.color_pushed_active_);
     assert(h.posted_stages.size() == 3);
     for (auto [stage, count] : h.posted_stages) assert(count == 0);
-    assert(same_mat(h.out.baked_matrix, kWarm2));
-
-    {
-      std::lock_guard<std::mutex> hold(h.present_lock_);
-      h.sync_display_color_locked(/*claim_now=*/true);
-    }
-    assert(h.out.color_applied);
-    assert(same_mat(h.out.baked_matrix, kIdentity));
   }
 
-  // 3. Dropping defers_color immediately clears kDisplayColorApplied, baked matrix, and GPU stages.
+  // 3. Dropping defers_color clears GPU colour stages and returns applied=false.
   {
     Host h;
     assert(h.set_display_color(kWarm) == kIOReturnSuccess);
-    {
-      std::lock_guard<std::mutex> hold(h.present_lock_);
-      h.sync_display_color_locked(/*claim_now=*/true);
-    }
-    assert(h.out.color_applied && h.color_pushed_active_);
+    assert(h.color_pushed_active_);
     h.out.defers = false;
     h.on_display_showing(true, false);
-    assert(!h.out.color_applied);
-    assert(same_mat(h.out.baked_matrix, kIdentity));
     assert(!h.color_pushed_active_);
+    DisplayColorState st;
+    {
+      std::lock_guard<std::mutex> hold(h.present_lock_);
+      st = h.sync_display_color_locked();
+    }
+    assert(!st.applied && same_mat(st.matrix, kIdentity));
   }
 
   return 0;
@@ -234,6 +239,7 @@ bool g_color_unsupported = false;
 bool g_color_sent = false;
 bool g_color_in_flight = false;
 bool g_color_pending = false;
+uint64_t g_color_gen = 0;
 float g_color_last[9] = {};
 float g_color_next[9] = {};
 
@@ -294,8 +300,8 @@ int main() {
   const float kD[9] = {1, 0, 0, 0, 0.8f, 0, 0, 0, 0.5f};
 
   // 1. Deliver A, then dedup identical A.
-  assert(color_matrix(kA));
-  assert(color_matrix(kA));
+  assert(color_matrix(kA, 1));
+  assert(color_matrix(kA, 2));
   assert(g_rpc.received.size() == 1 && eq(g_rpc.received[0], kA));
 
   // 2. Concurrent A -> B (in-flight) -> A race: thread 2 returning to A while B is in flight
@@ -305,12 +311,12 @@ int main() {
     std::lock_guard<std::mutex> hold(g_rpc.lock);
     g_rpc.block_next = true;
   }
-  std::thread t1([&] { assert(color_matrix(kB)); });
+  std::thread t1([&] { assert(color_matrix(kB, 3)); });
   {
     std::unique_lock<std::mutex> hold(g_rpc.lock);
     g_rpc.cv.wait(hold, [] { return g_rpc.in_blocked; });
   }
-  assert(color_matrix(kA));  // queues A behind in-flight B and returns immediately
+  assert(color_matrix(kA, 4));  // queues A behind in-flight B and returns immediately
   {
     std::lock_guard<std::mutex> hold(g_rpc.lock);
     g_rpc.release_blocked = true;
@@ -322,18 +328,65 @@ int main() {
   assert(eq(g_rpc.received[1], kB));
   assert(eq(g_rpc.received[2], kA));
 
-  // 3. Coalescing: B in flight, C then D queued -> delivers B then D (C coalesced).
+  // 3. Cross-link selector ordering: mimic kernel/iokit.cpp selector 55 where thread 1 publishes
+  // B to hostlink (gen=5) and pauses BEFORE entering gpu::color_matrix; thread 2 publishes A to
+  // hostlink (gen=6) and completes gpu::color_matrix(A, 6); thread 1 then resumes and calls
+  // gpu::color_matrix(B, 5), which MUST be rejected so both links end on A.
+  {
+    std::mutex sel_lock;
+    uint64_t sel_gen = 4;
+    std::array<float, 9> panel_last{};
+    std::mutex gate_lock;
+    std::condition_variable gate_cv;
+    bool t1_published = false;
+    bool t2_finished = false;
+
+    auto selector55 = [&](const float m[9], bool pause_between) {
+      uint64_t gen = 0;
+      {
+        std::lock_guard<std::mutex> hold(sel_lock);
+        memcpy(panel_last.data(), m, sizeof(float) * 9);
+        gen = ++sel_gen;
+      }
+      if (pause_between) {
+        std::unique_lock<std::mutex> hold(gate_lock);
+        t1_published = true;
+        gate_cv.notify_all();
+        gate_cv.wait(hold, [&] { return t2_finished; });
+      }
+      assert(color_matrix(m, gen));
+    };
+
+    std::thread pause_t([&] { selector55(kB, /*pause_between=*/true); });
+    {
+      std::unique_lock<std::mutex> hold(gate_lock);
+      gate_cv.wait(hold, [&] { return t1_published; });
+    }
+    selector55(kA, /*pause_between=*/false);
+    {
+      std::lock_guard<std::mutex> hold(gate_lock);
+      t2_finished = true;
+      gate_cv.notify_all();
+    }
+    pause_t.join();
+    // Both panel link and GPU link MUST agree on A (stale B with gen=5 rejected).
+    assert(eq(panel_last, kA));
+    assert(eq(g_rpc.received.back(), kA));
+    assert(g_rpc.received.size() == 3);  // A was already last sent and B(gen=5) was dropped
+  }
+
+  // 4. Coalescing: B in flight, C then D queued -> delivers B then D (C coalesced).
   {
     std::lock_guard<std::mutex> hold(g_rpc.lock);
     g_rpc.block_next = true;
   }
-  std::thread t2([&] { assert(color_matrix(kB)); });
+  std::thread t2([&] { assert(color_matrix(kB, 7)); });
   {
     std::unique_lock<std::mutex> hold(g_rpc.lock);
     g_rpc.cv.wait(hold, [] { return g_rpc.in_blocked; });
   }
-  assert(color_matrix(kC));
-  assert(color_matrix(kD));
+  assert(color_matrix(kC, 8));
+  assert(color_matrix(kD, 9));
   {
     std::lock_guard<std::mutex> hold(g_rpc.lock);
     g_rpc.release_blocked = true;
@@ -345,22 +398,22 @@ int main() {
   assert(eq(g_rpc.received[3], kB));
   assert(eq(g_rpc.received[4], kD));
 
-  // 4. Transient error clears g_color_sent so retrying the same matrix succeeds.
+  // 5. Transient error clears g_color_sent so retrying the same matrix succeeds.
   {
     std::lock_guard<std::mutex> hold(g_rpc.lock);
     g_rpc.next_result = -5;
   }
-  assert(!color_matrix(kC));
-  assert(color_matrix(kC));
+  assert(!color_matrix(kC, 10));
+  assert(color_matrix(kC, 11));
   assert(g_rpc.received.size() == 6 && eq(g_rpc.received[5], kC));
 
-  // 5. kIOReturnUnsupported latches g_color_unsupported and suppresses future calls.
+  // 6. kIOReturnUnsupported latches g_color_unsupported and suppresses future calls.
   {
     std::lock_guard<std::mutex> hold(g_rpc.lock);
     g_rpc.next_result = idroid::kIOReturnUnsupported;
   }
-  assert(!color_matrix(kA));
-  assert(!color_matrix(kB));
+  assert(!color_matrix(kA, 12));
+  assert(!color_matrix(kB, 13));
   assert(g_rpc.received.size() == 6);
 
   return 0;
@@ -377,7 +430,7 @@ def run_cpp_test(code: str, name: str) -> None:
                 '-x', 'c++', '-std=c++17', '-O1', '-g', '-UNDEBUG',
                 '-Wall', '-Wextra', '-Werror',
                 '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
-                '-pthread', '-', '-o', binary,
+                '-pthread', f'-I{ROOT}', '-', '-o', binary,
             ],
             input=code,
             text=True,
@@ -401,7 +454,7 @@ class GpuDisplayColor(unittest.TestCase):
                 '  static const std::vector<RgfxColorEntry>& srgb_to_linear_lut(',
                 '  static const std::vector<RgfxColorEntry>& linear_to_srgb_lut(',
                 '  void post_display_color_stage_locked(',
-                '  void sync_display_color_locked(',
+                '  DisplayColorState sync_display_color_locked(',
                 '  int32_t set_display_color(',
                 '  void on_display_showing(',
             )
@@ -409,8 +462,14 @@ class GpuDisplayColor(unittest.TestCase):
         run_cpp_test(HOST_SETUP + methods + HOST_TESTS, 'display-color-test')
 
     def test_kernel_color_matrix_ordering(self):
-        fn = extract_method(GPU_CPP, 'bool color_matrix(const float m[9])')
+        fn = extract_method(GPU_CPP, 'bool color_matrix(const float m[9], uint64_t generation)')
         run_cpp_test(KERNEL_SETUP + fn + KERNEL_TESTS, 'color-order-test')
+
+    def test_atomic_color_transaction_in_display_c(self):
+        self.assertIn('ASurfaceTransaction_fromJava', DISPLAY_C)
+        self.assertIn('Java_dev_idroid_panel_DisplayLink_commitNativeTx', DISPLAY_C)
+        apply_fn = extract_method(DISPLAY_C, 'static void apply(')
+        self.assertIn('if (color_changed && g_tx_from_java && g_apply_with_color)', apply_fn)
 
 
 if __name__ == '__main__':

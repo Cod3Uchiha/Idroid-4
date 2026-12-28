@@ -227,11 +227,50 @@ public final class ColorTransformStateTest {
                 "attaching new view clears stale surface state to neutral and arms idle debounce");
     }
 
+    private static void testAtomicIdleRecoveryWithDelayedGpuFrame() {
+        float[] id = ColorTransformState.IDENTITY;
+        float[] warm = {1.0f, 0, 0, 0, 0.85f, 0, 0, 0, 0.65f};
+
+        ColorTransformState s = new ColorTransformState();
+        s.onTargetViewChanged(true, true);
+        s.setGpuBaked(id);
+        s.confirmApplied(false);
+
+        // Enter idle correction on a static screen: SurfaceFlinger applies warm.
+        ColorTransformState.Action armed = s.setTarget(warm);
+        ColorTransformState.Action idle = s.onIdleTimeout(armed.token);
+        check(idle.applyNow && !idle.neutral && approxEqual(fromColumns(idle.columns), warm, 1e-5f),
+                "idle fallback applies warm transform");
+        s.confirmApplied(true);
+
+        // Delayed first GPU frame carrying warm arrives for atomic commit:
+        // ColorTransformState returns IDENTITY for the shared transaction while keeping
+        // appliedNonNeutral=true until the atomic buffer+colour transaction actually commits.
+        ColorTransformState.Action recover = s.setGpuBaked(warm);
+        check(recover.applyNow && recover.neutral && s.isAppliedNonNeutral(),
+                "before atomic commit finishes, idle correction is not yet marked cleared");
+
+        // If the atomic commit fails (e.g. transaction rejected before apply), state stays non-neutral.
+        // Once the atomic buffer+colour transaction commits, confirmApplied(false) clears it.
+        s.confirmApplied(!recover.neutral);
+        check(!s.isAppliedNonNeutral(),
+                "after atomic commit succeeds, idle correction clears cleanly back to HWC");
+
+        // Atomic hide / CPU fallback (gpuBaked -> null) stages warm transform with the hide transaction.
+        ColorTransformState.Action hide = s.setGpuBaked(null);
+        check(hide.applyNow && !hide.neutral && approxEqual(fromColumns(hide.columns), warm, 1e-5f)
+                && !s.isAppliedNonNeutral(),
+                "atomic hide stages full target transform without prematurely marking it applied");
+        s.confirmApplied(!hide.neutral);
+        check(s.isAppliedNonNeutral(), "after atomic hide commits, CPU fallback transform is active");
+    }
+
     public static void main(String[] args) {
         testMatrixMath();
         testActive120HzStaysOnHwc();
         testStaticScreenIdleFallbackAndRecovery();
         testCpuFallbackAndSurfaceLifecycle();
+        testAtomicIdleRecoveryWithDelayedGpuFrame();
         if (failures != 0) {
             System.err.println(failures + " ColorTransformStateTest failure(s)");
             System.exit(1);

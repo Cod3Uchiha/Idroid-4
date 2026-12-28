@@ -107,19 +107,6 @@ class DisplayOut {
   // kDisplayColorApplied.
   bool defers_color() const { return defers_color_.load(std::memory_order_acquire); }
 
-  // Records whether the GPU host is handling display colour matrices for subsequent frames and
-  // the row-major 3x3 linear-RGB matrix baked into those frames.
-  void set_color_state(bool applied, const float m[9]) {
-    std::lock_guard<std::mutex> hold(lock_);
-    color_applied_ = applied;
-    if (applied && m) {
-      memcpy(color_matrix_, m, sizeof color_matrix_);
-    } else {
-      static constexpr float kIdentity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-      memcpy(color_matrix_, kIdentity, sizeof color_matrix_);
-    }
-  }
-
   // Registers an optional callback invoked whenever `showing_` or `defers_color_` changes.
   using ShowingFn = void (*)(void* ctx, bool showing, bool defers_color);
   void set_showing_callback(ShowingFn fn, void* ctx) {
@@ -146,14 +133,15 @@ class DisplayOut {
   // present makes is the swap's, and take_shown tells of the swap once that frame is on the glass.
   // `not_before_ns`, where nonzero, is the time the screen is not to show that frame before
   // (CLOCK_MONOTONIC), which goes to the app with it.
-  void note_presented(uint32_t swap, uint64_t not_before_ns = 0) {
+  void note_presented(uint32_t swap, uint64_t not_before_ns = 0,
+                      const DisplayColorState& color = {}) {
     std::lock_guard<std::mutex> hold(lock_);
     ++presented_;
     if (hidden_) {
       hidden_ = false;
       sync_gate_locked();
     }
-    if (swap) presents_.posted(swap, mono_ns(), not_before_ns);
+    if (swap) presents_.posted(swap, mono_ns(), not_before_ns, color);
   }
 
   // The present of `swap` makes no frame (the device refused it).
@@ -421,11 +409,12 @@ class DisplayOut {
     return true;
   }
 
-  // Sends `kDisplayBuffer` (if unseen on this link), optional `kDisplayFrameTime`, and
-  // `kDisplayFrame` (with `fence` via `SCM_RIGHTS`). On failure shuts down `link_` and leaves
-  // `fence` intact for caller cleanup; on success closes `fence`.
+  // Sends `kDisplayBuffer` (if unseen on this link), optional `kDisplayFrameTime`, optional
+  // `kDisplayFrameColor`, and `kDisplayFrame` (with `fence` via `SCM_RIGHTS`). On failure shuts
+  // down `link_` and leaves `fence` intact for caller cleanup; on success closes `fence`.
   bool send_frame_locked(uint64_t id, AHardwareBuffer* buffer, int fence, uint32_t swap, uint64_t not_before_ns,
-                         bool sure, uint32_t* out_seq, bool* out_awaited, uint64_t* out_sent_ns) {
+                         bool sure, const DisplayColorState& frame_color, uint32_t* out_seq, bool* out_awaited,
+                         uint64_t* out_sent_ns) {
     bool ok = true;
     if (!sent_.count(id)) {
       AHardwareBuffer_Desc d = {};
@@ -449,15 +438,15 @@ class DisplayOut {
       ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
     }
     if (ok) {
-      const bool color_applied = defers_color_.load(std::memory_order_acquire) && color_applied_;
+      const bool color_applied = defers_color_.load(std::memory_order_acquire) && frame_color.applied;
       if (color_applied) {
-        if (!sent_color_valid_ || memcmp(sent_color_, color_matrix_, sizeof color_matrix_) != 0) {
+        if (!sent_color_valid_ || memcmp(sent_color_, frame_color.matrix, sizeof sent_color_) != 0) {
           DisplayColorPacket cp = {};
           cp.magic = kDisplayFrameColor;
-          memcpy(cp.m, color_matrix_, sizeof cp.m);
+          memcpy(cp.m, frame_color.matrix, sizeof cp.m);
           ok = send(link_, &cp, sizeof cp, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof cp);
           if (ok) {
-            memcpy(sent_color_, color_matrix_, sizeof sent_color_);
+            memcpy(sent_color_, frame_color.matrix, sizeof sent_color_);
             sent_color_valid_ = true;
           }
         }
@@ -529,7 +518,8 @@ class DisplayOut {
     std::unique_lock<std::mutex> hold(lock_);
     uint64_t not_before_ns = 0;
     bool sure = false;
-    const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure);
+    DisplayColorState frame_color;
+    const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure, &frame_color);
     if (!poll_panvk_fence_locked(hold, fence)) {
       ++dropped_;
       hold.unlock();
@@ -554,7 +544,7 @@ class DisplayOut {
     uint32_t seq = 0;
     bool awaited = false;
     uint64_t sent_ns = 0;
-    if (!send_frame_locked(id, buffer, fence, swap, not_before_ns, sure, &seq, &awaited, &sent_ns)) {
+    if (!send_frame_locked(id, buffer, fence, swap, not_before_ns, sure, frame_color, &seq, &awaited, &sent_ns)) {
       ++dropped_;
       hold.unlock();
       release_cb(release_ctx, fence, false);
@@ -592,7 +582,8 @@ class DisplayOut {
     AImage_getTimestamp(image, &queued_ns);
     uint64_t not_before_ns = 0;
     bool sure = false;
-    const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure);
+    DisplayColorState frame_color;
+    const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure, &frame_color);
     if (!poll_panvk_fence_locked(hold, fence)) {
       AImage_deleteAsync(image, fence);
       ++dropped_;
@@ -620,7 +611,7 @@ class DisplayOut {
     uint32_t seq = 0;
     bool awaited = false;
     uint64_t sent_ns = 0;
-    if (!send_frame_locked(id, buffer, fence, swap, not_before_ns, sure, &seq, &awaited, &sent_ns)) {
+    if (!send_frame_locked(id, buffer, fence, swap, not_before_ns, sure, frame_color, &seq, &awaited, &sent_ns)) {
       AImage_deleteAsync(image, fence);
       ++dropped_;
       return;
@@ -886,8 +877,6 @@ class DisplayOut {
   std::atomic<bool> defers_color_{false};      // app advertised kDisplayDefersColor in 'IDSH'
 
   std::mutex lock_;  // all below
-  bool color_applied_ = false;                 // GPU host applies guest display colour matrix
-  float color_matrix_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   bool sent_color_valid_ = false;              // IDFC has been sent on the current connection/surface
   float sent_color_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   AImageReader* reader_ = nullptr;

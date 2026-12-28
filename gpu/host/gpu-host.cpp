@@ -576,7 +576,7 @@ class Host {
     {
       std::lock_guard<std::mutex> hold(present_lock_);
       device_ready_ = true;
-      sync_display_color_locked(/*claim_now=*/false);
+      sync_display_color_locked();
     }
     region_fd_ = find_region_file();
     if (region_fd_ < 0) {
@@ -4662,9 +4662,11 @@ class Host {
     stage.locked();
     if (epoch != hide_epoch_.load(std::memory_order_relaxed) || surface == refused_surface_)
       return kIOReturnUnsupported;
-    // Before the device has the present: its frame may come to the image reader at once, and
-    // while the layer is hidden that drops it.
-    display_out_->note_presented(swap, not_before_ns);
+    // Stage display colour before noting and posting the present so SwapImages binds the exact
+    // baked matrix that reims-vgpu will render for this frame (immune to later presents or PanVK
+    // acquire-fence waits overwriting a shared colour slot).
+    const DisplayColorState frame_color = sync_display_color_locked();
+    display_out_->note_presented(swap, not_before_ns, frame_color);
     const uint64_t seqno = stage.posted(post_present(surface, signal));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     const int drawn_ms = present_drawn_ms_ + render_ms;
@@ -4808,23 +4810,17 @@ class Host {
   }
 
   // Stages display colour changes in reims-vgpu for the next guest present (never rereading a
-  // previously released IOSurface via RGFX_PRESENT_KEEP). Only advertises kDisplayColorApplied
-  // once a matrix has been received AND a frame carrying that colour state is being posted
-  // (`claim_now`), keeping the panel IDCX active otherwise.
-  void sync_display_color_locked(bool claim_now) {  // present_lock_ held
-    if (!device_ready_) return;
-    static constexpr float kIdentity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  // previously released IOSurface via RGFX_PRESENT_KEEP) and returns the exact baked colour
+  // state that subsequent presents will render into their image.
+  DisplayColorState sync_display_color_locked() {  // present_lock_ held
+    DisplayColorState state;
+    if (!device_ready_) return state;
     const bool can_apply = (taken_ & RGFX_FEATURE_DISPLAY_COLOR) != 0 &&
                            display_out_ != nullptr && display_out_->defers_color();
     const bool gpu_owns = can_apply && color_have_;
     const bool want_active = gpu_owns && !is_neutral_matrix(color_matrix_);
-    if (display_out_) {
-      if (!gpu_owns) {
-        display_out_->set_color_state(false, kIdentity);
-      } else if (claim_now) {
-        display_out_->set_color_state(true, want_active ? color_matrix_ : kIdentity);
-      }
-    }
+    state.applied = gpu_owns;
+    if (want_active) memcpy(state.matrix, color_matrix_, sizeof state.matrix);
     if (!want_active) {
       if (color_pushed_active_) {
         static const std::vector<RgfxColorEntry> kEmpty;
@@ -4851,6 +4847,7 @@ class Host {
       color_pushed_active_ = true;
       memcpy(color_pushed_matrix_, color_matrix_, sizeof color_matrix_);
     }
+    return state;
   }
 
   int32_t set_display_color(const float m[9]) {
@@ -4858,7 +4855,7 @@ class Host {
     std::lock_guard<std::mutex> hold(present_lock_);
     memcpy(color_matrix_, m, sizeof color_matrix_);
     color_have_ = true;
-    sync_display_color_locked(/*claim_now=*/false);
+    sync_display_color_locked();
     return kIOReturnSuccess;
   }
 
@@ -4866,14 +4863,13 @@ class Host {
     (void)defers_color;
     warm_.on_visibility(showing);
     std::lock_guard<std::mutex> hold(present_lock_);
-    sync_display_color_locked(/*claim_now=*/false);
+    sync_display_color_locked();
   }
 
   // `signal`, where given, goes after the generation's place, and says so where the surface is
   // not in place and has none (RGFX_PRESENT_WAIT_NO_GEN): a generation of 0 would still fill a
   // cache that holds none yet.
   uint64_t post_present(uint32_t surface, const RgfxPresentSurfaceWait* signal = nullptr) {  // present_lock_ held
-    if (surface) sync_display_color_locked(/*claim_now=*/true);
     struct {
       RgfxPresentSurface show;
       RgfxPresentSurfaceGen gen;

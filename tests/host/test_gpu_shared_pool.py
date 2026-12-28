@@ -115,6 +115,7 @@ Record g_record{};
 std::string g_host = "@pool-test";
 std::mutex g_lock, g_connect_lock, g_ordered_lock, g_plain_lock, g_ram_lock, g_calls_lock, g_color_lock;
 bool g_color_unsupported = false, g_color_sent = false, g_color_in_flight = false, g_color_pending = false;
+uint64_t g_color_gen = 0;
 float g_color_last[9] = {}, g_color_next[9] = {};
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;

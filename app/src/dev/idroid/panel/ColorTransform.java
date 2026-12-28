@@ -57,12 +57,65 @@ final class ColorTransform {
         execute(state.onTargetViewChanged(view != null, changed));
     }
 
+    interface TransactionCommit {
+        boolean commit(SurfaceControl.Transaction tx);
+    }
+
+    /**
+     * Updates the GPU baked matrix and invokes {@code commit} while holding this lock so the
+     * parent layer's colour transform and corner radius commit atomically inside the same
+     * {@link SurfaceControl.Transaction} as the incoming GPU buffer (or hide). When no
+     * SurfaceFlinger transform change is needed, {@code commit} receives {@code null} so the
+     * caller stays on its buffer-only native transaction path.
+     */
+    synchronized boolean applyGpuBakedAtomic(float[] baked, TransactionCommit commit) {
+        ColorTransformState.Action action = state.setGpuBaked(baked);
+        applyTimer(action);
+        SurfaceControl.Transaction tx = null;
+        SurfaceControl pendingControl = null;
+        float[] pendingColumns = null;
+        if (action.applyNow && Build.VERSION.SDK_INT >= 29 && !failed && target != null) {
+            SurfaceControl sc = target.getSurfaceControl();
+            if (sc != null && sc.isValid()) {
+                if (sc == appliedControl && Arrays.equals(action.columns, appliedColumns)) {
+                    state.confirmApplied(!action.neutral);
+                } else {
+                    try {
+                        SurfaceControl.Transaction staged = new SurfaceControl.Transaction();
+                        HiddenApiBypass.invoke(SurfaceControl.Transaction.class, staged,
+                                "setColorTransform", sc, action.columns, NO_TRANSLATION);
+                        HiddenApiBypass.invoke(SurfaceControl.Transaction.class, staged,
+                                "setCornerRadius", sc, action.neutral ? 0f : 1f);
+                        tx = staged;
+                        pendingControl = sc;
+                        pendingColumns = action.columns;
+                    } catch (Throwable e) {
+                        failed = true;
+                        Log.w(TAG, "the layer's colour transform cannot be set", e);
+                    }
+                }
+            }
+        }
+        boolean committed = false;
+        try {
+            committed = commit.commit(tx);
+        } finally {
+            if (tx != null) tx.close();
+        }
+        if (tx != null && committed) {
+            appliedControl = pendingControl;
+            appliedColumns = pendingColumns;
+            state.confirmApplied(!action.neutral);
+        }
+        return committed;
+    }
+
     private synchronized void onIdleTimeout(long token) {
         if (idleTask != null && token == scheduledToken) idleTask = null;
         execute(state.onIdleTimeout(token));
     }
 
-    private void execute(ColorTransformState.Action action) {
+    private void applyTimer(ColorTransformState.Action action) {
         if (action.cancelPending && idleTask != null) {
             handler.removeCallbacks(idleTask);
             idleTask = null;
@@ -73,6 +126,10 @@ final class ColorTransform {
             idleTask = () -> onIdleTimeout(token);
             handler.postDelayed(idleTask, action.scheduleDelayMs);
         }
+    }
+
+    private void execute(ColorTransformState.Action action) {
+        applyTimer(action);
         if (action.applyNow) {
             if (applyToSurface(action.columns, action.neutral)) {
                 state.confirmApplied(!action.neutral);
