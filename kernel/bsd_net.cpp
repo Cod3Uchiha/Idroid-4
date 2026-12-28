@@ -2029,7 +2029,7 @@ std::string long_guest_name(std::string_view host) {
 struct Address {
   sockaddr_storage storage{};
   socklen_t len = sizeof storage;
-  int dir = -1;  // a local address's directory, where its host path is too long (read_local)
+  int dir = -1;  // a local address's directory or file, where its host path is too long (read_local)
   std::string daemon_host_path;  // host-side socket path outside guest root for idroid-daemon
   std::string rename_to;  // the file's own name, where it is bound by another (long_bind_name)
 
@@ -2046,20 +2046,23 @@ struct Address {
   // Binds a host socket to this address, as bind(2).
   int bind_host(int fd) {
     if (rename_to.empty()) return ::bind(fd, ptr(), len);
-    // Looked for first: a socket that is bound cannot be let go again.
-    struct stat st{};
-    if (lstat(rename_to.c_str(), &st) == 0) {
-      errno = EADDRINUSE;
+    // The name is taken first, by a socket file nobody listens on, as bind itself would: of
+    // several that bind it one gets it, and the others' sockets are left unbound. A socket
+    // that is bound cannot be let go again.
+    if (mknod(rename_to.c_str(), S_IFSOCK | 0777, 0) != 0) {
+      if (errno == EEXIST) errno = EADDRINUSE;
       return -1;
     }
-    if (::bind(fd, ptr(), len) != 0) return -1;
     const char* from = reinterpret_cast<const sockaddr_un&>(storage).sun_path;
-    int r = static_cast<int>(syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, rename_to.c_str(),
-                                     1u /*RENAME_NOREPLACE*/));
-    if (r != 0 && (errno == EINVAL || errno == ENOSYS)) r = rename(from, rename_to.c_str());
-    if (r == 0) return 0;
-    const int e = errno == EEXIST ? EADDRINUSE : errno;
-    unlink(from);
+    int e = 0;
+    if (::bind(fd, ptr(), len) != 0) {
+      e = errno;
+    } else if (rename(from, rename_to.c_str()) != 0) {
+      e = errno;
+      unlink(from);
+    }
+    if (!e) return 0;
+    unlink(rename_to.c_str());
     errno = e;
     return -1;
   }
@@ -2104,6 +2107,8 @@ struct Address {
   // (108 bytes, of which the root takes its share), the address names the socket through
   // its directory, held open while the address lives: /proc/self/fd/N/name. A socket is
   // bound by a name that says the guest's path as well (long_bind_name), if one can be made.
+  // A last component too long for that is reached through the socket's file, held open:
+  // /proc/self/fd/N.
   int read_local(const char* guest, uint32_t room, bool for_bind) {
     auto& un = reinterpret_cast<sockaddr_un&>(storage);
     un.sun_family = AF_UNIX;
@@ -2158,6 +2163,13 @@ struct Address {
     }
     int m = snprintf(un.sun_path, sizeof un.sun_path, "/proc/self/fd/%d/%s", dir,
                      host.c_str() + slash + 1);
+    if (m >= 0 && static_cast<size_t>(m) >= sizeof un.sun_path && !for_bind) {
+      int node = open(host.c_str(), O_PATH | O_CLOEXEC);
+      if (node < 0) return d::err(errno);
+      close(dir);
+      dir = node;
+      m = snprintf(un.sun_path, sizeof un.sun_path, "/proc/self/fd/%d", dir);
+    }
     if (m < 0 || static_cast<size_t>(m) >= sizeof un.sun_path) return d::ENAMETOOLONG_;
     len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + m + 1);
     return 0;

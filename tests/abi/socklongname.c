@@ -134,10 +134,53 @@ static void names(const char* what, const char* path) {
   char byte;
   ssize_t n = recvfrom(in, &byte, 1, MSG_DONTWAIT, (struct sockaddr*)&src, &len);
   rec("sender of a datagram", told((int)n, &src, len, path));
+  r = (int)sendto(in, "x", 1, 0, (struct sockaddr*)&un, sizeof un);
+  rec("datagram to it", r == 1 && recv(from, &byte, 1, MSG_DONTWAIT) == 1 ? "ok" : told(-1, &un, 0, path));
   close(in);
   close(from);
   unlink(to_path);
   unlink(path);
+}
+
+// Processes that bind one path at the same time: one gets it, and the sockets of the others
+// are as they were, free to be bound to another.
+static void race(const char* what, const char* path) {
+  enum { ROUNDS = 50, BINDERS = 8 };
+  g_case = what;
+  struct sockaddr_un un = address(path);
+  int won = 0, free_to_bind = 0;
+  fflush(stdout);
+  for (int round = 0; round < ROUNDS; ++round) {
+    int gate[2];
+    if (pipe(gate)) return;
+    pid_t pids[BINDERS];
+    for (int i = 0; i < BINDERS; ++i) {
+      if ((pids[i] = fork())) continue;
+      int s = socket(AF_UNIX, SOCK_STREAM, 0);
+      char byte, other[16];
+      snprintf(other, sizeof other, "other-%d", i);
+      struct sockaddr_un second = address(other);
+      close(gate[1]);
+      read(gate[0], &byte, 1);  // until the parent lets all of them go
+      if (!bind(s, (struct sockaddr*)&un, sizeof un)) _exit(1);
+      // XNU has either, by how far the other one was.
+      if ((errno != EADDRINUSE && errno != EEXIST) || strcmp(own_name(s, path), "no name")) _exit(0);
+      int r = bind(s, (struct sockaddr*)&second, sizeof second);
+      unlink(other);
+      _exit(r ? 0 : 2);
+    }
+    close(gate[0]);
+    close(gate[1]);
+    for (int i = 0; i < BINDERS; ++i) {
+      int status = 0;
+      waitpid(pids[i], &status, 0);
+      if (WIFEXITED(status)) won += WEXITSTATUS(status) == 1, free_to_bind += WEXITSTATUS(status) == 2;
+    }
+    unlink(path);
+  }
+  rec("bound", won == ROUNDS ? "once each time" : "another number of times");
+  rec("the others", free_to_bind == ROUNDS * (BINDERS - 1) ? "free to be bound" : "not all free to be bound");
+  rec("left behind", entries(path) ? "something" : "nothing");
 }
 
 // `dir`/ddd…/s, `size` bytes in all; makes the directory between.
@@ -192,6 +235,13 @@ int main(void) {
   deep[sizeof deep - 1] = 0;
   if (chdir(real) || mkdir(deep, 0700) || chdir(deep)) return 1;
   names("relative", "s");
+  memset(path, 'r', sizeof path);
+  path[80] = 0;
+  names("long relative", path);
+  race("bound at the same time", path);
+  path[80] = 'r';
+  path[ROOM - 1] = 0;
+  names("longest relative", path);
   if (chdir(real) || rmdir(deep) || fchdir(home)) return 1;
 
   rmdir(dir);
