@@ -26,6 +26,8 @@ REAL = [
     "enum End ",
     "static End takeEnd(",
     "private static void watchEnd(",
+    "private static void watchDisplay(",
+    "private static synchronized void displayEnded(",
     "private static synchronized boolean guestEnded(",
     "private static synchronized void guestFailed(",
     "private static void watchReattached(",
@@ -43,6 +45,7 @@ STUBS = {
     "android/util/Log.java": """package android.util;
         public class Log {
             public static int i(String t, String m) { return 0; }
+            public static int e(String t, String m) { return 0; }
             public static int w(String t, String m) { return 0; }
         }""",
     "android/os/SystemClock.java": """package android.os;
@@ -58,6 +61,11 @@ STUBS = {
         class BackgroundService { static volatile boolean running; static void stop() { running = false; } }
         class WifiLink { static void stop() {} }
         class NativeStopwatch { static void stop() {} }
+        class Gpu { static final String HOST = "host"; }
+        class LogShare {
+            static final String LOST_GPU = "lost";
+            static void saveTail(java.io.File dir, String src, String dst) { Kernel.did.add("saved"); }
+        }
         class ExitReport { static void finish() {} }
         class TorchLink { static void turnOff() {} }
         class HomeReady { static volatile boolean marker; static boolean isSince(Context c, long ms) { return marker; } }
@@ -76,6 +84,11 @@ final class Kernel {
     static final String TAG = "test";
     static final int HALT_STATUS = 'H', RESTART_STATUS = 'R';
     static Process process;
+    static boolean shuttingDown;
+    static final long PHANTOM_SETTLE_MS = 10;
+    static File home(Context c) { return null; }
+    static final java.util.EnumMap<Device, BootWait.DisplayRecovery> displayRecovery =
+            new java.util.EnumMap<>(Device.class);
     static volatile int generation;
     static final Object bootLock = new Object(), exitLock = new Object();
     static int analyzedBoot, phantomKilledBoot;
@@ -162,6 +175,23 @@ final class Kernel {
         check(did.equals(java.util.Arrays.asList(expected)), "reattached, expected " + java.util.Arrays.asList(expected));
     }
 
+    static void display(File marker, Runnable between, String... expected) throws Exception {
+        Process child = start("exit 0");
+        Process host = new ProcessBuilder("/bin/sh", "-c", "read line; exit 137").start();
+        try {
+            watchDisplay(new Context(), host, child, marker, ++generation);
+            between.run();
+            end(host);
+            for (Thread t : Thread.getAllStackTraces().keySet())
+                if (t.getName().equals("gpu-host-end")) t.join(5000);
+            check(did.equals(java.util.Arrays.asList(expected)), "GPU host exit");
+        } finally {
+            host.destroyForcibly();
+            child.destroyForcibly();
+            Files.deleteIfExists(marker.toPath());
+        }
+    }
+
     static void mark(File marker, String word) {
         try {
             Files.write(marker.toPath(), word.getBytes("US-ASCII"));
@@ -244,6 +274,16 @@ final class Kernel {
         reattached(marker, () -> shutdown(new Context()), "shutdown, the companion too");
         reattached(marker, () -> mark(marker, "restart\n"), "shutdown, the companion too", "await", "restarted");
         reattached(marker, () -> { synchronized (bootLock) { ++generation; } });
+        onEnd = activity;
+        display(marker, () -> mark(marker, "halt"));
+        display(marker, () -> mark(marker, "restart"));
+        display(marker, () -> ++generation);
+        display(marker, () -> shutdown(new Context()), "shutdown, the companion too");
+        display(marker, nothing, "saved", "shutdown, the companion too", "await", "restarted");
+        display(marker, nothing, "saved", "shutdown, the companion too", "await", "did not start, host (137) · lost");
+        displayRecovery.clear();
+        onEnd = null;
+        display(marker, nothing, "saved", "shutdown, the companion too", "await", "boot");
         System.out.println("guest end OK");
     }
 }
