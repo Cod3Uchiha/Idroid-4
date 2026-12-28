@@ -555,24 +555,16 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
 
 // HOST_VM_INFO64 reports counts in guest pages (16 KiB), even on 4 KiB hosts.
 uint32_t vm_stats(int32_t* out, uint32_t cap, bool* have_occupancy = nullptr) {
-  uint32_t v[40] = {};
   meminfo::Counts counts;
   if (FILE* f = fopen("/proc/meminfo", "re")) {
     counts = meminfo::read(f);
     fclose(f);
   }
-  // free_count is what the host can give out now, which is not Linux's MemFree alone: see
-  // kernel/meminfo.h. The other counts are the same pages the kernel reports.
-  v[0] = meminfo::free_pages(counts);
-  v[1] = meminfo::active_pages(counts);
-  v[2] = meminfo::inactive_pages(counts);
-  v[3] = static_cast<uint32_t>(counts.wired_kb / 16);
-  v[34] = meminfo::shared_pages(counts);
-  v[35] = static_cast<uint32_t>(counts.anon_kb / 16);
-  const unsigned occupancy = (counts.have_free ? 1u : 0u) | (counts.have_active ? 2u : 0u) |
-                             (counts.have_inactive ? 4u : 0u);
-  if (have_occupancy) *have_occupancy = occupancy == 7;
-  uint32_t n = cap < 40 ? cap : 40;
+  // The words are laid out and counted by kernel/meminfo.h, which a host test can feed a
+  // meminfo body instead of the machine's own.
+  const uint32_t n = cap < 40 ? cap : 40;
+  int32_t v[40];
+  meminfo::fill_vm_stats(counts, v, n, have_occupancy);
   memcpy(out, v, n * 4);
   return n;
 }

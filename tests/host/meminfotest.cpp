@@ -4,6 +4,7 @@
 // out now (MemFree plus the reclaimable cache), never more than it has.
 #include "../../kernel/meminfo.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -111,6 +112,28 @@ int main() {
                                       sh.wired_kb;
   check(naive_kb > sh.total_kb, "counting the shared memory as available would exceed MemTotal");
 
+  // The reply itself: HOST_VM_INFO64's words, filled from the planted body rather than the
+  // machine's own, so the binding kernel/mig.cpp uses is the one this checks.
+  int32_t reply[40];
+  bool occupancy = false;
+  idroid::meminfo::fill_vm_stats(sh, reply, 40, &occupancy);
+  check(reply[0] == static_cast<int32_t>(idroid::meminfo::free_pages(sh)), "word 0 is free_count");
+  check(reply[1] == static_cast<int32_t>(idroid::meminfo::active_pages(sh)), "word 1 is active_count");
+  check(reply[2] == static_cast<int32_t>(idroid::meminfo::inactive_pages(sh)), "word 2 is inactive_count");
+  check(reply[3] == static_cast<int32_t>(sh.wired_kb / 16), "word 3 is wire_count");
+  check(reply[34] == static_cast<int32_t>(idroid::meminfo::shared_pages(sh)), "word 34 is the shared pages");
+  check(reply[35] == static_cast<int32_t>(sh.anon_kb / 16), "word 35 is the anonymous total");
+  check(occupancy, "a body with the occupancy lines is a complete reply");
+  check(reply[4] == 0 && reply[24] == 0 && reply[39] == 0,
+        "the words this does not fill stay zero, as they did before");
+
+  // A caller with room for fewer words gets fewer words, and the first four are still its own.
+  int32_t short_reply[4] = {-1, -1, -1, -1};
+  bool short_occupancy = false;
+  idroid::meminfo::fill_vm_stats(sh, short_reply, 4, &short_occupancy);
+  check(short_reply[0] == reply[0] && short_reply[3] == reply[3],
+        "a short reply carries the same first words");
+
   // A host with almost nothing cached: free is nearly what MemFree says, and the count is not
   // inflated by a cache that is not there.
   const Counts plain = parse("MemTotal: 4000000 kB\nMemFree: 3000000 kB\nCached: 100000 kB\n");
@@ -118,6 +141,10 @@ int main() {
         "a host with little cache reports close to MemFree");
   check(plain.have_active == false && plain.have_inactive == false,
         "a stream without the occupancy lines is not complete");
+  bool incomplete = true;
+  int32_t plain_reply[40];
+  idroid::meminfo::fill_vm_stats(plain, plain_reply, 40, &incomplete);
+  check(!incomplete, "and its reply is one the legacy flavors refuse");
 
   // The cap: a cache larger than the memory cannot make free_count exceed MemTotal.
   const Counts capped = parse("MemTotal: 1000000 kB\nMemFree: 900000 kB\nCached: 900000 kB\n");

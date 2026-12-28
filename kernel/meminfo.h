@@ -13,6 +13,7 @@
 // counted in both.
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -93,5 +94,20 @@ inline unsigned free_pages(const Counts& c) {
 // free_count (see above), so the pages left to report here are the shared ones: they are
 // file-backed, they are resident, and they are the part of the cache that cannot be given out.
 inline unsigned shared_pages(const Counts& c) { return static_cast<unsigned>(c.shmem_kb / 16); }
+
+// Fills the first `words` words of HOST_VM_INFO64's answer the way kernel/mig.cpp gives it: the
+// counts above in 16 KiB guest pages, and the occupancy flag both legacy flavors refuse a reply
+// without. Words this does not set stay zero, which is what the reply carried for them.
+inline void fill_vm_stats(const Counts& c, int32_t* v, uint32_t words, bool* have_occupancy) {
+  if (!v) return;
+  for (uint32_t i = 0; i < words; ++i) v[i] = 0;
+  if (words > 0) v[0] = static_cast<int32_t>(free_pages(c));
+  if (words > 1) v[1] = static_cast<int32_t>(active_pages(c));
+  if (words > 2) v[2] = static_cast<int32_t>(inactive_pages(c));
+  if (words > 3) v[3] = static_cast<int32_t>(c.wired_kb / 16);
+  if (words > 34) v[34] = static_cast<int32_t>(shared_pages(c));
+  if (words > 35) v[35] = static_cast<int32_t>(c.anon_kb / 16);
+  if (have_occupancy) *have_occupancy = c.have_free && c.have_active && c.have_inactive;
+}
 
 }  // namespace idroid::meminfo
