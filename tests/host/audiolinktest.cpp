@@ -21,11 +21,16 @@ namespace idroid {
 namespace identity { bool mac() { return false; } }
 void logf(const char*, ...) {}
 
-// Join the link thread in the test instead of detaching it.
+// Join each link thread in the test instead of detaching it.
 pthread_t link_thread;
+pthread_t volume_thread;
+bool capture_volume_thread = false;
 int create_host_thread(pthread_t* t, const pthread_attr_t*, void* (*fn)(void*), void* arg) {
   int err = pthread_create(t, nullptr, fn, arg);
-  if (!err) link_thread = *t;
+  if (!err) {
+    if (capture_volume_thread) volume_thread = *t;
+    else link_thread = *t;
+  }
   return err;
 }
 }  // namespace idroid
@@ -111,10 +116,101 @@ static void check_private_connection() {
   puts("private audio across TCP retries: ok");
 }
 
+// Verify volume_main preserves 8-byte 'IDVL'/'IDVR' framing across reconnects and bursts.
+static void check_volume_link() {
+  using namespace idroid::hostlink;
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  std::string dir = tmp;
+  dir += "/volumelink-XXXXXX";
+  check(mkdtemp(dir.data()) != nullptr, "volume directory");
+  const std::string path = dir + "/volume.sock";
+  sockaddr_un un{};
+  un.sun_family = AF_UNIX;
+  check(path.size() < sizeof un.sun_path, "volume socket path");
+  strcpy(un.sun_path, path.c_str());
+
+  int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+  check(probe >= 0, "volume probe socket");
+  if (bind(probe, reinterpret_cast<sockaddr*>(&un), sizeof un) != 0) {
+    check(errno == EACCES || errno == EPERM, "volume probe bind");
+    close(probe);
+    check(rmdir(dir.c_str()) == 0, "volume probe cleanup");
+    puts("skip volume link: pathname sockets denied in test directory");
+    return;
+  }
+  close(probe);
+  check(unlink(path.c_str()) == 0, "remove volume probe socket");
+
+  g_port = 0;
+  g_audio_socket = nullptr;
+  g_volume_socket = path.c_str();
+  int speaker = open_speaker();
+  idroid::capture_volume_thread = true;
+  int volume = volume_open(true);
+  idroid::capture_volume_thread = false;
+  check(volume >= 0, "volume_open");
+
+  auto connect_client = [&]() {
+    int fd = -1;
+    for (int i = 0; i < 150; ++i) {
+      fd = socket(AF_UNIX, SOCK_STREAM, 0);
+      check(fd >= 0, "volume client socket");
+      if (connect(fd, reinterpret_cast<sockaddr*>(&un), sizeof un) == 0) return fd;
+      check(errno == ENOENT || errno == ECONNREFUSED, "volume connect");
+      close(fd);
+      usleep(10000);
+    }
+    check(false, "volume listener did not start");
+    return -1;
+  };
+  auto send_rec = [&](uint32_t magic, float level) {
+    uint8_t rec[8];
+    memcpy(rec, &magic, 4);
+    memcpy(rec + 4, &level, 4);
+    check(write(volume, rec, sizeof rec) == sizeof rec, "guest volume write");
+  };
+  auto recv_rec = [&](int fd, uint32_t* magic, float* level) {
+    uint8_t rec[8];
+    check(recv(fd, rec, sizeof rec, MSG_WAITALL) == sizeof rec, "client volume recv");
+    memcpy(magic, rec, 4);
+    memcpy(level, rec + 4, 4);
+  };
+
+  // Send a volume update while no client is attached, then confirm replay framing on connect.
+  send_rec(kVolumeMagic, 0.25f);
+  usleep(20000);
+  int c1 = connect_client();
+  uint32_t m = 0;
+  float v = -1.f;
+  recv_rec(c1, &m, &v);
+  check(m == kVolumeReplayMagic && v == 0.25f, "volume replay record");
+  send_rec(kVolumeMagic, 0.50f);
+  recv_rec(c1, &m, &v);
+  check(m == kVolumeMagic && v == 0.50f, "volume live record");
+
+  // Reconnect with a fresh client; the previous update must replay cleanly.
+  close(c1);
+  int c2 = connect_client();
+  recv_rec(c2, &m, &v);
+  check(m == kVolumeReplayMagic && v == 0.50f, "volume replay after reconnect");
+  close(c2);
+
+  close(volume);
+  check(pthread_join(idroid::volume_thread, nullptr) == 0, "volume shutdown");
+  close_speaker(speaker);
+  g_volume_socket = nullptr;
+  unlink(path.c_str());
+  unlink((path + ".lock").c_str());
+  check(rmdir(dir.c_str()) == 0, "volume cleanup");
+  puts("volume link replay and framing: ok");
+}
+
 int main() {
   using namespace idroid::hostlink;
   alarm(8);
   unsetenv("IDROID_PANEL_BIND");
+  check_volume_link();
   sockaddr_in sa{};
   sa.sin_family = AF_INET;
   sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
