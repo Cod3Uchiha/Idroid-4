@@ -119,6 +119,7 @@ FAULTS(vector, "ldr q3, [x10]")
 FAULTS(add, "ldadd x13, x14, [x10]")
 FAULTS(max, "ldsmax x13, x14, [x10]")
 FAULTS(compare, "cas x13, x14, [x10]")
+FAULTS(swap_pair, "caspal x12, x13, x12, x13, [x10]")
 FAULTS(exclusive, "ldxr x14, [x10]")
 FAULTS(release, "stlr x13, [x10]")
 FAULTS(undefined, "udf #7")
@@ -148,6 +149,7 @@ static void faults(void) {
   one_fault("atomic add, protected", add, p + 16, 10);
   one_fault("atomic max, protected", max, p + 16, 10);
   one_fault("compare and swap, protected", compare, p + 16, 10);
+  one_fault("compare and swap of a pair, protected", swap_pair, p + 16, 10);
   one_fault("load-exclusive, protected", exclusive, p + 16, 10);
   one_fault("store-release, protected", release, p + 16, 10);
   one_fault("undefined instruction", undefined, 0, 4);
@@ -323,6 +325,16 @@ static void instructions(void) {
   u64 a = 0x180000000, b = a;
   asm volatile(".arch_extension pauth\n pacia %0, %1\n autia %0, %1" : "+r"(b) : "r"(7ull));
   same(b, a, "a pointer signed and authenticated");
+  u64 g0, g1, g2;
+  asm volatile(".arch_extension pauth\n pacga %0, %3, %4\n pacga %1, %3, %4\n pacga %2, %3, %3"
+               : "=&r"(g0), "=&r"(g1), "=&r"(g2) : "r"(a), "r"(7ull));
+  check(g0 == g1 && g0 != g2 && !(u32)g0 && g0, "pacga");
+  static u64 pair[2] __attribute__((aligned(16))) = {1, 2};
+  register u64 p0 asm("x0") = 1, p1 asm("x1") = 2, p2 asm("x2") = 3, p3 asm("x3") = 4;
+  asm volatile("caspal x0, x1, x2, x3, [%4]" : "+r"(p0), "+r"(p1) : "r"(p2), "r"(p3), "r"(pair) : "memory");
+  check(p0 == 1 && p1 == 2 && pair[0] == 3 && pair[1] == 4, "casp, equal");
+  asm volatile("casp x0, x1, x2, x3, [%4]" : "+r"(p0), "+r"(p1) : "r"(p2), "r"(p3), "r"(pair) : "memory");
+  check(p0 == 3 && p1 == 4 && pair[0] == 3 && pair[1] == 4, "casp, not equal");
   u32 w, z;
   double d = 4294967298.5;
   asm volatile(".inst 0x1e7e0000 | (0 << 5) | 9\n mov %w0, w9" : "=r"(w) : "w"(0) : "x9");

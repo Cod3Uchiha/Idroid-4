@@ -2,6 +2,9 @@
 
 #include "cpu.h"
 
+#include <sys/random.h>
+
+#include <cerrno>
 #include <csetjmp>
 #include <cstring>
 #include <memory>
@@ -34,6 +37,8 @@ constexpr HaltReason kKick = HaltReason::UserDefined2;
 // forked from: unmapping any other page has no translation to drop.
 constexpr uint64_t kPages = vm::kGuestHiMax / vm::kPage;
 std::atomic<uint64_t> g_translated[kPages / 64 + 1];
+
+uint64_t g_pacga_key[2];  // of this boot: every process is a fork of the first
 
 void note_translated(uint64_t addr) {
   const uint64_t page = addr / vm::kPage;
@@ -167,8 +172,53 @@ struct Cpu final : A64::UserCallbacks {
     halt(Stop::kCall);
   }
 
-  // One instruction the translator knows by name only.
-  void InterpreterFallback(uint64_t pc, size_t) override { halt(Stop::kInstruction, pc); }
+  // One instruction the translator does not know, or knows by name only. The two done here are in
+  // every program's way; what is rare is isa_compat's.
+  void InterpreterFallback(uint64_t pc, size_t) override {
+    uint32_t insn;
+    if (idroid_guest_write(&insn, reinterpret_cast<const void*>(pc), sizeof insn) != 0) return halt(Stop::kInstruction, pc);
+    const unsigned rd = insn & 31, rn = insn >> 5 & 31, rm = insn >> 16 & 31;
+    if ((insn & 0xffe0fc00u) == 0x9ac03000u) {
+      set_x(rd, pacga(x(rn), rm == 31 ? jit->GetSP() : jit->GetRegister(rm)));
+    } else if ((insn & 0xbfa07c00u) == 0x08207c00u && !(rm & 1) && !(rd & 1)) {
+      if (!casp(insn, rm, rd, rn == 31 ? jit->GetSP() : jit->GetRegister(rn))) return;
+    } else {
+      return halt(Stop::kInstruction, pc);
+    }
+    jit->SetPC(pc + 4);
+  }
+
+  uint64_t x(unsigned r) const { return r == 31 ? 0 : jit->GetRegister(r); }
+  void set_x(unsigned r, uint64_t v) { if (r != 31) jit->SetRegister(r, v); }
+
+  // CASP{A,L,AL} <s>, <s+1>, <t>, <t+1>, [addr]
+  bool casp(uint32_t insn, unsigned s, unsigned t, uint64_t addr) {
+    int r;
+    t_guest_word_fault.si_signo = 0;
+    if (insn & 0x40000000u) {
+      alignas(16) uint64_t want[2] = {x(s), x(s + 1)};
+      alignas(16) const uint64_t next[2] = {x(t), x(t + 1)};
+      r = idroid_guest_cas128(reinterpret_cast<void*>(untagged(addr)), want, next);
+      if (r >= 0) set_x(s, want[0]), set_x(s + 1, want[1]);
+    } else {
+      uint64_t want = x(s + 1) << 32 | static_cast<uint32_t>(x(s));
+      r = idroid_guest_cas64(reinterpret_cast<uint64_t*>(untagged(addr)), &want, x(t + 1) << 32 | static_cast<uint32_t>(x(t)));
+      if (r >= 0) set_x(s, static_cast<uint32_t>(want)), set_x(s + 1, want >> 32);
+    }
+    if (r < 0) memory_fault(addr);
+    return r >= 0;
+  }
+
+  // PACGA's code is the processor's own affair: a keyed hash in the upper half of the result, the
+  // same wherever the same two values are signed. Libraries check their own data with it.
+  static uint64_t pacga(uint64_t value, uint64_t modifier) {
+    const auto mix = [](uint64_t a, uint64_t b) {
+      const auto wide = static_cast<unsigned __int128>(a) * b;
+      return static_cast<uint64_t>(wide) ^ static_cast<uint64_t>(wide >> 64);
+    };
+    const uint64_t h = mix(value ^ g_pacga_key[0], modifier ^ g_pacga_key[1]);
+    return mix(h ^ g_pacga_key[0], value + 0x9e3779b97f4a7c15ull) & 0xffffffff00000000ull;
+  }
 
   void ExceptionRaised(uint64_t pc, A64::Exception e) override {
     switch (e) {
@@ -285,6 +335,7 @@ Cpu* make(ThreadHost* th) {
 
 void init() {
   A64::Jit::SetEmbedderHandlesFaults();
+  if (getrandom(g_pacga_key, sizeof g_pacga_key, 0) != sizeof g_pacga_key) fatal("getrandom: errno %d", errno);
   g_monitor = new Dynarmic::ExclusiveMonitor(kMaxCpus);
 }
 

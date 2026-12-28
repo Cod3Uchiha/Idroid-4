@@ -1370,10 +1370,12 @@ func HostOptions() Options {
 func hostOptions(goos, goarch string, hwcap func(uint64) bool) Options {
 	linux := goos == "linux" || goos == "android"
 	arm64 := goarch == "arm64"
+	// On x86-64 the translator loads a pair as two words.
+	translated := linux && goarch == "amd64"
 	return Options{
 		Ldar:    linux && arm64 && !hwcap(hwcapLRCPC),
 		NoPauth: linux && arm64 && !hwcap(hwcapPACA),
-		NoLse2:  linux && arm64 && !hwcap(hwcapUSCAT),
+		NoLse2:  translated || linux && arm64 && !hwcap(hwcapUSCAT),
 	}
 }
 

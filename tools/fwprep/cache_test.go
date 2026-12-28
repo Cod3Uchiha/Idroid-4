@@ -70,6 +70,7 @@ func TestHostOptions(t *testing.T) {
 		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC, hwcapUSCAT), false, true, false},
 		{"Android without LSE2", "android", "arm64", hw(hwcapLRCPC, hwcapPACA), false, false, true},
 		{"Linux without RCpc, PAuth or LSE2", "linux", "arm64", hw(), true, true, true},
+		{"x86-64 Linux, a translator without LSE2", "linux", "amd64", hw(), false, false, true},
 		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false, false},
 		{"not arm64", "android", "386", hw(), false, false, false},
 	} {
