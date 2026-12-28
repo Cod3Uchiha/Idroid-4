@@ -1,0 +1,1021 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jeffcwj <36782366+jeffcwj@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:00:06 +0800
+Subject: [PATCH] RGBX: preserve source alpha when blending into render targets
+
+Backport RGBX render targets to the translator pinned by iDroid. Clears,
+fragment stores and write masks keep X in step with green. When a blend
+needs source alpha, pass it through a second output. Treat destination
+alpha as one.
+
+Use this revision's attachment sets in LoweringInputs and include the
+RGBX set in the function key and artifact encoding. Bump the semantics
+and artifact format versions, and advance the runtime version from
+2719 to 2720 after the Qualcomm drawless resolve change.
+
+On a Xiaomi 14 with an Adreno 750, the backport let GTA: San Andreas
+2.02.11 enter the scene and restored the player and foliage without
+repeated blend pipeline refusals.
+
+Upstream-Status: Submitted https://github.com/steelbrain/metal2vulkan/pull/156
+Signed-off-by: jeffcwj <36782366+jeffcwj@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       |  9 +++
+ .../runtime-sources.sha256                    |  2 +-
+ crates/metal2vulkan/src/cache/codec.rs        |  2 +-
+ crates/metal2vulkan/src/cache/mod.rs          |  6 +-
+ crates/metal2vulkan/src/error/mod.rs          | 12 ++++
+ .../metal2vulkan/src/lower/fragment/color.rs  |  6 ++
+ .../metal2vulkan/src/lower/fragment/fetch.rs  |  5 +-
+ crates/metal2vulkan/src/lower/stage_io/mod.rs | 18 ++++++
+ .../metal2vulkan/src/lower/stage_io/plan.rs   | 64 +++++++++++++++++--
+ crates/metal2vulkan/src/metal/format/mod.rs   | 50 +++++++++++----
+ crates/metal2vulkan/src/metal/format/tests.rs | 40 +++++++++---
+ crates/metal2vulkan/src/pipeline/api_tests.rs |  1 +
+ .../metal2vulkan/src/pipeline/color_writes.rs | 37 ++++++++++-
+ crates/metal2vulkan/src/pipeline/compile.rs   |  1 +
+ .../metal2vulkan/src/pipeline/compile/key.rs  |  5 ++
+ .../src/pipeline/compile/tests.rs             |  1 +
+ .../src/pipeline/link/graphics.rs             | 46 ++++++++++++-
+ .../src/pipeline/link/tests/render.rs         | 49 ++++++++++++++
+ .../metal2vulkan/src/pipeline/lower_inputs.rs |  8 +++
+ .../src/pipeline/private_state.rs             |  6 ++
+ .../src/pipeline/rotated_blend.rs             | 63 ++++++++++++++++++
+ crates/metal2vulkan/src/pipeline/stage_io.rs  | 24 +++++--
+ crates/metal2vulkan/src/pipeline/testing.rs   |  2 +
+ crates/metal2vulkan/tests/api_signatures.tsv  |  5 ++
+ crates/metal2vulkan/tests/api_surface.rs      |  1 +
+ 25 files changed, 421 insertions(+), 42 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index dd0c7e8fad7a1ae1425c9863eaf02bd62d13072f..51541b3cc72ccdf64e348c964ecc1b8eb1cc6723 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1909,6 +1909,7 @@ impl Pass {
+                             FormatEmulation::Direct
+                                 | FormatEmulation::RotatedView
+                                 | FormatEmulation::AlphaInRed
++                                | FormatEmulation::XChannel
+                                 | FormatEmulation::ExtendedRangeUnorm
+                         )
+                     {
+@@ -2814,6 +2815,14 @@ pub(crate) fn clear_color(
+         return formats::extended_unorm_clear(pf, rgba)
+             .map(|float32| vk::ClearColorValue { float32 });
+     }
++    if matches!(emulation, FormatEmulation::XChannel) {
++        // An RGBX format Metal renders into stores X as the bits of the green field it stores
++        // (`metal::format::x_channel_renders`): the clear colour's green goes to the fourth lane.
++        let float32 = rgba.map(|x| x as f32);
++        return Some(vk::ClearColorValue {
++            float32: [float32[0], float32[1], float32[2], float32[1]],
++        });
++    }
+     if !matches!(
+         emulation,
+         FormatEmulation::Direct | FormatEmulation::RotatedView | FormatEmulation::AlphaInRed
+diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
+index 1a88ba2ac94aa68de926b1bbfcb20b219cfa8e62..07c440fc7c8f02019fd4f380567bb0d42dd4d727 100644
+--- a/crates/metal2vulkan-validation/runtime-sources.sha256
++++ b/crates/metal2vulkan-validation/runtime-sources.sha256
+@@ -1 +1 @@
+-1559d767b255e7e5cce3f66372986f50d2f56f9337a3f85018eb5f1bb9333525
++b208b7f26cfc591d61743bb109ff25c0162db01b097c61148672c59905096824
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index af4f1e9e9d1ea4728f98243588646027c4436c69..4fd195724ad6f8f7df6184e97879c7dcd740dc84 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1124,7 +1124,7 @@ codec_struct! {
+         position_depth, coverage_loop, color_writes, rounded_colors, primitive_inputs,
+         early_fragment_tests, extended_range_colors, extended_unorm_colors, unattached_colors,
+         sample_mask,
+-        rotated_colors, rotated_factors, rotated_blends, decoded_fetches, kept_colors,
++        rotated_colors, x_channel_colors, rotated_factors, rotated_blends, decoded_fetches, kept_colors,
+         texture_write_rounding, uniform_outputs, uniform_inputs, instanced_attributes,
+         half_blend_colors, half_fast_colors, float_blend_colors, zero_indices, fetches_layer,
+         word_colors, alpha_in_red_colors, opaque_color, alpha_test, depth_compares,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 508f2f3a3d68cd3b18ab2af3106f7ebc58419999..292339751b8bf59c2692726b185193017c9d89ea 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2532;
++pub const SEMANTICS_VERSION: u32 = 2534;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2532;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 649;
+ 
+ /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+ /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2719;
++pub const RUNTIME_VERSION: u32 = 2720;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/error/mod.rs b/crates/metal2vulkan/src/error/mod.rs
+index be4bf6f947889bc20ebf4186b73eaf8efc24bc32..51e746b4175c5e132d919987e4215ac93201a230 100644
+--- a/crates/metal2vulkan/src/error/mod.rs
++++ b/crates/metal2vulkan/src/error/mod.rs
+@@ -1567,6 +1567,18 @@ pub enum FormatCause {
+     /// makes the pipeline, but no texture of the format with more than one sample, so none could
+     /// draw into one.
+     TwoPlaneSamples,
++    /// A fragment function reads (`[[color(n)]]`) an attachment Metal renders into through an RGBX
++    /// format (`metal::format::x_channel_renders`): the image's alpha lane holds X, where Metal's
++    /// read gives alpha 1.
++    XChannelRead,
++    /// A blend into an attachment Metal renders into through an RGBX format
++    /// (`metal::format::x_channel_renders`): the fragment's fourth output channel is stored as X
++    /// (its green), where Metal's blend reads its alpha, and Metal's destination alpha is 1.
++    XChannelBlend,
++    /// Alpha to coverage over attachment 0 rendered into through an RGBX format
++    /// (`metal::format::x_channel_renders`): its fourth output channel holds green, where coverage
++    /// reads alpha.
++    XChannelCoverage,
+ }
+ 
+ /// The structure a kernel's partial-threadgroups variant (`LoweringInputs::partial_threadgroups`)
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index 3ecbfa3d6ff021a16e59070fd94bc3e7a95f6c2e..bc49b4c1e7da1ee600fc191bcdb4a3ba90a144d1 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -218,6 +218,12 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+     // The element of an image holding Metal's channels rotated (`ARGB8Unorm` in
+     // `R8G8B8A8_UNORM`) reads them in the image's order: a color input of one is not modelled.
+     // One holding Metal's alpha in red is read as Metal's alpha through its view.
++    // A color input of an RGBX attachment Metal renders into reads alpha 1 in Metal, where this
++    // image's alpha lane holds the stored X: the read is not modelled yet.
++    if cx.inputs.x_channel_colors.contains(&color) {
++        let refused = Unsupported::format_use(FormatCause::XChannelRead);
++        return Err(refused.at_attachment(Attachment::Color(color)).into());
++    }
+     if cx.inputs.rotated_colors.contains(&color) && !cx.inputs.alpha_in_red_colors.contains(&color)
+     {
+         let refused = Unsupported::not_implemented(Feature::Format);
+diff --git a/crates/metal2vulkan/src/lower/fragment/fetch.rs b/crates/metal2vulkan/src/lower/fragment/fetch.rs
+index 91b2b11fc609dcc2079ca86f81674f692ebb547a..f39cfe5371439b51a7b20ff09de83b7b8dacb4c7 100644
+--- a/crates/metal2vulkan/src/lower/fragment/fetch.rs
++++ b/crates/metal2vulkan/src/lower/fragment/fetch.rs
+@@ -75,7 +75,10 @@ pub(crate) fn computed_write_refused() -> Unsupported {
+ /// without fast math Metal computes in `half` arithmetic.
+ pub(crate) fn half_float_format(pf: crate::metal::PixelFormat) -> bool {
+     use crate::metal::PixelFormat as P;
+-    matches!(pf, P::R16Float | P::RG16Float | P::RGBA16Float)
++    matches!(
++        pf,
++        P::R16Float | P::RG16Float | P::RGBA16Float | P::RGBX16Float
++    )
+ }
+ 
+ /// Plan the invocation's sample for a function compiled for a multisampled pipeline
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index 8bea5c8be809983134360cbaf899230754901fc5..cd2ad94802b9a2fb12ad4eb3de697f5f8e026ddd 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -288,6 +288,10 @@ pub struct PlannedOutput {
+     /// too, not Metal's blue, so alpha to coverage reads Metal's alpha (the image keeps only its
+     /// red).
+     pub alpha_red: bool,
++    /// A fragment function's color output, of either dual-source index, to an attachment held as
++    /// an RGBX format Metal renders into (`LoweringInputs::x_channel_colors`): its fourth channel
++    /// is its green one, so the store writes X as the bits of the green field, as Metal's does.
++    pub x_channel: bool,
+     /// A fragment function's first output to color 0, whose alpha Metal's alpha to one replaces
+     /// before the function converts, rotates or blends it (`LoweringInputs::opaque_color`).
+     pub opaque: bool,
+@@ -2004,6 +2008,13 @@ fn output_part(
+         },
+         None => part,
+     };
++    // An RGBX attachment (`LoweringInputs::x_channel_colors`): the store writes X as the bits of
++    // the green field they store, so the image's fourth channel takes the green one's, after
++    // conversion.
++    let part = match o.x_channel {
++        true => fb.vector_shuffle(part, part, &[0, 1, 2, 1])?,
++        false => part,
++    };
+     // Metal's red, green, blue and alpha, held as the image's green, blue, alpha and red; an
+     // image holding Metal's alpha in red takes that alpha in its alpha lane as well. Under alpha to
+     // one the image's red takes one, and that alpha lane the function's alpha, which alpha to
+@@ -2048,6 +2059,13 @@ fn rotated_second(
+     first: SValue,
+ ) -> BResult<SValue> {
+     use crate::pipeline::lower_inputs::FactorLane;
++    if s.lanes == [FactorLane::Output(3); 4] {
++        let form = s.link.form;
++        if form.lanes == 3 {
++            return ops::splat(fb, Form { lanes: 4, ..form }, one_bits(form));
++        }
++        return fb.vector_shuffle(first, first, &[3; 4]);
++    }
+     // `(0, 1, 0, 0)`, whose first two lanes the shuffle below reads as 4 and 5.
+     let zero = ops::splat(fb, s.link.form, 0)?;
+     let ones = ops::splat(fb, s.link.form, one_bits(s.link.form))?;
+diff --git a/crates/metal2vulkan/src/lower/stage_io/plan.rs b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+index 80abfd2e98877fb42034875d1f1d1fcfdca838a9..af82f1beb0f3aa5c127c467b2707e6fe0dd03d7a 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+@@ -11,8 +11,8 @@ use crate::air::intrinsics::{AirIntrinsic, InterpolateAt};
+ use crate::air::ir::{ArgIdx, Callee, InstKind, Type, TypeId as AirTypeId, Value};
+ use crate::device::requirements::{VkExtension, VkFeature, VkLimit, VkProperty};
+ use crate::error::{
+-    Attachment, Capability, Error, Feature, ImageblockCause, LowerFamily, StageIoCause,
+-    TessellationCause, Unsupported,
++    Attachment, Capability, DescriptorError, Error, Feature, ImageblockCause, LowerFamily,
++    MetalAnswer, StageIoCause, TessellationCause, Unsupported,
+ };
+ use crate::lower::arith::legal::{form_on, refuse_bfloat_color, refuse_int64_interface};
+ use crate::lower::arith::{FloatFmt, Form, Held};
+@@ -1153,14 +1153,22 @@ fn rotated_second(
+             limits.max_fragment_dual_src_attachments,
+         ));
+     }
+-    // A lane of a channel the first output lacks is no input `rotated_factors` derives.
++    // For RGBX with three components, all four lanes of the second output carry implicit alpha 1.
++    let declared = if form.lanes == 3
++        && cx.inputs.x_channel_colors.contains(&attachment)
++        && lanes == [FactorLane::Output(3); 4]
++    {
++        Form { lanes: 4, ..form }
++    } else {
++        form
++    };
+     if lanes
+         .iter()
+-        .any(|l| matches!(l, FactorLane::Output(m) if *m >= form.lanes))
++        .any(|l| matches!(l, FactorLane::Output(m) if *m >= declared.lanes))
+     {
+         return Err(refuse(StageIoCause::RotatedFactorLane));
+     }
+-    let io = color_type(cx, attachment, form)?;
++    let io = color_type(cx, attachment, declared)?;
+     let key = VaryingKey::color(attachment, 1);
+     let deco = IoDecor {
+         index: Some(1),
+@@ -1921,6 +1929,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+                 color: None,
+                 rotated: false,
+                 alpha_red: false,
++                x_channel: false,
+                 opaque: false,
+                 unwritten,
+             });
+@@ -2081,6 +2090,35 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+             }
+             _ => false,
+         };
++        // An output to an RGBX attachment Metal renders into stores its green in the fourth
++        // channel (`LoweringInputs::x_channel_colors`): it holds three or four lanes.
++        let x_channel = match o.role {
++            OutputRole::RenderTarget {
++                attachment: AbiInt::Const(attachment),
++                index,
++                ..
++            } if cx.stage == Stage::Fragment
++                && cx.inputs.x_channel_colors.contains(&attachment)
++                && link.form.float_fmt().is_some() =>
++            {
++                if link.form.lanes < 3 {
++                    return Err(Error::InvalidDescriptor(DescriptorError::ColorAttachment {
++                        index: attachment,
++                        metal: MetalAnswer::NilWithError,
++                    }));
++                }
++                if let (0, Some(&lanes)) = (index, cx.inputs.rotated_factors.get(&attachment)) {
++                    seconds.push((attachment, o.field, link.form, lanes));
++                }
++                cx.families
++                    .stage_io
++                    .interface
++                    .x_channel_colors
++                    .insert(attachment);
++                true
++            }
++            _ => false,
++        };
+         // A `BGR10_XR` or `BGRA10_XR` attachment whose blend reads a second output the codes need
+         // (`LoweringInputs::rotated_factors`) takes it beside the first output.
+         if let OutputRole::RenderTarget {
+@@ -2113,6 +2151,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+             color,
+             rotated,
+             alpha_red,
++            x_channel,
+             opaque,
+             unwritten,
+         });
+@@ -2127,6 +2166,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+                 color: None,
+                 rotated: false,
+                 alpha_red: false,
++                x_channel: false,
+                 opaque: false,
+                 unwritten,
+             });
+@@ -2529,6 +2569,20 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
+                     }
+                 },
+             };
++            // An RGBX attachment's three-component output (`float3`, `half3`) is declared with
++            // four, its fourth its green one (`LoweringInputs::x_channel_colors`).
++            let declared = match declared.components {
++                3 if cx.stage == Stage::Fragment
++                    && cx.inputs.x_channel_colors.contains(&attachment)
++                    && f.float_fmt().is_some() =>
++                {
++                    IoType {
++                        components: 4,
++                        ..declared
++                    }
++                }
++                _ => declared,
++            };
+             let key = VaryingKey::color(attachment, index);
+             let deco = IoDecor {
+                 index: (index == 1).then_some(1),
+diff --git a/crates/metal2vulkan/src/metal/format/mod.rs b/crates/metal2vulkan/src/metal/format/mod.rs
+index 3c77952c09490ef5eebde511a554c220939f8202..b5486dddd849401c45164abf9d5919a50dee16f5 100644
+--- a/crates/metal2vulkan/src/metal/format/mod.rs
++++ b/crates/metal2vulkan/src/metal/format/mod.rs
+@@ -214,7 +214,8 @@ pub enum FormatEmulation {
+     /// held in the twin's Vulkan format. [`FormatMapping::components`] reads alpha as one for
+     /// sampling (exact at the border too: Metal's border texels read alpha 1 there), and a storage
+     /// image's slot converts its texels in the shader (`StorageImageChoice::x_channel`). Admitted
+-    /// for sampling and for storage images.
++    /// for sampling, storage images, and, for `RGBX8Unorm`, `RGBX16Float` and `RGBX32Float`
++    /// (`x_channel_renders`), color attachments and their blends.
+     XChannel,
+     /// One of Apple's bfloat formats ([`ExtendedRange::R16Bfloat`], `RG16Bfloat`, `RGBA16Bfloat`):
+     /// each channel's 16-bit code held raw in the unsigned integer format of its words, which a
+@@ -262,8 +263,9 @@ pub enum FormatEmulation {
+ }
+ 
+ impl FormatEmulation {
+-    /// Whether a candidate with this emulation is valid for `usage` (independent of the device).
+-    fn admits(self, usage: FormatUsage) -> bool {
++    /// Whether a candidate with this emulation is valid for `usage` on `pf` (independent of the
++    /// device).
++    fn admits(self, pf: PixelFormat, usage: FormatUsage) -> bool {
+         use FormatUsage as U;
+         match self {
+             FormatEmulation::Direct => true,
+@@ -309,13 +311,16 @@ impl FormatEmulation {
+                 matches!(usage, U::ColorAttachment | U::ColorAttachmentBlend)
+             }
+             FormatEmulation::YCbCrPassRefused => usage == U::ColorAttachment,
+-            FormatEmulation::XChannel => matches!(
+-                usage,
+-                U::SampledImage
+-                    | U::SampledImageFilterLinear
+-                    | U::SampledImageFilterMinmax
+-                    | U::StorageImage
+-            ),
++            FormatEmulation::XChannel => {
++                matches!(
++                    usage,
++                    U::SampledImage
++                        | U::SampledImageFilterLinear
++                        | U::SampledImageFilterMinmax
++                        | U::StorageImage
++                ) || (x_channel_renders(pf)
++                    && matches!(usage, U::ColorAttachment | U::ColorAttachmentBlend))
++            }
+             FormatEmulation::Bfloat => {
+                 matches!(
+                     usage,
+@@ -1257,6 +1262,17 @@ pub fn x_channel(pf: PixelFormat) -> bool {
+     }
+ }
+ 
++/// Whether `pf` is one of the RGBX formats Metal renders into: `RGBX8Unorm`, `RGBX16Float` and
++/// `RGBX32Float` (`x_channel`'s measurements). A render pass's tiles, a resolve, the samples of a
++/// multisample texture and the levels `generateMipmaps` computes store its X field as the bits of
++/// the green field they store; its reads of the fourth field give alpha 1.
++pub fn x_channel_renders(pf: PixelFormat) -> bool {
++    matches!(
++        pf,
++        PixelFormat::RGBX8Unorm | PixelFormat::RGBX16Float | PixelFormat::RGBX32Float
++    )
++}
++
+ /// Metal's channels `[red, green, blue, alpha]` as the image of a
+ /// [`FormatEmulation::RotatedView`] format holds them, in its red, green, blue and alpha: alpha,
+ /// red, green, blue.
+@@ -1665,7 +1681,7 @@ pub fn vk_format(
+     for c in candidates.iter().filter(|c| {
+         usages
+             .iter()
+-            .all(|&u| c.emulation.admits(u) && planes_admit(pf, u))
++            .all(|&u| c.emulation.admits(pf, u) && planes_admit(pf, u))
+     }) {
+         // A format with a second plane that shaders sample, where the device's limits hold no
+         // second-plane array.
+@@ -2265,6 +2281,11 @@ pub fn sampled_type(pf: PixelFormat) -> Option<SampledType> {
+ /// too: 3, red, green and blue (not measured). `None` for a format that is no color attachment
+ /// (depth, stencil, compressed, and the placeholders).
+ pub(crate) fn color_output_components(pf: PixelFormat) -> Option<u8> {
++    // An RGBX format Metal renders into follows its three colour channels, red, green and blue
++    // (alpha reads 1; `x_channel_renders`).
++    if x_channel_renders(pf) {
++        return Some(3);
++    }
+     use PixelFormat as P;
+     Some(match pf {
+         P::R8Unorm
+@@ -2425,6 +2446,13 @@ pub(crate) fn write_conversion(pf: PixelFormat) -> Option<WriteConversion> {
+         P::R8Unorm => [u(8), None, None, None],
+         P::RG8Unorm => [u(8), u(8), None, None],
+         P::RGBA8Unorm | P::BGRA8Unorm => [u(8); 4],
++        // The RGBX formats Metal renders into take their RGBA twin's rules: the function's
++        // fourth output channel is replaced by its green one after the conversion
++        // (`LoweringInputs::x_channel_colors`), since the store writes X as the bits of the green
++        // field.
++        P::RGBX8Unorm => [u(8); 4],
++        P::RGBX16Float => [h; 4],
++        P::RGBX32Float => return Some(WriteConversion::Float),
+         // Stored as `RGBA8Unorm`, its channels rotated after the conversion (16
+         // colors, ties at half a code, NaN and infinities among them, byte for byte).
+         P::ARGB8Unorm => [u(8); 4],
+diff --git a/crates/metal2vulkan/src/metal/format/tests.rs b/crates/metal2vulkan/src/metal/format/tests.rs
+index f6b8e9ebf6d3bb3f900a15e81fe13217d531db0f..bf9baea50190e945e295449808a5cf9bbb1944bf 100644
+--- a/crates/metal2vulkan/src/metal/format/tests.rs
++++ b/crates/metal2vulkan/src/metal/format/tests.rs
+@@ -515,7 +515,7 @@ fn selection_on_every_committed_profile_is_sound() {
+                             set.iter().all(|&u| profile.supports_format(m.format, u)),
+                             "{stem} {pf:?} {set:?}"
+                         );
+-                        assert!(set.iter().all(|&u| m.emulation.admits(u)));
++                        assert!(set.iter().all(|&u| m.emulation.admits(pf, u)));
+                         assert!(candidates.iter().any(|c| c.format == m.format
+                             && c.components == m.components
+                             && c.emulation == m.emulation));
+@@ -558,7 +558,7 @@ fn selection_on_every_committed_profile_is_sound() {
+                             Needs::NotImplemented => assert!(
+                                 candidates.iter().all(|c| !set
+                                     .iter()
+-                                    .all(|&u| c.emulation.admits(u) && planes_admit(pf, u))),
++                                    .all(|&u| c.emulation.admits(pf, u) && planes_admit(pf, u))),
+                                 "{stem} {pf:?} {set:?}"
+                             ),
+                             other => panic!("{stem} {pf:?} {set:?}: {other:?}"),
+@@ -1607,7 +1607,11 @@ fn bfloat_formats_are_held_raw() {
+             (FormatUsage::UniformTexelBuffer, false),
+             (FormatUsage::StorageTexelBuffer, false),
+         ] {
+-            assert_eq!(FormatEmulation::Bfloat.admits(u), admitted, "{pf:?} {u:?}");
++            assert_eq!(
++                FormatEmulation::Bfloat.admits(pf, u),
++                admitted,
++                "{pf:?} {u:?}"
++            );
+         }
+         // Every device holds a color attachment of it in the raw format, and blends none.
+         for (stem, device) in committed_devices() {
+@@ -1681,16 +1685,18 @@ fn rgbx_formats_are_held_in_their_rgba_twins() {
+             [S::IDENTITY, S::IDENTITY, S::IDENTITY, S::ONE],
+             "{pf:?}"
+         );
++        let renders = matches!(pf, P::RGBX8Unorm | P::RGBX16Float | P::RGBX32Float);
++        assert_eq!(x_channel_renders(pf), renders, "{pf:?}");
+         for (u, admitted) in [
+             (FormatUsage::SampledImage, true),
+             (FormatUsage::SampledImageFilterLinear, true),
+             (FormatUsage::StorageImage, true),
+-            (FormatUsage::ColorAttachment, false),
+-            (FormatUsage::ColorAttachmentBlend, false),
++            (FormatUsage::ColorAttachment, renders),
++            (FormatUsage::ColorAttachmentBlend, renders),
+             (FormatUsage::UniformTexelBuffer, false),
+             (FormatUsage::StorageTexelBuffer, false),
+         ] {
+-            assert_eq!(c.emulation.admits(u), admitted, "{pf:?} {u:?}");
++            assert_eq!(c.emulation.admits(pf, u), admitted, "{pf:?} {u:?}");
+         }
+     }
+     // A storage choice is the twin's, converting the texels; the sRGB format's through the
+@@ -1757,12 +1763,28 @@ fn rgbx_formats_are_held_in_their_rgba_twins() {
+         ),
+         Err(Unsupported::not_implemented(Feature::Format).into())
+     );
+-    // Not yet a color attachment.
++    // A colour attachment (or blend) of the RGBX formats Metal renders into maps to the RGBA
++    // twin's format where the device renders it; another RGBX format's stays refused.
++    let color = SAMPLED
++        | vk::FormatFeatureFlags::COLOR_ATTACHMENT
++        | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
++    let renders = device(floor_with(&[(F::R8G8B8A8_UNORM, color)]));
++    for usage in [
++        FormatUsage::ColorAttachment,
++        FormatUsage::ColorAttachmentBlend,
++    ] {
++        let mapping = vk_format(P::RGBX8Unorm, &usages(&[usage]), renders.profile())
++            .unwrap_or_else(|e| panic!("{usage:?}: {e:?}"));
++        assert_eq!(
++            (mapping.format, mapping.emulation),
++            (F::R8G8B8A8_UNORM, FormatEmulation::XChannel)
++        );
++    }
+     assert_eq!(
+         vk_format(
+-            P::RGBX8Unorm,
++            P::RGBX8Snorm,
+             &usages(&[FormatUsage::ColorAttachment]),
+-            typed.profile()
++            renders.profile()
+         ),
+         Err(Unsupported::not_implemented(Feature::Format).into())
+     );
+diff --git a/crates/metal2vulkan/src/pipeline/api_tests.rs b/crates/metal2vulkan/src/pipeline/api_tests.rs
+index 6b64422244f75b2a5911e0b25ed7d2718a08d53b..f0ff1d7095894d6b826f1d58069e721f519fd667 100644
+--- a/crates/metal2vulkan/src/pipeline/api_tests.rs
++++ b/crates/metal2vulkan/src/pipeline/api_tests.rs
+@@ -229,6 +229,7 @@ mod serde_round_trips {
+             alpha_test: Some(metal::CompareFunction::GreaterEqual),
+             depth_compare_clamp_mask: 0x8000_0005,
+             rotated_colors: BTreeSet::from([4]),
++            x_channel_colors: BTreeSet::from([4]),
+             alpha_in_red_colors: BTreeSet::from([4]),
+             opaque_color: true,
+             rotated_factors: BTreeMap::from([(
+diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
+index 3f35d1827ab8a7405c29ba2c2750d68ac9b47459..8be30dc12f523c08d43d366881682eb4d708aa04 100644
+--- a/crates/metal2vulkan/src/pipeline/color_writes.rs
++++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
+@@ -542,6 +542,7 @@ pub(crate) fn check(
+         && (opaque && written(fragment).any(|c| c == 0)) == io.opaque_color
+         && wanted_word_colors(fragment, colors, alpha_to_coverage, p) == io.word_colors
+         && wanted_rotated(fragment, colors, p) == io.rotated_colors
++        && wanted_x_channel(fragment, colors) == io.x_channel_colors
+         && wanted_alpha_in_red(fragment, colors, p) == io.alpha_in_red_colors
+         && wanted_rotated_factors(fragment, colors, p) == io.rotated_factors
+         && wanted_rotated_blends(fragment, colors, p) == io.rotated_blends
+@@ -592,6 +593,7 @@ pub(crate) fn opaque_color(
+         || metal::format::ExtendedRange::of(pf).is_some()
+         || metal::format::rotated_channels(pf)
+         || metal::format::alpha_in_red(pf, p)
++        || metal::format::x_channel_renders(pf)
+         || word_color(0, &c, alpha_to_coverage, p).is_some_and(|w| w.fields()[3].is_some());
+     held.then(|| {
+         let mut out = *colors;
+@@ -945,6 +947,31 @@ pub(crate) fn wanted_rotated(
+     out
+ }
+ 
++/// The color attachments of a render pipeline whose color attachments are `colors` Metal renders
++/// into through one of the RGBX formats (`metal::format::x_channel_renders`), by color index
++/// (`LoweringInputs::x_channel_colors`).
++pub(crate) fn x_channel_colors(colors: &[Option<ColorAttachmentDescriptor>]) -> BTreeSet<u32> {
++    colors
++        .iter()
++        .enumerate()
++        .filter(|(_, c)| c.is_some_and(|c| metal::format::x_channel_renders(c.pixel_format)))
++        .map(|(i, _)| i as u32)
++        .collect()
++}
++
++/// The RGBX attachments the fragment stage `fragment` writes in a render pipeline whose color
++/// attachments are `colors`: [`x_channel_colors`]'s, for the attachments it writes through output
++/// variables of either dual-source index.
++pub(crate) fn wanted_x_channel(
++    fragment: &FunctionArtifact,
++    colors: &[Option<ColorAttachmentDescriptor>],
++) -> BTreeSet<u32> {
++    let written = written_at_either_index(fragment);
++    let mut out = x_channel_colors(colors);
++    out.retain(|a| written.contains(a));
++    out
++}
++
+ /// The color attachments of a render pipeline whose color attachments are `colors` whose image
+ /// holds Metal's alpha in red on `p` (`metal::format::alpha_in_red`: `A8Unorm` without
+ /// `A8_UNORM`), by color index (`LoweringInputs::alpha_in_red_colors`).
+@@ -1035,10 +1062,14 @@ pub(crate) fn rotated_factors(
+                 let blend = crate::pipeline::extended_blend::extended_blend(c, p).ok()??;
+                 return blend.lanes.map(|lanes| (i as u32, lanes));
+             }
+-            if !metal::format::rotated_channels(c.pixel_format) {
++            let blend = if metal::format::x_channel_renders(c.pixel_format) {
++                crate::pipeline::rotated_blend::x_channel_blend(c, p)
++            } else if metal::format::rotated_channels(c.pixel_format) {
++                rotated_blend(c, p)
++            } else {
+                 return None;
+-            }
+-            match rotated_blend(c, p) {
++            };
++            match blend {
+                 Ok(Some(RotatedBlend::Synthesized(_, lanes))) => Some((i as u32, lanes)),
+                 _ => None,
+             }
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 67585fc8e4a5eada34c10478c45f30a10b21745f..1e2e82d8a5c0b0db96f9afba078d6b8876831c11 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -2772,6 +2772,7 @@ pub(crate) fn fragment_inputs(
+         }
+     }
+     out.rotated_colors = crate::pipeline::color_writes::rotated_colors(d.color_attachments, p);
++    out.x_channel_colors = crate::pipeline::color_writes::x_channel_colors(d.color_attachments);
+     out.alpha_in_red_colors =
+         crate::pipeline::color_writes::alpha_in_red_colors(d.color_attachments, p);
+     out.rotated_factors = crate::pipeline::color_writes::rotated_factors(d.color_attachments, p);
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+index cd694aed618754ba9985debbcb8c5a2f7c8f3d99..7a478de7b2d48fbbfbd621c6d2e61d9fd29cb275 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -232,6 +232,11 @@ pub fn function_key(
+             .bytes(format!("{:?}", inputs.rotated_colors).as_bytes());
+     }
+     // Appended only when set, as `signed_color_attachments`.
++    if !inputs.x_channel_colors.is_empty() {
++        h.bytes(b"x-channel-colors")
++            .bytes(format!("{:?}", inputs.x_channel_colors).as_bytes());
++    }
++    // Appended only when set, as `signed_color_attachments`.
+     if !inputs.alpha_in_red_colors.is_empty() {
+         h.bytes(b"alpha-in-red-colors")
+             .bytes(format!("{:?}", inputs.alpha_in_red_colors).as_bytes());
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index e483843f92bdb29ed62a6385443be661e01c28b2..6b18d6c3608bfcbf975be335c314e50a9516ac8d 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -729,6 +729,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
+                 .replace(", depth_compare_clamp_mask: 0", "")
+                 .replace(", read_only_tests: false", "")
+                 .replace(", rotated_colors: {}", "")
++                .replace(", x_channel_colors: {}", "")
+                 .replace(", alpha_in_red_colors: {}", "")
+                 .replace(", opaque_color: false", "")
+                 .replace(", rotated_factors: {}", "")
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index 067e977877a012c1edfc4d46d12588b0d56f7d7f..c4edcfa40fd8604771bb364ceb1fbc7022c1a02a 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -240,6 +240,10 @@ fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result
+             let refused = Unsupported::format_use(FormatCause::ExtendedRangeRead);
+             return Err(refused.at_attachment(Attachment::Color(color)).into());
+         }
++        if metal::format::x_channel_renders(pf) {
++            let refused = Unsupported::format_use(FormatCause::XChannelRead);
++            return Err(refused.at_attachment(Attachment::Color(color)).into());
++        }
+         if metal::format::rotated_channels(pf)
+             || metal::format::ycbcr_renders(pf)
+             || metal::format::ycbcr_pass_refused(pf)
+@@ -543,8 +547,12 @@ pub fn graphics_state(
+                             };
+                             f.in_place_colors.contains(&color) && ordered
+                         });
+-                    let replaced =
+-                        float_blend || (stored && color_writes::replaces(a) && !keeps_zero);
++                    let x_channel = metal::format::x_channel_renders(a.pixel_format);
++                    // An RGBX attachment Metal renders into stores X as the bits of green and
++                    // reads its fourth output channel as alpha; a blend of one and zero stores
++                    // the output as written there as on any other attachment.
++                    let replaced = float_blend
++                        || ((stored || x_channel) && color_writes::replaces(a) && !keeps_zero);
+                     // An extended-range attachment no first output writes (every attachment of a
+                     // pipeline without a fragment function) is left as it is, as Metal leaves an
+                     // unwritten attachment (the module docs), so its blend changes nothing: it
+@@ -575,6 +583,10 @@ pub fn graphics_state(
+                         (false, true) => rotated_mask(descriptor_mask),
+                         (false, false) => descriptor_mask,
+                     };
++                    let descriptor_mask = match x_channel {
++                        true => x_channel_mask(descriptor_mask),
++                        false => descriptor_mask,
++                    };
+                     // An extended-range attachment holds its raw texels, whose components the
+                     // function writes whole (`extended_write_mask`). An unwritten attachment's mask
+                     // is empty whatever the descriptor's.
+@@ -592,8 +604,19 @@ pub fn graphics_state(
+                         })?,
+                         None => descriptor_mask,
+                     };
+-                    let blend = match (replaced || unwritten_extended, rotated) {
++                    // An alpha-only mask writes nothing to RGBX and needs no second output.
++                    let unwritten_x = x_channel && write_mask.is_empty();
++                    if unwritten_x {
++                        blended = false;
++                    }
++                    let blend = match (replaced || unwritten_extended || unwritten_x, rotated) {
+                         (true, _) => None,
++                        (false, false) if x_channel => {
++                            use crate::pipeline::rotated_blend::x_channel_blend;
++                            x_channel_blend(a, p)?.map(|b| match b {
++                                RotatedBlend::Direct(s) | RotatedBlend::Synthesized(s, _) => s,
++                            })
++                        }
+                         (false, false) => blend_factors(a, p)?,
+                         (false, true) if alpha_red => alpha_in_red_blend(a, p)?,
+                         // A blend no Vulkan state on the rotated image gives, which the function
+@@ -1025,6 +1048,12 @@ fn reads_alpha_to_coverage(
+         let refused = Unsupported::format_use(FormatCause::ExtendedRangeCoverage);
+         return Err(refused.at_attachment(Attachment::Color(0)).into());
+     }
++    // An RGBX attachment 0 has no alpha channel: the fragment output's alpha lane is its green
++    // one, which is not Metal's alpha to coverage.
++    if r.color_attachments[0].is_some_and(|a| metal::format::x_channel_renders(a.pixel_format)) {
++        let refused = Unsupported::format_use(FormatCause::XChannelCoverage);
++        return Err(refused.at_attachment(Attachment::Color(0)).into());
++    }
+     let reads = fs.into_iter().flat_map(|f| &f.io.outputs).any(|o| {
+         o.role
+             == IoRole::Color {
+@@ -1362,3 +1391,14 @@ fn rotated_mask(mask: vk::ColorComponentFlags) -> vk::ColorComponentFlags {
+         .filter(|&(_, on)| on)
+         .fold(C::empty(), |out, (c, _)| out | c)
+ }
++
++/// The write mask of an RGBX attachment Metal renders into, in the image's channels: X (the
++/// image's fourth channel) follows the green channel, and a mask of alpha alone writes nothing.
++fn x_channel_mask(mask: vk::ColorComponentFlags) -> vk::ColorComponentFlags {
++    use vk::ColorComponentFlags as C;
++    let rgb = mask & (C::R | C::G | C::B);
++    match rgb.contains(C::G) {
++        true => rgb | C::A,
++        false => rgb,
++    }
++}
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests/render.rs b/crates/metal2vulkan/src/pipeline/link/tests/render.rs
+index 2ee5eaa8c2932d29cf2376ba9a39ff8cf2a7a3ac..45ebb2e0e10e917259e81cf63bf774ef9950d626 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests/render.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests/render.rs
+@@ -49,6 +49,55 @@ fn compiled_for(
+     out
+ }
+ 
++#[test]
++fn rgbx_source_over_keeps_source_alpha_separate_from_green() {
++    use crate::metal::{BlendFactor as F, ColorWriteMask as M};
++    use crate::pipeline::descriptor::ColorAttachmentDescriptor;
++    use crate::pipeline::lower_inputs::FactorLane;
++    use vk::{BlendFactor as B, ColorComponentFlags as C};
++
++    let p = profile("lavapipe");
++    let va = artifact(iface(Stage::Vertex, vec![], vec![]), None);
++    let f4 = io_ty(IoNumeric::Float, 4);
++    let mut a = ColorAttachmentDescriptor::new(PixelFormat::RGBX8Unorm);
++    a.blending_enabled = true;
++    a.source_rgb_blend_factor = F::SourceAlpha;
++    a.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
++    for mask in [M::ALL, M::GREEN, M::ALPHA] {
++        a.write_mask = mask;
++        let mut r = RenderLinkInputs::new();
++        r.color_attachments[0] = Some(a);
++        let inputs = crate::pipeline::testing::fragment_inputs(&r, &p);
++        let mut io = stage_io(vec![], vec![color(0, 0, f4)]);
++        io.x_channel_colors = inputs.x_channel_colors;
++        io.rotated_factors = inputs.rotated_factors;
++        if io.rotated_factors.contains_key(&0) {
++            io.outputs.push(color(0, 1, f4));
++        }
++        let fa = io_stage(Stage::Fragment, io);
++        let l = link(&[&va, &fa], &LinkInputs::Render(Box::new(r)), &p).expect("RGBX");
++        let state = l.graphics.unwrap().color_attachments[0].unwrap();
++        if mask == M::ALPHA {
++            assert!(state.write_mask.is_empty() && state.blend.is_none());
++            assert!(fa.interface.io.rotated_factors.is_empty());
++            continue;
++        }
++        assert_eq!(
++            fa.interface.io.rotated_factors[&0][3],
++            FactorLane::Output(3)
++        );
++        let b = state.blend.unwrap();
++        assert_eq!(
++            (b.src_color, b.dst_color),
++            (B::SRC1_ALPHA, B::ONE_MINUS_SRC1_ALPHA)
++        );
++        assert_eq!((b.src_alpha, b.dst_alpha), (b.src_color, b.dst_color));
++        if mask == M::GREEN {
++            assert_eq!(state.write_mask, C::G | C::A);
++        }
++    }
++}
++
+ /// A blend of one and zero, added, of an attachment whose format converts the fragment function's
+ /// output (its color writes name a rule), or that the function rounds, takes no Vulkan blend, since
+ /// Metal's blend stores the output as written, nor the format's blend support (lavapipe blends no
+diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+index 073495439f9b364f04d1b5061927306bfbbcb738..4189cad56f22afd51b914f508ab11ec8817ecd2d 100644
+--- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
++++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+@@ -436,6 +436,14 @@ pub struct LoweringInputs {
+     /// `NeedsInput(ColorWrites)`. Empty for any other function.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub rotated_colors: BTreeSet<u32>,
++    /// Indices of the RGBX attachments (`metal::format::x_channel_renders`) that
++    /// `Device::compile_render_pipeline` records for the fragment function. Three- and
++    /// four-component `float` and `half` outputs copy green to X. A blend that needs source
++    /// alpha reads it from a second output, with alpha 1 for a three-component source.
++    /// Empty for other functions. If the fragment function and pipeline disagree on the set,
++    /// linking returns `NeedsInput(ColorWrites)`.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub x_channel_colors: BTreeSet<u32>,
+     /// The color attachments of `rotated_colors` whose image holds Metal's alpha in red
+     /// (`metal::format::alpha_in_red`: `A8Unorm` in `R8_UNORM`), by color index. An output to one
+     /// holds Metal's alpha in the image's alpha lane as well as its red (the image keeps only the
+diff --git a/crates/metal2vulkan/src/pipeline/private_state.rs b/crates/metal2vulkan/src/pipeline/private_state.rs
+index dfe3680184e7a955c27a7ff26a6448b16bc7aa2d..528aa05be8a9b9fdbf078b2f8e7d444fcbb3040f 100644
+--- a/crates/metal2vulkan/src/pipeline/private_state.rs
++++ b/crates/metal2vulkan/src/pipeline/private_state.rs
+@@ -479,6 +479,12 @@ pub(crate) fn logic_operation<'a>(
+             refused(PrivateRenderField::LogicOperation)
+                 .at_attachment(Attachment::Color(index as u32))
+         };
++        // An RGBX attachment Metal renders into (`crate::metal::format::x_channel_renders`) stores X
++        // as the bits of its green field; Vulkan's operation on the twin's own fourth channel
++        // would take bits a CPU copy or blit may have left different from green.
++        if !blendless && crate::metal::format::x_channel_renders(a.pixel_format) {
++            return Err(refused());
++        }
+         match (logic_class(a.pixel_format), blendless) {
+             (LogicClass::Unmeasured, _) => return Err(refused()),
+             (LogicClass::Float, true) => {}
+diff --git a/crates/metal2vulkan/src/pipeline/rotated_blend.rs b/crates/metal2vulkan/src/pipeline/rotated_blend.rs
+index 450c938a82ad43c462a458c18480c5a95b2374b2..095f36ce93417e1e1f01670ee03822ea57d4e72a 100644
+--- a/crates/metal2vulkan/src/pipeline/rotated_blend.rs
++++ b/crates/metal2vulkan/src/pipeline/rotated_blend.rs
+@@ -387,6 +387,69 @@ pub(crate) fn rotated_blend(
+     Ok(Some(RotatedBlend::Synthesized(state, lanes)))
+ }
+ 
++/// The primary RGBX output copies green to X, so a blend that needs source alpha reads it
++/// from a second output. Destination alpha is one. The fourth lane follows the green blend
++/// equation rather than the separate alpha equation.
++pub(crate) fn x_channel_blend(
++    a: &ColorAttachmentDescriptor,
++    p: &DeviceProfile,
++) -> Result<Option<RotatedBlend>, Error> {
++    use crate::error::FormatCause;
++    use crate::metal::state::blend_factor;
++    use crate::metal::{ColorWriteMask as M, PixelFormat};
++    use BlendFactor as F;
++
++    let a = a.specialized();
++    if !a.blending_enabled
++        || !a
++            .write_mask
++            .intersects(M::RED | M::GREEN | M::BLUE | M::UNSPECIALIZED)
++    {
++        return Ok(None);
++    }
++    let op = blend_op(a.rgb_blend_operation)?;
++    let factorless = matches!(
++        a.rgb_blend_operation,
++        BlendOperation::Min | BlendOperation::Max
++    );
++    let factor = |f| {
++        let mapped = match f {
++            _ if factorless => F::One,
++            F::SourceAlpha => F::Source1Alpha,
++            F::OneMinusSourceAlpha => F::OneMinusSource1Alpha,
++            F::DestinationAlpha => F::One,
++            F::OneMinusDestinationAlpha => F::Zero,
++            F::SourceAlphaSaturated if a.pixel_format == PixelFormat::RGBX8Unorm => F::Zero,
++            F::SourceAlphaSaturated
++            | F::BlendColor
++            | F::OneMinusBlendColor
++            | F::Source1Color
++            | F::OneMinusSource1Color
++            | F::Source1Alpha
++            | F::OneMinusSource1Alpha => {
++                return Err(Unsupported::format_use(FormatCause::XChannelBlend).into());
++            }
++            _ => f,
++        };
++        blend_factor(mapped, p)
++    };
++    let src = factor(a.source_rgb_blend_factor)?;
++    let dst = factor(a.destination_rgb_blend_factor)?;
++    let state = BlendState {
++        src_color: src,
++        dst_color: dst,
++        color_op: op,
++        src_alpha: src,
++        dst_alpha: dst,
++        alpha_op: op,
++    };
++    Ok(Some(if state.reads_second_output() {
++        RotatedBlend::Synthesized(state, [FactorLane::Output(3); 4])
++    } else {
++        RotatedBlend::Direct(state)
++    }))
++}
++
+ /// Vulkan's blend of attachment `a` on an `R8_UNORM` image holding Metal's alpha in red
+ /// (`metal::format::alpha_in_red`, `A8Unorm`), whose fragment output the function writes rotated
+ /// (the red of each output, of either dual-source index, Metal's alpha): `None` without blending,
+diff --git a/crates/metal2vulkan/src/pipeline/stage_io.rs b/crates/metal2vulkan/src/pipeline/stage_io.rs
+index 90fb811febabf1921a89968809c35c7fbb7f955a..89ee19d9395adc015cdaa73f92585e53034935a3 100644
+--- a/crates/metal2vulkan/src/pipeline/stage_io.rs
++++ b/crates/metal2vulkan/src/pipeline/stage_io.rs
+@@ -237,6 +237,12 @@ pub struct StageIo {
+     /// refuses a stage compiled for another set than the pipeline's (`NeedsInput(ColorWrites)`).
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub rotated_colors: std::collections::BTreeSet<u32>,
++    /// The attachments held as an RGBX format Metal renders into (`LoweringInputs::x_channel_colors`)
++    /// that the fragment function writes through an output variable of either dual-source index,
++    /// by color index: each such output stores its green in the fourth channel, and link refuses
++    /// a stage compiled for another set than the pipeline's (`NeedsInput(ColorWrites)`).
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub x_channel_colors: std::collections::BTreeSet<u32>,
+     /// The attachments whose image holds Metal's alpha in red
+     /// (`LoweringInputs::alpha_in_red_colors`) that the fragment function writes through an output
+     /// variable of either dual-source index, or reads (`[[color(n)]]`) through an input
+@@ -556,13 +562,21 @@ impl StageIo {
+     /// unsigned 32-bit components, to one among `extended_unorm_colors` four 32-bit `float`
+     /// components, and to one among `word_colors` the word's, one unsigned 32-bit component.
+     pub(crate) fn declared_type(&self, v: &IoVariable) -> IoType {
+-        let IoRole::Color {
+-            attachment,
+-            index: 0,
+-        } = v.role
+-        else {
++        let IoRole::Color { attachment, index } = v.role else {
+             return v.ty;
+         };
++        // An RGBX attachment Metal renders into (`LoweringInputs::x_channel_colors`) whose Metal
++        // output has three components (`float3`, `half3`) is declared with four, its fourth its
++        // green one.
++        if self.x_channel_colors.contains(&attachment) && v.ty.components == 3 {
++            return IoType {
++                components: 4,
++                ..v.ty
++            };
++        }
++        if index != 0 {
++            return v.ty;
++        }
+         if self.word_colors.contains_key(&attachment) {
+             return IoType {
+                 numeric: IoNumeric::Uint,
+diff --git a/crates/metal2vulkan/src/pipeline/testing.rs b/crates/metal2vulkan/src/pipeline/testing.rs
+index ad76c80a330c02a9dc301c6c7ea4da476acc8b2c..174b74b7281a80c97aa7df528d12bbde9cd3cf94 100644
+--- a/crates/metal2vulkan/src/pipeline/testing.rs
++++ b/crates/metal2vulkan/src/pipeline/testing.rs
+@@ -244,6 +244,8 @@ pub fn fragment_inputs(
+     inputs.word_colors =
+         crate::pipeline::color_writes::word_colors(&r.color_attachments, r.alpha_to_coverage, p);
+     inputs.rotated_colors = crate::pipeline::color_writes::rotated_colors(&r.color_attachments, p);
++    inputs.x_channel_colors =
++        crate::pipeline::color_writes::x_channel_colors(&r.color_attachments);
+     inputs.alpha_in_red_colors =
+         crate::pipeline::color_writes::alpha_in_red_colors(&r.color_attachments, p);
+     inputs.rotated_factors =
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 32e0833a82afbec0dceca565ab02afe09cc6e83e..524a7e412b4112d9648fa3e036e7098297ccec01 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -2871,6 +2871,7 @@ field	metal2vulkan::pipeline::LoweringInputs.uniform_constant_buffers	pub unifor
+ field	metal2vulkan::pipeline::LoweringInputs.uniform_varyings	pub uniform_varyings: BTreeSet<VaryingKey>
+ field	metal2vulkan::pipeline::LoweringInputs.vertex_fetch	pub vertex_fetch: Option<VertexFetchProjection>
+ field	metal2vulkan::pipeline::LoweringInputs.viewport_fold	pub viewport_fold: bool
++field	metal2vulkan::pipeline::LoweringInputs.x_channel_colors	pub x_channel_colors: BTreeSet<u32>
+ field	metal2vulkan::pipeline::LoweringInputs.viewport_index_varying	pub viewport_index_varying: bool
+ field	metal2vulkan::pipeline::LoweringInputs.widened_varyings	pub widened_varyings: BTreeMap<VaryingKey, u8>
+ field	metal2vulkan::pipeline::LoweringInputs.word_bound_buffers	pub word_bound_buffers: BTreeSet<SlotRef>
+@@ -3232,6 +3233,7 @@ fn	metal2vulkan::metal::format::views_without_usage	pub fn views_without_usage(p
+ fn	metal2vulkan::metal::format::vk_format	pub fn vk_format(pf: PixelFormat, usages: &BTreeSet<FormatUsage>, profile: &DeviceProfile) -> Result<FormatMapping, Error>
+ fn	metal2vulkan::metal::format::word_format	pub fn word_format(code: u32) -> Option<PixelFormat>
+ fn	metal2vulkan::metal::format::x_channel	pub fn x_channel(pf: PixelFormat) -> bool
++fn	metal2vulkan::metal::format::x_channel_renders	pub fn x_channel_renders(pf: PixelFormat) -> bool
+ fn	metal2vulkan::metal::format::ycbcr	pub fn ycbcr(pf: PixelFormat) -> bool
+ fn	metal2vulkan::metal::format::ycbcr_clear	pub fn ycbcr_clear(pf: PixelFormat, rgba: [f64; 4]) -> Option<[f32; 4]>
+ fn	metal2vulkan::metal::format::ycbcr_format	pub fn ycbcr_format(pf: PixelFormat) -> Option<YCbCrFormat>
+@@ -10295,6 +10297,9 @@ variant	metal2vulkan::error::FormatCause::ExtendedRangeRead	ExtendedRangeRead
+ variant	metal2vulkan::error::FormatCause::TwoPlaneAlphaRead	TwoPlaneAlphaRead
+ variant	metal2vulkan::error::FormatCause::TwoPlaneBlend	TwoPlaneBlend
+ variant	metal2vulkan::error::FormatCause::TwoPlaneSamples	TwoPlaneSamples
++variant	metal2vulkan::error::FormatCause::XChannelBlend	XChannelBlend
++variant	metal2vulkan::error::FormatCause::XChannelCoverage	XChannelCoverage
++variant	metal2vulkan::error::FormatCause::XChannelRead	XChannelRead
+ variant	metal2vulkan::error::GenericPointer::Aggregate	Aggregate
+ variant	metal2vulkan::error::GenericPointer::Call	Call
+ variant	metal2vulkan::error::GenericPointer::Integer	Integer
+diff --git a/crates/metal2vulkan/tests/api_surface.rs b/crates/metal2vulkan/tests/api_surface.rs
+index edf766f38e8f146a4143c0d6b3ed88e77859cf67..7ee08792a82935017f44a487e14a44915275b180 100644
+--- a/crates/metal2vulkan/tests/api_surface.rs
++++ b/crates/metal2vulkan/tests/api_surface.rs
+@@ -584,6 +584,7 @@ surface! {
+         fn second_plane_clear;
+         fn second_plane_attachments;
+         fn x_channel;
++        fn x_channel_renders;
+         fn bound_texel_format;
+         fn integer_channels_word;
+         fn bicubic_texels_word;
