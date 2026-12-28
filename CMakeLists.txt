@@ -3,27 +3,22 @@
 cmake_minimum_required(VERSION 3.22)
 project(idroid LANGUAGES CXX ASM)
 
-# Android arm64 only: configure with the NDK toolchain (scripts/build.sh).
+# x86-64 Linux (WSL2) only, after scripts/build-dynarmic.sh: scripts/build.sh does both.
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
-                    -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
-
-# Guest callbacks execute host text with the guest's TLS and reserved x18.
-# Atomic operations must not call host runtime dispatch helpers either.
-set_source_files_properties(kernel/avc.cpp PROPERTIES COMPILE_OPTIONS "-ffixed-x18;-mno-outline-atomics")
+                    -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+                    -march=x86-64-v3 -fno-omit-frame-pointer)
 
 add_executable(ikernel
   kernel/main.cpp
-  kernel/avc.cpp
   kernel/log.cpp
   kernel/darwin.cpp
   kernel/diskimage.cpp
   kernel/cred.cpp
   kernel/vm.cpp
   kernel/loader.cpp
-  kernel/pacga.cpp
   kernel/commpage.cpp
   kernel/counter.cpp
   kernel/path.cpp
@@ -31,6 +26,7 @@ add_executable(ikernel
   kernel/rlimit.cpp
   kernel/identity.cpp
   kernel/signals.cpp
+  kernel/cpu.cpp
   kernel/isa_compat.cpp
   kernel/entry.S
   kernel/trap.cpp
@@ -73,5 +69,8 @@ add_executable(ikernel
   kernel/threads.cpp
   kernel/kevent.cpp
 )
+set(DYNARMIC ${CMAKE_SOURCE_DIR}/build/dynarmic)
 target_include_directories(ikernel PRIVATE kernel)
+target_include_directories(ikernel SYSTEM PRIVATE ${DYNARMIC}/src/src)
+target_link_libraries(ikernel PRIVATE ${DYNARMIC}/libjit.a)
 target_link_options(ikernel PRIVATE -static)

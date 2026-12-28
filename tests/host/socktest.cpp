@@ -7,9 +7,6 @@
 // connection an urgent byte and a normal one are sent, and the guest's recv(MSG_OOB) must
 // return the urgent one, as XNU's does.
 //   scripts/test-host.sh
-#ifdef __ANDROID__
-#include <android/api-level.h>
-#endif
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -391,6 +388,17 @@ static int failures;
 static void check(const char* what, bool ok) {
   printf("%s: %s\n", what, ok ? "ok" : "FAILED");
   if (!ok) ++failures;
+}
+
+// What needs IPv6 of the host, which a container may lack.
+static void check6(const char* what, bool ok) {
+  static const bool there = [] {
+    const int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd >= 0) close(fd);
+    return fd >= 0;
+  }();
+  if (there) check(what, ok);
+  else printf("%s: skipped, no IPv6 here\n", what);
 }
 
 static bool guest_map() {
@@ -1095,7 +1103,7 @@ static void carplay_callbacks() {
           wifi::bind_result = wifi::BindResult::kNotSent;
           auto r_fb_uc6 = send_via6(ds6, htons(5353), peer_ip, 0);
           wifi::bind_result = wifi::BindResult::kConfirmed;
-          check("dual-stack unicast mDNS fallback injects CarPlay IP_PKTINFO for ::ffff:peer:5353",
+          check6("dual-stack unicast mDNS fallback injects CarPlay IP_PKTINFO for ::ffff:peer:5353",
                 !r_fb_uc6.err &&
                 last_aux_pktinfo_ifindex.load(std::memory_order_acquire) == static_cast<int>(real_ifindex) &&
                 last_aux_pktinfo_src.load(std::memory_order_acquire) == real_ip);
@@ -1119,7 +1127,7 @@ static void carplay_callbacks() {
 
         const int binds_before_qu6 = wifi::binds;
         auto r_qu6 = send_via6(ds6, htons(5353), peer_ip, 0);
-        check("dual-stack unicast mDNS to ::ffff:peer:5353 routes via UDP 5353 auxiliary sender",
+        check6("dual-stack unicast mDNS to ::ffff:peer:5353 routes via UDP 5353 auxiliary sender",
               !r_qu6.err && wifi::binds == binds_before_qu6 + 1 &&
               last_aux_unicast_src_port.load(std::memory_order_acquire) == htons(5353) &&
               last_aux_unicast_dst_port.load(std::memory_order_acquire) == htons(5353) &&
@@ -1172,7 +1180,7 @@ static void carplay_callbacks() {
   auto r6 = call(B_bind, {uint64_t(v6), G(kAddr), 28});
   sockaddr_in6 bound6{};
   socklen_t len6 = sizeof bound6;
-  check("V6ONLY ephemeral bind stays off CarPlay link",
+  check6("V6ONLY ephemeral bind stays off CarPlay link",
         !r6.err && wifi::binds == bpair && !getsockname(v6, reinterpret_cast<sockaddr*>(&bound6), &len6) &&
         bound6.sin6_port != 0);
   int v4 = open(SOCK_DGRAM);
@@ -1954,13 +1962,6 @@ static void route_fallback() {
   route_opens = 0;
   unsigned index = trap::net_guest_ifindex_to_host(4);
   printf("  (en0 host index %u, %u route table opens)\n", index, route_opens);
-#ifdef __ANDROID__
-  const uid_t app_id = getuid() % 100000;
-  if (android_get_device_api_level() >= 29 && app_id >= 10000 && app_id <= 19999) {
-    check("no proc_net route reads from an Android app", route_opens == 0);
-    return;
-  }
-#endif
   check("route table fallback outside the Android app sandbox", route_opens > 0);
 }
 
@@ -2555,7 +2556,7 @@ int main() {
       r = call(B_bind, {static_cast<uint64_t>(u6), G(kAddr), 28});
       *P<uint32_t>(kLen) = 28;
       call(B_getsockname, {static_cast<uint64_t>(u6), G(kAddr), G(kLen)});
-      check("UDPv6 loopback bind", r.err == 0);
+      check6("UDPv6 loopback bind", r.err == 0);
 
       auto get6 = [&](int opt) -> int {
         *P<uint32_t>(kLen) = 4;
@@ -2568,7 +2569,7 @@ int main() {
       bool e_pkt = call(B_setsockopt, {static_cast<uint64_t>(u6), IPPROTO_IPV6, 61 /*IPV6_RECVPKTINFO*/, G(kData), 4}).err == 0;
       bool e_hop = call(B_setsockopt, {static_cast<uint64_t>(u6), IPPROTO_IPV6, 37 /*IPV6_RECVHOPLIMIT*/, G(kData), 4}).err == 0;
       bool e_tc = call(B_setsockopt, {static_cast<uint64_t>(u6), IPPROTO_IPV6, 35 /*IPV6_RECVTCLASS*/, G(kData), 4}).err == 0;
-      check("IPv6 modern vs RFC 2292 receive-option getters stay distinct",
+      check6("IPv6 modern vs RFC 2292 receive-option getters stay distinct",
             e_pkt && e_hop && e_tc && get6(61) == 1 && get6(19) == 0 && get6(37) == 1 && get6(20) == 0);
 
       // Build combined outbound Darwin control buffer:
@@ -2599,7 +2600,7 @@ int main() {
       smsg6->control = G(5100);
       smsg6->control_len = sizeof c6;
       r = call(B_sendmsg, {static_cast<uint64_t>(u6), G(5200), 0});
-      check("sendmsg with combined IPV6_PKTINFO + IPV6_HOPLIMIT + IPV6_TCLASS", r.err == 0 && r.v0 == 6);
+      check6("sendmsg with combined IPV6_PKTINFO + IPV6_HOPLIMIT + IPV6_TCLASS", r.err == 0 && r.v0 == 6);
 
       memset(gmem + 5300, 0, 16);
       *P<iovec>(5332) = {gmem + 5300, 16};
@@ -2640,7 +2641,7 @@ int main() {
           at += (clen + 3u) & ~3u;
         }
       }
-      check("recvmsg delivers translated IPV6_PKTINFO, IPV6_HOPLIMIT=42, and IPV6_TCLASS=0x28",
+      check6("recvmsg delivers translated IPV6_PKTINFO, IPV6_HOPLIMIT=42, and IPV6_TCLASS=0x28",
             v6_rd && r.err == 0 && r.v0 == 6 && got6_pkt && got6_hop && got6_tc && !got6_legacy);
 
       // Also verify legacy outbound IPV6_2292HOPLIMIT (20) cmsg is accepted.
@@ -2655,7 +2656,7 @@ int main() {
       auto rl = call(B_sendmsg, {static_cast<uint64_t>(u6), G(5200), 0});
       bool v6_leg_rd = (rl.err == 0 && readable(u6, 1000));
       auto rlr = v6_leg_rd ? call(B_recvmsg, {static_cast<uint64_t>(u6), G(5700), 0}) : trap::Sys::fail(-1);
-      check("outbound IPV6_2292HOPLIMIT cmsg accepted", rl.err == 0 && v6_leg_rd && rlr.err == 0);
+      check6("outbound IPV6_2292HOPLIMIT cmsg accepted", rl.err == 0 && v6_leg_rd && rlr.err == 0);
 
       trap::net_fd_closed(u6);
       close(u6);

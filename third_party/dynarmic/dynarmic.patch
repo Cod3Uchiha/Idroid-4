@@ -18,8 +18,74 @@ index b234cd26..46baf39e 100644
              backend/x64/a64_interface.cpp
              backend/x64/a64_jitstate.cpp
              backend/x64/a64_jitstate.h
+diff --git a/src/dynarmic/backend/exception_handler.h b/src/dynarmic/backend/exception_handler.h
+index ed5c41c7..77ae65b9 100644
+--- a/src/dynarmic/backend/exception_handler.h
++++ b/src/dynarmic/backend/exception_handler.h
+@@ -61,6 +61,9 @@ public:
+ #    error "Invalid architecture"
+ #endif
+ 
++    // Set before the first handler is made (Jit::SetEmbedderHandlesFaults)
++    static inline bool embedder_handles_faults = false;
++
+     bool SupportsFastmem() const noexcept;
+     void SetFastmemCallback(std::function<FakeCall(u64)> cb);
+ 
+diff --git a/src/dynarmic/backend/exception_handler_posix.cpp b/src/dynarmic/backend/exception_handler_posix.cpp
+index 2d6d6ea6..8a3ff4cd 100644
+--- a/src/dynarmic/backend/exception_handler_posix.cpp
++++ b/src/dynarmic/backend/exception_handler_posix.cpp
+@@ -278,10 +278,16 @@ struct ExceptionHandler::Impl final {
+     Impl(u64 code_begin_, u64 code_end_)
+             : code_begin(code_begin_)
+             , code_end(code_end_) {
++        if (embedder_handles_faults) {
++            return;
++        }
+         RegisterHandler();
+     }
+ 
+     void SetCallback(std::function<FakeCall(u64)> cb) {
++        if (embedder_handles_faults) {
++            return;
++        }
+         CodeBlockInfo cbi;
+         cbi.code_begin = code_begin;
+         cbi.code_end = code_end;
+@@ -290,6 +296,9 @@ struct ExceptionHandler::Impl final {
+     }
+ 
+     ~Impl() {
++        if (embedder_handles_faults) {
++            return;
++        }
+         sig_handler->RemoveCodeBlock(code_begin);
+     }
+ 
+@@ -323,7 +332,7 @@ void ExceptionHandler::Register(RV64::CodeBlock& mem, std::size_t size) {
+ #endif
+ 
+ bool ExceptionHandler::SupportsFastmem() const noexcept {
+-    return static_cast<bool>(impl) && sig_handler->SupportsFastmem();
++    return static_cast<bool>(impl) && (embedder_handles_faults || sig_handler->SupportsFastmem());
+ }
+ 
+ void ExceptionHandler::SetFastmemCallback(std::function<FakeCall(u64)> cb) {
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index cec78138..1d18f050 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -53,6 +53,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
+         : EmitX64(code), conf(conf), jit_interface{jit_interface} {
+     GenMemory128Accessors();
+     GenFastmemFallbacks();
++    GenAtomicFaultFallbacks();
+     GenTerminalHandlers();
+     code.PreludeComplete();
+     ClearFastDispatchTable();
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
-index ed493155..53b2f6ad 100644
+index ed493155..b73fbff1 100644
 --- a/src/dynarmic/backend/x64/a64_emit_x64.h
 +++ b/src/dynarmic/backend/x64/a64_emit_x64.h
 @@ -61,8 +61,8 @@ protected:
@@ -33,12 +99,41 @@ index ed493155..53b2f6ad 100644
      std::array<FastDispatchEntry, fast_dispatch_table_size> fast_dispatch_table;
      void ClearFastDispatchTable();
  
+@@ -76,6 +76,11 @@ protected:
+     std::map<std::tuple<bool, size_t, int, int>, void (*)()> exclusive_write_fallbacks;
+     void GenFastmemFallbacks();
+ 
++    std::array<void (*)(), 16> atomic_fault_fallbacks{};
++    void GenAtomicFaultFallbacks();
++    void EmitAtomicFaultHandling(A64EmitContext& ctx, IR::Inst* inst, const Xbyak::Reg64& vaddr, std::initializer_list<const void*> sites);
++    void EmitAtomicCas(A64EmitContext& ctx, IR::Inst* inst, size_t esize);
++
+     const void* terminal_handler_pop_rsb_hint;
+     const void* terminal_handler_fast_dispatch_hint = nullptr;
+     FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
+@@ -107,6 +112,16 @@ protected:
+     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
+     FakeCall FastmemCallback(u64 rip);
+ 
++public:
++    std::optional<FakeCall> TryFastmemCallback(u64 rip) {
++        if (fastmem_patch_info.find(rip) == fastmem_patch_info.end()) {
++            return std::nullopt;
++        }
++        return FastmemCallback(rip);
++    }
++
++protected:
++
+     // Memory access helpers
+     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+     template<std::size_t bitsize, auto callback>
 diff --git a/src/dynarmic/backend/x64/a64_emit_x64_atomic.cpp b/src/dynarmic/backend/x64/a64_emit_x64_atomic.cpp
 new file mode 100644
-index 00000000..21f59bca
+index 00000000..8872d972
 --- /dev/null
 +++ b/src/dynarmic/backend/x64/a64_emit_x64_atomic.cpp
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,210 @@
 +/* This file is part of the dynarmic project.
 + * SPDX-License-Identifier: 0BSD
 + */
@@ -47,11 +142,13 @@ index 00000000..21f59bca
 +#include <xbyak/xbyak.h>
 +
 +#include "dynarmic/backend/x64/a64_emit_x64.h"
++#include "dynarmic/backend/x64/abi.h"
++#include "dynarmic/backend/x64/devirtualize.h"
 +#include "dynarmic/backend/x64/emit_x64_memory.h"
 +#include "dynarmic/ir/atomic_op.h"
 +
-+// Needs fastmem: the access goes straight to the host's memory. A fault here is not handed to
-+// the memory callbacks; whoever owns the host's SIGSEGV has to deal with it.
++// Needs fastmem: the access goes straight to the host's memory. An access that faults is not done
++// by a callback, which could not do it whole: MemoryAtomicFault is told, and is to halt.
 +
 +namespace Dynarmic::Backend::X64 {
 +
@@ -86,24 +183,64 @@ index 00000000..21f59bca
 +
 +}  // namespace
 +
++void A64EmitX64::GenAtomicFaultFallbacks() {
++    for (int vaddr_idx = 0; vaddr_idx < 16; vaddr_idx++) {
++        if (vaddr_idx == 4 || vaddr_idx == 15) {
++            continue;
++        }
++        code.align();
++        atomic_fault_fallbacks[vaddr_idx] = code.getCurr<void (*)()>();
++        ABI_PushCallerSaveRegistersAndAdjustStack(code);
++        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
++            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
++        }
++        Devirtualize<&A64::UserCallbacks::MemoryAtomicFault>(conf.callbacks).EmitCall(code);
++        ABI_PopCallerSaveRegistersAndAdjustStack(code);
++        code.ret();
++    }
++}
++
++// The instructions at `sites` are the ones that access memory for `inst`.
++void A64EmitX64::EmitAtomicFaultHandling(A64EmitContext& ctx, IR::Inst* inst, const Xbyak::Reg64& vaddr, std::initializer_list<const void*> sites) {
++    SharedLabel end = GenSharedLabel();
++    code.L(*end);
++    ctx.deferred_emits.emplace_back([=, this, &ctx, at = std::vector<const void*>(sites)] {
++        for (const void* site : at) {
++            fastmem_patch_info.emplace(
++                mcl::bit_cast<u64>(site),
++                FastmemPatchInfo{
++                    mcl::bit_cast<u64>(code.getCurr()),
++                    mcl::bit_cast<u64>(atomic_fault_fallbacks[vaddr.getIdx()]),
++                    std::make_tuple(ctx.Location(), inst->GetName()),
++                    false,
++                });
++        }
++        EmitCheckMemoryAbort(ctx, inst, end.get());
++        code.jmp(*end, code.T_NEAR);
++    });
++}
++
 +void A64EmitX64::EmitA64AtomicRmw(A64EmitContext& ctx, IR::Inst* inst) {
 +    ASSERT(conf.fastmem_pointer);
 +    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-+    const auto op = static_cast<IR::AtomicOp>(args[2].GetImmediateU8());
-+    const size_t esize = args[3].GetImmediateU8();
++    const auto op = static_cast<IR::AtomicOp>(args[3].GetImmediateU8() & 15);
++    const size_t esize = size_t{1} << (args[3].GetImmediateU8() >> 4);
 +
 +    const bool loop = op != IR::AtomicOp::Add && op != IR::AtomicOp::Swap;
++    Xbyak::Reg64 desired;
 +    if (loop) {
 +        ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
++        desired = ctx.reg_alloc.ScratchGpr();
 +    }
-+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[0]);
-+    const Xbyak::Reg64 value = ctx.reg_alloc.UseScratchGpr(args[1]);
++    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
++    const Xbyak::Reg64 value = ctx.reg_alloc.UseScratchGpr(args[2]);
 +    Xbyak::Label unused;
 +    bool abort = false;
 +    const Xbyak::RegExp host = EmitFastmemVAddr(code, ctx, unused, vaddr, abort);
 +    ASSERT(!abort);
 +    const Xbyak::Address mem = Sized(code, host, esize);
 +
++    const void* const first = code.getCurr();
 +    if (!loop) {
 +        if (op == IR::AtomicOp::Add) {
 +            code.lock();
@@ -111,19 +248,19 @@ index 00000000..21f59bca
 +        } else {
 +            code.xchg(mem, Sized(value, esize));
 +        }
++        EmitAtomicFaultHandling(ctx, inst, vaddr, {first});
 +        ZeroExtend(code, value, esize);
 +        ctx.reg_alloc.DefineValue(inst, value);
 +        return;
 +    }
 +
-+    const Xbyak::Reg64 desired = ctx.reg_alloc.ScratchGpr();
-+    if (op == IR::AtomicOp::Clear) {
-+        code.not_(value);
-+    }
 +    if (esize < 32) {
 +        code.movzx(eax, mem);
 +    } else {
 +        code.mov(Sized(rax, esize), mem);
++    }
++    if (op == IR::AtomicOp::Clear) {
++        code.not_(value);
 +    }
 +    Xbyak::Label retry;
 +    code.L(retry);
@@ -161,41 +298,64 @@ index 00000000..21f59bca
 +    default:
 +        UNREACHABLE();
 +    }
++    const void* const store = code.getCurr();
 +    code.lock();
 +    code.cmpxchg(mem, Sized(desired, esize));
 +    code.jnz(retry);
++    EmitAtomicFaultHandling(ctx, inst, vaddr, {first, store});
 +    ZeroExtend(code, rax, esize);
 +    ctx.reg_alloc.DefineValue(inst, rax);
 +}
 +
-+void A64EmitX64::EmitA64AtomicCas(A64EmitContext& ctx, IR::Inst* inst) {
++void A64EmitX64::EmitAtomicCas(A64EmitContext& ctx, IR::Inst* inst, size_t esize) {
 +    ASSERT(conf.fastmem_pointer);
 +    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-+    const size_t esize = args[3].GetImmediateU8();
 +
-+    ctx.reg_alloc.UseScratch(args[1], HostLoc::RAX);
-+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[0]);
-+    const Xbyak::Reg64 desired = ctx.reg_alloc.UseGpr(args[2]);
++    ctx.reg_alloc.UseScratch(args[2], HostLoc::RAX);
++    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
++    const Xbyak::Reg64 desired = ctx.reg_alloc.UseGpr(args[3]);
 +    Xbyak::Label unused;
 +    bool abort = false;
 +    const Xbyak::RegExp host = EmitFastmemVAddr(code, ctx, unused, vaddr, abort);
 +    ASSERT(!abort);
 +
++    const void* const site = code.getCurr();
 +    code.lock();
 +    code.cmpxchg(Sized(code, host, esize), Sized(desired, esize));
++    EmitAtomicFaultHandling(ctx, inst, vaddr, {site});
 +    ZeroExtend(code, rax, esize);
 +    ctx.reg_alloc.DefineValue(inst, rax);
 +}
 +
++void A64EmitX64::EmitA64AtomicCas8(A64EmitContext& ctx, IR::Inst* inst) {
++    EmitAtomicCas(ctx, inst, 8);
++}
++
++void A64EmitX64::EmitA64AtomicCas16(A64EmitContext& ctx, IR::Inst* inst) {
++    EmitAtomicCas(ctx, inst, 16);
++}
++
++void A64EmitX64::EmitA64AtomicCas32(A64EmitContext& ctx, IR::Inst* inst) {
++    EmitAtomicCas(ctx, inst, 32);
++}
++
++void A64EmitX64::EmitA64AtomicCas64(A64EmitContext& ctx, IR::Inst* inst) {
++    EmitAtomicCas(ctx, inst, 64);
++}
++
 +}  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
-index b9373f79..032e0abc 100644
+index b9373f79..d9c3fd68 100644
 --- a/src/dynarmic/backend/x64/a64_interface.cpp
 +++ b/src/dynarmic/backend/x64/a64_interface.cpp
-@@ -233,6 +233,10 @@ public:
+@@ -233,6 +233,14 @@ public:
          Common::DumpDisassembledX64(block_of_code.GetCodeBegin(), size);
      }
  
++    std::optional<Backend::FakeCall> HandleFault(u64 rip) {
++        return emitter.TryFastmemCallback(rip);
++    }
++
 +    size_t CodeSize() const {
 +        return reinterpret_cast<const char*>(block_of_code.getCurr()) - reinterpret_cast<const char*>(block_of_code.GetCodeBegin());
 +    }
@@ -203,10 +363,24 @@ index b9373f79..032e0abc 100644
      std::vector<std::string> Disassemble() const {
          const size_t size = reinterpret_cast<const char*>(block_of_code.getCurr()) - reinterpret_cast<const char*>(block_of_code.GetCodeBegin());
          return Common::DisassembleX64(block_of_code.GetCodeBegin(), size);
-@@ -447,4 +451,8 @@ std::vector<std::string> Jit::Disassemble() const {
+@@ -447,4 +455,22 @@ std::vector<std::string> Jit::Disassemble() const {
      return impl->Disassemble();
  }
  
++bool Jit::HandleFault(std::uint64_t* pc, std::uint64_t* ret) {
++    const auto call = impl->HandleFault(*pc);
++    if (!call) {
++        return false;
++    }
++    *pc = call->call_rip;
++    *ret = call->ret_rip;
++    return true;
++}
++
++void Jit::SetEmbedderHandlesFaults() {
++    Backend::ExceptionHandler::embedder_handles_faults = true;
++}
++
 +std::size_t Jit::CodeSize() const {
 +    return impl->CodeSize();
 +}
@@ -237,19 +411,31 @@ index 22d9868f..3cc8b453 100644
  }
  
 diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
-index 3f5a70bd..0589ced3 100644
+index 3f5a70bd..2845d0b4 100644
 --- a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
 +++ b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
-@@ -122,6 +122,14 @@ IR::U128 IREmitter::ReadMemory128(const IR::U64& vaddr, IR::AccType acc_type) {
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: 0BSD
+  */
+ 
++#include <bit>
++
+ #include "dynarmic/frontend/A64/a64_ir_emitter.h"
+ 
+ #include <mcl/assert.hpp>
+@@ -122,6 +124,17 @@ IR::U128 IREmitter::ReadMemory128(const IR::U64& vaddr, IR::AccType acc_type) {
      return Inst<IR::U128>(Opcode::A64ReadMemory128, ImmCurrentLocationDescriptor(), vaddr, IR::Value{acc_type});
  }
  
 +IR::U64 IREmitter::AtomicRmw(const IR::U64& vaddr, const IR::U64& operand, IR::AtomicOp op, size_t esize) {
-+    return Inst<IR::U64>(Opcode::A64AtomicRmw, vaddr, operand, Imm8(static_cast<u8>(op)), Imm8(static_cast<u8>(esize)));
++    return Inst<IR::U64>(Opcode::A64AtomicRmw, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(static_cast<u8>(static_cast<u8>(op) | std::countr_zero(esize) << 4)));
 +}
 +
 +IR::U64 IREmitter::AtomicCas(const IR::U64& vaddr, const IR::U64& expected, const IR::U64& desired, size_t esize) {
-+    return Inst<IR::U64>(Opcode::A64AtomicCas, vaddr, expected, desired, Imm8(static_cast<u8>(esize)));
++    const Opcode opcode = esize == 8 ? Opcode::A64AtomicCas8 : esize == 16 ? Opcode::A64AtomicCas16
++                                                          : esize == 32 ? Opcode::A64AtomicCas32
++                                                                        : Opcode::A64AtomicCas64;
++    return Inst<IR::U64>(opcode, ImmCurrentLocationDescriptor(), vaddr, expected, desired);
 +}
 +
  IR::U8 IREmitter::ExclusiveReadMemory8(const IR::U64& vaddr, IR::AccType acc_type) {
@@ -460,19 +646,47 @@ index 00000000..7f951b17
 +
 +}  // namespace Dynarmic::A64
 diff --git a/src/dynarmic/interface/A64/a64.h b/src/dynarmic/interface/A64/a64.h
-index a150da84..ffe3a713 100644
+index a150da84..dcda9710 100644
 --- a/src/dynarmic/interface/A64/a64.h
 +++ b/src/dynarmic/interface/A64/a64.h
-@@ -128,6 +128,9 @@ public:
+@@ -128,6 +128,22 @@ public:
       */
      std::vector<std::string> Disassemble() const;
  
 +    /// Bytes of host code in the cache.
 +    std::size_t CodeSize() const;
 +
++    /**
++     * For an embedder that owns the host's SIGSEGV (see SetEmbedderHandlesFaults), on the thread in
++     * Run: whether the fault at *pc is one of a guest memory access. If so *pc becomes where to
++     * go on, with ret pushed on the host's stack. Safe in a signal handler.
++     */
++    bool HandleFault(std::uint64_t* pc, std::uint64_t* ret);
++
++    /**
++     * Before the first Jit: no signal handler or alternate stack is installed.
++     */
++    static void SetEmbedderHandlesFaults();
++
++
  private:
      struct Impl;
      std::unique_ptr<Impl> impl;
+diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
+index c8ed623e..bb252562 100644
+--- a/src/dynarmic/interface/A64/config.h
++++ b/src/dynarmic/interface/A64/config.h
+@@ -109,6 +109,10 @@ struct UserCallbacks {
+     virtual bool MemoryWriteExclusive64(VAddr /*vaddr*/, std::uint64_t /*value*/, std::uint64_t /*expected*/) { return false; }
+     virtual bool MemoryWriteExclusive128(VAddr /*vaddr*/, Vector /*value*/, Vector /*expected*/) { return false; }
+ 
++    // An atomic read-modify-write whose direct access to host memory faulted. It has not been done,
++    // and is not after this returns: halt with HaltReason::MemoryAbort.
++    virtual void MemoryAtomicFault(VAddr /*vaddr*/) {}
++
+     // If this callback returns true, the JIT will assume MemoryRead* callbacks will always
+     // return the same value at any point in time for this vaddr. The JIT may use this information
+     // in optimizations.
 diff --git a/src/dynarmic/ir/atomic_op.h b/src/dynarmic/ir/atomic_op.h
 new file mode 100644
 index 00000000..4050207d
@@ -502,28 +716,34 @@ index 00000000..4050207d
 +
 +}  // namespace Dynarmic::IR
 diff --git a/src/dynarmic/ir/microinstruction.cpp b/src/dynarmic/ir/microinstruction.cpp
-index 50af036d..114202fe 100644
+index 50af036d..c4d40fa8 100644
 --- a/src/dynarmic/ir/microinstruction.cpp
 +++ b/src/dynarmic/ir/microinstruction.cpp
-@@ -544,6 +544,8 @@ bool Inst::IsSetCheckBitOperation() const {
+@@ -544,6 +544,11 @@ bool Inst::IsSetCheckBitOperation() const {
  bool Inst::MayHaveSideEffects() const {
      return op == Opcode::PushRSB
          || op == Opcode::CallHostFunction
 +        || op == Opcode::A64AtomicRmw
-+        || op == Opcode::A64AtomicCas
++        || op == Opcode::A64AtomicCas8
++        || op == Opcode::A64AtomicCas16
++        || op == Opcode::A64AtomicCas32
++        || op == Opcode::A64AtomicCas64
          || op == Opcode::A64DataCacheOperationRaised
          || op == Opcode::A64InstructionCacheOperationRaised
          || IsSetCheckBitOperation()
 diff --git a/src/dynarmic/ir/opcodes.inc b/src/dynarmic/ir/opcodes.inc
-index dd060e0a..4eb7d604 100644
+index dd060e0a..4fc6f546 100644
 --- a/src/dynarmic/ir/opcodes.inc
 +++ b/src/dynarmic/ir/opcodes.inc
-@@ -757,6 +757,8 @@ A64OPC(ExclusiveWriteMemory16,                              U32,            U64,
+@@ -757,6 +757,11 @@ A64OPC(ExclusiveWriteMemory16,                              U32,            U64,
  A64OPC(ExclusiveWriteMemory32,                              U32,            U64,            U64,            U32,            AccType         )
  A64OPC(ExclusiveWriteMemory64,                              U32,            U64,            U64,            U64,            AccType         )
  A64OPC(ExclusiveWriteMemory128,                             U32,            U64,            U64,            U128,           AccType         )
-+A64OPC(AtomicRmw,                                           U64,            U64,            U64,            U8,             U8              )
-+A64OPC(AtomicCas,                                           U64,            U64,            U64,            U64,            U8              )
++A64OPC(AtomicRmw,                                           U64,            U64,            U64,            U64,            U8              )
++A64OPC(AtomicCas8,                                                 U64,            U64,            U64,            U64,            U64             )
++A64OPC(AtomicCas16,                                                U64,            U64,            U64,            U64,            U64             )
++A64OPC(AtomicCas32,                                                U64,            U64,            U64,            U64,            U64             )
++A64OPC(AtomicCas64,                                                U64,            U64,            U64,            U64,            U64             )
  
  // Coprocessor
  A32OPC(CoprocInternalOperation,                             Void,           CoprocInfo                                                      )

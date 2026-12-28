@@ -230,7 +230,7 @@ Sys operate(int id, uint64_t addr, int count) {
   if (count && !trap::copy_in(ops, addr, count * sizeof(Op))) return Sys::fail(d::EFAULT_);
   const auto cred = proc::cred();
   const int32_t pid = proc::self_pid();
-  ThreadHost* th = current_thread();
+  ThreadHost* th = self_thread();
   Waiter* waiter = nullptr;
   bool interrupted = false;
   for (;;) {

@@ -36,7 +36,7 @@ namespace idroid {
 // signals.cpp's: no thread here is being ended by thread_terminate.
 bool thread_ending() { return false; }
 
-ThreadHost* current_thread() { return nullptr; }
+ThreadHost* self_thread() { return nullptr; }
 
 static int g_creations, g_fail_creation = -1;  // which creation fails, counted from 0
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {

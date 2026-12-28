@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "cpu.h"
+
+#include <csetjmp>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <array>
+#include <atomic>
+
+#include "dynarmic/interface/A64/a64.h"
+#include "dynarmic/interface/A64/config.h"
+#include "dynarmic/interface/exclusive_monitor.h"
+
+#include "commpage.h"
+#include "lock.h"
+#include "log.h"
+#include "proc.h"
+#include "signals.h"
+#include "vm.h"
+
+namespace idroid::cpu {
+namespace A64 = Dynarmic::A64;
+using Dynarmic::HaltReason;
+
+namespace {
+
+constexpr size_t kCodeCache = 64u << 20;
+constexpr HaltReason kStop = HaltReason::UserDefined1;  // for ikernel: Cpu::stop says what for
+constexpr HaltReason kKick = HaltReason::UserDefined2;
+
+// Pages of the guest's that some translation was made of, in this process or the one it was
+// forked from: unmapping any other page has no translation to drop.
+constexpr uint64_t kPages = vm::kGuestHiMax / vm::kPage;
+std::atomic<uint64_t> g_translated[kPages / 64 + 1];
+
+void note_translated(uint64_t addr) {
+  const uint64_t page = addr / vm::kPage;
+  auto& word = g_translated[page / 64];
+  const uint64_t bit = 1ull << (page % 64);
+  if (!(word.load(std::memory_order_relaxed) & bit)) word.fetch_or(bit);
+}
+
+bool any_translated(uint64_t lo, uint64_t hi) {
+  for (uint64_t page = lo / vm::kPage, end = (hi + vm::kPage - 1) / vm::kPage; page < end;) {
+    const uint64_t word = g_translated[page / 64].load();
+    if (!word) {
+      page = (page / 64 + 1) * 64;
+      continue;
+    }
+    if (word >> (page % 64) & 1) return true;
+    ++page;
+  }
+  return false;
+}
+
+}  // namespace
+
+struct Cpu final : A64::UserCallbacks {
+  ThreadHost* th = nullptr;
+  std::unique_ptr<A64::Jit> jit;
+  jmp_buf loop;
+  bool in_loop = false;
+  volatile sig_atomic_t running = 0;
+
+  enum class Stop { kNone, kCall, kFault, kInstruction, kBreakpoint };
+  Stop stop = Stop::kNone;
+  std::optional<uint64_t> stop_pc;  // where the registers do not say it
+  siginfo_t fault{};
+
+  void halt(Stop why, std::optional<uint64_t> pc = {}) {
+    if (stop != Stop::kNone) return;
+    stop = why;
+    stop_pc = pc;
+    jit->HaltExecution(why == Stop::kFault ? HaltReason::MemoryAbort : kStop);
+  }
+
+  // ---- memory: reached when a direct access faulted and ikernel had no page to give it ----
+
+  // The top byte of an address is not looked at on arm64. With it set, the address is not one of
+  // the host's, which faults without saying where.
+  static uint64_t untagged(uint64_t addr) { return addr & ((1ull << 56) - 1); }
+
+  void memory_fault(uint64_t addr) {
+    if (stop != Stop::kNone) return;
+    fault = t_guest_word_fault;
+    if (fault.si_code == SI_KERNEL || fault.si_signo == 0) {  // not a canonical address
+      fault.si_signo = SIGSEGV;
+      fault.si_code = SEGV_MAPERR;
+      fault.si_addr = reinterpret_cast<void*>(addr);
+    }
+    halt(Stop::kFault);
+  }
+
+  template <class T>
+  T read(uint64_t addr) {
+    T v{};
+    t_guest_word_fault.si_signo = 0;
+    if (idroid_guest_write(&v, reinterpret_cast<const void*>(untagged(addr)), sizeof v) != 0) memory_fault(addr);
+    return v;
+  }
+  template <class T>
+  void write(uint64_t addr, const T& v) {
+    t_guest_word_fault.si_signo = 0;
+    if (idroid_guest_write(reinterpret_cast<void*>(untagged(addr)), &v, sizeof v) != 0) memory_fault(addr);
+  }
+
+  uint8_t MemoryRead8(uint64_t a) override { return read<uint8_t>(a); }
+  uint16_t MemoryRead16(uint64_t a) override { return read<uint16_t>(a); }
+  uint32_t MemoryRead32(uint64_t a) override { return read<uint32_t>(a); }
+  uint64_t MemoryRead64(uint64_t a) override { return read<uint64_t>(a); }
+  A64::Vector MemoryRead128(uint64_t a) override { return read<A64::Vector>(a); }
+  void MemoryWrite8(uint64_t a, uint8_t v) override { write(a, v); }
+  void MemoryWrite16(uint64_t a, uint16_t v) override { write(a, v); }
+  void MemoryWrite32(uint64_t a, uint32_t v) override { write(a, v); }
+  void MemoryWrite64(uint64_t a, uint64_t v) override { write(a, v); }
+  void MemoryWrite128(uint64_t a, A64::Vector v) override { write(a, v); }
+
+  // A store-exclusive compares and swaps the value its load-exclusive read.
+  template <class T, class Swap>
+  bool exclusive(uint64_t addr, T value, T expected, Swap swap) {
+    t_guest_word_fault.si_signo = 0;
+    const int r = swap(reinterpret_cast<T*>(untagged(addr)), &expected, value);
+    if (r < 0) memory_fault(addr);
+    return r > 0;
+  }
+  bool MemoryWriteExclusive8(uint64_t a, uint8_t v, uint8_t e) override { return exclusive(a, v, e, idroid_guest_cas8); }
+  bool MemoryWriteExclusive16(uint64_t a, uint16_t v, uint16_t e) override { return exclusive(a, v, e, idroid_guest_cas16); }
+  bool MemoryWriteExclusive32(uint64_t a, uint32_t v, uint32_t e) override { return exclusive(a, v, e, idroid_guest_cas32); }
+  bool MemoryWriteExclusive64(uint64_t a, uint64_t v, uint64_t e) override { return exclusive(a, v, e, idroid_guest_cas64); }
+  bool MemoryWriteExclusive128(uint64_t a, A64::Vector v, A64::Vector e) override {
+    return exclusive(a, v, e, [](A64::Vector* at, A64::Vector* want, const A64::Vector& next) {
+      return idroid_guest_cas128(at, want, &next);
+    });
+  }
+  void MemoryAtomicFault(uint64_t addr) override {
+    // Another thread may have mapped the page since: a compare and swap that changes nothing says
+    // whether the instruction, run again, would fault as well.
+    t_guest_word_fault.si_signo = 0;
+    uint8_t seen = 0;
+    if (untagged(addr) == addr && idroid_guest_cas8(reinterpret_cast<uint8_t*>(addr), &seen, seen) >= 0) {
+      halt(Stop::kFault);
+      fault.si_signo = 0;  // nothing to report
+      return;
+    }
+    memory_fault(addr);
+  }
+
+  std::optional<uint32_t> MemoryReadCode(uint64_t addr) override {
+    uint32_t insn;
+    if (!vm::range_in_guest(addr, 4) ||
+        idroid_guest_write(&insn, reinterpret_cast<const void*>(addr), sizeof insn) != 0)
+      return std::nullopt;
+    note_translated(addr);
+    return insn;
+  }
+
+  // ---- what stops the translator ----
+
+  void CallSVC(uint32_t) override {
+    const auto call = static_cast<int32_t>(jit->GetRegister(16));
+    if (call == -3 || call == -4) {  // mach_absolute_time, mach_continuous_time: they always return
+      jit->SetRegister(0, commpage::absolute_time());
+      return;
+    }
+    halt(Stop::kCall);
+  }
+
+  // One instruction the translator knows by name only.
+  void InterpreterFallback(uint64_t pc, size_t) override { halt(Stop::kInstruction, pc); }
+
+  void ExceptionRaised(uint64_t pc, A64::Exception e) override {
+    switch (e) {
+      case A64::Exception::WaitForInterrupt:
+      case A64::Exception::WaitForEvent:
+      case A64::Exception::SendEvent:
+      case A64::Exception::SendEventLocal:
+      case A64::Exception::Yield:
+        return;
+      case A64::Exception::Breakpoint:
+        return halt(Stop::kBreakpoint, pc);
+      case A64::Exception::NoExecuteFault:
+        fault = {};
+        fault.si_signo = SIGSEGV;
+        fault.si_code = SEGV_MAPERR;
+        fault.si_addr = reinterpret_cast<void*>(pc);
+        return halt(Stop::kFault, pc);
+      default:
+        return halt(Stop::kInstruction, pc);
+    }
+  }
+
+  void InstructionCacheOperationRaised(A64::InstructionCacheOperation op, uint64_t addr) override {
+    constexpr uint64_t kLine = 64;
+    if (op == A64::InstructionCacheOperation::InvalidateByVAToPoU) invalidate(addr & ~(kLine - 1), kLine);
+    else invalidate(0, vm::kGuestHiMax);
+  }
+
+  void AddTicks(uint64_t) override {}
+  uint64_t GetTicksRemaining() override { return UINT64_MAX >> 1; }
+  uint64_t GetCNTPCT() override { return commpage::absolute_time(); }
+
+  // ---- registers ----
+
+  void save(GuestRegisters& m) const {
+    const auto regs = jit->GetRegisters();
+    memcpy(m.regs, regs.data(), sizeof m.regs);
+    m.sp = jit->GetSP();
+    m.pc = jit->GetPC();
+    m.pstate = jit->GetPstate();
+    const auto vectors = jit->GetVectors();
+    static_assert(sizeof vectors == sizeof m.vregs);
+    memcpy(m.vregs, vectors.data(), sizeof m.vregs);
+    m.fpsr = jit->GetFpsr();
+    m.fpcr = jit->GetFpcr();
+  }
+
+  void load(const GuestRegisters& m) {
+    std::array<uint64_t, 31> regs;
+    memcpy(regs.data(), m.regs, sizeof m.regs);
+    jit->SetRegisters(regs);
+    jit->SetSP(m.sp);
+    jit->SetPC(m.pc);
+    jit->SetPstate(static_cast<uint32_t>(m.pstate) & 0xf0000000u);
+    std::array<A64::Vector, 32> vectors;
+    memcpy(vectors.data(), m.vregs, sizeof m.vregs);
+    jit->SetVectors(vectors);
+    jit->SetFpsr(m.fpsr);
+    jit->SetFpcr(m.fpcr);
+  }
+};
+
+namespace {
+
+// Not used to tell anything (exclusives compare values: Unsafe_IgnoreGlobalMonitor), but asked for.
+constexpr size_t kMaxCpus = 4096;
+Dynarmic::ExclusiveMonitor* g_monitor;
+
+// Every translator of the process, also of threads that ended and whose block waits for the next.
+// The index is the translator's processor_id. Slots at g_ncpus and beyond were never used.
+Lock g_cpus_lock;
+Cpu* g_cpus[kMaxCpus];
+size_t g_ncpus;
+
+bool known(const Cpu* c) {
+  Hold hold(g_cpus_lock);
+  for (size_t i = 0; i < g_ncpus; ++i)
+    if (g_cpus[i] == c) return true;
+  return false;
+}
+
+Cpu* make(ThreadHost* th) {
+  auto* c = new Cpu;
+  Hold hold(g_cpus_lock);
+  size_t id = 0;
+  while (id < g_ncpus && g_cpus[id]) ++id;
+  if (id == kMaxCpus) fatal("more than %zu guest threads", kMaxCpus);
+  A64::UserConfig conf;
+  conf.callbacks = c;
+  conf.processor_id = id;
+  conf.global_monitor = g_monitor;
+  conf.tpidrro_el0 = &th->tsd;
+  conf.tpidr_el0 = &th->cpu_register;
+  conf.fastmem_pointer = 0;
+  conf.fastmem_address_space_bits = 64;
+  conf.fastmem_exclusive_access = true;
+  conf.recompile_on_fastmem_failure = false;
+  conf.recompile_on_exclusive_fastmem_failure = false;
+  conf.optimizations = Dynarmic::all_safe_optimizations | Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
+  conf.unsafe_optimizations = true;
+  conf.check_halt_on_memory_access = true;  // a fault finds every register as it was
+  conf.define_unpredictable_behaviour = true;
+  conf.enable_cycle_counting = false;
+  conf.wall_clock_cntpct = true;
+  conf.cntfrq_el0 = static_cast<uint32_t>(commpage::frequency());
+  conf.code_cache_size = kCodeCache;
+  c->jit = std::make_unique<A64::Jit>(conf);
+  g_cpus[id] = c;
+  if (id == g_ncpus) ++g_ncpus;
+  return c;
+}
+
+}  // namespace
+
+void init() {
+  A64::Jit::SetEmbedderHandlesFaults();
+  g_monitor = new Dynarmic::ExclusiveMonitor(kMaxCpus);
+}
+
+void attach(ThreadHost* th) {
+  // (A block of the parent's may have one that is not this process's: after_fork.)
+  if (!th->cpu || !known(th->cpu)) __atomic_store_n(&th->cpu, make(th), __ATOMIC_RELEASE);
+  Cpu& c = *th->cpu;
+  c.th = th;
+  c.in_loop = false;
+  c.running = 0;
+  c.stop = Cpu::Stop::kNone;
+  c.jit->ClearHalt(kKick | kStop | HaltReason::MemoryAbort);
+}
+
+void discard(ThreadHost* th) {
+  Cpu* const c = th->cpu;
+  if (!c || !known(c)) return;
+  {
+    Hold hold(g_cpus_lock);
+    for (size_t i = 0; i < g_ncpus; ++i)
+      if (g_cpus[i] == c) g_cpus[i] = nullptr;
+  }
+  delete c;
+}
+
+void run(ThreadHost* th) {
+  Cpu& c = *th->cpu;
+  if (c.in_loop) _longjmp(c.loop, 1);
+  c.in_loop = true;
+  _setjmp(c.loop);
+  GuestContext* const uc = &th->fast_uc;
+  c.load(uc->uc_mcontext);
+  for (;;) {
+    c.stop = Cpu::Stop::kNone;
+    c.running = 1;
+    const HaltReason why = c.jit->Run();
+    c.running = 0;
+    if (c.stop == Cpu::Stop::kNone && !Dynarmic::Has(why, kKick)) continue;
+    auto& m = uc->uc_mcontext;
+    c.save(m);
+    if (c.stop != Cpu::Stop::kNone && c.stop_pc) m.pc = *c.stop_pc;
+    siginfo_t si{};
+    si.si_addr = reinterpret_cast<void*>(m.pc);
+    switch (c.stop) {
+      case Cpu::Stop::kNone: break;
+      case Cpu::Stop::kCall: guest_call(th, uc); break;
+      case Cpu::Stop::kFault:
+        if (c.fault.si_signo) guest_fault(th, uc, c.fault);
+        break;
+      case Cpu::Stop::kInstruction:
+        si.si_signo = SIGILL;
+        si.si_code = ILL_ILLOPC;
+        guest_fault(th, uc, si);
+        break;
+      case Cpu::Stop::kBreakpoint:
+        si.si_signo = SIGTRAP;
+        si.si_code = TRAP_BRKPT;
+        guest_fault(th, uc, si);
+        break;
+    }
+    if (Dynarmic::Has(why, kKick)) guest_service(th, uc);
+    c.load(m);
+  }
+}
+
+void kick(ThreadHost* th) {
+  if (Cpu* c = __atomic_load_n(&th->cpu, __ATOMIC_ACQUIRE)) c->jit->HaltExecution(kKick);
+}
+
+bool running() {
+  const ThreadHost* th = self_thread();
+  return th && th->cpu && th->cpu->running;
+}
+
+bool handle_fault(uint64_t* pc, uint64_t* sp) {
+  if (!running()) return false;
+  uint64_t ret;
+  if (!self_thread()->cpu->jit->HandleFault(pc, &ret)) return false;
+  *sp -= 8;
+  memcpy(reinterpret_cast<void*>(*sp), &ret, 8);
+  return true;
+}
+
+void invalidate(uint64_t addr, uint64_t len) {
+  const uint64_t hi = addr + len < addr || addr + len > vm::kGuestHiMax ? vm::kGuestHiMax : addr + len;
+  if (addr >= hi || !any_translated(addr, hi)) return;
+  Hold hold(g_cpus_lock);
+  for (size_t i = 0; i < g_ncpus; ++i)
+    if (g_cpus[i]) g_cpus[i]->jit->InvalidateCacheRange(addr, hi - addr);
+}
+
+void before_fork() { g_cpus_lock.lock(); }
+
+void after_fork(bool child) {
+  if (child) {
+    // The other threads are not here, and theirs may have been in the middle of a translation.
+    // Their memory is the parent's until written, and is not given back.
+    Cpu* const own = self_thread() ? self_thread()->cpu : nullptr;
+    for (size_t i = 0; i < g_ncpus; ++i)
+      if (g_cpus[i] != own) g_cpus[i] = nullptr;
+  }
+  g_cpus_lock.unlock();
+}
+
+}  // namespace idroid::cpu
+
+using idroid::GuestContext;
+using idroid::ThreadHost;
+
+extern "C" void idroid_enter_guest_regs(const uint64_t* regs) {
+  ThreadHost* th = idroid::self_thread();
+  auto& m = th->fast_uc.uc_mcontext;
+  m = {};
+  for (int i = 0; i < 8; ++i) m.regs[i] = regs[i];
+  m.sp = regs[8];
+  m.pc = regs[9];
+  m.regs[18] = regs[10];
+  idroid::cpu::run(th);
+}
+
+extern "C" void idroid_enter_guest_state(const uint64_t* state) {
+  ThreadHost* th = idroid::self_thread();
+  auto& m = th->fast_uc.uc_mcontext;
+  m = {};
+  for (int i = 0; i < 31; ++i) m.regs[i] = state[i];
+  m.sp = state[31];
+  m.pc = state[32];
+  m.pstate = state[33] & 0xf0000000u;
+  idroid::cpu::run(th);
+}

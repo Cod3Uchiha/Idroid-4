@@ -34,7 +34,7 @@ void logf(const char*, ...) {}
 
 static ThreadHost g_test_thread{};
 static ThreadHost* g_cur_thread = nullptr;
-ThreadHost* current_thread() { return g_cur_thread; }
+ThreadHost* self_thread() { return g_cur_thread; }
 static thread_local bool ending;
 bool thread_ending() { return ending; }
 

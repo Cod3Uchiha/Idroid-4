@@ -17,7 +17,7 @@
 namespace idroid {
 uint32_t g_log_mask;
 void logf(const char*, ...) {}
-ThreadHost* current_thread() { return nullptr; }
+ThreadHost* self_thread() { return nullptr; }
 namespace commpage { uint64_t absolute_time() { return 0; } }
 namespace darwin { int err(int e) { return e; } }
 namespace trap {

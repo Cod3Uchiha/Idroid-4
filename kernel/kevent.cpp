@@ -2414,7 +2414,7 @@ int apply_workloop(int kq, const Kev& c) {
   }
   if (c.fflags & NOTE_WL_END_OWNERSHIP) {
     // XNU: NOTE_WL_IGNORE_ESTALE / ESTALE does not suppress NOTE_WL_END_OWNERSHIP.
-    ThreadHost* th = current_thread();
+    ThreadHost* th = self_thread();
     if (th && q.owner == th->thread_port) {
       q.owner = 0;
       arm_wl_watchdog();

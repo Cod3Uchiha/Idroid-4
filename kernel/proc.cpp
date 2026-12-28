@@ -2,6 +2,8 @@
 
 #include "proc.h"
 
+#include "cpu.h"
+
 #include "battery.h"
 #include "bluetooth.h"
 #include "bluetooth_audio.h"
@@ -129,6 +131,7 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   kevent::before_fork();
   sandbox::before_fork();
   probes_before_fork();
+  cpu::before_fork();
   // Last, as nothing is taken under these two. A copy to or from the guest under any lock
   // above can fault, and the handler takes the VM lock where it maps the page.
   vm::before_fork();
@@ -144,6 +147,7 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   }
   vm::share_after_fork();
   vm::after_fork();
+  cpu::after_fork(child == 0);
   probes_after_fork();
   sandbox::after_fork(child == 0);
   kevent::after_fork(child == 0);
@@ -1723,7 +1727,7 @@ static void clear_assumed_identity();
   if (profile) set_sandboxed();
   sandbox::on_exec(resolved);
   probes_enable(only_matches(resolved));
-  ThreadHost* th = current_thread();
+  ThreadHost* th = self_thread();
   if (!th) th = thread_prepare();
   th->host_tid = static_cast<int32_t>(gettid());
   const uint64_t old_key = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
@@ -3842,7 +3846,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     sysv_shm::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
-    guest_signals_on_fork(current_thread());
+    guest_signals_on_fork(self_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
     if (trap::reconcile_exec_fds_after_fork) trap::reconcile_exec_fds_after_fork();
     // XNU runs exec_handle_file_actions under the parent's credentials before adopting
@@ -4005,7 +4009,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_reset_default(sigdefault);
   }
   if (flags & 0x08) {  // POSIX_SPAWN_SETSIGMASK: apply signal mask
-    guest_signals_set_mask(current_thread(), sigmask);
+    guest_signals_set_mask(self_thread(), sigmask);
   }
   if (want_setsid && !setexec) {
     // Publish SETSID completion only after file actions and requested signal attributes
@@ -4109,7 +4113,7 @@ trap::Sys fork() {
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   iosurface::finish_fork_cleanup();
-  if (ThreadHost* th = current_thread()) {
+  if (ThreadHost* th = self_thread()) {
     th->host_tid = static_cast<int32_t>(gettid());
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
     th->reply_port = 0;

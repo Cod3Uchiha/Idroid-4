@@ -1,12 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Builds ikernel for Android arm64 into build/android.
+# Builds ikernel for x86-64 Linux (WSL2) into build/x86_64, with the translator it links.
 set -e
 cd "$(dirname "$0")/.."
-SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
-NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
-cmake -S . -B build/android -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33 >/dev/null
-cmake --build build/android
+scripts/build-dynarmic.sh
+cmake -S . -B build/x86_64 -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo >/dev/null
+cmake --build build/x86_64 "$@"

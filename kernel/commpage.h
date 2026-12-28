@@ -35,11 +35,9 @@ uint64_t absolute_time();
 // (KERN_ABORTED) if a signal ended the sleep first, which is not restarted. A deadline too far
 // away to count, such as UINT64_MAX, waits until a signal ends it.
 uint64_t wait_until(uint64_t deadline);
-void update_fast_time(bool allow);
 // Moves the CPU quiescent counter on when its time has come. Called on guest traps (trap.cpp).
 void quiescent_tick();
-// CNTVCT_EL0 ticks per second. Validate CNTFRQ_EL0 against CLOCK_MONOTONIC_RAW before
-// forking, since some hosts return inconsistent values across reads.
+// The host's clock ikernel measures with, and its ticks per second.
+uint64_t host_ticks();
 uint64_t host_frequency();
-uint64_t reported_frequency();  // original register sample for diagnostics
 }  // namespace idroid::commpage

@@ -16,6 +16,7 @@
 #include <ctime>
 #include <vector>
 
+#include "guest_hwcap.h"
 #include "bluetooth.h"
 #include "cellular.h"
 #include "commpage.h"
@@ -64,8 +65,7 @@ struct Entry {
 };
 
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
-int hwcap(unsigned long bit) { return (getauxval(AT_HWCAP) & bit) != 0 ? 1 : 0; }
-int hwcap2(unsigned long bit) { return (getauxval(AT_HWCAP2) & bit) != 0 ? 1 : 0; }
+using guest_hwcap::kCaps;
 int64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
@@ -97,45 +97,45 @@ const Entry kHwOptionalEntries[] = {
     {"hw.optional.neon", {0}, [] { return i32(1); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
     {"hw.optional.AdvSIMD", {0}, [] { return i32(1); }},
-    {"hw.optional.AdvSIMD_HPFPCvt", {0}, [] { return i32(hwcap(HWCAP_ASIMDHP)); }},
-    {"hw.optional.armv8_crc32", {0}, [] { return i32(hwcap(HWCAP_CRC32)); }},
-    {"hw.optional.armv8_1_atomics", {0}, [] { return i32(hwcap(HWCAP_ATOMICS)); }},
-    {"hw.optional.armv8_2_fhm", {0}, [] { return i32(hwcap(HWCAP_ASIMDFHM)); }},
-    {"hw.optional.armv8_2_sha3", {0}, [] { return i32(hwcap(HWCAP_SHA3)); }},
-    {"hw.optional.armv8_2_sha512", {0}, [] { return i32(hwcap(HWCAP_SHA512)); }},
-    {"hw.optional.armv8_3_compnum", {0}, [] { return i32(hwcap(HWCAP_FCMA)); }},
+    {"hw.optional.AdvSIMD_HPFPCvt", {0}, [] { return i32(true); }},
+    {"hw.optional.armv8_crc32", {0}, [] { return i32(kCaps.crc32); }},
+    {"hw.optional.armv8_1_atomics", {0}, [] { return i32(kCaps.lse); }},
+    {"hw.optional.armv8_2_fhm", {0}, [] { return i32(kCaps.fhm); }},
+    {"hw.optional.armv8_2_sha3", {0}, [] { return i32(kCaps.sha3); }},
+    {"hw.optional.armv8_2_sha512", {0}, [] { return i32(kCaps.sha512); }},
+    {"hw.optional.armv8_3_compnum", {0}, [] { return i32(kCaps.fcma); }},
     {"hw.optional.arm.FEAT_FP", {0}, [] { return i32(1); }},
     {"hw.optional.arm.FEAT_AdvSIMD", {0}, [] { return i32(1); }},
-    {"hw.optional.arm.FEAT_AES", {0}, [] { return i32(hwcap(HWCAP_AES)); }},
-    {"hw.optional.arm.FEAT_PMULL", {0}, [] { return i32(hwcap(HWCAP_PMULL)); }},
-    {"hw.optional.arm.FEAT_SHA1", {0}, [] { return i32(hwcap(HWCAP_SHA1)); }},
-    {"hw.optional.arm.FEAT_SHA256", {0}, [] { return i32(hwcap(HWCAP_SHA2)); }},
-    {"hw.optional.arm.FEAT_CRC32", {0}, [] { return i32(hwcap(HWCAP_CRC32)); }},
-    {"hw.optional.arm.FEAT_RDM", {0}, [] { return i32(hwcap(HWCAP_ASIMDRDM)); }},
-    {"hw.optional.arm.FEAT_LSE", {0}, [] { return i32(hwcap(HWCAP_ATOMICS)); }},
-    {"hw.optional.arm.FEAT_LSE2", {0}, [] { return i32(hwcap(HWCAP_USCAT)); }},
-    {"hw.optional.arm.FEAT_FP16", {0}, [] { return i32(hwcap(HWCAP_FPHP)); }},
-    {"hw.optional.arm.FEAT_FHM", {0}, [] { return i32(hwcap(HWCAP_ASIMDFHM)); }},
-    {"hw.optional.arm.FEAT_DotProd", {0}, [] { return i32(hwcap(HWCAP_ASIMDDP)); }},
-    {"hw.optional.arm.FEAT_FCMA", {0}, [] { return i32(hwcap(HWCAP_FCMA)); }},
-    {"hw.optional.arm.FEAT_JSCVT", {0}, [] { return i32(hwcap(HWCAP_JSCVT)); }},
-    {"hw.optional.arm.FEAT_LRCPC", {0}, [] { return i32(hwcap(HWCAP_LRCPC)); }},
-    {"hw.optional.arm.FEAT_LRCPC2", {0}, [] { return i32(hwcap(HWCAP_ILRCPC)); }},
-    {"hw.optional.arm.FEAT_SHA3", {0}, [] { return i32(hwcap(HWCAP_SHA3)); }},
-    {"hw.optional.arm.FEAT_SHA512", {0}, [] { return i32(hwcap(HWCAP_SHA512)); }},
-    {"hw.optional.arm.FEAT_FlagM", {0}, [] { return i32(hwcap(HWCAP_FLAGM)); }},
-    {"hw.optional.arm.FEAT_FlagM2", {0}, [] { return i32(hwcap2(HWCAP2_FLAGM2)); }},
-    {"hw.optional.arm.FEAT_FRINTTS", {0}, [] { return i32(hwcap2(HWCAP2_FRINT)); }},
-    {"hw.optional.arm.FEAT_I8MM", {0}, [] { return i32(hwcap2(HWCAP2_I8MM)); }},
-    {"hw.optional.arm.FEAT_BF16", {0}, [] { return i32(hwcap2(HWCAP2_BF16)); }},
-    {"hw.optional.arm.FEAT_DIT", {0}, [] { return i32(hwcap(HWCAP_DIT)); }},
-    {"hw.optional.arm.FEAT_DPB", {0}, [] { return i32(hwcap(HWCAP_DCPOP)); }},
-    {"hw.optional.arm.FEAT_DPB2", {0}, [] { return i32(hwcap2(HWCAP2_DCPODP)); }},
-    {"hw.optional.arm.FEAT_SB", {0}, [] { return i32(hwcap(HWCAP_SB)); }},
-    {"hw.optional.arm.FEAT_BTI", {0}, [] { return i32(hwcap2(HWCAP2_BTI)); }},
+    {"hw.optional.arm.FEAT_AES", {0}, [] { return i32(kCaps.aes); }},
+    {"hw.optional.arm.FEAT_PMULL", {0}, [] { return i32(kCaps.pmull); }},
+    {"hw.optional.arm.FEAT_SHA1", {0}, [] { return i32(kCaps.sha1); }},
+    {"hw.optional.arm.FEAT_SHA256", {0}, [] { return i32(kCaps.sha256); }},
+    {"hw.optional.arm.FEAT_CRC32", {0}, [] { return i32(kCaps.crc32); }},
+    {"hw.optional.arm.FEAT_RDM", {0}, [] { return i32(kCaps.rdm); }},
+    {"hw.optional.arm.FEAT_LSE", {0}, [] { return i32(kCaps.lse); }},
+    {"hw.optional.arm.FEAT_LSE2", {0}, [] { return i32(kCaps.lse2); }},
+    {"hw.optional.arm.FEAT_FP16", {0}, [] { return i32(kCaps.fp16); }},
+    {"hw.optional.arm.FEAT_FHM", {0}, [] { return i32(kCaps.fhm); }},
+    {"hw.optional.arm.FEAT_DotProd", {0}, [] { return i32(kCaps.dotprod); }},
+    {"hw.optional.arm.FEAT_FCMA", {0}, [] { return i32(kCaps.fcma); }},
+    {"hw.optional.arm.FEAT_JSCVT", {0}, [] { return i32(kCaps.jscvt); }},
+    {"hw.optional.arm.FEAT_LRCPC", {0}, [] { return i32(kCaps.lrcpc); }},
+    {"hw.optional.arm.FEAT_LRCPC2", {0}, [] { return i32(kCaps.lrcpc2); }},
+    {"hw.optional.arm.FEAT_SHA3", {0}, [] { return i32(kCaps.sha3); }},
+    {"hw.optional.arm.FEAT_SHA512", {0}, [] { return i32(kCaps.sha512); }},
+    {"hw.optional.arm.FEAT_FlagM", {0}, [] { return i32(kCaps.flagm); }},
+    {"hw.optional.arm.FEAT_FlagM2", {0}, [] { return i32(kCaps.flagm2); }},
+    {"hw.optional.arm.FEAT_FRINTTS", {0}, [] { return i32(kCaps.frint); }},
+    {"hw.optional.arm.FEAT_I8MM", {0}, [] { return i32(kCaps.i8mm); }},
+    {"hw.optional.arm.FEAT_BF16", {0}, [] { return i32(kCaps.bf16); }},
+    {"hw.optional.arm.FEAT_DIT", {0}, [] { return i32(kCaps.dit); }},
+    {"hw.optional.arm.FEAT_DPB", {0}, [] { return i32(kCaps.dpb); }},
+    {"hw.optional.arm.FEAT_DPB2", {0}, [] { return i32(kCaps.dpb2); }},
+    {"hw.optional.arm.FEAT_SB", {0}, [] { return i32(kCaps.sb); }},
+    {"hw.optional.arm.FEAT_BTI", {0}, [] { return i32(kCaps.bti); }},
     {"hw.optional.arm.FEAT_SME", {0}, [] { return i32(0); }},
     {"hw.optional.arm.FEAT_SME2", {0}, [] { return i32(0); }},
-    {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(hwcap(HWCAP_PACA)); }},
+    {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(kCaps.pauth); }},
     {"hw.optional.amx_version", {0}, [] { return i32(0); }},
 };
 constexpr int kHwOptionalCount = sizeof kHwOptionalEntries / sizeof kHwOptionalEntries[0];

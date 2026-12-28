@@ -24,7 +24,7 @@ namespace {
 
 // The guest's return addresses: lr, then the frame-pointer chain (frames are in guest
 // memory, which is this process's memory).
-void log_frames(int tid, const ucontext_t* uc) {
+void log_frames(int tid, const GuestContext* uc) {
   char buf[1024];
   constexpr int kCap = static_cast<int>(sizeof buf) - 1;
   int n = snprintf(buf, sizeof buf, "[%d]   from %#llx lr %#llx", tid, (unsigned long long)uc->uc_mcontext.pc,
@@ -95,17 +95,17 @@ static bool is_cancelable_bsd(int n, uint64_t a0) {
   return false;
 }
 
-static void call(ucontext_t* uc) {
+static void call(GuestContext* uc) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
-  Ctx c{uc, current_thread()};
+  Ctx c{uc, self_thread()};
   // Looking at the clock costs a third of the shortest traps: each thread does it at its first
   // one and then at every 16th.
   if (c.th && (c.th->traps++ & 15) == 0) commpage::quiescent_tick();
   if (__builtin_expect(launch_boost::active(), 0)) launch_boost::tick();
   uint64_t* x = c.x();
   uint64_t num = x[16];
-  // The ARM time traps use a 32-bit call number in w16. The guest never sleeps.
+  // (cpu.cpp answers these itself where a program makes them with svc.) The ARM time traps use a 32-bit call number in w16. The guest never sleeps.
   // XNU osfmk/mach/arm/traps.h: MACH_ARM_TRAP_ABSTIME and MACH_ARM_TRAP_CONTTIME.
   constexpr int32_t kArmAbsTime = -3, kArmContTime = -4;
   if (static_cast<int32_t>(num) == kArmAbsTime || static_cast<int32_t>(num) == kArmContTime) {
@@ -232,7 +232,7 @@ static void call(ucontext_t* uc) {
 
 // Every system call of the guest. A thread of a process that ends, by another one's doing, neither
 // begins one nor gets back from it.
-void dispatch(ucontext_t* uc) {
+void dispatch(GuestContext* uc) {
   proc::stay_if_ending();
   call(uc);
   proc::stay_if_ending();

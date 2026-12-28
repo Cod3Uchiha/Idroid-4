@@ -158,6 +158,9 @@ GuestRegs wq_idle_regs(const Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 void sync_worker_port(ThreadHost* th, Worker* w);
 
+// A guest thread's host stack, which system calls and the translator run on.
+constexpr size_t kHostStackSize = 1024 * 1024;
+
 // A workqueue creator can return before the new thread enters the live table.
 std::atomic<int> g_starting_workers{0};
 
@@ -171,9 +174,6 @@ void store_thread_port(uint64_t tsd, uint32_t port) {
 
 void fill_startup_regs(ThreadHost* th, const GuestRegs& r) {
   memset(&th->fast_uc, 0, sizeof th->fast_uc);
-  memset(th->fast_q, 0, sizeof th->fast_q);
-  th->fast_fpsr = 0;
-  th->fast_fpcr = 0;
   auto& m = th->fast_uc.uc_mcontext;
   for (int i = 0; i < 8; ++i) m.regs[i] = r.x[i];
   m.regs[18] = r.x18;
@@ -183,9 +183,6 @@ void fill_startup_regs(ThreadHost* th, const GuestRegs& r) {
 
 void fill_startup_state(ThreadHost* th, const GuestState& st) {
   memset(&th->fast_uc, 0, sizeof th->fast_uc);
-  memset(th->fast_q, 0, sizeof th->fast_q);
-  th->fast_fpsr = 0;
-  th->fast_fpcr = 0;
   auto& m = th->fast_uc.uc_mcontext;
   for (int i = 0; i < 29; ++i) m.regs[i] = st.x[i];
   m.regs[29] = st.fp;
@@ -520,7 +517,7 @@ void start_worker(const Request& rq, WakeBatch* batch) {
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  pthread_attr_setstacksize(&attr, 64 * 1024);
+  pthread_attr_setstacksize(&attr, kHostStackSize);
   pthread_t t;
   int create_err = 0;
   if (g_fail_worker_create_count > 0) {
@@ -837,11 +834,11 @@ int start(Start* s) {
     return err;
   }
   s->ready = &ready;
-  if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
+  if (ThreadHost* cur = self_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  pthread_attr_setstacksize(&attr, 64 * 1024);
+  pthread_attr_setstacksize(&attr, kHostStackSize);
   pthread_t t;
   int err = create_guest_thread(&t, &attr, host_thread_main, s);
   pthread_attr_destroy(&attr);

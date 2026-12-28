@@ -183,11 +183,7 @@ uint32_t* futex_word(std::atomic<uint64_t>* w) {
   return reinterpret_cast<uint32_t*>(w);  // little-endian: the low half
 }
 
-inline uint64_t ticks() {
-  uint64_t t;
-  asm volatile("mrs %0, cntvct_el0" : "=r"(t));
-  return t;
-}
+inline uint64_t ticks() { return commpage::host_ticks(); }
 // The first call measures for 20 ms (kernel/counter.cpp): init() makes it, before anything forks.
 inline uint64_t tick_rate() { return commpage::host_frequency(); }
 
@@ -242,7 +238,7 @@ void Lock::lock() {
       const uint64_t limit = tick_rate() * kLookUs / 1000000;
       uint64_t t0 = ticks();
       do {
-        asm volatile("yield");
+        __builtin_ia32_pause();
         v = s_.load(std::memory_order_relaxed);
       } while ((v & kTid) != 0 && ticks() - t0 < limit);
       continue;
@@ -432,7 +428,7 @@ bool spin_for_change(SpinSite site, uint32_t key, std::atomic<uint32_t>* w, uint
       return true;
     }
     if (t_signals.load(std::memory_order_relaxed) != signals) return true;
-    asm volatile("yield");
+    __builtin_ia32_pause();
   } while ((spent = ticks() - t0) < limit);
   slot.budget.watched(false);
   if (timeout_ns && *timeout_ns > 0) {

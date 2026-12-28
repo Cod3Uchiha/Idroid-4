@@ -28,7 +28,7 @@ static bool g_fail_copy_out = false;
 static std::atomic<bool> g_sig_pending{false};
 
 bool thread_ending() { return g_thread_ending; }
-ThreadHost* current_thread() { return nullptr; }
+ThreadHost* self_thread() { return nullptr; }
 bool guest_signal_has_pending(ThreadHost*) { return g_sig_pending.load(std::memory_order_relaxed); }
 
 namespace proc {

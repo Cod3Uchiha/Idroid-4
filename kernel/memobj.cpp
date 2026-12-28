@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "memobj.h"
+#include "cpu.h"
 
 #include "gpu.h"
 
@@ -30,7 +31,6 @@
 #include "entry_maps.h"
 #include "fileport.h"
 #include "ipc.h"
-#include "isa_compat.h"
 #include "lock.h"
 #include "log.h"
 #include "maps_reader.h"
@@ -713,37 +713,8 @@ void reclaim_dead_remote() {
   }
 }
 
-// Makes the code in a new mapping of [addr, addr + len) visible to instruction fetch. Only in the
-// pages that are in memory: a cache maintenance instruction faults a page in like a load, which for
-// shared memory allocates it, and WebKit maps its 512 MB of JIT memory a second time before there
-// is any code in it. The host does the same for a page brought in later, as it maps it executable.
-void clear_code_cache(uint64_t addr, uint64_t len) {
-  static const bool host_pages = sysconf(_SC_PAGESIZE) == static_cast<long>(kHostPage);
-  unsigned char in[1024];
-  const uint64_t end = addr + len;
-  uint64_t run = addr;  // [run, at): in memory, and still to do
-  uint64_t at = addr;
-  const auto flush = [&] {
-    if (run < at) __builtin___clear_cache(reinterpret_cast<char*>(run), reinterpret_cast<char*>(at));
-  };
-  while (at < end) {
-    const uint64_t n = std::min<uint64_t>(end - at, sizeof in * kHostPage);
-    const bool known = host_pages && !(at & (kHostPage - 1)) && ::mincore(reinterpret_cast<void*>(at), n, in) == 0;
-    if (!known) {
-      at += n;
-      continue;
-    }
-    for (uint64_t k = 0; k < n; k += kHostPage) {
-      const uint64_t page = std::min(kHostPage, n - k);
-      if (!(in[k / kHostPage] & 1)) {
-        flush();
-        run = at + page;
-      }
-      at += page;
-    }
-  }
-  flush();
-}
+// What was translated of the code at [addr, addr + len) before is not that of the new mapping.
+void clear_code_cache(uint64_t addr, uint64_t len) { cpu::invalidate(addr, len); }
 
 // Read and protect the complete snapshot before touching the destination.
 int stage_private_from_fd(int fd, uint64_t len, uint64_t offset, int prot, void** out) {
@@ -759,8 +730,6 @@ int stage_private_from_fd(int fd, uint64_t len, uint64_t offset, int prot, void*
     }
     done += static_cast<uint64_t>(got);
   }
-  if (prot & PROT_EXEC)
-    __builtin___clear_cache(static_cast<char*>(staging), static_cast<char*>(staging) + len);
   if (mprotect(staging, len, prot) != 0) {
     munmap(staging, len);
     return kKernProtectionFailure;
@@ -772,8 +741,7 @@ int stage_private_from_fd(int fd, uint64_t len, uint64_t offset, int prot, void*
 int install_staged(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, int prot, void* tmp) {
   int kr = vm::map_staged(addr, len, mask, flags, prot, tmp);
   if (kr) munmap(tmp, len);
-  else if (prot & PROT_EXEC)
-    __builtin___clear_cache(reinterpret_cast<char*>(*addr), reinterpret_cast<char*>(*addr + len));
+  else clear_code_cache(*addr, len);
   return kr;
 }
 
@@ -805,8 +773,7 @@ bool map_private_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offset, i
     remove_overlap_locked(addr, addr + len);
   }
   bump_maps_gen(addr, addr + len);
-  if (prot & PROT_EXEC)
-    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  clear_code_cache(addr, len);
   return true;
 }
 
@@ -2002,7 +1969,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
   bump_maps_gen(addr, addr + len);
   g_regions.forget(addr, addr + len);
   g_fresh.forget(addr, addr + len);
-  isa_compat::forget(addr, len);
+  cpu::invalidate(addr, len);
   uint64_t u0 = addr, u1 = addr + len;
   if (g && u0 < kRemoteHi && u1 > kRemoteLo) {
     int self_task = ipc::current_task();
@@ -2081,9 +2048,7 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   bump_maps_gen();
   g_regions.forget(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
   g_fresh.forget(addr, addr + len);
-  // write_code restores RX. Stop rewriting as soon as a mapping requests
-  // any other protection, even if there are no CoW mappings to update.
-  if (new_prot != (PROT_READ | PROT_EXEC)) isa_compat::forget(addr, len);
+  if (!(new_prot & PROT_EXEC)) cpu::invalidate(addr, len);
   if (!(new_prot & PROT_READ) || !(new_prot & PROT_WRITE))
     invalidate_completed_mapping(addr, addr + len, new_prot);
   if (g_local_count.load(std::memory_order_relaxed) == 0) return;
@@ -2132,7 +2097,6 @@ void reset_local() {
   bump_maps_gen();
   // Called during exec (single-threaded after fork): clear the spinlocks directly in case
   // another parent thread held them at the moment of fork(), matching vm::reset().
-  isa_compat::forget_all();
   g_regions.reset(false);
   g_fresh.reset(false);
   g_copy_busy.clear(std::memory_order_relaxed);
@@ -2150,7 +2114,6 @@ void reset_local() {
 }
 
 void reset_lock_after_fork() {
-  isa_compat::reset_after_fork();
   g_regions.reset(true);
   g_fresh.reset(true);
   g_copy_busy.clear(std::memory_order_relaxed);
@@ -2717,8 +2680,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
           return stage_private_from_fd(r.fd, r.len, r.offset, r.prot, staged);
         }, &req);
     close(fd);
-    if (!kr && (prot & PROT_EXEC))
-      __builtin___clear_cache(reinterpret_cast<char*>(*addr_io), reinterpret_cast<char*>(*addr_io + len));
+    if (!kr) clear_code_cache(*addr_io, len);
     return kr;
   }
   uint64_t addr = *addr_io;
@@ -2845,8 +2807,6 @@ int stage_remap(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags,
   int kr = 0;
   if (copy) {
     kr = stage_source(tmp, start, len);
-    if (!kr && (dst_prot & PROT_EXEC))
-      __builtin___clear_cache(static_cast<char*>(tmp), static_cast<char*>(tmp) + len);
     if (!kr && mprotect(tmp, len, dst_prot) != 0) kr = kKernProtectionFailure;
   } else {
     // Keep an alias for a shared overwrite. mremap moves one VMA at a time.

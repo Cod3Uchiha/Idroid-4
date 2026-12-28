@@ -27,9 +27,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
-#ifdef __aarch64__
-#include <arm_neon.h>
-#endif
+#include <immintrin.h>
 #include <ctime>
 #include <vector>
 
@@ -440,15 +438,13 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   uint64_t h1 = 0x9e3779b97f4a7c15ull ^ h0;
   uint64_t h2 = 0xbf58476d1ce4e5b9ull ^ h1;
   uint64_t h3 = 0x94d049bb133111ebull ^ h2;
-#ifdef __aarch64__
-  const uint8x16_t kSwiz = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
-  const uint8x16_t kAlpha = {0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff};
-#endif
+  const __m128i kSwiz = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+  const __m128i kAlpha = _mm_set1_epi32(static_cast<int>(0xff000000));
   for (uint32_t y = 0; y < p.height; ++y) {
     const uint8_t* s = p.pixels + y * p.bytes_per_row;
     if (p.rgba16f) {
       for (uint32_t x = 0; x < p.width; ++x, s += 8, d += 4) {
-        __fp16 ch[4];
+        _Float16 ch[4];
         memcpy(ch, s, sizeof ch);
         for (int c = 0; c < 3; ++c) {
           float v = ch[c];
@@ -462,24 +458,18 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
       continue;
     }
     uint32_t x = 0;
-#ifdef __aarch64__
     for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
-      uint8x16_t v0 = vld1q_u8(s);
-      uint8x16_t v1 = vld1q_u8(s + 16);
-      uint8x16_t v2 = vld1q_u8(s + 32);
-      uint8x16_t v3 = vld1q_u8(s + 48);
-      vst1q_u8(d, vorrq_u8(vqtbl1q_u8(v0, kSwiz), kAlpha));
-      vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, kSwiz), kAlpha));
-      vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, kSwiz), kAlpha));
-      vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, kSwiz), kAlpha));
-      uint64x2_t q0 = veorq_u64(vreinterpretq_u64_u8(v0), vreinterpretq_u64_u8(v2));
-      uint64x2_t q1 = veorq_u64(vreinterpretq_u64_u8(v1), vreinterpretq_u64_u8(v3));
-      h0 = (h0 ^ vgetq_lane_u64(q0, 0)) * kPrime;
-      h1 = (h1 ^ vgetq_lane_u64(q0, 1)) * kPrime;
-      h2 = (h2 ^ vgetq_lane_u64(q1, 0)) * kPrime;
-      h3 = (h3 ^ vgetq_lane_u64(q1, 1)) * kPrime;
+      __m128i v[4];
+      for (int k = 0; k < 4; ++k) {
+        v[k] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s) + k);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d) + k, _mm_or_si128(_mm_shuffle_epi8(v[k], kSwiz), kAlpha));
+      }
+      const __m128i q0 = _mm_xor_si128(v[0], v[2]), q1 = _mm_xor_si128(v[1], v[3]);
+      h0 = (h0 ^ static_cast<uint64_t>(_mm_cvtsi128_si64(q0))) * kPrime;
+      h1 = (h1 ^ static_cast<uint64_t>(_mm_extract_epi64(q0, 1))) * kPrime;
+      h2 = (h2 ^ static_cast<uint64_t>(_mm_cvtsi128_si64(q1))) * kPrime;
+      h3 = (h3 ^ static_cast<uint64_t>(_mm_extract_epi64(q1, 1))) * kPrime;
     }
-#endif
     for (; x < p.width; ++x, s += 4, d += 4) {
       uint32_t px;
       memcpy(&px, s, 4);

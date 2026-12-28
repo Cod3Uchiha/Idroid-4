@@ -41,7 +41,6 @@
 #include <utility>
 #include <vector>
 
-#include "avc.h"
 #include "bluetooth.h"
 #include "pthread_cancel.h"
 #include "video_surface.h"
@@ -81,7 +80,6 @@
 #include "threads.h"
 #include "ipc.h"
 #include "kcdata.h"
-#include "isa_compat.h"
 #include "kevent.h"
 #include "proc.h"
 #include "trap.h"
@@ -256,43 +254,7 @@ bool folder_provider() {
   return match;
 }
 
-// A decoder can fill a locked IOSurface in place. Only send the device
-// RAM to the app's authenticated video socket, never an arbitrary fd.
-Sys send_video_surface(int fd, uint64_t arg) {
-  if (!avc::active.mac || !avc::registered.load() || !arg) return Sys::fail(d::EINVAL_);
-  sockaddr_un peer{};
-  socklen_t len = sizeof(peer);
-  ucred owner{};
-  socklen_t size = sizeof(owner);
-  char expected[path::kMax];
-  struct stat a{}, b{};
-  if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) || peer.sun_family != AF_UNIX ||
-      peer.sun_path[0] != '/' || !memchr(peer.sun_path, 0, sizeof(peer.sun_path)) ||
-      getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &owner, &size) || owner.uid != getuid() ||
-      (static_cast<unsigned>(snprintf(expected, sizeof(expected), "%s/../avc.sock", path::root())) >= sizeof(expected)) ||
-      lstat(expected, &a) || !S_ISSOCK(a.st_mode) || lstat(peer.sun_path, &b) ||
-      a.st_dev != b.st_dev || a.st_ino != b.st_ino)
-    return Sys::fail(d::EACCES_);
-  avc::VideoSurface frame;
-  if (!copy_in(&frame, arg, sizeof frame)) return Sys::fail(d::EFAULT_);
-  uint64_t at, capacity;
-  int ram;
-  if (!frame.luma || frame.luma > 4096 * 2304 * 2 || frame.uv <= frame.y ||
-      frame.uv - frame.y < frame.luma || frame.uv - frame.y > frame.luma + 65536)
-    return Sys::fail(d::EINVAL_);
-  uint64_t bytes = frame.uv - frame.y + frame.luma / 2;
-  if (!iosurface::ram_pixels(frame.id, frame.y, bytes, &at) ||
-      !gpu::surface_ram(&ram, &capacity) || at > capacity || bytes > capacity - at || at > INT32_MAX)
-    return Sys::fail(d::EINVAL_);
-  // The app writes the pages itself, and does not stop where this process is killed.
-  if (!iosurface::keep(frame.id)) return Sys::fail(d::EINVAL_);
-  auto result = avc::write_surface(fd, ram, static_cast<uint32_t>(at), static_cast<uint32_t>(frame.uv - frame.y));
-  iosurface::let_go(frame.id);
-  if (result == avc::Transfer::Fallback) return Sys::fail(d::EIO_);
-  return Sys::ok(result == avc::Transfer::Complete ? 0 : 1);
-}
-
-Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 0) {
+Sys open_bridge(int flags, const char* name, uint8_t stream) {
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
   if (const int plen = snprintf(address.sun_path, sizeof(address.sun_path), "%s/../%s", path::root(), name);
@@ -317,36 +279,8 @@ Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 
       close(fd);
       return Sys::fail(d::err(err));
     }
-  } else if (decoder) {
-    // A missing decoder reply must not stall the guest's media daemon.
-    timeval timeout{4, 0};
-    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) {
-      const int err = errno;
-      close(fd);
-      return Sys::fail(d::err(err));
-    }
-    int rcvbuf = 4 * 1024 * 1024;
-    int sndbuf = 512 * 1024;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-    uint8_t admitted;
-    if (recv(fd, &admitted, 1, 0) != 1 || !avc::admitted(admitted, decoder)) {
-      close(fd);
-      return Sys::fail(d::EBUSY_);
-    }
-    // Only the wallpaper factory asks the listener to inspect its open movie
-    // and reserve a decoder. Decline here while the guest can still fall back.
-    if (decoder & avc::kAerial) {
-      constexpr char request[] = "IHA0";
-      uint8_t ready;
-      if (send(fd, request, 4, MSG_NOSIGNAL) != 4 || recv(fd, &ready, 1, 0) != 1 || ready != 1) {
-        close(fd);
-        return Sys::fail(d::EBUSY_);
-      }
-    }
   }
-  // Bridge sockets stand in for host devices (AVC decoder, camera): a disconnected
+  // Bridge sockets stand in for host devices (camera): a disconnected
   // host must report EPIPE instead of killing the media daemon with SIGPIPE.
   int fl = fcntl(fd, F_GETFL);
   if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NOATIME | ((flags & O_NONBLOCK) ? O_NONBLOCK : 0)) != 0) {
@@ -1085,17 +1019,6 @@ Sys do_open_impl(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode
     forced_cloexec = true;
     return host(fd);
   }
-  if (unsigned codec = avc::requested ? avc::device_codec(host_path) : 0) {
-    if (!(avc::registered.load() & codec)) return Sys::fail(d::EACCES_);
-    if (!avc::is_service(g_exe_path) || (lflags & O_ACCMODE) != O_RDWR)
-      return Sys::fail(d::EACCES_);
-    // A reattached listener must understand the entire negotiated protocol.
-    unsigned required = codec;
-    if (codec == avc::kHevc && avc::active.aerial) required |= avc::kAerial;
-    if (avc::active.mac) required |= avc::kSurfaces;
-    forced_cloexec = true;
-    return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, required);
-  }
   if (!strcmp(host_path, "/dev/idroid-folder")) {
     if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
     return open_bridge(lflags, "folder.sock", 0);
@@ -1429,16 +1352,6 @@ Sys do_mmap(const uint64_t* a) {
     return Sys::fail(d::err(e));
   }
   if (code) {
-    if (meta.is_reg && meta.size > off) {
-      uint64_t in_file = static_cast<uint64_t>(meta.size - off);
-      const uint64_t bytes = (in_file < len ? in_file : len) & ~3ull;
-      const uint64_t seq_len = std::min((bytes + host_page - 1) & ~(host_page - 1), len);
-      const bool seq = bytes >= 64 * 1024;
-      if (seq) (void)madvise(r, seq_len, MADV_SEQUENTIAL);
-      loader::rewrite_tpidrro(addr, bytes);
-      if (seq) (void)madvise(r, seq_len, MADV_NORMAL);
-      if (prot == (PROT_READ | PROT_EXEC)) isa_compat::note_image(addr, bytes);
-    }
     mprotect(r, len, prot);
   } else if (!anon && !shared && meta.is_reg && meta.size > off && (prot & PROT_READ) &&
              !(prot & PROT_WRITE)) {
@@ -4422,7 +4335,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // isatty(): TIOCGETA. Answer "not a tty" except for real terminals.
       const uint32_t req = static_cast<uint32_t>(a[1]);
       const int fd = static_cast<int>(a[0]);
-      if (req == avc::kVideoSurface) return send_video_surface(fd, a[2]);
       if (req == 0x40487413u || req == 0x80487414u || req == 0x80487415u || req == 0x80487416u)
         return do_ioctl_termios(fd, req, a[2]);
       if (req == 0x4004741au || req == 0x8004741bu)  // TIOCGETD, TIOCSETD

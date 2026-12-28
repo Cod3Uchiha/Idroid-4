@@ -19,7 +19,7 @@
 namespace idroid {
 bool thread_ending() { return false; }
 static thread_local ThreadHost* test_thread;
-ThreadHost* current_thread() { return test_thread; }
+ThreadHost* self_thread() { return test_thread; }
 namespace threads {
 void kevent_request(bool) {}
 void workloop_request(uint64_t, int32_t) {}

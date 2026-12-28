@@ -91,12 +91,10 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
   return pthread_create(t, attr, main, arg);
 }
 
-namespace isa_compat {  // (memobj tells it what happens to the images' memory)
+namespace cpu {  // (memobj tells it where code went away)
 static std::atomic<uint64_t> forgotten{0};
-void forget(uint64_t addr, uint64_t) { forgotten.store(addr, std::memory_order_relaxed); }
-void forget_all() {}
-void reset_after_fork() {}
-}  // namespace isa_compat
+void invalidate(uint64_t addr, uint64_t) { forgotten.store(addr, std::memory_order_relaxed); }
+}  // namespace cpu
 
 namespace gpu {
 static bool (*g_prepare_write_hook)(uint64_t, uint64_t) = nullptr;
@@ -373,7 +371,7 @@ static std::atomic<int> g_cow_write_faults{0};
 static void segv_handler(int sig, siginfo_t* si, void* ctx) {
   uint64_t fault = reinterpret_cast<uint64_t>(si->si_addr);
   if (memobj::on_remote_fault(fault)) return;
-  uint64_t pc = static_cast<ucontext_t*>(ctx)->uc_mcontext.pc;
+  uint64_t pc = static_cast<ucontext_t*>(ctx)->uc_mcontext.gregs[REG_RIP];
   if (memobj::handle_write_fault(sig, si->si_code, pc, fault)) {
     g_cow_write_faults.fetch_add(1, std::memory_order_relaxed);
     return;
@@ -544,9 +542,9 @@ int main() {
 
   const uint64_t page = 0x410000000ull;
   memobj::on_protect(page, vm::kPage, PROT_READ | PROT_EXEC);
-  check(!isa_compat::forgotten.load(), "RX keeps instruction tracking");
-  memobj::on_protect(page, vm::kPage, PROT_READ | PROT_WRITE | PROT_EXEC);
-  check(isa_compat::forgotten.load() == page, "writable code drops instruction tracking without CoW");
+  check(cpu::forgotten.load() != page, "RX keeps the translated code");
+  memobj::on_protect(page, vm::kPage, PROT_READ | PROT_WRITE);
+  check(cpu::forgotten.load() == page, "code that is no longer executable is dropped without CoW");
 
   struct sigaction sa {};
   sa.sa_sigaction = segv_handler;
@@ -1144,10 +1142,10 @@ int main() {
     uint64_t va = code_src;
     check(vm::map_anon(&va, vm::kPage, 0, 0, PROT_READ | PROT_WRITE) == 0,
           "exec entry: allocate source code page");
-    // ARM64: mov w0, #21 (0x528002a0); ret (0xd65f03c0)
+    // As bytes, in two words: mov eax, 21; ret
     auto* src_insn = reinterpret_cast<uint32_t*>(code_src);
-    src_insn[0] = 0x528002a0u;
-    src_insn[1] = 0xd65f03c0u;
+    src_insn[0] = 0x000015b8u;
+    src_insn[1] = 0x0000c300u;
     __builtin___clear_cache(reinterpret_cast<char*>(code_src), reinterpret_cast<char*>(code_src + 8));
     // As the guest does it: make_entry trusts that it hears of every protection change.
     check(vm::protect(code_src, vm::kPage, PROT_READ | PROT_EXEC) == 0,
@@ -1193,9 +1191,9 @@ int main() {
               "exec entry: local and remote copy=false PROT_EXEC aliases execute initial code");
 
         // Mutate through writable alias AFTER local/remote copy=false and copy=true aliases are realized:
-        // mov w0, #79 (0x528009e0)
+        // mov eax, 79
         auto* rw_insn = reinterpret_cast<uint32_t*>(code_rw);
-        rw_insn[0] = 0x528009e0u;
+        rw_insn[0] = 0x00004fb8u;
         __builtin___clear_cache(reinterpret_cast<char*>(code_src), reinterpret_cast<char*>(code_src + 8));
         __builtin___clear_cache(reinterpret_cast<char*>(code_rx), reinterpret_cast<char*>(code_rx + 8));
         __builtin___clear_cache(reinterpret_cast<char*>(rva), reinterpret_cast<char*>(rva + 8));
@@ -1234,8 +1232,8 @@ int main() {
     check(vm::map_anon(&va, vm::kPage, 0, 0, PROT_READ | PROT_WRITE) == 0,
           "exec entry from RW: allocate RW source page");
     auto* rw_src_insn = reinterpret_cast<uint32_t*>(rw_src);
-    rw_src_insn[0] = 0x528002a0u;  // mov w0, #21
-    rw_src_insn[1] = 0xd65f03c0u;  // ret
+    rw_src_insn[0] = 0x000015b8u;  // mov eax, 21
+    rw_src_insn[1] = 0x0000c300u;  // ret
     uint64_t rw_esz = vm::kPage;
     uint32_t rw_eport = 0;
     check(memobj::make_entry(&rw_esz, rw_src, PROT_READ | PROT_WRITE, 0, &rw_eport) == 0 && rw_eport != 0,
@@ -1352,7 +1350,7 @@ int main() {
     }
 
     // Mutate RW source after snapshots are realized and verify both local and remote copy=true stay at 21.
-    rw_src_insn[0] = 0x528009e0u;  // mov w0, #79
+    rw_src_insn[0] = 0x00004fb8u;  // mov eax, 79
     __builtin___clear_cache(reinterpret_cast<char*>(loc_cp), reinterpret_cast<char*>(loc_cp + 8));
     if (executable) __builtin___clear_cache(reinterpret_cast<char*>(rem_cp), reinterpret_cast<char*>(rem_cp + 8));
     check(executable && reinterpret_cast<Fn>(loc_cp)() == 21 && reinterpret_cast<Fn>(rem_cp)() == 21,
@@ -1382,8 +1380,8 @@ int main() {
           "multi-VMA make_entry: allocate two-page region");
     auto* mix_code = reinterpret_cast<uint32_t*>(mix_base);
     auto* mix_data = reinterpret_cast<volatile uint32_t*>(mix_base + vm::kPage);
-    mix_code[0] = 0x528002a0u;  // mov w0, #21
-    mix_code[1] = 0xd65f03c0u;  // ret
+    mix_code[0] = 0x000015b8u;  // mov eax, 21
+    mix_code[1] = 0x0000c300u;  // ret
     mix_data[0] = 0x12345678u;
     __builtin___clear_cache(reinterpret_cast<char*>(mix_base), reinterpret_cast<char*>(mix_base + 8));
     check(vm::protect(mix_base, vm::kPage, PROT_READ | PROT_EXEC) == 0,
@@ -1406,7 +1404,7 @@ int main() {
       auto* peer_code = reinterpret_cast<uint32_t*>(mp);
       auto* peer_data = reinterpret_cast<volatile uint32_t*>(mp + vm::kPage);
       check(peer_data[0] == 0x55aa55aau, "multi-VMA make_entry: peer observes owner's write on page 1");
-      peer_code[0] = 0x528009e0u;  // mov w0, #79
+      peer_code[0] = 0x00004fb8u;  // mov eax, 79
       peer_data[1] = 0xdeadbeefu;
       __builtin___clear_cache(reinterpret_cast<char*>(mix_base), reinterpret_cast<char*>(mix_base + 8));
       check(reinterpret_cast<Fn>(mix_base)() == 79 && mix_data[1] == 0xdeadbeefu,
@@ -2941,8 +2939,8 @@ int main() {
       if (kr == 0) {
         small_pages(reinterpret_cast<void*>(alias), kLen);
         auto* code = reinterpret_cast<uint32_t*>(alias + kAt);
-        code[0] = 0x528000E0u;  // mov w0, #7
-        code[1] = 0xD65F03C0u;  // ret
+        code[0] = 0x000007b8u;  // mov eax, 7
+        code[1] = 0x0000c300u;  // ret
         __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + 2));
         ran = memobj::remap(&later, kLen, 0, 1, kSrc, false, &cur, &max) == 0 &&
               reinterpret_cast<int (*)()>(later + kAt)() == 7;

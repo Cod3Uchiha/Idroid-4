@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "vm.h"
+#include "cpu.h"
 
 #include <atomic>
 #include <cerrno>
@@ -204,6 +205,7 @@ void reserve_all() {
 
 void reset() {
   memobj::reset_local();
+  cpu::invalidate(kGuestLo, g_guest_hi - kGuestLo);
   mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
@@ -223,6 +225,7 @@ void reset_keeping(const Range* kept, int nkept) {
   uint64_t cur = kGuestLo;
   for (int i = 0; i < nkept; ++i) {
     if (kept[i].lo > cur) {
+      cpu::invalidate(cur, kept[i].lo - cur);
       if (any_used(cur, kept[i].lo)) {
         mmap(reinterpret_cast<void*>(cur), kept[i].lo - cur, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
@@ -232,6 +235,7 @@ void reset_keeping(const Range* kept, int nkept) {
     if (kept[i].hi > cur) cur = kept[i].hi;
   }
   if (cur < g_guest_hi) {
+    cpu::invalidate(cur, g_guest_hi - cur);
     if (any_used(cur, g_guest_hi)) {
       mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
@@ -604,7 +608,6 @@ bool promote_private_exec_anon(void* at, uint64_t addr, uint64_t len, int target
     munmap(copy, len);
     return false;
   }
-  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
   return true;
 }
 
@@ -678,7 +681,7 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
       return false;
     }
   }
-  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + n));
+  cpu::invalidate(addr, n);
   memobj::bump_maps_gen();
   return true;
 }

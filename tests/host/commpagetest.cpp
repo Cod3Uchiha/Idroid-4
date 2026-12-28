@@ -26,12 +26,6 @@
 #include "../../kernel/threads.h"
 #include "../../kernel/vm.h"
 
-extern "C" {
-extern uint64_t g_fast_time_mul_int;
-extern uint64_t g_fast_time_mul_frac;
-extern uint32_t g_fast_time_mode;
-}
-
 // What commpage.cpp needs of the rest of ikernel.
 namespace idroid {
 uint32_t g_log_mask = 0;
@@ -233,7 +227,6 @@ int main() {
   test_fast_time_scale();
   test_order();
   commpage::install();
-  check(g_fast_time_mode == 1, "fast_time is active on this host counter rate");
   check(!memcmp(reinterpret_cast<void*>(vm::kCommpage), "commpage 64-bit", 16) &&
             !memcmp(reinterpret_cast<void*>(vm::kCommpageRo), "commpage 64-bit", 16),
         "both pages are there");

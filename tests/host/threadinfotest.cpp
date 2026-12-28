@@ -403,7 +403,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
   return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
 }
 int translate_signal(int s) { return s; }
-bool deliver_signal(int, const siginfo_t*, ucontext_t*) { return false; }
+bool deliver_signal(int, const siginfo_t*, GuestContext*) { return false; }
 AuditIdentity audit_identity_of_pid(int32_t pid) { return {proc::asid_of_pid(pid), -1}; }
 bool entitlement(const char*, const char*, char*, size_t) { return false; }
 }  // namespace trap
@@ -415,7 +415,7 @@ bool image_at(uint64_t, char*, size_t, uint64_t*) { return false; }
 }  // namespace loader
 
 namespace isa {
-bool emulate(ucontext_t*, uint32_t) { return false; }
+bool emulate(GuestContext*, uint32_t) { return false; }
 }  // namespace isa
 
 namespace isa_compat {
@@ -960,7 +960,7 @@ static void check_state_between_stops() {
         sigemptyset(&held);
         sigaddset(&held, kSuspendSignal);
         pthread_sigmask(SIG_BLOCK, &held, nullptr);
-        static ucontext_t uc;
+        static GuestContext uc;
         uc.uc_mcontext.pc = 0x180008888ull;
         th->stopped_uc = &uc;
         __atomic_store_n(&th->thread_port, kPort, __ATOMIC_RELEASE);
@@ -1723,11 +1723,11 @@ int main() {
     ipc::owned_thread = 0;
     ipc::remap_from = kSelfPort;
     ipc::remap_to = PeerState::kPort;
-    ucontext_t self_uc{};
+    GuestContext self_uc{};
     self_uc.uc_mcontext.regs[0] = 0xdeadbeef1234ull;
     self_uc.uc_mcontext.pc = 0x180123450ull;
     self_uc.uc_mcontext.sp = 0x16f000100ull;
-    ucontext_t* saved_in_call = self->in_call;
+    GuestContext* saved_in_call = self->in_call;
     self->in_call = &self_uc;
     const int32_t susp_before = __atomic_load_n(&self->suspend_count, __ATOMIC_SEQ_CST);
     check(thread_suspend_port(PeerState::kPort) == 0 &&
@@ -2574,30 +2574,6 @@ int main() {
         if (reinterpret_cast<const uint8_t*>(gbase + 1024)[i] != 0xa5) untouched = false;
       check(untouched, "failed partial mach_vm_read_overwrite leaves destination sentinel untouched");
 
-      // Verified TSD fault recovery vs unrelated null store with x18 == 0.
-      auto* code = reinterpret_cast<uint32_t*>(gbase + 2048);
-      code[0] = 0xAA1203E8u;  // mov x8, x18 (rewritten mrs x8, tpidrro_el0)
-      code[1] = 0x927DF108u;  // and x8, x8, #-8
-      code[2] = 0xF9401D00u;  // ldr x0, [x8, #0x38]
-      ucontext_t uc{};
-      uc.uc_mcontext.pc = gbase + 2048 + 8;
-      uc.uc_mcontext.regs[18] = 0;
-      uc.uc_mcontext.regs[8] = 0;
-      check(try_heal_zero_x18_tsd_fault(&uc, 0x38, 0x16fe00003ull) &&
-                uc.uc_mcontext.regs[18] == 0x16fe00003ull &&
-                uc.uc_mcontext.regs[8] == 0x16fe00000ull,
-            "try_heal_zero_x18_tsd_fault heals verified rewritten TPIDRRO_EL0 sequence");
-
-      code[4] = 0xD2800000u;  // movz x0, #0
-      code[5] = 0xF9000001u;  // str x1, [x0]
-      ucontext_t uc_null{};
-      uc_null.uc_mcontext.pc = gbase + 2048 + 20;
-      uc_null.uc_mcontext.regs[18] = 0;
-      uc_null.uc_mcontext.regs[0] = 0;
-      check(!try_heal_zero_x18_tsd_fault(&uc_null, 0, 0x16fe00003ull) &&
-                uc_null.uc_mcontext.regs[18] == 0 && uc_null.uc_mcontext.regs[0] == 0,
-            "try_heal_zero_x18_tsd_fault rejects unrelated null store when x18 is cleared");
-
       munmap(reinterpret_cast<void*>(gbase), 0x4000);
     }
 
@@ -2871,7 +2847,7 @@ int main() {
     pthread_t leaving, starting;
     pthread_create(&leaving, nullptr, [](void*) -> void* {
       static ThreadHost block{};
-      static ucontext_t regs{};
+      static GuestContext regs{};
       stop_if_suspended(&block, &regs);
       ++through;
       return nullptr;
@@ -2914,7 +2890,6 @@ int main() {
               const uint64_t g = cc->gen.load(std::memory_order_acquire);
               ThreadHost* th = thread_prepare();
               memset(&th->fast_uc, 0, sizeof th->fast_uc);
-              memset(th->fast_q, 0, sizeof th->fast_q);
               th->fast_uc.uc_mcontext.regs[0] = g;
               th->fast_uc.uc_mcontext.pc = 0x180004200ull + (g << 4);
               th->fast_uc.uc_mcontext.sp = 0x16f004200ull + (g << 4);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Trap dispatch: every guest `svc #0x80` arrives here (SIGSYS from seccomp).
+// Trap dispatch: every guest `svc #0x80` arrives here (cpu.cpp).
 //
 // x16 selects the call, as XNU's handle_svc does:
 //   0x80000000      platform call (x3 = code: 2 set cthread, 3 get cthread)
@@ -11,9 +11,9 @@
 #include <sys/types.h>
 #include <cstddef>
 #include <cstdint>
-#include <ucontext.h>
 
 #include "fsevents.h"
+#include "guest_context.h"
 
 namespace idroid {
 struct ThreadHost;
@@ -22,9 +22,9 @@ struct ThreadHost;
 namespace idroid::trap {
 
 struct Ctx {
-  ucontext_t* uc;
+  GuestContext* uc;
   ThreadHost* th;
-  uint64_t* x() { return reinterpret_cast<uint64_t*>(uc->uc_mcontext.regs); }
+  uint64_t* x() { return uc->uc_mcontext.regs; }
 };
 
 // A BSD result: err == 0 -> v0 (and v1 for the calls that return two values).
@@ -35,7 +35,7 @@ struct Sys {
   static Sys fail(int e) { return {e, 0, 0}; }
 };
 
-void dispatch(ucontext_t* uc);
+void dispatch(GuestContext* uc);
 [[noreturn]] void guest_crashed(int sig);
 
 // The guest's memory as XNU's copyin/copyout reach it (bsd_sysctl.cpp): false where the

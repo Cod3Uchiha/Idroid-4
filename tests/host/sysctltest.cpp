@@ -243,7 +243,7 @@ static void test_boot_time() {
 static uint8_t* g_late_page;
 static void fault_handler(int sig, siginfo_t* si, void* ctx) {
   auto* uc = static_cast<ucontext_t*>(ctx);
-  const uint64_t pc = uc->uc_mcontext.pc;
+  const auto pc = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RIP]);
   const auto addr = reinterpret_cast<uint64_t>(si->si_addr), late = reinterpret_cast<uint64_t>(g_late_page);
   if (late && addr >= late && addr < late + static_cast<uint64_t>(getpagesize())) {
     mprotect(g_late_page, static_cast<size_t>(getpagesize()), PROT_READ | PROT_WRITE);
@@ -252,7 +252,7 @@ static void fault_handler(int sig, siginfo_t* si, void* ctx) {
   }
   if (pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
       pc < reinterpret_cast<uint64_t>(idroid_guest_word_fault_hi)) {
-    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_word_recover);
+    uc->uc_mcontext.gregs[REG_RIP] = reinterpret_cast<greg_t>(idroid_guest_word_recover);
     return;
   }
   signal(sig, SIG_DFL);
@@ -338,22 +338,22 @@ static void test_hw_optional_features() {
   };
   const Case cases[] = {
       {"hw.optional.AdvSIMD", 1},
-      {"hw.optional.AdvSIMD_HPFPCvt", hwcap(HWCAP_ASIMDHP)},
+      {"hw.optional.AdvSIMD_HPFPCvt", 1},
       {"hw.optional.arm.FEAT_FP", 1},
       {"hw.optional.arm.FEAT_AdvSIMD", 1},
-      {"hw.optional.arm.FEAT_AES", hwcap(HWCAP_AES)},
-      {"hw.optional.arm.FEAT_PMULL", hwcap(HWCAP_PMULL)},
-      {"hw.optional.arm.FEAT_SHA1", hwcap(HWCAP_SHA1)},
-      {"hw.optional.arm.FEAT_SHA256", hwcap(HWCAP_SHA2)},
-      {"hw.optional.arm.FEAT_CRC32", hwcap(HWCAP_CRC32)},
-      {"hw.optional.arm.FEAT_RDM", hwcap(HWCAP_ASIMDRDM)},
+      {"hw.optional.arm.FEAT_AES", 1},
+      {"hw.optional.arm.FEAT_PMULL", 1},
+      {"hw.optional.arm.FEAT_SHA1", 1},
+      {"hw.optional.arm.FEAT_SHA256", 1},
+      {"hw.optional.arm.FEAT_CRC32", 1},
+      {"hw.optional.arm.FEAT_RDM", 0},
   };
   // Exercise an 8-byte int64_t buffer (as .NET's cpufeatures.c passes to sysctlbyname)
   // as well as a 4-byte int32_t buffer, and verify the returned length is 4 bytes.
   for (const auto& tc : cases) {
     const Entry* e = by_hw_optional_name(tc.name, strlen(tc.name));
     char what[96];
-    snprintf(what, sizeof what, "%s exists and matches host HWCAP", tc.name);
+    snprintf(what, sizeof what, "%s exists and is the translator's", tc.name);
     if (!e) {
       check(false, what);
       continue;

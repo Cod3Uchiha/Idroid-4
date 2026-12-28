@@ -11,24 +11,9 @@ mkdir -p "$OUT/src"
 OUT=$(cd "$OUT" && pwd)
 SRC=$OUT/src
 
-DYNARMIC=a46601580d5512d324104f985b5f0209dc980ddc
-if [ ! -d "$SRC/dynarmic" ]; then
-  git clone -q https://github.com/azahar-emu/dynarmic "$SRC/dynarmic.part"
-  git -C "$SRC/dynarmic.part" checkout -q $DYNARMIC
-  (cd "$SRC/dynarmic.part" &&
-    git submodule -q update --init --depth 1 externals/mcl externals/fmt externals/robin-map \
-      externals/xbyak externals/zycore externals/zydis &&
-    git apply "$HERE/dynarmic.patch")
-  mv "$SRC/dynarmic.part" "$SRC/dynarmic"
-fi
-cmake -S "$SRC/dynarmic" -B "$OUT/dynarmic" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DDYNARMIC_TESTS=OFF -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON -DDYNARMIC_WARNINGS_AS_ERRORS=OFF >/dev/null
-cmake --build "$OUT/dynarmic"
-
-E=$OUT/dynarmic/externals
-g++ -std=c++20 -O2 -Wall -Wextra -mcx16 -I"$SRC/dynarmic/src" jitrun.cpp -o "$OUT/jitrun" \
-  -Wl,--start-group "$OUT/dynarmic/src/dynarmic/libdynarmic.a" $(find "$E" -name '*.a') -Wl,--end-group \
-  -pthread
+../../scripts/build-dynarmic.sh
+D=$HERE/../../build/dynarmic
+g++ -std=c++20 -O2 -Wall -Wextra -mcx16 -I"$D/src/src/dynarmic/.." jitrun.cpp -o "$OUT/jitrun" "$D/libjit.a" -pthread
 
 if [ ! -d "$SRC/lua" ]; then
   git -c advice.detachedHead=false clone -q --depth 1 -b v5.4.7 https://github.com/lua/lua "$SRC/lua"

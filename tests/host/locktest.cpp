@@ -364,8 +364,7 @@ int main() {
   clock_gettime(CLOCK_MONOTONIC_RAW, &after);
   const double wall = after.tv_sec - before.tv_sec + (after.tv_nsec - before.tv_nsec) / 1e9;
   const double guest = double(elapsed) / commpage::frequency();
-  printf("clock: reported %llu Hz, selected %llu Hz, guest %.6f s, host %.6f s\n",
-         (unsigned long long)commpage::reported_frequency(),
+  printf("clock: %llu Hz, guest %.6f s, host %.6f s\n",
          (unsigned long long)commpage::host_frequency(), guest, wall);
   if (guest < wall * 0.98 || guest > wall * 1.02) failures++;
 
@@ -1475,7 +1474,7 @@ int main() {
             shm::Hold h2(st->inner);
             void* tmp = shm::alloc(64);
             shm::free(tmp);
-            for (int k = 0; k < 256; ++k) asm volatile("yield");
+            for (int k = 0; k < 256; ++k) asm volatile("pause");
           }
           st->b++;
           if (!signaled) {
