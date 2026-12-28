@@ -12,8 +12,9 @@ new_texture_view.
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/texture.rs | 36 +++++++++++++++++++++-
- 1 file changed, 35 insertions(+), 1 deletion(-)
+ crates/metal2vulkan-runtime/src/texture.rs   | 36 +++++++++++++++++++-
+ crates/metal2vulkan/tests/api_signatures.tsv |  1 +
+ 2 files changed, 36 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
 index f73c610b0956de559ee5a770564e97584f8267fd..f6c94f03b1ed60852a98a633f1946c3196e11790 100644
@@ -90,3 +91,15 @@ index f73c610b0956de559ee5a770564e97584f8267fd..f6c94f03b1ed60852a98a633f1946c31
              cube: false,
              stand_ins: None,
              first: vk::ImageLayout::UNDEFINED,
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index b5a012e360d1c40ce05cd6e75aa6cde5056c3bbc..d9245115786d427b1adda7bb547909e87fc2140e 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6448,6 +6448,7 @@ method	metal2vulkan-runtime::Device::new_event	pub fn new_event(&self) -> Result
+ method	metal2vulkan-runtime::Device::new_exported_block	pub fn new_exported_block(&self, handle: ExportHandle, len: u64) -> Result<(Block, Export), Error>
+ method	metal2vulkan-runtime::Device::new_exported_surface	pub fn new_exported_surface(&self, spec: &SurfaceSpec<'_>) -> Result<(Surface, SurfaceExport), Error>
+ method	metal2vulkan-runtime::Device::new_external_drawable_texture	pub unsafe fn new_external_drawable_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, image: vk::Image, format: vk::Format, image_usage: vk::ImageUsageFlags) -> Result<Texture, Error>
++method	metal2vulkan-runtime::Device::new_external_drawable_texture_with_views	pub unsafe fn new_external_drawable_texture_with_views(&self, descriptor: &TextureDescriptor, index: Option<u32>, image: vk::Image, format: vk::Format, image_usage: vk::ImageUsageFlags, view_formats: &[vk::Format]) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Device::new_fence	pub fn new_fence(&self) -> Fence
+ method	metal2vulkan-runtime::Device::new_heap_buffer	pub fn new_heap_buffer(&self, heap: HeapRange, offset: u64, length: u64) -> Result<Buffer, Error>
+ method	metal2vulkan-runtime::Device::new_heap_texture	pub fn new_heap_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, heap: HeapRange, offset: u64) -> Result<Texture, Error>
