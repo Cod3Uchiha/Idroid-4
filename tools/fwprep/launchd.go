@@ -1155,6 +1155,9 @@ func jobCmd(args []string) (result error) {
 		// boot as iOS's does, and nothing deletes them here either. First, so that no failure
 		// of the jobs below keeps it from being done.
 		clearSetAside(*root)
+		if err := ensureMacApplicationsLinks(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot link macOS Applications: %v\n", err)
+		}
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
 		}
@@ -1175,6 +1178,9 @@ func jobCmd(args []string) (result error) {
 		}
 		if err := enableMacApps(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot enable macOS Apps: %v\n", err)
+		}
+		if err := refreshMacDockDefaults(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh macOS Dock defaults: %v\n", err)
 		}
 		// Like Wi-Fi on iOS: a damaged preferences file must not stop the boot.
 		if err := syncMacEthernet(*root); err != nil {
@@ -1274,6 +1280,17 @@ func jobCmd(args []string) (result error) {
 	if len(restored) == 0 {
 		if err := syncRestoredJobs(*root, nil); err != nil {
 			packagesErr = errors.Join(packagesErr, fmt.Errorf("optional firmware jobs are still registered: %w", err))
+		}
+	}
+	// Not worth a boot: what it cannot restore stays as it was. What it did restore goes to
+	// the log, as the only trace of an owner lost.
+	if phoneRoot(*root) {
+		res, err := repairOwners(*root, []verifiedFileSpec{keychainOwnerSpec})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot restore the keychain's owner: %v\n", err)
+		}
+		if res.repaired > 0 {
+			fmt.Fprintf(os.Stderr, "fwprep: restored the owner of %d keychain files\n", res.repaired)
 		}
 	}
 	stageErr := stageSystemApps(*root)

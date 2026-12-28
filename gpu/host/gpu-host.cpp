@@ -67,6 +67,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <atomic>
 #include <condition_variable>
@@ -460,8 +461,8 @@ class Host {
             return static_cast<Host*>(ctx)->display_event_admit(name);
           });
       display_out_->set_showing_callback(
-          [](void* ctx, bool showing) {
-            static_cast<Host*>(ctx)->warm_.on_visibility(showing);
+          [](void* ctx, bool showing, bool defers_color) {
+            static_cast<Host*>(ctx)->on_display_showing(showing, defers_color);
           },
           this);
     }
@@ -551,7 +552,8 @@ class Host {
     // replaceRegion: uploads even when surfaces are copied). For cached surfaces in place, also
     // negotiate surface ordering: an import-time wait cannot order later writes to the same
     // texture.
-    uint32_t carried = RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_COMMIT_ORDER;
+    uint32_t carried = RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_COMMIT_ORDER |
+                       RGFX_FEATURE_DISPLAY_COLOR;
     if (surfaces_in_place_) carried |= RGFX_FEATURE_SURFACE_ORDER;
     if (pool_len_ > 0 && (features_ & RGFX_FEATURE_POOL))
       carried |= RGFX_FEATURE_MANAGED_BUFFER_SLABS;
@@ -571,6 +573,11 @@ class Host {
     if (taken_ & RGFX_FEATURE_PIPELINE_KEYS)
       shared_pipelines_ = std::make_unique<SharedPipelines>();
     arm_control();
+    {
+      std::lock_guard<std::mutex> hold(present_lock_);
+      device_ready_ = true;
+      sync_display_color_locked();
+    }
     region_fd_ = find_region_file();
     if (region_fd_ < 0) {
       say("the region's file is not among this process's");
@@ -754,6 +761,7 @@ class Host {
                           rq.in[3], rq.in[4], rq.in[6], rq.in[7]);
           rp.scalars_out = 1;
           bool unwaited = false;
+          bool hidden_declined = false;
           const auto epoch = hide_epoch_.load(std::memory_order_relaxed);
           auto result = gpulink::run_swap(
               [&] {
@@ -781,6 +789,7 @@ class Host {
                                         frame ? &*frame : nullptr,
                                         static_cast<int>(std::min<uint64_t>(rq.in[5], kSwapWaitMaxMs)),
                                         signal.event_obj_id ? &signal : nullptr) == kIOReturnSuccess;
+                if (!ok && *copied == gpulink::kPresentHidden) hidden_declined = true;
                 // The panel link reads the surface's pages where the device declined the
                 // picture: they hold the frame only once its render has finished.
                 if (!ok)
@@ -799,6 +808,10 @@ class Host {
           // present went first: the kernel logs it and presents on its own.
           if (result == gpulink::SwapResult::Panel && unwaited) result = gpulink::SwapResult::WaitFailed;
           rp.out[0] = static_cast<uint64_t>(result);
+          if (result == gpulink::SwapResult::Panel && hidden_declined) {
+            rp.scalars_out = 2;
+            rp.out[1] = gpulink::kPresentHidden;
+          }
           // Read -v's end before any log write and finish the frame trace before the -v
           // summary, so neither log's formatting is charged to a release interval.
           const double end = g_verbose && result == gpulink::SwapResult::Released ? trace_now_ms() : 0;
@@ -818,7 +831,8 @@ class Host {
           rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
                               rq.scalars_in > 2 ? rq.in[2] : 0, hide_epoch_.load(std::memory_order_relaxed),
                               rq.scalars_in > 3 ? static_cast<uint32_t>(rq.in[3]) : 0,
-                              rq.scalars_in > 4 ? rq.in[4] : 0, frame ? &*frame : nullptr);
+                              rq.scalars_in > 4 ? rq.in[4] : 0, frame ? &*frame : nullptr, 0, nullptr,
+                              rq.scalars_in > 5 && rq.in[5] != 0);
           if (frame) {
             frame->mark(FrameTrace::Returned);
             frame->finish(static_cast<uint32_t>(rp.result));
@@ -844,6 +858,28 @@ class Host {
             if (stride >= 4) rp.out[4 + stride * k] = shown[k].budget;
             if (stride == 5) rp.out[5 + stride * k] = shown[k].delivery;
           }
+          break;
+        }
+        case gpulink::kDisplayColor: {
+          if (rq.scalars_in != 9) {
+            rp.result = kIOReturnBadArgument;
+            break;
+          }
+          float m[9];
+          bool valid = true;
+          for (int i = 0; i < 9; ++i) {
+            if (rq.in[i] > UINT32_MAX) {
+              valid = false;
+              break;
+            }
+            const uint32_t bits = static_cast<uint32_t>(rq.in[i]);
+            memcpy(&m[i], &bits, sizeof m[i]);
+            if (!std::isfinite(m[i])) {
+              valid = false;
+              break;
+            }
+          }
+          rp.result = valid ? set_display_color(m) : kIOReturnBadArgument;
           break;
         }
         case gpulink::kSurfaceRam:
@@ -4601,7 +4637,8 @@ class Host {
   // `render_ms` is how long its render may take before the copy's own wait starts.
   int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns,
                   uint64_t epoch, uint32_t swap, uint64_t not_before_ns, FrameTrace* frame = nullptr,
-                  int render_ms = 0, const RgfxPresentSurfaceWait* signal = nullptr) {
+                  int render_ms = 0, const RgfxPresentSurfaceWait* signal = nullptr,
+                  bool pace_hidden = false) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0) {
@@ -4616,9 +4653,15 @@ class Host {
     }
     if (!display_out_->showing()) {
       // Pace swaps only when the app reported no visible display surface, waking on resume or fallback.
+      // Keep the wait at 100 ms unless the caller opted in via in[5] (proving SwapEnd is paced),
+      // so older kernels with async SwapEnd keep #4899's bounded surface-RAM cadence.
       present_none("the app shows nothing", 0, frame);
-      if (!display_out_->wait_until_showing(std::chrono::milliseconds(kHiddenPresentWaitMs)))
+      const int wait_ms = pace_hidden ? kHiddenSteadyWaitMs : kHiddenPresentWaitMs;
+      bool still_hidden = false;
+      if (!display_out_->wait_until_showing(std::chrono::milliseconds(wait_ms), &still_hidden)) {
+        if (still_hidden) *copied = gpulink::kPresentHidden;
         return kIOReturnUnsupported;
+      }
       // Do not charge hidden-display pacing to the frame hint's swap-to-picture duration.
       since_ns = 0;
     }
@@ -4633,9 +4676,11 @@ class Host {
     stage.locked();
     if (epoch != hide_epoch_.load(std::memory_order_relaxed) || surface == refused_surface_)
       return kIOReturnUnsupported;
-    // Before the device has the present: its frame may come to the image reader at once, and
-    // while the layer is hidden that drops it.
-    display_out_->note_presented(swap, not_before_ns);
+    // Stage display colour before noting and posting the present so SwapImages binds the exact
+    // baked matrix that reims-vgpu will render for this frame (immune to later presents or PanVK
+    // acquire-fence waits overwriting a shared colour slot).
+    const DisplayColorState frame_color = sync_display_color_locked();
+    display_out_->note_presented(swap, not_before_ns, frame_color);
     const uint64_t seqno = stage.posted(post_present(surface, signal));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     const int drawn_ms = present_drawn_ms_ + render_ms;
@@ -4699,6 +4744,140 @@ class Host {
     if (why) VERBOSE("the display lets go of surface %u: %s", shown_surface_, why);
     stage.posted(post_present(0));
     return true;
+  }
+
+  static uint32_t float_bits(float v) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof bits);
+    return bits;
+  }
+
+  // Matches ColorTransform.java's neutrality threshold so factory calibration (~0.998 diagonal)
+  // stays on the plain present shader with zero extra lookup overhead.
+  static bool is_neutral_matrix(const float m[9]) {
+    static constexpr float kIdentity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    for (int i = 0; i < 9; ++i)
+      if (std::fabs(m[i] - kIdentity[i]) >= 0.01f) return false;
+    return true;
+  }
+
+  static const std::vector<RgfxColorEntry>& srgb_to_linear_lut() {
+    static const std::vector<RgfxColorEntry> lut = [] {
+      constexpr uint32_t kN = 256;
+      std::vector<RgfxColorEntry> t(kN);
+      for (uint32_t k = 0; k < kN; ++k) {
+        const double s = static_cast<double>(k) / static_cast<double>(kN - 1);
+        const double lin = (s <= 0.04045) ? (s / 12.92) : std::pow((s + 0.055) / 1.055, 2.4);
+        const uint32_t bits = float_bits(static_cast<float>(lin));
+        t[k] = {bits, bits, bits, 0};
+      }
+      return t;
+    }();
+    return lut;
+  }
+
+  static const std::vector<RgfxColorEntry>& linear_to_srgb_lut() {
+    static const std::vector<RgfxColorEntry> lut = [] {
+      constexpr uint32_t kN = 1024;
+      std::vector<RgfxColorEntry> t(kN);
+      for (uint32_t k = 0; k < kN; ++k) {
+        const double x = static_cast<double>(k) / static_cast<double>(kN - 1);
+        const double s = (x <= 0.0031308) ? (12.92 * x) : (1.055 * std::pow(x, 1.0 / 2.4) - 0.055);
+        const uint32_t bits = float_bits(static_cast<float>(s));
+        t[k] = {bits, bits, bits, 0};
+      }
+      return t;
+    }();
+    return lut;
+  }
+
+  void post_display_color_stage_locked(uint32_t stage, const std::vector<RgfxColorEntry>& entries) {
+    const uint32_t tx = ++color_tx_id_;
+    if (entries.empty()) {
+      RgfxDisplayColor msg = {};
+      msg.header.type = RGFX_CMD_DISPLAY_COLOR;
+      msg.display = 0;
+      msg.transaction_id = tx;
+      msg.stage = stage;
+      msg.entry_count = 0;
+      msg.first_entry = 0;
+      msg.part_entries = 0;
+      post(bytes_of(msg));
+      return;
+    }
+    const uint32_t total = static_cast<uint32_t>(entries.size());
+    for (uint32_t first = 0; first < total; first += RGFX_COLOR_PART_ENTRIES) {
+      const uint32_t part = std::min<uint32_t>(RGFX_COLOR_PART_ENTRIES, total - first);
+      std::vector<uint8_t> buf(sizeof(RgfxDisplayColor) + part * sizeof(RgfxColorEntry));
+      RgfxDisplayColor head = {};
+      head.header.type = RGFX_CMD_DISPLAY_COLOR;
+      head.display = 0;
+      head.transaction_id = tx;
+      head.stage = stage;
+      head.entry_count = total;
+      head.first_entry = first;
+      head.part_entries = part;
+      memcpy(buf.data(), &head, sizeof head);
+      memcpy(buf.data() + sizeof head, entries.data() + first, part * sizeof(RgfxColorEntry));
+      post(ControlMessage{buf.data(), buf.size()});
+    }
+  }
+
+  // Stages display colour changes in reims-vgpu for the next guest present (never rereading a
+  // previously released IOSurface via RGFX_PRESENT_KEEP) and returns the exact baked colour
+  // state that subsequent presents will render into their image.
+  DisplayColorState sync_display_color_locked() {  // present_lock_ held
+    DisplayColorState state;
+    if (!device_ready_) return state;
+    const bool can_apply = (taken_ & RGFX_FEATURE_DISPLAY_COLOR) != 0 &&
+                           display_out_ != nullptr && display_out_->defers_color();
+    const bool gpu_owns = can_apply && color_have_;
+    const bool want_active = gpu_owns && !is_neutral_matrix(color_matrix_);
+    state.applied = gpu_owns;
+    if (want_active) memcpy(state.matrix, color_matrix_, sizeof state.matrix);
+    if (!want_active) {
+      if (color_pushed_active_) {
+        static const std::vector<RgfxColorEntry> kEmpty;
+        post_display_color_stage_locked(RGFX_COLOR_PRE_GAMMA, kEmpty);
+        post_display_color_stage_locked(RGFX_COLOR_MATRIX, kEmpty);
+        post_display_color_stage_locked(RGFX_COLOR_POST_GAMMA, kEmpty);
+        color_pushed_active_ = false;
+        color_luts_loaded_ = false;
+      }
+    } else if (!color_pushed_active_ ||
+               memcmp(color_pushed_matrix_, color_matrix_, sizeof color_matrix_) != 0) {
+      if (!color_luts_loaded_) {
+        post_display_color_stage_locked(RGFX_COLOR_PRE_GAMMA, srgb_to_linear_lut());
+        post_display_color_stage_locked(RGFX_COLOR_POST_GAMMA, linear_to_srgb_lut());
+        color_luts_loaded_ = true;
+      }
+      std::vector<RgfxColorEntry> rows(3);
+      for (int r = 0; r < 3; ++r) {
+        rows[r] = {float_bits(color_matrix_[3 * r + 0]),
+                   float_bits(color_matrix_[3 * r + 1]),
+                   float_bits(color_matrix_[3 * r + 2]), 0};
+      }
+      post_display_color_stage_locked(RGFX_COLOR_MATRIX, rows);
+      color_pushed_active_ = true;
+      memcpy(color_pushed_matrix_, color_matrix_, sizeof color_matrix_);
+    }
+    return state;
+  }
+
+  int32_t set_display_color(const float m[9]) {
+    if (!display_out_ || !(taken_ & RGFX_FEATURE_DISPLAY_COLOR)) return kIOReturnUnsupported;
+    std::lock_guard<std::mutex> hold(present_lock_);
+    memcpy(color_matrix_, m, sizeof color_matrix_);
+    color_have_ = true;
+    sync_display_color_locked();
+    return kIOReturnSuccess;
+  }
+
+  void on_display_showing(bool showing, bool defers_color) {
+    (void)defers_color;
+    warm_.on_visibility(showing);
+    std::lock_guard<std::mutex> hold(present_lock_);
+    sync_display_color_locked();
   }
 
   // `signal`, where given, goes after the generation's place, and says so where the surface is
@@ -5098,6 +5277,7 @@ class Host {
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
   static constexpr uint64_t kSwapWaitMaxMs = 60000;  // the most of a swap's wait a present adds to it
   static constexpr int kHiddenPresentWaitMs = 100;  // paces backgrounded-app presents to ~10 Hz while bounding evented iOS surface bursts well below 1024 MiB surface RAM
+  static constexpr int kHiddenSteadyWaitMs = 500;   // steady hidden-display cadence (~2 Hz, wakes immediately on resume) when ikernel paces SwapEnd
   int present_drawn_ms_ = kPresentDrawnMs;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say, g_guest_work_hint};
@@ -5115,6 +5295,13 @@ class Host {
   uint64_t shown_seqno_ = 0;
   uint64_t shown_block_ = 0;    // its in-place block's offset, 0 if unknown
   uint32_t presents_refused_ = 0;
+  bool device_ready_ = false;
+  bool color_have_ = false;
+  bool color_pushed_active_ = false;
+  bool color_luts_loaded_ = false;
+  uint32_t color_tx_id_ = 0;
+  float color_matrix_[9] = {};
+  float color_pushed_matrix_[9] = {};
 
   static constexpr uint64_t kPoolWatchSliceBytes = 64ull << 10;  // RGFX_POOL_BLOCK_ALIGN
   static constexpr uint32_t kPoolWatchSlices =
