@@ -75,7 +75,10 @@ SemSet* lookup(int id) {
 
 bool permitted(const Info& i, const proc::Cred& c, int mask) {
   if (!c.euid) return true;
-  int shift = c.euid == i.uid || c.euid == i.creator ? 6 : c.egid == i.gid || c.egid == i.group ? 3 : 0;
+  const bool is_owner = c.euid == i.uid || c.euid == i.creator;
+  const bool is_group =
+      !is_owner && (proc::in_group(c, i.gid, c.egid) || proc::in_group(c, i.group, c.egid));
+  int shift = is_owner ? 6 : is_group ? 3 : 0;
   return ((i.mode >> shift) & mask) == mask;
 }
 
@@ -130,7 +133,7 @@ void release(int32_t pid) {
 }
 
 Sys get(int32_t key, int count, int flags) {
-  const auto cred = proc::cred();
+  const proc::Cred& cred = proc::cred();
   shm::Hold h(table->lock);
   if (proc::ending()) return Sys::fail(d::EINTR_);
   SemSet* empty = nullptr;
@@ -164,7 +167,7 @@ Sys get(int32_t key, int count, int flags) {
 }
 
 Sys control(int id, int index, int command, uint64_t arg) {
-  const auto cred = proc::cred();
+  const proc::Cred& cred = proc::cred();
   const int32_t pid = proc::self_pid();
   shm::Hold h(table->lock);
   if (proc::ending()) return Sys::fail(d::EINTR_);
@@ -228,7 +231,7 @@ Sys operate(int id, uint64_t addr, int count) {
   if (count < 0 || count > kOps) return Sys::fail(kTooBig);
   Op ops[kOps];
   if (count && !trap::copy_in(ops, addr, count * sizeof(Op))) return Sys::fail(d::EFAULT_);
-  const auto cred = proc::cred();
+  const proc::Cred& cred = proc::cred();
   const int32_t pid = proc::self_pid();
   ThreadHost* th = current_thread();
   Waiter* waiter = nullptr;

@@ -332,10 +332,67 @@ void test_table_capacity() {
 
 }  // namespace
 
+void test_supplementary_group_permissions() {
+  reset_identity(1000, 3000, 501);
+  auto r = sv::get(0x2005, 1, kCreate | 0660);
+  check(!r.err, "create keyed 0660 semaphore set owned by 1000:3000");
+  int id = static_cast<int>(r.v0);
+
+  // Supplementary group matching creator group grants group access (semget, semctl, semop).
+  reset_identity(2000, 2000, 502);
+  g_cred.ngroups = 1;
+  g_cred.groups[0] = 3000;
+  check(sv::get(0x2005, 1, 0600).v0 == static_cast<uint64_t>(id),
+        "supplementary group member opens 0660 semaphore set");
+  Info st{};
+  check(!sv::control(id, 0, Stat, reinterpret_cast<uint64_t>(&st)).err,
+        "supplementary group member runs IPC_STAT on 0660 set");
+  check(!sv::control(id, 0, SetVal, 2).err, "supplementary group member runs SETVAL on 0660 set");
+  check(sv::control(id, 0, GetVal, 0).v0 == 2, "supplementary group member runs GETVAL on 0660 set");
+  Op dec[1] = {{0, -1, kNowait}};
+  check(!sv::operate(id, reinterpret_cast<uint64_t>(dec), 1).err,
+        "supplementary group member runs semop on 0660 set");
+
+  // IPC_SET moves gid to 4000 while creator group stays 3000: both groups match.
+  reset_identity(1000, 3000, 501);
+  st.gid = 4000;
+  check(!sv::control(id, 0, Set, reinterpret_cast<uint64_t>(&st)).err,
+        "owner moves semaphore set gid to 4000");
+  reset_identity(2000, 2000, 502);
+  g_cred.ngroups = 1;
+  g_cred.groups[0] = 3000;
+  check(!sv::control(id, 0, GetVal, 0).err,
+        "supplementary member of creator group 3000 keeps GETVAL access");
+  g_cred.groups[0] = 4000;
+  check(!sv::control(id, 0, GetVal, 0).err,
+        "supplementary member of gid 4000 gains GETVAL access");
+  g_cred.groups[0] = 5000;
+  check(sv::control(id, 0, GetVal, 0).err == d::EACCES_,
+        "unrelated supplementary group 5000 is denied GETVAL");
+
+  // Group class denial must not fall through to world bits (mode 0606).
+  reset_identity(1000, 3000, 501);
+  st.mode = 0606;
+  check(!sv::control(id, 0, Set, reinterpret_cast<uint64_t>(&st)).err,
+        "owner sets semaphore mode 0606");
+  reset_identity(2000, 2000, 502);
+  g_cred.ngroups = 1;
+  g_cred.groups[0] = 4000;
+  check(sv::control(id, 0, GetVal, 0).err == d::EACCES_,
+        "supplementary group member uses denied group bits on 0606 (no other fallback)");
+  g_cred.groups[0] = 5000;
+  check(!sv::control(id, 0, GetVal, 0).err,
+        "non-member uses allowed other bits on 0606");
+
+  reset_identity(1000, 3000, 501);
+  check(!sv::control(id, 0, Remove, 0).err, "remove supplementary group test set");
+}
+
 int main() {
   shm::init();
   sv::init();
   test_get_and_permissions();
+  test_supplementary_group_permissions();
   test_control_and_faults();
   test_operate_atomicity_and_undo();
   test_blocking_waiters();
