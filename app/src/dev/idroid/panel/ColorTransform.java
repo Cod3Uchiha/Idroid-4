@@ -7,13 +7,17 @@ import android.util.Log;
 import android.view.SurfaceControl;
 import android.view.SurfaceView;
 
+import java.util.Arrays;
+
 import org.lsposed.hiddenapibypass.HiddenApiBypass;
 
 /**
  * The display's colour matrix from iOS (Night Shift, True Tone: kernel/hostlink.h color_matrix),
  * set as SurfaceFlinger's colour transform on the layer of the view that shows the panel. That
- * layer holds both the canvas the panel draws and the GPU's layer (app/jni/display.c), so both
- * paths take it; SurfaceFlinger applies it on linear RGB, as the panel's own hardware would.
+ * layer holds both the canvas the panel draws and the GPU's layer (app/jni/display.c); when the
+ * GPU host applies the matrix in its own display pass ({@link DisplayLink#colorApplied}), this
+ * transform is suppressed to identity with zero corner radius so SurfaceFlinger keeps the GPU
+ * layer on HWC hardware overlay instead of falling back to GPU composition.
  * Only this app's layer changes; the transform goes when the layer does.
  */
 final class ColorTransform {
@@ -23,6 +27,9 @@ final class ColorTransform {
 
     private float[] matrix;  // row-major, out = m · in; null until this guest gives one
     private SurfaceView target;
+    private SurfaceControl appliedControl;
+    private float[] appliedColumns;
+    private boolean suppressed;
     private boolean failed;
 
     synchronized void set(float[] m) {
@@ -30,8 +37,19 @@ final class ColorTransform {
         apply();
     }
 
+    /** Suppresses SurfaceFlinger colour transform while the GPU display pass handles it. */
+    synchronized void setSuppressed(boolean value) {
+        if (suppressed == value) return;
+        suppressed = value;
+        apply();
+    }
+
     /** The view that shows the panel now (the phone's, or an external display's). */
     synchronized void target(SurfaceView view) {
+        if (target != view) {
+            appliedControl = null;
+            appliedColumns = null;
+        }
         target = view;
         apply();
     }
@@ -41,12 +59,13 @@ final class ColorTransform {
         SurfaceControl sc = target.getSurfaceControl();
         if (sc == null || !sc.isValid()) return;
         // The panel's own calibration (about 0.998 on the diagonal, Night Shift off) is no change.
-        float[] m = matrix != null ? matrix : IDENTITY;
+        float[] m = (!suppressed && matrix != null) ? matrix : IDENTITY;
         boolean neutral = true;
         for (int i = 0; i < 9; i++) neutral &= Math.abs(m[i] - IDENTITY[i]) < 0.01f;
         if (neutral) m = IDENTITY;
         // SurfaceFlinger reads the nine floats column by column.
         float[] columns = {m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]};
+        if (sc == appliedControl && Arrays.equals(columns, appliedColumns)) return;
         try {
             SurfaceControl.Transaction t = new SurfaceControl.Transaction();
             HiddenApiBypass.invoke(SurfaceControl.Transaction.class, t, "setColorTransform", sc, columns,
@@ -54,10 +73,13 @@ final class ColorTransform {
             // A hardware composer may take a layer's colour transform and not apply it (Qualcomm's
             // on SM8850: the screen stayed neutral while screenshots, composed by SurfaceFlinger,
             // were tinted). A rounded corner, which the GPU's layer inherits and no composer
-            // draws, has SurfaceFlinger compose the panel itself while the colour is changed.
+            // draws, has SurfaceFlinger compose the panel itself while the colour is changed on
+            // the CPU fallback path.
             HiddenApiBypass.invoke(SurfaceControl.Transaction.class, t, "setCornerRadius", sc,
                     neutral ? 0f : 1f);
             t.apply();
+            appliedControl = sc;
+            appliedColumns = columns;
         } catch (Throwable e) {
             failed = true;
             Log.w(TAG, "the layer's colour transform cannot be set", e);

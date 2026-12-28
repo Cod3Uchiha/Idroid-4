@@ -391,13 +391,17 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   as XYZ, and `ikernel` reports them as ambient light events in colour space 1. True Tone
   follows them; without a colour sensor the light is taken for daylight and True Tone leaves
   the screen as it is.
-- **Display colour (`ColorTransform.java`).** The matrix CoreBrightness gives the display
-  for Night Shift and True Tone (`IOMobileFramebufferSetMatrix`, the framebuffer client's
-  selector 55) goes to clients of the panel link that ask for it ('IDCO', then 'IDCX'), and the
-  app sets it as SurfaceFlinger's colour transform on the panel's SurfaceView, which the GPU's
-  layer inherits. Some hardware composers take a layer's colour transform without applying
-  it, so while the matrix is not neutral the layer has a 1 px rounded corner, which has
-  SurfaceFlinger compose it itself.
+- **Display colour (`ColorTransform.java`, `gpu-host`).** The matrix CoreBrightness gives
+  the display for Night Shift and True Tone (`IOMobileFramebufferSetMatrix`, the framebuffer
+  client's selector 55) goes both to the GPU host (`kDisplayColor`) and to clients of the
+  panel link that ask for it ('IDCO', then 'IDCX'). When hardware rendering is active and the
+  app advertises `kDisplayDefersColor`, `gpu-host` applies the matrix on linear RGB inside
+  `reims-vgpu`'s display present pass (`RGFX_CMD_DISPLAY_COLOR`) and tags frames with
+  `kDisplayColorApplied`, while `ColorTransform.java` stays neutral with zero corner radius so
+  SurfaceFlinger keeps the GPU layer on HWC hardware overlay. On CPU fallback (or older GPU
+  hosts), `ColorTransform.java` sets SurfaceFlinger's colour transform on the panel's
+  SurfaceView with a 1 px rounded corner so hardware composers that ignore layer colour
+  transforms still show the tint via SurfaceFlinger composition.
 - **Mac files (`IosFiles.java`).** Android's Files app and system file picker list **Mac Downloads**
   for an installed Mac. Open or save files there to work with the same files as Finder's
   **Downloads** folder, even when the Mac is off. Refresh or reopen a folder after changes

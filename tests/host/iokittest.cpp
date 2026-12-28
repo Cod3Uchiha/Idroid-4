@@ -247,6 +247,7 @@ int shown(int*, Shown* out, int max, uint32_t, unsigned) {
   return n;
 }
 bool frame_thread(bool, bool) { return false; }
+bool color_matrix(const float[9]) { return false; }
 }  // namespace gpu
 
 static int g_changed_calls = 0;

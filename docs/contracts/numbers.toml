@@ -333,6 +333,7 @@ kSurfacePublish = 20
 kMethodNoReply = 21
 kAttachShmRpc = 22
 kAttachShmRpcWatch = 23
+kDisplayColor = 24
 
 # Panel sensor numbers (kernel/hostlink.h, enum Sensor).
 [sensor]

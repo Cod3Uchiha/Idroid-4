@@ -97,6 +97,8 @@ static int g_on_screen;                       // a frame of this client's is the
 static int g_layer_shown;                     // the layer's buffer has completed its first transaction
                                               // (since the host last hid it)
 static int g_hidden;                          // the host hid the layer until its next frame
+static int g_color_applied;                   // current frame carries kDisplayColorApplied
+static int g_told_color_applied;              // last effective colour-applied state told to Java
 static uint32_t g_on_screen_seq;
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
@@ -120,6 +122,18 @@ static JavaVM* g_vm;
 static jclass g_display_link;
 static jmethodID g_on_frame_size;
 static jmethodID g_on_layer_shown;
+static jmethodID g_on_color_applied;
+
+static int effective_color_applied_locked(void) {  // g_lock held
+  return g_layer != NULL && g_on_screen && !g_hidden && g_color_applied;
+}
+
+static int take_color_applied_change_locked(void) {  // g_lock held
+  const int now = effective_color_applied_locked();
+  if (now == g_told_color_applied) return 0;
+  g_told_color_applied = now;
+  return 1;
+}
 
 static int32_t transform_for_quarter_turns(int q) {
   switch (q & 3) {
@@ -248,7 +262,7 @@ static SetBufferWithRelease buffer_release_api(void) {  // g_lock held
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
   const uint32_t flags = ((!g_layer && !g_has_surface) ? kDisplayShowingHidden : 0u) | kDisplayTellsGlassTimes |
-                         kDisplayPacesFrames;
+                         kDisplayPacesFrames | kDisplayDefersColor;
   struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, kDisplayVersion, flags};
   ssize_t sent;
   do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -1030,6 +1044,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     }
     g_on_screen = 1;
     g_hidden = 0;
+    g_color_applied = (flags & kDisplayColorApplied) != 0;
     g_on_screen_seq = seq;
     if (width != g_frame_width || height != g_frame_height) g_size_changed = 1;
     g_frame_width = width, g_frame_height = height;
@@ -1070,9 +1085,12 @@ static void serve(int fd) {
   g_on_screen = 0;
   g_layer_shown = 0;
   g_hidden = 0;
+  g_color_applied = 0;
+  const int color_changed_start = take_color_applied_change_locked();
   send_showing();
   send_display_refresh();
   pthread_mutex_unlock(&g_lock);
+  if (color_changed_start) tell_java(g_on_color_applied);
   LOGI("display link: the host is here");
   // The time sent ahead of a frame ('IDTM'), and the sequence of the frame it is of.
   uint32_t timed_seq = 0;
@@ -1146,8 +1164,11 @@ static void serve(int fd) {
         pthread_mutex_lock(&g_lock);
         g_hidden = 1;
         g_layer_shown = 0;
+        g_color_applied = 0;
+        const int color_changed = take_color_applied_change_locked();
         apply(NULL, 0, 0, -1, 0, 0, 0);
         pthread_mutex_unlock(&g_lock);
+        if (color_changed) tell_java(g_on_color_applied);
         continue;
       }
       // Its time, where one came ahead of it that the screen can still keep it to: one long
@@ -1163,12 +1184,14 @@ static void serve(int fd) {
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
+      int color_changed = 0;
       const int had_frame = b && g_layer;
       if (had_frame) ++g_frames;
       if (had_frame && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns);
         resized = g_size_changed;
         g_size_changed = 0;
+        color_changed = take_color_applied_change_locked();
         pthread_mutex_unlock(&g_lock);
       } else {
         uint32_t generation = g_generation;
@@ -1202,6 +1225,7 @@ static void serve(int fd) {
         if (dt > 0) g_hint_report_work(g_hint_session, dt);
       }
       if (resized) tell_java(g_on_frame_size);
+      if (color_changed) tell_java(g_on_color_applied);
     } else {
       if (fence >= 0) close(fence);
       break;
@@ -1230,6 +1254,8 @@ static void serve(int fd) {
   g_on_screen = 0;
   g_layer_shown = 0;
   g_hidden = 0;
+  g_color_applied = 0;
+  const int color_changed_end = take_color_applied_change_locked();
   // The size stays: it is the guest's panel, which a new host draws the same, and a panel laid
   // out while no frame is coming (the app coming back to the front) reads it. The next frame is
   // news either way.
@@ -1237,6 +1263,7 @@ static void serve(int fd) {
   forget_buffers();
   apply(NULL, 0, 0, -1, 0, 0, 0);  // the layer hides: what is under it shows
   pthread_mutex_unlock(&g_lock);
+  if (color_changed_end) tell_java(g_on_color_applied);
   close(fd);
   LOGI("display link: the host is gone");
 }
@@ -1351,6 +1378,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     g_on_layer_shown = (*env)->GetStaticMethodID(env, cls, "onLayerShown", "()V");
     if (g_on_layer_shown == NULL) (*env)->ExceptionClear(env);
   }
+  if (g_on_color_applied == NULL) {
+    g_on_color_applied = (*env)->GetStaticMethodID(env, cls, "onColorApplied", "()V");
+    if (g_on_color_applied == NULL) (*env)->ExceptionClear(env);
+  }
   pthread_mutex_lock(&g_lock);
   // The parent the layer lies on: the view's own control (Android 14's bridge from
   // SurfaceView.getSurfaceControl()), else a host layer of ours on the window.
@@ -1433,6 +1464,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     g_on_screen = 0;
     g_layer_shown = 0;
     g_hidden = 0;
+    g_color_applied = 0;
+    g_told_color_applied = 0;
     if (new_parent) {
       ASurfaceControl* control = ASurfaceControl_create(new_parent, "iDroid panel");
       if (control) {
@@ -1578,6 +1611,16 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_onScreenNative(JNIE
   jboolean shown = g_layer_shown ? JNI_TRUE : JNI_FALSE;
   pthread_mutex_unlock(&g_lock);
   return shown;
+}
+
+// Whether the GPU layer currently shows frames whose display colour matrix was applied on the GPU.
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_colorAppliedNative(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  jboolean applied = effective_color_applied_locked() ? JNI_TRUE : JNI_FALSE;
+  pthread_mutex_unlock(&g_lock);
+  return applied;
 }
 
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorImage(

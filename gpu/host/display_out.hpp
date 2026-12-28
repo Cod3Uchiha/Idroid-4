@@ -103,8 +103,15 @@ class DisplayOut {
     pace_.set_release_callback(fn, ctx, admit);
   }
 
-  // Registers an optional callback invoked whenever `showing_` transitions between true and false.
-  using ShowingFn = void (*)(void* ctx, bool showing);
+  // Whether the connected app suppresses SurfaceFlinger ColorTransform when GPU frames carry
+  // kDisplayColorApplied.
+  bool defers_color() const { return defers_color_.load(std::memory_order_acquire); }
+
+  // Records whether the GPU host is handling display colour matrices for the current frames.
+  void set_color_applied(bool applied) { color_applied_.store(applied, std::memory_order_release); }
+
+  // Registers an optional callback invoked whenever `showing_` or `defers_color_` changes.
+  using ShowingFn = void (*)(void* ctx, bool showing, bool defers_color);
   void set_showing_callback(ShowingFn fn, void* ctx) {
     std::lock_guard<std::mutex> hold(lock_);
     showing_cb_ = fn;
@@ -431,11 +438,14 @@ class DisplayOut {
       ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
     }
     if (ok) {
+      const bool color_applied =
+          defers_color_.load(std::memory_order_acquire) && color_applied_.load(std::memory_order_acquire);
       DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
                          (fence >= 0 ? kDisplayAcquireFence : 0u) |
                              (release_fences_ ? kDisplayReleaseFences : 0u) | (awaited ? kDisplayGlassTime : 0u) |
                              (awaited && sure && (feedback_ & idroid::gpulink::kTimeline) ? kDisplayTimeline : 0u) |
-                             (awaited && sure && (feedback_ & idroid::gpulink::kTransit) ? kDisplayMeasure : 0u)};
+                             (awaited && sure && (feedback_ & idroid::gpulink::kTransit) ? kDisplayMeasure : 0u) |
+                             (color_applied ? kDisplayColorApplied : 0u)};
       iovec iov = {&p, sizeof p};
       msghdr msg = {};
       msg.msg_iov = &iov;
@@ -702,6 +712,7 @@ class DisplayOut {
         ShowingFn notify_fn = nullptr;
         void* notify_ctx = nullptr;
         bool notify_showing = false;
+        bool notify_defers_color = false;
         HeldAhb released_ahb = {};
         int released_ahb_fence = -1;
         {
@@ -747,21 +758,25 @@ class DisplayOut {
             // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
             const bool compatible = p.c == kDisplayVersion;
             const bool showing = compatible && p.a != 0;
+            const bool defers_color = compatible && (p.d & kDisplayDefersColor) != 0;
             const bool changed = showing != showing_;
+            const bool defers_changed = defers_color != defers_color_.load(std::memory_order_relaxed);
             if (changed) say_("the display: the app %s", showing ? "shows it" : "has no surface");
             // Losing the layer does not release submitted images. The app can still acknowledge them.
             release_fences_ = compatible && p.b != 0;
             tells_glass_times_ = compatible && (p.d & kDisplayTellsGlassTimes) != 0;
             paces_frames_ = compatible && (p.d & kDisplayPacesFrames) != 0;
+            defers_color_.store(defers_color, std::memory_order_release);
             // 重新取得显示层后从首帧开始计时，同一层的重复通知保留当前统计。
             if (showing && !showing_) reset_counts_locked(0);
             showing_ = showing;
             hidden_by_app_ = DisplayGate::is_hidden_showing(compatible, showing, p.d, kDisplayShowingHidden);
             sync_gate_locked();
-            if (changed && showing_cb_) {
+            if ((changed || defers_changed) && showing_cb_) {
               notify_fn = showing_cb_;
               notify_ctx = showing_ctx_;
               notify_showing = showing;
+              notify_defers_color = defers_color;
             }
           } else if (p.magic == kDisplayRefresh) {
             int64_t period_ns = 0;
@@ -777,7 +792,7 @@ class DisplayOut {
           released_ahb.release_cb(released_ahb.release_ctx, released_ahb_fence, false);
           AHardwareBuffer_release(released_ahb.buffer);
         }
-        if (notify_fn) notify_fn(notify_ctx, notify_showing);
+        if (notify_fn) notify_fn(notify_ctx, notify_showing, notify_defers_color);
         if (fence >= 0) close(fence);
       }
       // Wake any producer send before taking its lock and closing the link.
@@ -789,8 +804,9 @@ class DisplayOut {
       void* disconnect_ctx = nullptr;
       {
         std::lock_guard<std::mutex> hold(lock_);
-        if (showing_) {
-          say_("the display: the app is gone");
+        const bool had_defers = defers_color_.exchange(false, std::memory_order_release);
+        if (showing_ || had_defers) {
+          if (showing_) say_("the display: the app is gone");
           disconnect_fn = showing_cb_;
           disconnect_ctx = showing_ctx_;
         }
@@ -819,7 +835,7 @@ class DisplayOut {
         entry.release_cb(entry.release_ctx, -1, true);
         AHardwareBuffer_release(entry.buffer);
       }
-      if (disconnect_fn) disconnect_fn(disconnect_ctx, false);
+      if (disconnect_fn) disconnect_fn(disconnect_ctx, false, false);
       release_buffers(drop);
       close(socket_fd);
       if (pid > 0 && !wait_relay(pid)) return;
@@ -839,6 +855,8 @@ class DisplayOut {
   DisplayGate gate_;
   DisplayPace pace_;
   std::atomic<int64_t> display_period_ns_{0};  // live physical panel period from kDisplayRefresh (0: unset)
+  std::atomic<bool> defers_color_{false};      // app advertised kDisplayDefersColor in 'IDSH'
+  std::atomic<bool> color_applied_{false};     // GPU host applies guest display colour matrix
 
   std::mutex lock_;  // all below
   AImageReader* reader_ = nullptr;

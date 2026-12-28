@@ -100,6 +100,11 @@ final class DisplayLink {
         return LOADED && view == owner && onScreenNative();
     }
 
+    /** Whether the GPU display layer currently shows frames with display colour applied on the GPU. */
+    static synchronized boolean colorApplied(PanelView view) {
+        return LOADED && view == owner && colorAppliedNative();
+    }
+
     /** The physical display's live presented refresh rate (bounded by its active mode), for ADPF targets. */
     static void displayRefreshRate(int displayId, float modeHz, float liveHz, boolean capped) {
         if (LOADED && (modeHz > 0f || liveHz > 0f)) setDisplayRefreshRate(displayId, modeHz, liveHz, capped);
@@ -118,6 +123,12 @@ final class DisplayLink {
     private static void onLayerShown() {
         PanelView view = owner;
         if (view != null) view.post(view::onLayerShown);
+    }
+
+    /** Called when GPU display-colour ownership changes on the active layer. */
+    private static void onColorApplied() {
+        PanelView view = owner;
+        if (view != null) view.post(view::syncColorTransform);
     }
 
     /** How many pictures a second the layer gets at most: what it asks the screen to refresh at. */
@@ -163,6 +174,8 @@ final class DisplayLink {
     private static native long frameSizeNative();
 
     private static native boolean onScreenNative();
+
+    private static native boolean colorAppliedNative();
 
     private static native boolean listeningNative(String path);
 

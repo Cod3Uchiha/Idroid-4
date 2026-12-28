@@ -7449,6 +7449,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             m[i] = static_cast<float>(static_cast<double>(v) / 4294967296.0);
           }
           hostlink::color_matrix(m);
+          gpu::color_matrix(m);
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
           // The virtual framebuffer drives the sole built-in panel.
           oscal[0] = 1;
