@@ -937,6 +937,36 @@ int main() {
         failures++;
       }
     }
+    // The host's own choice, where it runs out first: never what iOS cannot run without, and a
+    // suspended app before the one in use.
+    const int order[] = {
+        proc::oom_score_adj("/sbin/launchd", false),
+        proc::oom_score_adj(app, false),
+        proc::oom_score_adj(daemon, false),
+        proc::oom_score_adj(widget, false),
+        proc::oom_score_adj(app, true),
+    };
+    const char* ids_app =
+        "/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd";
+    bool ordered = order[0] == 0 && order[4] <= 1000 && proc::oom_score_adj("", false) == 0 &&
+                   proc::oom_score_adj("/usr/libexec/backboardd", false) == 0 &&
+                   proc::oom_score_adj("/System/Library/CoreServices/SpringBoard.app/SpringBoard", true) == 0 &&
+                   proc::oom_score_adj(webkit, false) == order[1] &&
+                   proc::oom_score_adj("/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/"
+                                       "com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU",
+                                       false) == order[1] &&
+                   proc::oom_score_adj("/Applications/PosterBoard.app/PosterBoard", true) == order[1] &&
+                   proc::oom_score_adj("/Applications/InputUI.app/InputUI", true) == order[1] &&
+                   proc::oom_score_adj("/Applications/Spotlight.app/Spotlight", true) == order[1] &&
+                   proc::oom_score_adj("/System/Library/CoreServices/Carousel.app/Carousel", false) == order[1] &&
+                   proc::oom_score_adj("/System/Library/CoreServices/Carousel.app/Carousel", true) == order[1] &&
+                   proc::oom_score_adj(ids_app, false) == order[2] &&
+                   proc::oom_score_adj(ids_app, true) == order[2];
+    for (size_t i = 1; i < sizeof order / sizeof *order; ++i) ordered &= order[i - 1] < order[i];
+    if (!ordered) {
+      printf("oom_score_adj: FAILED\n");
+      failures++;
+    }
     // A 16 GB host still keeps WebKit until 6%.
     if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 1) {
       printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
@@ -1296,7 +1326,7 @@ int main() {
       const int64_t t0 = 1000 * kSec;
       const char* news = "/Applications/News.app/News";
       const char* prefs = "/Applications/Preferences.app/Preferences";
-      const char* sileo = "/private/var/containers/Bundle/Application/UUID/Sileo.app/Sileo";
+      const char* irisin = "/private/var/containers/Bundle/Application/UUID/irisin.app/irisin";
       const char* container_service = "/private/var/containers/Bundle/Application/UUID/CloudViewService.app/CloudViewService";
       const char* widget_renderer = "/Applications/WidgetRenderer_Default.app/WidgetRenderer_Default";
       const char* sticker_picker = "/Applications/StickerPickerService.app/StickerPickerService";
@@ -1305,7 +1335,7 @@ int main() {
       const char* ids_app = "/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd";
       if (!proc::is_sheddable_suspended_app(news, true, t0 - 65 * kSec, t0, 60 * kSec) ||
           !proc::is_sheddable_suspended_app(prefs, true, t0 - 65 * kSec, t0, 60 * kSec) ||
-          !proc::is_sheddable_suspended_app(sileo, true, t0 - 60 * kSec, t0, 60 * kSec) ||
+          !proc::is_sheddable_suspended_app(irisin, true, t0 - 60 * kSec, t0, 60 * kSec) ||
           !proc::is_sheddable_suspended_app(container_service, true, t0 - 60 * kSec, t0, 60 * kSec)) {
         printf("is_sheddable_suspended_app(eligible): FAILED\n");
         failures++;
@@ -1335,7 +1365,7 @@ int main() {
           proc::is_sheddable_suspended_helper_app(widget_renderer, false, t0 - 120 * kSec, t0, 60 * kSec) ||
           proc::is_sheddable_suspended_helper_app(widget_renderer, true, t0 - 59 * kSec, t0, 60 * kSec) ||
           proc::is_sheddable_suspended_helper_app(prefs, true, t0 - 120 * kSec, t0, 60 * kSec) ||
-          proc::is_sheddable_suspended_helper_app(sileo, true, t0 - 120 * kSec, t0, 60 * kSec) ||
+          proc::is_sheddable_suspended_helper_app(irisin, true, t0 - 120 * kSec, t0, 60 * kSec) ||
           proc::is_sheddable_suspended_helper_app(container_service, true, t0 - 120 * kSec, t0, 60 * kSec) ||
           proc::is_sheddable_suspended_helper_app(ids_app, true, t0 - 120 * kSec, t0, 60 * kSec) ||
           proc::is_sheddable_suspended_helper_app("/Applications/PosterBoard.app/PosterBoard", true, t0 - 120 * kSec, t0, 60 * kSec)) {
