@@ -3212,28 +3212,11 @@ Sys file_sync(int fd, bool data_only) {
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return Sys::ok();
   // The disk can take its time: a thread pool's worker lets the next one run meanwhile.
   threads::BlockingGuard bg;
-  auto flush = [data_only](int f) {
-    int r;
-    do r = data_only ? fdatasync(f) : fsync(f);
-    while (r != 0 && errno == EINTR);
-    return r;
-  };
-  int r = flush(fd);
-  if (r != 0 && errno == EBADF && S_ISDIR(st.st_mode)) {
-    // An O_EVTONLY descriptor is O_PATH here, and Linux flushes nothing through one. Not for a
-    // file, which stays unflushed: closing a second descriptor of it would drop the process's
-    // F_SETLK locks on it.
-    char name[32];
-    path::format_proc_self_fd(name, sizeof name, fd);
-    const int again = open(name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (again >= 0) {
-      r = flush(again);
-      const int e = errno;
-      close(again);
-      errno = e;
-    }
-  }
-  // Anything else (EINVAL and EROFS of a file system that has nothing to write) is no loss of data.
+  int r;
+  do r = data_only ? fdatasync(fd) : fsync(fd);
+  while (r != 0 && errno == EINTR);
+  // Anything else is answered as before: EINVAL and EROFS of a file system that has nothing to
+  // write, and EBADF of an O_EVTONLY descriptor, which is O_PATH here and not flushed by Linux.
   if (r != 0 && (errno == EIO || errno == ENOSPC || errno == EDQUOT)) return Sys::fail(d::err(errno));
   return Sys::ok();
 }

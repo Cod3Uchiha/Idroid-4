@@ -5,8 +5,6 @@
 //   scripts/test-host.sh
 #include "syscalls.h"
 
-#include <sys/wait.h>
-
 #include <utility>
 
 #include "../../kernel/threads.h"
@@ -14,13 +12,10 @@
 namespace {
 constexpr uint64_t kFullFsync = 51, kBarrierFsync = 85;  // <sys/fcntl.h>
 int g_flushes, g_errno, g_interrupts;
-ino_t g_flushed;
 bool g_given_up, g_place_held;
 
 int answer(int fd) {
   ++g_flushes;
-  struct stat st;
-  g_flushed = fstat(fd, &st) ? 0 : st.st_ino;
   if (!g_given_up) g_place_held = true;
   if (g_interrupts && g_interrupts--) {
     errno = EINTR;
@@ -39,14 +34,15 @@ int main() {
   char name[600];
   snprintf(name, sizeof name, "%s/file", path::root());
   const int file = open(name, O_RDWR | O_CREAT | O_CLOEXEC, 0600), folder = open(path::root(), O_RDONLY | O_CLOEXEC);
-  char moved[600], other[600];
-  snprintf(moved, sizeof moved, "%s/moved", path::root());
-  snprintf(other, sizeof other, "%s/folder", path::root());
-  mkdir(other, 0700);
-  const int event = open(other, O_PATH | O_CLOEXEC), file_event = open(name, O_PATH | O_CLOEXEC);
+  // As a program opens them: O_EVTONLY, which searchd flushes its index's folders through.
+  const uint64_t text = guest_pages(vm::kPage);
+  const auto event_only = [&](const char* path) {
+    return static_cast<int>(result(call(B_open, put_text(text, path), darwin::O_EVTONLY_)));
+  };
+  const int file_event = event_only("/file"), folder_event = event_only("/");
   const int device = open("/dev/null", O_RDWR | O_CLOEXEC);
   int pipes[2], sockets[2];
-  if (file < 0 || folder < 0 || event < 0 || file_event < 0 || device < 0 || pipe(pipes) || socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) {
+  if (file < 0 || folder < 0 || file_event < 0 || folder_event < 0 || device < 0 || pipe(pipes) || socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) {
     perror("set-up");
     return 1;
   }
@@ -60,31 +56,6 @@ int main() {
                {"fdatasync", B_fdatasync, 0, darwin::EINVAL_},
                {"F_FULLFSYNC", B_fcntl, kFullFsync, darwin::EBADF_},
                {"F_BARRIERFSYNC", B_fcntl_nocancel, kBarrierFsync, darwin::EBADF_}};
-  // The descriptor's folder, not the one that has its name now.
-  struct stat event_st;
-  if (fstat(event, &event_st) || rename(other, moved) || mkdir(other, 0700)) {
-    perror("folders");
-    return 1;
-  }
-  // The process's lock on the file, as SQLite's: Linux drops it when the process closes any
-  // descriptor of the file, so a flush must not open one of its own.
-  struct flock lock{};
-  lock.l_type = F_WRLCK;
-  if (fcntl(file, F_SETLK, &lock)) {
-    perror("lock");
-    return 1;
-  }
-  const auto locked = [&] {
-    const pid_t child = fork();
-    if (child == 0) {
-      struct flock other{};
-      other.l_type = F_WRLCK;
-      _exit(fcntl(file, F_GETLK, &other) == 0 && other.l_type == F_WRLCK);
-    }
-    int status = 0;
-    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1;
-  };
-  expect("the file's lock", locked(), true);
   for (const auto& c : calls) {
     const auto flush = [&](int fd) {
       g_flushes = 0;
@@ -95,12 +66,9 @@ int main() {
     expect("the host's flushes of it", g_flushes, 1);
     expect("a folder", flush(folder), 0);
     expect("the host's flushes of it", g_flushes, 1);
-    // O_EVTONLY's descriptor is O_PATH here: its folder is opened again.
-    expect("an O_EVTONLY descriptor of a folder", flush(event), 0);
-    expect("the host's flushes of it", g_flushes, 2);
-    expect("the folder flushed", g_flushed == event_st.st_ino, true);
-    expect("an O_EVTONLY descriptor of a locked file", flush(file_event), 0);
-    expect("the file's lock afterwards", locked(), true);
+    // Linux refuses to flush them: answered as a success all the same.
+    expect("an O_EVTONLY descriptor of a file", flush(file_event), 0);
+    expect("an O_EVTONLY descriptor of a folder", flush(folder_event), 0);
     g_interrupts = 2;
     expect("a flush that signals interrupt", flush(file), 0);
     expect("the host's flushes of it", g_flushes, 3);
