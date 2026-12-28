@@ -2,6 +2,8 @@
 
 #include "proc.h"
 
+#include "reaper_wait.h"
+
 #include "battery.h"
 #include "bluetooth.h"
 #include "bluetooth_audio.h"
@@ -3331,9 +3333,12 @@ void* reap_children(void*) {
     uint32_t seq = word->load(std::memory_order_acquire);
     bool exiting = false;
     bool children = poll_children(&exiting);
-    // on_exit may run just before waitid can see the status. Retry briefly
-    // then back off to the normal one-second check for silent host deaths.
-    shm::wait(word, seq, !children ? -1 : exiting ? retry : kIdleNs);
+    // on_exit may run just before waitid can see the status. Retry briefly, then back off to
+    // the normal one-second check for silent host deaths. A pass with nothing pending still
+    // runs every second rather than waiting for the next fork or exit: this pass is where pid 1
+    // samples the host's memory pressure (shed_under_pressure), and the guest reads that sample
+    // as its own memorystatus level.
+    shm::wait(word, seq, reaper::wait_ns(children, exiting, retry, kIdleNs));
     retry = exiting && children ? std::min(retry * 2, kIdleNs) : 1000000;
   }
   return nullptr;

@@ -41,6 +41,7 @@ PREBUILT_TESTS="
   pathtest
   proclifecycle
   procsignaltest
+  reaperwaittest
   airdropenvtest
   procstatparsetest
   rcpc2test
@@ -69,6 +70,7 @@ HOST_TESTS="
   fdtest
   proclifecycle
   procsignaltest
+  reaperwaittest
   airdropenvtest
   waittest
   rlimittest
@@ -312,6 +314,7 @@ if [ -x "$CXX" ]; then
   link_test loaderheadertest tests/host/loaderheadertest.cpp
   link_test msgtest        tests/host/msgtest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test psettest       tests/host/psettest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test reaperwaittest tests/host/reaperwaittest.cpp
   link_test kcdatatest     tests/host/kcdatatest.cpp "$OBJ/kcdata.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjtest     -DIDROID_MEMOBJ_REAL_VM -Wl,--wrap=mmap,--wrap=fallocate tests/host/memobjtest.cpp "$OBJ/memobj.o" "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjsparsetest tests/host/memobjsparsetest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
@@ -498,6 +501,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/psettest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/psettest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/psettest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/reaperwaittest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/reaperwaittest.cpp -o build/host/reaperwaittest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/kcdatatest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
