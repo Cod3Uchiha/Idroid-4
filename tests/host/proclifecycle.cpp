@@ -861,49 +861,6 @@ void exit_with_fileport() {
   _exit(31);
 }
 
-// A process exits with a file port that nobody has taken yet: the first process keeps the file.
-void exit_with_untaken_fileport() {
-  fflush(stdout);
-  pid_t host = ::fork();
-  check(host >= 0, "fork for an untaken file port");
-  if (!host) {
-    alarm(10);
-    namespace fp = idroid::fileport;
-    shm::init(); p::init_first(100); ipc::init(100);
-    rlimit was{}, now{};
-    check(fp::raise_open_files(was, now), "fileport descriptor limit");
-    fp::init();
-    auto* key = shm::make<uint64_t>();
-    int ends[2];
-    check(!pipe(ends), "file port's pipe");
-    Child c = reserve_child(false, p::g_self);
-    fp::before_fork();
-    c.host = ::fork();
-    fp::after_fork(!c.host);
-    check(c.host >= 0, "fork the sender");
-    if (!c.host) {
-      p::g_self = c.slot;
-      ipc::become_task(c.task);
-      *key = fp::keep(ends[1]);
-      p::on_exit(0);
-      _exit(!*key);
-    }
-    close(ends[1]);
-    int status;
-    check(waitpid(c.host, &status, 0) == c.host && !status, "the sender exits");
-    int fd = fp::copy(*key);
-    check(fd >= 0 && ::write(fd, "a", 1) == 1, "the file of a process that has exited");
-    close(fd);
-    fp::port_gone(*key);
-    char b[2];
-    check(::read(ends[0], b, 2) == 1 && b[0] == 'a' && !::read(ends[0], b, 1), "its pipe ends with the port");
-    _exit(0);
-  }
-  int status;
-  check(waitpid(host, &status, 0) == host && !status, "an untaken file port outlives its maker");
-  puts("ok the file port of a process that has exited");
-}
-
 // During detached teardown, a survivor can run finish_cleanup after the
 // owner publishes exit_ready but before it parks its sibling threads.
 void detached_undo_waiter() {
@@ -1949,7 +1906,6 @@ int main(int argc, char** argv) {
     detached_undo_waiter();
     guest_abort();
     silent_termination();
-    exit_with_untaken_fileport();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
   }
   if (!strcmp(group, "all") || !strcmp(group, "dyld")) {

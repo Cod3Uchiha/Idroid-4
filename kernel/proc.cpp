@@ -1987,7 +1987,6 @@ void note_tweak_culprit(const char* dylib_name, bool from_backtrace) {
 void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
-  fileport::hand_over();
   if (g) {
     if (self().pid == 1 || log_on(Log::kLoad))
       logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);

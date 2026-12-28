@@ -19,13 +19,11 @@ bool is_internal_fd(int fd);
 // For one caller (fsevents::init): only the last fd given is remembered as an endpoint.
 int add_endpoint(int fd);
 
-// Called once before the first guest fork. Without try_pidfd every file goes through the relay.
+// Called once before the first guest fork. Pidfd hosts need no relay.
 void init(bool try_pidfd = true);
 void before_fork();
 void after_fork(bool child);
 void collect();
-// Before this process exits: files of its ports that no receiver has taken yet stay for them.
-void hand_over();
 
 // Keep an open file description for a Mach fileport, or return 0 with errno set.
 uint64_t keep(int fd);
