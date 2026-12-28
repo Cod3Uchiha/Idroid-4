@@ -56,7 +56,9 @@ int32_t self_pid() { return 42; }
 int32_t task_of_pid(int32_t) { return -1; }
 int procs_matching(int, uint32_t, Info*, int) { return 0; }
 MemoryPressure memory_pressure() { return {}; }
-bool g_sileo_enabled = false;
+bool g_packages_enabled = false;
+bool g_tweaks_enabled = false;
+bool safe_mode_active() { return false; }
 }  // namespace idroid::proc
 
 namespace idroid::identity {
