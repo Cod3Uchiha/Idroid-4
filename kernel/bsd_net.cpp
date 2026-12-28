@@ -287,6 +287,8 @@ struct SocketMeta {
   std::atomic<int32_t> lowat[2]{};
   // TCP_CONNECTIONTIMEOUT in seconds as the guest set it (0: the default; connection_timeout).
   std::atomic<int32_t> connection_timeout{0};
+  // The host's TCP_SYNCNT from before the first such limit (0: none was set).
+  std::atomic<int32_t> host_syn_retries{0};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
@@ -3872,11 +3874,11 @@ Sys socket_lowat(int fd, const uint64_t* a, bool get, int which) {
 // Linux can only limit the SYNs it sends again (TCP_SYNCNT): the first after 1 second, each
 // next one after twice the time, at most 120 s. Take the first count whose time is not below the
 // guest's: 3, 7, 15, 31, 63, 127, 247... seconds (up to 4 more from Linux 6.5 on, which sends
-// some more at first). TCP_USER_TIMEOUT is exact, but goes on to limit the made connection.
+// some more at first). Linux allows 127 at most, so a limit above 14,647 seconds (four hours)
+// ends there. TCP_USER_TIMEOUT is exact, but goes on to limit the made connection.
 Sys connection_timeout(int fd, const uint64_t* a, bool get) {
   constexpr int32_t kMax = UINT32_MAX / 1000;  // XNU keeps it in milliseconds
-  constexpr int kDefaultRetries = 6;           // Linux's net.ipv4.tcp_syn_retries
-  constexpr int kMaxRetries = 127;             // MAX_TCP_SYNCNT, four hours
+  constexpr int kMaxRetries = 127;             // MAX_TCP_SYNCNT
   int32_t value = 0;
   if (get) {
     if (auto m = socket_meta(fd, false)) value = m->connection_timeout.load(std::memory_order_relaxed);
@@ -3890,8 +3892,16 @@ Sys connection_timeout(int fd, const uint64_t* a, bool get) {
     wait = std::min(2 * wait, 120);
     limit += wait;
   }
-  if (!value) retries = kDefaultRetries;
   auto m = socket_meta(fd, true);
+  int host = m ? m->host_syn_retries.load(std::memory_order_relaxed) : 0;
+  if (!value) {
+    if (!host) return Sys::ok();  // never limited: the host's own count is still there
+    retries = host;
+  } else if (m && !host) {
+    socklen_t size = sizeof host;
+    if (getsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &host, &size)) return Sys::fail(d::err(errno));
+    m->host_syn_retries.store(host, std::memory_order_relaxed);
+  }
   if (setsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &retries, sizeof retries)) return Sys::fail(d::err(errno));
   if (m && socket_meta(fd, false) == m) m->connection_timeout.store(value, std::memory_order_relaxed);
   return Sys::ok();

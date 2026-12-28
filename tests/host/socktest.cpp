@@ -2006,6 +2006,12 @@ static void connection_timeout() {
     call(B_getsockopt, {static_cast<uint64_t>(fd), kTcp, kTimeout, G(kData), G(kLen)});
     return *P<int32_t>(kData);
   };
+  auto retries = [](int fd) {
+    int count = 0;
+    socklen_t size = sizeof count;
+    getsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &count, &size);
+    return count;
+  };
   int listener = socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in to{};
   to.sin_family = AF_INET;
@@ -2026,15 +2032,17 @@ static void connection_timeout() {
 
   int fd = static_cast<int>(call(B_socket, {2, SOCK_STREAM, 0}).v0);
   check("TCP_CONNECTIONTIMEOUT is 0 until set", get(fd) == 0);
+  // A count of its own stands for a host whose net.ipv4.tcp_syn_retries is not 6.
+  const int own = 4;
+  setsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &own, sizeof own);
+  check("TCP_CONNECTIONTIMEOUT 0 leaves a new socket alone", set(fd, 0) == 0 && retries(fd) == own);
   check("TCP_CONNECTIONTIMEOUT below 0 is EINVAL", set(fd, -1) == darwin::EINVAL_ && get(fd) == 0);
   check("TCP_CONNECTIONTIMEOUT reads back", set(fd, 30) == 0 && get(fd) == 30);
   // The longest wait of n SYNs sent again: 1 + 2 + 4... seconds, each at most 120.
   bool enough = true, tight = true;
   for (int32_t asked : {1, 3, 4, 7, 8, 30, 31, 32, 60, 127, 128, 247, 248, 300, 500, 3600}) {
-    int count = 0;
-    socklen_t size = sizeof count;
     set(fd, asked);
-    getsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &count, &size);
+    const int count = retries(fd);
     int limit = 0, before = 0;
     for (int i = 0; i <= count; ++i) {
       before = limit;
@@ -2045,10 +2053,15 @@ static void connection_timeout() {
   }
   check("TCP_CONNECTIONTIMEOUT is never cut short", enough);
   check("TCP_CONNECTIONTIMEOUT takes the next step up", tight);
-  check("TCP_CONNECTIONTIMEOUT of weeks", set(fd, 4294967) == 0 && get(fd) == 4294967);
+  // The end of Linux's range: 127 SYNs sent again, 14,647 seconds.
+  check("TCP_CONNECTIONTIMEOUT within Linux's range", set(fd, 14527) == 0 && retries(fd) == 126);
+  check("TCP_CONNECTIONTIMEOUT at the end of it", set(fd, 14647) == 0 && retries(fd) == 127);
+  check("TCP_CONNECTIONTIMEOUT of weeks takes the most Linux has",
+        set(fd, 4294967) == 0 && get(fd) == 4294967 && retries(fd) == 127);
   check("TCP_CONNECTIONTIMEOUT past XNU's milliseconds is EINVAL",
         set(fd, 4294968) == darwin::EINVAL_ && get(fd) == 4294967);
-  check("TCP_CONNECTIONTIMEOUT 0 is the default again", set(fd, 0) == 0 && get(fd) == 0);
+  check("TCP_CONNECTIONTIMEOUT 0 is the host's own count again",
+        set(fd, 0) == 0 && get(fd) == 0 && retries(fd) == own);
   check("TCP_CONNECTIONTIMEOUT 2", set(fd, 2) == 0 && get(fd) == 2);
   fcntl(fd, F_SETFL, O_NONBLOCK);
   darwin_in(kAddr, to.sin_port, htonl(INADDR_LOOPBACK));
