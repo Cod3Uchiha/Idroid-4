@@ -48,6 +48,7 @@ EXPECTED_HOST_ORDER = [
     "cellulartest",
     "msgtest",
     "psettest",
+    "kcdatatest",
     "memobjtest",
     "memobjsparsetest",
     "memobjsnapshotpintest",
@@ -58,11 +59,14 @@ EXPECTED_HOST_ORDER = [
     "scalertest",
     "signtest",
     "sigpendingtest",
+    "personatest",
     "semtest",
+    "mutexslottest",
     "sysvsemtest",
     "sysvshmtest",
     "codesigntest",
     "vmforktest",
+    "forklocktest",
     "knownfiletest",
     "sigwaittest",
     "sysctltest",
@@ -77,6 +81,7 @@ EXPECTED_HOST_ORDER = [
     "signalkevtest",
     "keventdeletetest",
     "keventservicetest",
+    "keventwaitingtest",
     "vulkanadapttest",
     "vulkanshimtest",
     "gpuperftest",
@@ -88,6 +93,7 @@ EXPECTED_HOST_ORDER = [
     "avcseektest",
     "avctest",
     "bsdlocktest",
+    "bsdmisctest",
     "carplaytouchtest",
     "videosurfacetest",
     "plainformtest",
@@ -117,6 +123,7 @@ EXPECTED_HOST_ORDER = [
     "displayeventstest",
     "displaygeometrytest",
     "displayreleasetest",
+    "displayrelaytest",
     "keygrabtest",
     "scalertransfertest",
     "clipboardrestoretest",
@@ -126,13 +133,16 @@ EXPECTED_HOST_ORDER = [
     "dirstatstest",
     "methodreplytest",
     "mmaptailtest",
+    "workermasktest",
     "workqueue_pending",
     "sandboxtest",
     "owncontainertest",
     "keventactivetest",
+    "keventvnodetest",
     "fseventsidtest",
     "vmfixedclaimtest",
     "qosnicetest",
+    "pthreadcanceltest",
     "stacklayouttest",
     "workqtest",
     "locktest",
@@ -263,7 +273,7 @@ class HostWrapperTest(unittest.TestCase):
 
     def test_missing_prebuilt_uses_native_fallback(self):
         root, log_path = self.make_workspace()
-        for name in ("memobjsparsetest", "tsdtest", "workqtest"):
+        for name in ("keventwaitingtest", "memobjsparsetest", "tsdtest", "workqtest"):
             (root / "build" / "host" / name).unlink()
         # The workqtest fallback links objects from the caller's temporary directory.
         tmpdir = root / "Build Temp"
