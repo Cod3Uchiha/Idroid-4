@@ -760,23 +760,17 @@ var watchDisabledLabels = []string{
 	"com.apple.osanalytics.osanalyticshelper",
 }
 
-// systemProduct reads ProductName and ProductBuildVersion from SystemVersion.plist.
-func systemProduct(root string) (name, build string) {
-	b, err := os.ReadFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"))
-	if err != nil {
-		return "", ""
-	}
-	var sv struct{ ProductName, ProductBuildVersion string }
-	if _, err := plist.Unmarshal(b, &sv); err != nil {
-		return "", ""
-	}
-	return sv.ProductName, sv.ProductBuildVersion
-}
-
 // productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
 func productName(root string) string {
-	name, _ := systemProduct(root)
-	return name
+	b, err := os.ReadFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"))
+	if err != nil {
+		return ""
+	}
+	var sv struct{ ProductName string }
+	if _, err := plist.Unmarshal(b, &sv); err != nil {
+		return ""
+	}
+	return sv.ProductName
 }
 
 // isWatch says whether the root's firmware is watchOS (SystemVersion.plist's ProductName).
@@ -1076,18 +1070,14 @@ func ownJobs(root string, lds map[string]any) bool {
 	return changed
 }
 
+// Match kernel/identity.cpp: a phone root normally has no identity file.
 // iPadOS also reports iPhone OS, so ProductName alone is insufficient.
 func phoneRoot(root string) bool {
 	switch productName(root) {
 	case "", "iPhone OS", "iOS":
-		return phoneIdentity(root)
 	default:
 		return false
 	}
-}
-
-// Match kernel/identity.cpp: a phone root normally has no identity file.
-func phoneIdentity(root string) bool {
 	b, err := os.ReadFile(filepath.Join(root, "System/Library/Caches/idroid", identityFile))
 	if err != nil {
 		return os.IsNotExist(err)
@@ -1277,8 +1267,16 @@ func jobCmd(args []string) (result error) {
 			packagesErr = errors.Join(packagesErr, fmt.Errorf("optional firmware jobs are still registered: %w", err))
 		}
 	}
-	if err := repairKeychainOwner(*root); err != nil {
-		fmt.Fprintf(os.Stderr, "fwprep: cannot restore iPhone keychain ownership: %v\n", err)
+	// Not worth a boot: what it cannot restore stays as it was. What it did restore goes to
+	// the log, as the only trace of an owner lost.
+	if phoneRoot(*root) {
+		res, err := repairOwners(*root, []verifiedFileSpec{keychainOwnerSpec})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot restore the keychain's owner: %v\n", err)
+		}
+		if res.repaired > 0 {
+			fmt.Fprintf(os.Stderr, "fwprep: restored the owner of %d keychain files\n", res.repaired)
+		}
 	}
 	stageErr := stageSystemApps(*root)
 	launchdDB := filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")
