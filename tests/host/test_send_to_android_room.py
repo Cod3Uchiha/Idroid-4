@@ -45,11 +45,11 @@ STUBS = {
     "android/app/PendingIntent.java": """package android.app;
         public class PendingIntent {
             public static final int FLAG_IMMUTABLE = 1, FLAG_UPDATE_CURRENT = 2;
-            private static final java.util.Map<Integer, PendingIntent> made = new java.util.HashMap<>();
+            private static final java.util.Map<String, PendingIntent> made = new java.util.HashMap<>();
             public android.content.Intent intent;
-            /** As FLAG_UPDATE_CURRENT: the same request code is the same one, with the last intent. */
+            /** As FLAG_UPDATE_CURRENT: the same request code and identifier are the same one, with the last intent. */
             public static PendingIntent getActivity(android.content.Context c, int r, android.content.Intent i, int f) {
-                PendingIntent p = made.computeIfAbsent(r, k -> new PendingIntent()); p.intent = i; return p;
+                PendingIntent p = made.computeIfAbsent(r + " " + i.identifier, k -> new PendingIntent()); p.intent = i; return p;
             }
         }""",
     "android/content/ContentValues.java": """package android.content;
@@ -89,11 +89,12 @@ STUBS = {
         public class Intent {
             public static final String ACTION_VIEW = "view";
             public static final int FLAG_GRANT_READ_URI_PERMISSION = 1, FLAG_ACTIVITY_NEW_TASK = 2;
-            public android.net.Uri uri;
+            public android.net.Uri uri; public String identifier;
             public Intent(String a) {}
             public Intent setDataAndType(android.net.Uri u, String t) { uri = u; return this; }
+            public Intent setIdentifier(String s) { identifier = s; return this; }
             public Intent addFlags(int f) { return this; }
-            public static Intent createChooser(Intent i, CharSequence t) { return i; }
+            public static Intent createChooser(Intent i, CharSequence t) { Intent c = new Intent("chooser"); c.uri = i.uri; return c; }
         }""",
     "android/content/SharedPreferences.java": """package android.content;
         import java.util.*;
@@ -230,6 +231,12 @@ STUBS = {
                 check(ContentResolver.published == 2, "with room again: " + counts());
                 check(NotificationManager.find("string 1", "report.pdf") == null, "it still says that there is no room");
                 check(NotificationManager.shown.size() == 2 && small.open.intent.uri == opens, "one file's notice opens the other");
+                check("Aa.pdf".hashCode() == "BB.pdf".hashCode(), "the names do not collide");
+                file("Send to Android", "Aa.pdf", 1000);
+                file("Send to Android", "BB.pdf", 1000);
+                for (int i = 0; i < 3; i++) look.invoke(it);
+                Notification a = NotificationManager.find("string 3", "Aa.pdf"), b = NotificationManager.find("string 3", "BB.pdf");
+                check(a != null && b != null && a.open.intent.uri != b.open.intent.uri, "one hash: one file's notice opens the other");
                 System.out.println("done");
                 System.exit(0);
             }

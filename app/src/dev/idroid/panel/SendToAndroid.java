@@ -354,6 +354,7 @@ final class SendToAndroid {
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
         notice(f, context.getString(R.string.send_to_android_received),
                 PendingIntent.getActivity(context, f.getPath().hashCode(), Intent.createChooser(view, name)
+                .setIdentifier(f.getPath())  // two paths can have one hash
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
     }
 
