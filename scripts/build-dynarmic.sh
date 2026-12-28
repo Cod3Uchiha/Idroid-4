@@ -30,7 +30,7 @@ if [ ! -d "$SRC" ]; then
   mv "$SRC.part" "$SRC"
 fi
 cmake -S "$SRC" -B "$OUT/obj" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DDYNARMIC_TESTS=OFF -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON -DDYNARMIC_WARNINGS_AS_ERRORS=OFF >/dev/null
+  -DDYNARMIC_TESTS=OFF -DDYNARMIC_FRONTENDS=A64 -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON -DDYNARMIC_WARNINGS_AS_ERRORS=OFF >/dev/null
 cmake --build "$OUT/obj"
 if [ -z "$(find "$OUT/libjit.a" -newer "$OUT/obj/src/dynarmic/libdynarmic.a" 2>/dev/null)" ]; then
   {

@@ -68,5 +68,5 @@ echo; echo "threads, 1000000 atomic operations in all"
 for n in 1 2 4; do echo "native $(./system.x64 threads $n) | jit $(./jitrun system.a64 threads $n)"; done
 echo; echo "waiting threads"
 ./system.x64 idle 400
-for n in 1 100; do ./jitrun --cache 8 system.a64 idle $n; done
+for n in 1 100; do ./jitrun system.a64 idle $n; done
 exit $BAD

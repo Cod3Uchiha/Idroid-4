@@ -11,16 +11,17 @@
 #include <optional>
 #include <array>
 #include <atomic>
+#include <vector>
 
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
-#include "dynarmic/interface/exclusive_monitor.h"
 
 #include "commpage.h"
 #include "lock.h"
 #include "log.h"
 #include "proc.h"
 #include "signals.h"
+#include "simd.h"
 #include "vm.h"
 
 namespace idroid::cpu {
@@ -29,7 +30,6 @@ using Dynarmic::HaltReason;
 
 namespace {
 
-constexpr size_t kCodeCache = 64u << 20;
 constexpr HaltReason kStop = HaltReason::UserDefined1;  // for ikernel: Cpu::stop says what for
 constexpr HaltReason kKick = HaltReason::UserDefined2;
 
@@ -37,6 +37,9 @@ constexpr HaltReason kKick = HaltReason::UserDefined2;
 // forked from: unmapping any other page has no translation to drop.
 constexpr uint64_t kPages = vm::kGuestHiMax / vm::kPage;
 std::atomic<uint64_t> g_translated[kPages / 64 + 1];
+
+bool g_shared;  // the process has the shared cache as every other does
+std::vector<A64::CodeRange> g_shared_ranges;
 
 uint64_t g_pacga_key[2];  // of this boot: every process is a fork of the first
 
@@ -172,15 +175,12 @@ struct Cpu final : A64::UserCallbacks {
     halt(Stop::kCall);
   }
 
-  // One instruction the translator does not know, or knows by name only. The two done here are in
-  // every program's way; what is rare is isa_compat's.
+  // An instruction that neither the translator nor Emulation knows. CASP is done here.
   void InterpreterFallback(uint64_t pc, size_t) override {
     uint32_t insn;
     if (idroid_guest_write(&insn, reinterpret_cast<const void*>(pc), sizeof insn) != 0) return halt(Stop::kInstruction, pc);
     const unsigned rd = insn & 31, rn = insn >> 5 & 31, rm = insn >> 16 & 31;
-    if ((insn & 0xffe0fc00u) == 0x9ac03000u) {
-      set_x(rd, pacga(x(rn), rm == 31 ? jit->GetSP() : jit->GetRegister(rm)));
-    } else if ((insn & 0xbfa07c00u) == 0x08207c00u && !(rm & 1) && !(rd & 1)) {
+    if ((insn & 0xbfa07c00u) == 0x08207c00u && !(rm & 1) && !(rd & 1)) {
       if (!casp(insn, rm, rd, rn == 31 ? jit->GetSP() : jit->GetRegister(rn))) return;
     } else {
       return halt(Stop::kInstruction, pc);
@@ -209,15 +209,32 @@ struct Cpu final : A64::UserCallbacks {
     return r >= 0;
   }
 
+  // ---- instructions on registers alone that the translator does not know ----
+
   // PACGA's code is the processor's own affair: a keyed hash in the upper half of the result, the
   // same wherever the same two values are signed. Libraries check their own data with it.
-  static uint64_t pacga(uint64_t value, uint64_t modifier) {
+  static void pacga(A64::EmulationState& s, uint32_t insn, const void*) {
     const auto mix = [](uint64_t a, uint64_t b) {
       const auto wide = static_cast<unsigned __int128>(a) * b;
       return static_cast<uint64_t>(wide) ^ static_cast<uint64_t>(wide >> 64);
     };
+    const unsigned d = insn & 31, n = insn >> 5 & 31, m = insn >> 16 & 31;
+    const uint64_t value = n == 31 ? 0 : s.x[n], modifier = m == 31 ? s.sp : s.x[m];
     const uint64_t h = mix(value ^ g_pacga_key[0], modifier ^ g_pacga_key[1]);
-    return mix(h ^ g_pacga_key[0], value + 0x9e3779b97f4a7c15ull) & 0xffffffff00000000ull;
+    if (d != 31) s.x[d] = mix(h ^ g_pacga_key[0], value + 0x9e3779b97f4a7c15ull) & 0xffffffff00000000ull;
+  }
+
+  static void vectors(A64::EmulationState& s, uint32_t insn, const void* what) {
+    simd::State state{s.x, reinterpret_cast<uint64_t(*)[2]>(s.v), s.fpcr, s.nzcv};
+    reinterpret_cast<simd::Instruction>(what)(state, insn);
+    s.nzcv = state.nzcv;
+    s.fpsr = state.fpsr;
+  }
+
+  A64::Emulator Emulation(uint32_t insn) override {
+    if ((insn & 0xffe0fc00u) == 0x9ac03000u) return {pacga, nullptr};
+    if (const auto what = simd::find(insn)) return {vectors, reinterpret_cast<const void*>(what)};
+    return {};
   }
 
   void ExceptionRaised(uint64_t pc, A64::Exception e) override {
@@ -283,15 +300,11 @@ struct Cpu final : A64::UserCallbacks {
 
 namespace {
 
-// Not used to tell anything (exclusives compare values: Unsafe_IgnoreGlobalMonitor), but asked for.
-constexpr size_t kMaxCpus = 4096;
-Dynarmic::ExclusiveMonitor* g_monitor;
-
 // Every translator of the process, also of threads that ended and whose block waits for the next.
-// The index is the translator's processor_id. Slots at g_ncpus and beyond were never used.
+constexpr size_t kMaxCpus = 4096;
 Lock g_cpus_lock;
 Cpu* g_cpus[kMaxCpus];
-size_t g_ncpus;
+size_t g_ncpus;  // slots from here on were never used
 
 bool known(const Cpu* c) {
   Hold hold(g_cpus_lock);
@@ -300,23 +313,13 @@ bool known(const Cpu* c) {
   return false;
 }
 
-Cpu* make(ThreadHost* th) {
-  auto* c = new Cpu;
-  Hold hold(g_cpus_lock);
-  size_t id = 0;
-  while (id < g_ncpus && g_cpus[id]) ++id;
-  if (id == kMaxCpus) fatal("more than %zu guest threads", kMaxCpus);
+// What every thread's has: translated code is not of one thread, nor of one process.
+A64::UserConfig config(Cpu* c) {
   A64::UserConfig conf;
   conf.callbacks = c;
-  conf.processor_id = id;
-  conf.global_monitor = g_monitor;
-  conf.tpidrro_el0 = &th->tsd;
-  conf.tpidr_el0 = &th->cpu_register;
   conf.fastmem_pointer = 0;
   conf.fastmem_address_space_bits = 64;
   conf.fastmem_exclusive_access = true;
-  conf.recompile_on_fastmem_failure = false;
-  conf.recompile_on_exclusive_fastmem_failure = false;
   conf.optimizations = Dynarmic::all_safe_optimizations | Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
   conf.unsafe_optimizations = true;
   conf.check_halt_on_memory_access = true;  // a fault finds every register as it was
@@ -324,7 +327,18 @@ Cpu* make(ThreadHost* th) {
   conf.enable_cycle_counting = false;
   conf.wall_clock_cntpct = true;
   conf.cntfrq_el0 = static_cast<uint32_t>(commpage::frequency());
-  conf.code_cache_size = kCodeCache;
+  return conf;
+}
+
+Cpu* make(ThreadHost* th) {
+  auto* c = new Cpu;
+  Hold hold(g_cpus_lock);
+  size_t id = 0;
+  while (id < g_ncpus && g_cpus[id]) ++id;
+  if (id == kMaxCpus) fatal("more than %zu guest threads", kMaxCpus);
+  auto conf = config(c);
+  conf.tpidrro_el0 = &th->tsd;
+  conf.tpidr_el0 = &th->cpu_register;
   c->jit = std::make_unique<A64::Jit>(conf);
   g_cpus[id] = c;
   if (id == g_ncpus) ++g_ncpus;
@@ -334,9 +348,9 @@ Cpu* make(ThreadHost* th) {
 }  // namespace
 
 void init() {
-  A64::Jit::SetEmbedderHandlesFaults();
+  // (The table of functions is all that is taken of the callbacks here.)
+  A64::Jit::Prepare(config(new Cpu));
   if (getrandom(g_pacga_key, sizeof g_pacga_key, 0) != sizeof g_pacga_key) fatal("getrandom: errno %d", errno);
-  g_monitor = new Dynarmic::ExclusiveMonitor(kMaxCpus);
 }
 
 void attach(ThreadHost* th) {
@@ -413,7 +427,7 @@ bool running() {
 bool handle_fault(uint64_t* pc, uint64_t* sp) {
   if (!running()) return false;
   uint64_t ret;
-  if (!self_thread()->cpu->jit->HandleFault(pc, &ret)) return false;
+  if (!A64::Jit::HandleFault(pc, &ret)) return false;
   *sp -= 8;
   memcpy(reinterpret_cast<void*>(*sp), &ret, 8);
   return true;
@@ -421,19 +435,41 @@ bool handle_fault(uint64_t* pc, uint64_t* sp) {
 
 void invalidate(uint64_t addr, uint64_t len) {
   const uint64_t hi = addr + len < addr || addr + len > vm::kGuestHiMax ? vm::kGuestHiMax : addr + len;
-  if (addr >= hi || !any_translated(addr, hi)) return;
-  Hold hold(g_cpus_lock);
-  for (size_t i = 0; i < g_ncpus; ++i)
-    if (g_cpus[i]) g_cpus[i]->jit->InvalidateCacheRange(addr, hi - addr);
+  if (addr < hi && any_translated(addr, hi)) A64::Jit::InvalidateCacheRange(addr, hi - addr);
 }
 
-void before_fork() { g_cpus_lock.lock(); }
+void reset() {
+  if (g_shared) A64::Jit::SetShared({});
+  else A64::Jit::ClearCache();
+  g_shared = false;
+}
+
+void share(const vm::Range* ranges, int n, const uint64_t* varying, int nvarying) {
+  for (int i = 0; i < nvarying; ++i) A64::Jit::SetVarying(varying[i]);
+  std::vector<A64::CodeRange> code;
+  for (int i = 0; i < n; ++i) code.push_back({ranges[i].lo, ranges[i].hi});
+  g_shared_ranges = code;
+  g_shared = true;
+  A64::Jit::SetShared(std::move(code));
+}
+
+void changes(uint64_t addr, uint64_t len) {
+  if (!g_shared) return;
+  for (const auto& r : g_shared_ranges)
+    if (addr < r.end && r.begin < addr + len) return reset();
+}
+
+void before_fork() {
+  g_cpus_lock.lock();
+  A64::Jit::BeforeFork();
+}
 
 void after_fork(bool child) {
+  Cpu* const own = self_thread() ? self_thread()->cpu : nullptr;
+  A64::Jit::AfterFork(child, own ? own->jit.get() : nullptr);
   if (child) {
-    // The other threads are not here, and theirs may have been in the middle of a translation.
-    // Their memory is the parent's until written, and is not given back.
-    Cpu* const own = self_thread() ? self_thread()->cpu : nullptr;
+    // The other threads are not here. Their memory is the parent's until written, and is not given
+    // back.
     for (size_t i = 0; i < g_ncpus; ++i)
       if (g_cpus[i] != own) g_cpus[i] = nullptr;
   }

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "codesign_parse.h"
+#include "cpu.h"
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "gpu.h"
@@ -438,21 +439,21 @@ void make_dynamic_region(const char* guest_dir) {
 // file (codePatches in tools/fwprep/cache.go) get their first instructions back, in this
 // process's copy of the pages. A word that is neither the patch's nor the original's is
 // another cache: left alone.
+constexpr struct { uint64_t addr; uint32_t patched, original; } kCompositorWords[] = {
+    {0x184301BB4, 0x140DBE09, 0xD503237F},  // AccelServer::renderer: b sw_renderer / pacibsp
+    {0x1846BA540, 0xD2800000, 0xD503237F},  // CAMetalContextCreate: mov x0, #0 / pacibsp
+    {0x1846BA544, 0xD65F03C0, 0xA9BE4FF4},  //   ret / stp x20, x19, [sp, #-0x20]!
+};
+
 void restore_metal_compositor() {
-  struct Word { uint64_t addr; uint32_t patched, original; };
-  static const Word kWords[] = {
-      {0x184301BB4, 0x140DBE09, 0xD503237F},  // AccelServer::renderer: b sw_renderer / pacibsp
-      {0x1846BA540, 0xD2800000, 0xD503237F},  // CAMetalContextCreate: mov x0, #0 / pacibsp
-      {0x1846BA544, 0xD65F03C0, 0xA9BE4FF4},  //   ret / stp x20, x19, [sp, #-0x20]!
-  };
-  for (const Word& w : kWords) {
+  for (const auto& w : kCompositorWords) {
     auto* p = reinterpret_cast<uint32_t*>(w.addr);
     if (!vm::range_in_guest(w.addr, 4) || (*p != w.patched && *p != w.original)) {
       logf("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
       return;
     }
   }
-  for (const Word& w : kWords)
+  for (const auto& w : kCompositorWords)
     if (*reinterpret_cast<uint32_t*>(w.addr) != w.original && !vm::write_code(w.addr, &w.original, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)w.addr, strerror(errno));
 }
@@ -470,21 +471,25 @@ void restore_metal_compositor() {
 // for a phone process without Metal, idroid-cpu-apps supplies app fallbacks. idroid-always is
 // for what a system needs with a GPU too (HEVC has no encoder: a wallpaper is saved as PNG).
 // Their terminators keep a short read from installing a partial overlay.
-void apply_cache_words(const char* host_dir, const char* file) {
+struct CacheWord { uint64_t addr; uint32_t word; };
+constexpr int kMaxCacheWords = 64;
+
+// How many of the file's words, 0 where there is none to use.
+int read_cache_words(const char* host_dir, const char* file, CacheWord (&words)[kMaxCacheWords]) {
   char p[path::kMax];
   snprintf(p, sizeof p, "%s/%s", host_dir, file);
   int fd = open(p, O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     if (errno != ENOENT) logf("ikernel: cannot open %s", p);
-    return;
+    return 0;
   }
   char text[4096];
   ssize_t n = read(fd, text, sizeof text - 1);
   close(fd);
-  if (n < 38 || n == sizeof(text) - 1 || memchr(text, 0, n)) return;
+  if (n < 38 || n == sizeof(text) - 1 || memchr(text, 0, n)) return 0;
   if (strcmp(file, "idroid-cpu") == 0 || strcmp(file, "idroid-cpu-apps") == 0 ||
       strcmp(file, "idroid-always") == 0) {
-    if (memcmp(text + n - 4, "end\n", 4) != 0) return;
+    if (memcmp(text + n - 4, "end\n", 4) != 0) return 0;
     n -= 4;
   }
   text[n] = 0;
@@ -498,32 +503,52 @@ void apply_cache_words(const char* host_dir, const char* file) {
   uuid[38] = 0;
   if (strncmp(text, uuid, 38) != 0) {
     logf("ikernel: %s is another cache's: ignored", p);
-    return;
+    return 0;
   }
-  struct Word { uint64_t addr; uint32_t word; };
-  Word words[64];
   int count = 0;
   for (char* line = text + 38; *line;) {
-    if (count == 64) return;
+    if (count == kMaxCacheWords) return 0;
     char* end;
     uint64_t addr = strtoull(line, &end, 16);
-    if (end == line || *end != ' ') return;
+    if (end == line || *end != ' ') return 0;
     char* word = end + 1;
     uint64_t w = strtoull(word, &end, 16);
-    if (end == word || (*end != '\n' && *end != 0) || w > 0xFFFFFFFFull) return;
+    if (end == word || (*end != '\n' && *end != 0) || w > 0xFFFFFFFFull) return 0;
     if (!vm::range_in_guest(addr, 4) || (addr & 3)) {
       logf("ikernel: %s names %#llx, which is not the cache's code: nothing restored", p,
            (unsigned long long)addr);
-      return;
+      return 0;
     }
     words[count++] = {addr, static_cast<uint32_t>(w)};
     line = *end ? end + 1 : end;
   }
+  return count;
+}
+
+void apply_cache_words(const char* host_dir, const char* file) {
+  CacheWord words[kMaxCacheWords];
+  const int count = read_cache_words(host_dir, file, words);
+  if (!count) return;
   for (int i = 0; i < count; i++)
     if (*reinterpret_cast<uint32_t*>(words[i].addr) != words[i].word &&
         !vm::write_code(words[i].addr, &words[i].word, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)words[i].addr, strerror(errno));
-  logf("ikernel: %d cache words applied (%s)", count, p);
+  logf("ikernel: %d cache words applied (%s/%s)", count, host_dir, file);
+}
+
+// Tells the processor which code of the cache is everybody's: all of it, but for the pages that a
+// process may have changed above, whether this one did or not.
+void share_cache_code(const char* host_dir) {
+  static std::vector<uint64_t> varying;  // (kept over a fork and an exec: there is one cache)
+  if (varying.empty()) {
+    for (const auto& w : kCompositorWords) varying.push_back(w.addr);
+    for (const char* file : {"idroid-restore", "idroid-restore-apps", "idroid-cpu", "idroid-always", "idroid-cpu-apps"}) {
+      CacheWord words[kMaxCacheWords];
+      const int count = read_cache_words(host_dir, file, words);
+      for (int i = 0; i < count; i++) varying.push_back(words[i].addr);
+    }
+  }
+  cpu::share(g_exec_maps, g_nexec_maps, varying.data(), static_cast<int>(varying.size()));
 }
 
 }  // namespace
@@ -672,6 +697,7 @@ void map_shared_cache(const char* guest_dir) {
       build_cache_index();
     }
   }
+  share_cache_code(host);
   ILOG(kLoad, "shared cache base %#llx size %#llx dyld %#llx entry %#llx (ro %d ranges, wr %d maps/%d files)",
        (unsigned long long)g_cache.base, (unsigned long long)g_cache.size,
        (unsigned long long)g_cache.dyld_mh, (unsigned long long)g_cache.dyld_entry,
@@ -698,6 +724,7 @@ void reset_and_map_shared_cache(const char* guest_dir) {
       }
       close(fd);
     }
+    share_cache_code("");  // (what varies was found by whoever mapped it)
     ILOG(kLoad, "shared cache reused (%d ro ranges kept, %d wr maps from %d files)",
          g_nro_ranges, g_nwr_maps, g_nwr_files);
     return;

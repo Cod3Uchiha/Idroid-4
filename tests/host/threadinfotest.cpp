@@ -418,10 +418,6 @@ namespace isa {
 bool emulate(GuestContext*, uint32_t) { return false; }
 }  // namespace isa
 
-namespace isa_compat {
-void note_copy(uint64_t, uint64_t, uint64_t) {}
-}  // namespace isa_compat
-
 namespace commpage {
 uint64_t absolute_time() { return 0; }
 }  // namespace commpage

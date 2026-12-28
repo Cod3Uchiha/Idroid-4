@@ -2,7 +2,7 @@
 
 // The guest's processor: arm64 code translated to the host's by dynarmic. Guest memory is this
 // process's own at the same addresses, so translated code reads and writes it directly. Each
-// guest thread is a host thread with a translator of its own, which stops for a system call, a
+// guest thread is a host thread that runs translated code until it stops for a system call, a
 // fault, an instruction it does not know and a kick; the thread's registers are then in
 // ThreadHost::fast_uc, ikernel does its work, and the translator goes on from there.
 #pragma once
@@ -12,6 +12,9 @@
 
 namespace idroid {
 struct ThreadHost;
+namespace vm {
+struct Range;
+}
 }
 
 namespace idroid::cpu {
@@ -42,6 +45,17 @@ bool running();
 // The guest code at [addr, addr + len) changed or went away: no thread of the process goes on with
 // its translation.
 void invalidate(uint64_t addr, uint64_t len);
+
+// The process has none of the guest code it had (an exec), or not what others have of it.
+void reset();
+
+// Translations are the process's, but those of the shared cache's code are one for all processes
+// that have the cache: 100 processes would make 100 copies otherwise, each for itself. share says
+// that this process has it, in `ranges`; the pages of the addresses in `varying` are not the same
+// in every process, and are left out. changes says that the process is about to have its own copy
+// of some of it, which ends it for this process.
+void share(const vm::Range* ranges, int n, const uint64_t* varying, int nvarying);
+void changes(uint64_t addr, uint64_t len);
 
 void before_fork();
 void after_fork(bool child);

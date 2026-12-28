@@ -594,6 +594,17 @@ func makeDisk(root, ikernel string) error {
 	if err := os.MkdirAll(scratch, 0o755); err != nil {
 		return err
 	}
+	// The command's directory is another: a path relative to this one's would not be found there.
+	ikernel, err = filepath.Abs(ikernel)
+	if err != nil {
+		return err
+	}
+	if root, err = filepath.Abs(root); err != nil {
+		return err
+	}
+	if scratch, err = filepath.Abs(scratch); err != nil {
+		return err
+	}
 	cmd := exec.Command(ikernel, "--root", root, "--scratch", scratch, "--panel-port", "0",
 		"/sbin/newfs_apfs", "-C", "-v", "System", "/dev/disk0s1")
 	cmd.Dir = filepath.Dir(root)

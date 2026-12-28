@@ -205,7 +205,7 @@ void reserve_all() {
 
 void reset() {
   memobj::reset_local();
-  cpu::invalidate(kGuestLo, g_guest_hi - kGuestLo);
+  cpu::reset();
   mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
@@ -222,10 +222,10 @@ void reset() {
 
 void reset_keeping(const Range* kept, int nkept) {
   memobj::reset_local();
+  cpu::reset();
   uint64_t cur = kGuestLo;
   for (int i = 0; i < nkept; ++i) {
     if (kept[i].lo > cur) {
-      cpu::invalidate(cur, kept[i].lo - cur);
       if (any_used(cur, kept[i].lo)) {
         mmap(reinterpret_cast<void*>(cur), kept[i].lo - cur, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
@@ -235,7 +235,6 @@ void reset_keeping(const Range* kept, int nkept) {
     if (kept[i].hi > cur) cur = kept[i].hi;
   }
   if (cur < g_guest_hi) {
-    cpu::invalidate(cur, g_guest_hi - cur);
     if (any_used(cur, g_guest_hi)) {
       mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
@@ -263,7 +262,9 @@ void set_ro_cache_ranges(const Range* ranges, int nranges) {
 }
 
 void note_ro_cache_write(uint64_t addr, uint64_t len) {
-  if (overlaps_ro_cache(addr, len)) g_ro_dirty.store(true, std::memory_order_relaxed);
+  if (!overlaps_ro_cache(addr, len)) return;
+  g_ro_dirty.store(true, std::memory_order_relaxed);
+  cpu::changes(addr, len);
 }
 
 bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }

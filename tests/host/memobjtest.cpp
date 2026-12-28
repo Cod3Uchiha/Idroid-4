@@ -33,7 +33,6 @@
 #include <vector>
 
 #include "../../kernel/ipc.h"
-#include "../../kernel/isa_compat.h"
 #include "../../kernel/log.h"
 #include "../../kernel/maps_reader.h"
 #include "../../kernel/memobj.h"

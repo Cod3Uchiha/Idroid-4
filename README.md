@@ -6,15 +6,16 @@ it on arm64 Android phones, where the processor executes iOS code directly; here
 translator turns that code into x86-64 code, and `ikernel`, a program standing in for Apple's
 XNU kernel, answers its system calls.
 
-> **Work in progress.** It does not run iOS yet. This repository contains no Apple software.
+> **Work in progress.** iOS boots to the Home Screen and opens an app, slowly, on x86-64 Linux; WSL2
+> and Windows have not been tried. This repository contains no Apple software.
 
 | Stage | What | State |
 | --- | --- | --- |
 | 0 | Measure whether translating the code is feasible ([spikes/jit](spikes/jit/README.md)) | done |
 | 1 | `ikernel` as an x86-64 Linux program with the translator inside | done |
-| 2 | The first iOS programs run | next |
-| 3 | iOS boots to the Home Screen, drawn by the processor | |
-| 4 | Translated code kept on disk, speed | |
+| 2 | The first iOS programs run | done |
+| 3 | iOS boots to the Home Screen, drawn by the processor | works on a Linux machine; WSL2 to be tried |
+| 4 | Translated code kept on disk, speed | next |
 | 5 | A Windows program: screen, touch, pen, keyboard, sound | |
 | 6 | Drawing by the graphics processor | |
 

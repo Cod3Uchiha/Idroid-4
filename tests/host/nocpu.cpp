@@ -14,5 +14,8 @@ namespace cpu {
 [[gnu::weak]] void discard(ThreadHost*) {}
 [[gnu::weak]] void kick(ThreadHost*) {}
 [[gnu::weak]] void invalidate(uint64_t, uint64_t) {}
+[[gnu::weak]] void reset() {}
+[[gnu::weak]] void share(const vm::Range*, int, const uint64_t*, int) {}
+[[gnu::weak]] void changes(uint64_t, uint64_t) {}
 }  // namespace cpu
 }  // namespace idroid

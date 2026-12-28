@@ -22,6 +22,10 @@ Go on, with one change of order: **sharing translated code has to come before th
 boot**, not after it. Speed is sufficient to continue. Memory and start-up cost, with
 dynarmic's one translator per thread, are not.
 
+That change has since been made: `ikernel` runs iOS with one translation for all threads, and one of
+the shared cache's code for all processes ([docs/architecture.md](../../docs/architecture.md)). What
+follows is what was measured before it, except for the list of what is missing.
+
 ## Results
 
 Xeon at 2.30 GHz (a cloud machine, 4 virtual processors), AVX-512 off, translator against the
@@ -73,11 +77,8 @@ themselves.
 
 ## What is missing
 
-- **Instructions**, listed as `TODO` by `run.sh check`: half-precision floating point, `FMLAL`,
-  `SQRDMLAH`, `FJCVTZS`, `SETF8`, `FRINT32Z`, int8 and bfloat16 matrices. `kernel/isa_compat.cpp`
-  already does some of these in software.
-- **Faults in the added atomics.** An atomic on an unmapped page ends the process; it has to
-  become a guest fault.
+- **bfloat16** instructions, listed as `TODO` by `run.sh check`. The others that were missing are in
+  `kernel/simd.cpp`, which `jitrun` uses too.
 - **`memcpy`** and other hot library routines, better replaced by the host's than translated.
 - **Signals into guest code**, code that changes while it runs (JavaScript), and x18.
 

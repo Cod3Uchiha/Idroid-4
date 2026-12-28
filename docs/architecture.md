@@ -11,8 +11,8 @@ iDows is forked; where a section speaks of a phone or its app, that part is not 
   traps, Mach IPC (ports, rights, messages, port sets, MIG requests to kernel objects),
   `kqueue`/`kevent`, the pthread workqueue, and IOKit.
 - **The guest's arm64 code is translated** by dynarmic (`third_party/dynarmic/` holds the change
-  to it, `scripts/build-dynarmic.sh` builds it). `kernel/cpu.cpp` gives each guest thread, a host
-  thread, a translator of its own. Guest memory is the process's own at the same addresses, so
+  to it, `scripts/build-dynarmic.sh` builds it). `kernel/cpu.cpp` runs each guest thread, a host
+  thread, in it. Guest memory is the process's own at the same addresses, so
   translated code reads and writes it directly. The translator stops for a system call, a fault,
   an instruction it does not know and a kick (`cpu::kick`: a signal, `thread_suspend`, the end
   of the process); the thread's registers are then in `ThreadHost::fast_uc`, `ikernel` does its
@@ -21,11 +21,17 @@ iDows is forked; where a section speaks of a phone or its app, that part is not 
   `SIGSEGV` handler, which first makes ready what the guest's access may have (a copy on write,
   another process's memory) and otherwise has the access done again in a way that reports it, so
   that the guest's signal carries the instruction's address and the registers as they were.
+- **Translated code is shared.** A process's threads have one translation of each block. What is
+  code of the shared cache is translated once for all processes, whichever needs it first
+  (`cpu::share`), in memory that every process has at the same address; a process that writes to
+  its own copy of a page of the cache leaves this for translations of its own (`cpu::changes`).
+  Without it a hundred processes with a thousand threads need more than 13 GB for translations.
 - **Translated code is dropped** (`cpu::invalidate`) where its memory is unmapped, loses
   `PROT_EXEC`, is replaced or is written by `ikernel`, and by the guest's own `ic ivau`.
 - **What the guest's processor can do** is one table, `kernel/guest_hwcap.h`: what the commpage
-  and `hw.optional` answer. A few instructions dynarmic lacks are done in
-  `kernel/isa_compat.cpp`. Pointer authentication signs and checks nothing: signed pointers are
+  and `hw.optional` answer. What dynarmic lacks and iOS uses, half-precision
+  arithmetic most of all, is done by functions that translated code calls (`kernel/simd.cpp`,
+  which `spikes/jit/run.sh check` compares with QEMU). Pointer authentication signs and checks nothing: signed pointers are
   plain pointers.
 - **Each iOS process is a Linux process**, created by `fork`. The kernel state shared across
   processes (ports, messages, the process table, IOSurfaces, memory entries) lives in a
@@ -343,7 +349,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | Path | What |
 | --- | --- |
 | `kernel/` | `ikernel` (C++20, static, x86-64 Linux) |
-| `kernel/cpu.cpp` | the guest's processor: a translator per thread, faults and kicks in translated code, dropping translations |
+| `kernel/cpu.cpp` | the guest's processor: the translator, faults and kicks in translated code, sharing and dropping translations |
 | `kernel/entry.S`, `signals.cpp` | guest memory accesses of `ikernel`'s own that may fault; host signals and the guest's, exceptions; where a suspended thread, or a whole process `pid_suspend` holds, stands still |
 | `kernel/loader.cpp`, `commpage.cpp` | shared cache, `dyld`, executable, initial stack, commpages |
 | `kernel/trap.cpp`, `bsd*.cpp`, `mach.cpp` | trap dispatch; BSD calls, `sysctl`, `proc_info`; Mach traps |
@@ -353,7 +359,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `kernel/threads.cpp`, `kevent.cpp` | pthreads, the workqueue, semaphores; `kqueue`, `kevent`, workloops |
 | `kernel/proc.cpp`, `shm.cpp`, `vm.cpp`, `memobj.cpp` | processes; the shared arena and its locks; the guest address space; memory entries |
 | `kernel/iokit.cpp`, `iosurface.cpp`, `hostlink.cpp` | IOKit registry and user clients (framebuffer, HID, keybag); IOSurface; the panel link and the audio link |
-| `kernel/isa_compat.cpp`, `codesign.cpp`, `gpu.cpp` | instructions the translator lacks; code-signing stubs; GPU IOKit transport |
+| `kernel/simd.cpp`, `codesign.cpp`, `gpu.cpp` | instructions the translator lacks; code-signing stubs; GPU IOKit transport |
 | `third_party/dynarmic/` | the change to dynarmic, kept with `scripts/build-dynarmic.sh save` |
 | `kernel/gen/` | trap and MIG routine names, generated from XNU's tables (`tools/gen_*_names.py`) |
 | `fw/` | `isa_census.py` (which instructions the firmware's cache uses) |

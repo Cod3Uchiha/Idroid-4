@@ -13,7 +13,7 @@ SRC=$OUT/src
 
 ../../scripts/build-dynarmic.sh
 D=$HERE/../../build/dynarmic
-g++ -std=c++20 -O2 -Wall -Wextra -mcx16 -I"$D/src/src/dynarmic/.." jitrun.cpp -o "$OUT/jitrun" "$D/libjit.a" -pthread
+g++ -std=c++20 -O2 -Wall -Wextra -mcx16 -I"$D/src/src/dynarmic/.." -march=x86-64-v3 jitrun.cpp ../../kernel/simd.cpp -o "$OUT/jitrun" "$D/libjit.a" -pthread
 
 if [ ! -d "$SRC/lua" ]; then
   git -c advice.detachedHead=false clone -q --depth 1 -b v5.4.7 https://github.com/lua/lua "$SRC/lua"

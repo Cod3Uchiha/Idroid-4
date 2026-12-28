@@ -35,7 +35,6 @@
 #include "ipc.h"
 #include "kcdata.h"
 #include "home_cores.h"
-#include "isa_compat.h"
 #include "kevent.h"
 #include "launch_boost.h"
 #include "loader.h"
@@ -1874,7 +1873,7 @@ void guest_fault(ThreadHost* th, GuestContext* uc, const siginfo_t& si) {
   const int sig = si.si_signo;
   const char* why = "fault";
   if (sig == SIGILL) {
-    if (isa_compat::emulate(th, uc) || emulate_sysreg(uc)) return;
+    if (emulate_sysreg(uc)) return;
     why = "illegal instruction";
   } else if (sig == SIGTRAP) {
     if (probe_hit(uc)) return;

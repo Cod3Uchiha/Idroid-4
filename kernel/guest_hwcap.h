@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // What the guest's processor can do: the instructions the translator knows (cpu.h), whatever the
-// host is. Those done one at a time in software (isa_compat.cpp) are left out, so that programs
+// host is. Those done in software (simd.h) are left out, so that programs
 // that ask take their other path.
 #pragma once
 #include <cstdint>

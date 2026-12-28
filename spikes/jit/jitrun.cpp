@@ -2,16 +2,17 @@
 
 // Runs a static arm64 Linux program on an x86-64 Linux host through dynarmic, the way an
 // x86-64 ikernel would run iOS code: guest memory is the process's own at the same addresses,
-// each guest thread is a host thread with a translator of its own, and `svc` is a direct call
+// each guest thread is a host thread, and `svc` is a direct call
 // into this program. Linux programs stand in for iOS ones, which need the firmware.
 //
-//   jitrun [--stats] [--precise] [--tbi] [--cache MIB] PROGRAM [ARG...]
+//   jitrun [--stats] [--precise] [--tbi] PROGRAM [ARG...]
 //
 // --precise  keeps the guest's registers exact at every memory access, as reporting a fault
 //            to the guest needs
 // --tbi      ignores the top byte of an address, as arm64 does
 #include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,11 +31,14 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <thread>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
 #include "dynarmic/interface/exclusive_monitor.h"
+
+#include "../../kernel/simd.h"
 
 namespace A64 = Dynarmic::A64;
 using Dynarmic::HaltReason;
@@ -42,8 +46,7 @@ using Dynarmic::HaltReason;
 namespace {
 
 bool g_stats, g_precise, g_tbi;
-size_t g_cache = 64 << 20;
-std::atomic<uint64_t> g_code, g_insns, g_threads, g_fallbacks, g_svcs;
+std::atomic<uint64_t> g_insns, g_threads, g_fallbacks, g_svcs;
 std::atomic<int> g_ids;
 constexpr int kMaxThreads = 4096;
 Dynarmic::ExclusiveMonitor g_monitor{kMaxThreads};
@@ -67,6 +70,19 @@ uint64_t rss_kib() {
     fclose(f);
   }
   return static_cast<uint64_t>(rss) * 4;
+}
+
+// A guest memory access that faulted goes on in its slow way, a callback.
+void on_fault(int, siginfo_t*, void* context) {
+  greg_t* const regs = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
+  uint64_t pc = static_cast<uint64_t>(regs[REG_RIP]), ret;
+  if (!A64::Jit::HandleFault(&pc, &ret)) {
+    signal(SIGSEGV, SIG_DFL);
+    return;
+  }
+  regs[REG_RSP] -= 8;
+  store(static_cast<uint64_t>(regs[REG_RSP]), ret);
+  regs[REG_RIP] = static_cast<greg_t>(pc);
 }
 
 // linux/arm64's struct stat, whose layout is not x86-64's.
@@ -136,7 +152,18 @@ struct Guest final : A64::UserCallbacks {
     return load<uint32_t>(a);
   }
 
-  // What the translator does not know. CASP and PACGA stand for the rare instructions an
+  static void vectors(A64::EmulationState& s, uint32_t insn, const void* what) {
+    idroid::simd::State state{s.x, reinterpret_cast<uint64_t(*)[2]>(s.v), s.fpcr, s.nzcv};
+    reinterpret_cast<idroid::simd::Instruction>(what)(state, insn);
+    s.nzcv = state.nzcv;
+    s.fpsr = state.fpsr;
+  }
+  A64::Emulator Emulation(uint32_t insn) override {
+    if (const auto what = idroid::simd::find(insn)) return {vectors, reinterpret_cast<const void*>(what)};
+    return {};
+  }
+
+  // What neither the translator nor ikernel's kernel/simd.h knows. CASP and PACGA stand for the rare instructions an
   // x86-64 ikernel would answer in software; the rest is reported as not supported.
   void InterpreterFallback(uint64_t pc, size_t) override {
     g_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -204,7 +231,6 @@ struct Guest final : A64::UserCallbacks {
     c.check_halt_on_memory_access = g_precise;
     c.recompile_on_fastmem_failure = false;
     c.define_unpredictable_behaviour = true;
-    c.code_cache_size = g_cache;
     jit = std::make_unique<A64::Jit>(c);
     g_threads.fetch_add(1);
   }
@@ -218,7 +244,7 @@ struct Guest final : A64::UserCallbacks {
         _exit(139);
       }
     }
-    g_code.fetch_add(jit->CodeSize()), g_insns.fetch_add(insns);
+    g_insns.fetch_add(insns);
     return status;
   }
 
@@ -230,14 +256,16 @@ void report() {
   if (!g_stats) return;
   fprintf(stderr, "stats: threads %llu, translated %llu KiB to %llu KiB, fallbacks %llu, svc %llu, rss %llu MiB\n",
           (unsigned long long)g_threads.load(), (unsigned long long)g_insns.load() * 4 >> 10,
-          (unsigned long long)g_code.load() >> 10,
+          (unsigned long long)A64::Jit::Stats().private_bytes >> 10,
           (unsigned long long)g_fallbacks.load(), (unsigned long long)g_svcs.load(),
           (unsigned long long)rss_kib() >> 10);
 }
 
 long Guest::spawn(uint64_t flags, uint64_t sp, uint64_t ptid, uint64_t tls, uint64_t ctid) {
   if (!(flags & CLONE_VM) || (flags & CLONE_VFORK)) {  // the child goes on in the same translation
+    A64::Jit::BeforeFork();
     const pid_t pid = fork();
+    A64::Jit::AfterFork(pid == 0, jit.get());
     if (pid == 0) {
       if (sp) jit->SetSP(sp);
       if (flags & CLONE_CHILD_SETTID) store<int>(ctid, static_cast<int>(getpid()));
@@ -312,7 +340,7 @@ void Guest::CallSVC(uint32_t) {
     case 93: case 94:
       status = static_cast<int>(a[0]);
       if (nr == 94) {
-        g_code.fetch_add(jit->CodeSize()), g_insns.fetch_add(insns);
+        g_insns.fetch_add(insns);
         report();
         _exit(status);
       }
@@ -389,10 +417,9 @@ int main(int argc, char** argv) {
     if (o == "--stats") g_stats = true;
     else if (o == "--precise") g_precise = true;
     else if (o == "--tbi") g_tbi = true;
-    else if (o == "--cache" && i + 1 < argc) g_cache = strtoull(argv[++i], nullptr, 0) << 20;
     else return fprintf(stderr, "unknown option %s\n", argv[i]), 2;
   }
-  if (i >= argc) return fprintf(stderr, "usage: jitrun [--stats] [--precise] [--tbi] [--cache MIB] PROGRAM [ARG...]\n"), 2;
+  if (i >= argc) return fprintf(stderr, "usage: jitrun [--stats] [--precise] [--tbi] PROGRAM [ARG...]\n"), 2;
 
   Elf64_Ehdr eh;
   uint64_t phdr = 0;
@@ -415,6 +442,11 @@ int main(int argc, char** argv) {
   *w++ = 0;
   *w++ = 0;
   memcpy(w, aux, sizeof aux);
+
+  struct sigaction action {};
+  action.sa_sigaction = on_fault;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigaction(SIGSEGV, &action, nullptr);
 
   auto* g = new Guest;
   g->start();

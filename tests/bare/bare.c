@@ -321,6 +321,43 @@ static void code(void) {
   same((u64)status & 0x7f, 11, "code that is gone faults");
 }
 
+// What the translator leaves to kernel/simd.cpp. The answers are the architecture's.
+static u64 vectors(u32 which, u64 a, u64 b, u64 acc) {
+  u64 r = 0;
+#define DO(n, text)                                                                                     \
+  case n:                                                                                               \
+    asm volatile("fmov d0, %1\n fmov d1, %2\n fmov d2, %3\n " text "\n fmov %0, d0" : "=r"(r)           \
+                 : "r"(acc), "r"(a), "r"(b) : "v0", "v1", "v2", "x9", "cc");                            \
+    break;
+  switch (which) {
+    DO(0, ".inst 0x0e421420")                                      // fadd v0.4h, v1.4h, v2.4h
+    DO(1, ".inst 0x0e420c20")                                      // fmla v0.4h, v1.4h, v2.4h
+    DO(2, ".inst 0x2e423c20")                                      // fdiv v0.4h, v1.4h, v2.4h
+    DO(3, ".inst 0x1ee22020\n cset x9, mi\n fmov d0, x9")          // fcmp h1, h2
+    DO(4, ".inst 0x1ef80029\n fmov d0, x9")                        // fcvtzs w9, h1
+    DO(5, "mov w9, #-3\n .inst 0x1ee20120")                        // scvtf h0, w9
+    DO(7, ".inst 0x0e22ec20")                                      // fmlal v0.2s, v1.2h, v2.2h
+    DO(8, ".inst 0x2e625c20")                                      // uqrshl v0.4h, v1.4h, v2.4h
+    DO(9, ".inst 0x2e428420")                                      // sqrdmlah v0.4h, v1.4h, v2.4h
+  }
+#undef DO
+  return r;
+}
+
+static void half_precision(void) {
+  // 1, 2, -0.5, infinity and 1, 0.5, 0.5, -infinity
+  const u64 a = 0x7c00b80040003c00, b = 0xfc00380038003c00;
+  same(vectors(0, a, b, 0), 0x7e00000041004000, "fadd of halves");
+  same(vectors(1, a, b, 0x3c003c003c003c00), 0xfc003a0040004000, "fmla of halves");
+  same(vectors(2, a, b, 0), 0x7e00bc0044003c00, "fdiv of halves");
+  same(vectors(3, 0x3c00, 0x4000, 0), 1, "fcmp of halves");
+  same(vectors(4, 0xc500, 0, 0), 0xfffffffb, "fcvtzs of a half");
+  same(vectors(5, 0, 0, 0), 0xc200, "scvtf to a half");
+  same(vectors(7, 0x40003c00, 0x42003c00, 0x3f8000003f800000), 0x40e0000040000000, "fmlal");
+  same(vectors(8, 0xffff000300100001, 0x0001ffffffff0004, 0), 0xffff000200080010, "uqrshl");
+  same(vectors(9, 0x7fff400040008000, 0x7fff40002000c000, 0x7fff000100010000), 0x7fff200110014000, "sqrdmlah");
+}
+
 static void instructions(void) {
   u64 a = 0x180000000, b = a;
   asm volatile(".arch_extension pauth\n pacia %0, %1\n autia %0, %1" : "+r"(b) : "r"(7ull));
@@ -341,6 +378,11 @@ static void instructions(void) {
   asm volatile("fmov d0, %x2\n .inst 0x1e7e0009\n cset %w1, eq\n mov %w0, w9" : "=r"(w), "=&r"(z)
                : "r"(*(u64*)&d) : "x9", "v0", "cc");
   check(w == 2 && z == 0, "fjcvtzs");
+  half_precision();
+  static const u64 constant = 0x123456789abcdef0;  // in memory that cannot be written
+  u64 loaded, exclusive;
+  asm volatile("ldar %0, [%2]\n ldaxr %1, [%2]\n clrex" : "=&r"(loaded), "=&r"(exclusive) : "r"(&constant));
+  check(loaded == constant && exclusive == constant, "ordered loads");
   u64 t0 = now(), c0 = counter(), t1 = now();
   check(t0 <= c0 && c0 <= t1 && t1 - t0 < 24000000, "the counter is mach_absolute_time");
 }
