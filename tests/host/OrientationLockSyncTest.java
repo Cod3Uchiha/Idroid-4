@@ -565,19 +565,20 @@ public final class OrientationLockSyncTest {
     private static void testBootRestore() {
         long restore = OrientationLockSyncState.BOOT_RESTORE_WINDOW_MS;
         // The Home Screen's unlock confirmed (twice), then SpringBoard puts back the lock it kept
-        // from the last boot: the unlock goes once more, and its echo settles it.
+        // from the last boot (1.84 s after, as seen on a Galaxy S26): the unlock goes once more,
+        // and its echo settles it.
         OrientationLockSyncState s = new OrientationLockSyncState(false, false);
         s.onHomeReady(true, 1000L);
         s.onPushSent(1000L);
         s.onGuestReport(false, 1050L);
         s.onGuestReport(false, 1090L);
-        OrientationLockSyncState.Decision back = s.onGuestReport(true, 1740L);
+        OrientationLockSyncState.Decision back = s.onGuestReport(true, 2890L);
         check(pushes(back, false, 0L, false) && back.activityMode == FOLLOW,
                 "SpringBoard's kept lock right after the Home Screen's push gets the push again");
-        s.onPushSent(1750L);
-        s.onGuestReport(false, 1800L);
+        s.onPushSent(2900L);
+        s.onGuestReport(false, 2950L);
         check(!s.hasPendingPush() && !s.effectiveLocked(), "the second push's echo settles it");
-        OrientationLockSyncState.Decision again = s.onGuestReport(true, 2000L);
+        OrientationLockSyncState.Decision again = s.onGuestReport(true, 3200L);
         check(!again.shouldPush && s.effectiveLocked(), "only once: a lock after that is iOS's own");
 
         // After the window, a change is Control Center's.

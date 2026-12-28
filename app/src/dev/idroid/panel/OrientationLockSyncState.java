@@ -48,10 +48,11 @@ final class OrientationLockSyncState {
     static final long IPAD_ORIENTATION_FALLBACK_MS = 8000L;
     /**
      * SpringBoard puts back the lock it kept from the last boot shortly after confirming the
-     * Home Screen's push (seen 0.7s after): a change this soon after is taken for that, and the
-     * push is sent once more, not for a choice made in Control Center.
+     * Home Screen's push (seen from 0.7 s to 1.84 s after on a Galaxy S26): a change this soon
+     * after is taken for that, and the push is sent once more, not for a choice made in Control
+     * Center, which is not opened this soon after the Home Screen first comes up.
      */
-    static final long BOOT_RESTORE_WINDOW_MS = 2000L;
+    static final long BOOT_RESTORE_WINDOW_MS = 5000L;
 
     static final class Decision {
         final int activityMode;
