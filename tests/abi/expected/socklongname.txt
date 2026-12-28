@@ -85,8 +85,15 @@ long relative, datagram to it: ok
 bound at the same time, bound: once each time
 bound at the same time, the others: free to be bound
 bound at the same time, left behind: nothing
-replaced while bound, made: both
-replaced while bound, what was made: there
+while others bind it, a listener: stays
+while others bind it, a file: stays
+while others bind it, made anew: stays
+70 bytes at the same time, bound: once each time
+70 bytes at the same time, the others: free to be bound
+70 bytes at the same time, left behind: nothing
+71 bytes at the same time, bound: once each time
+71 bytes at the same time, the others: free to be bound
+71 bytes at the same time, left behind: nothing
 longest relative, listener: as bound
 longest relative, bind over it: errno 48
 longest relative, its directory: one name

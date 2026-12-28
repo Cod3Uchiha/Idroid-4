@@ -2046,18 +2046,21 @@ struct Address {
 
   // Binds a host socket to this address, as bind(2).
   int bind_host(int fd) {
-    if (rename_to.empty()) return ::bind(fd, ptr(), len);
+    if (dir < 0) return ::bind(fd, ptr(), len);
     // One at a time, in all processes: a socket that is bound cannot be let go again, so one
-    // that comes second has to find the name taken before its own bind. The file gets its
-    // name only when it is bound and never over another, so whoever removes the name to bind
-    // it anew keeps what it bound. (Another kind of file made there in between is kept too,
-    // and the bind fails with the socket bound.)
+    // that is to be renamed has to find the name taken before its own bind. All with a long
+    // path, as whether one is renamed depends on the digits of its descriptor too. The file
+    // gets its name only when it is bound and never over another, so whoever removes the name
+    // to bind it anew keeps what it bound. (Another kind of file made there in between is
+    // kept too, and the bind fails with the socket bound.)
     int e = 0;
     {
       shm::Hold hold(lo_lock());
       const char* from = reinterpret_cast<const sockaddr_un&>(storage).sun_path;
       struct stat st{};
-      if (lstat(rename_to.c_str(), &st) == 0) {
+      if (rename_to.empty()) {
+        if (::bind(fd, ptr(), len) != 0) e = errno;
+      } else if (lstat(rename_to.c_str(), &st) == 0) {
         e = EADDRINUSE;
       } else if (::bind(fd, ptr(), len) != 0) {
         e = errno;

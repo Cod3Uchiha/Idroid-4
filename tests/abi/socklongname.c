@@ -143,21 +143,35 @@ static void names(const char* what, const char* path) {
   unlink(path);
 }
 
+// Ends the children there are. A fork that failed is none of them: -1 is every process.
+static void end(pid_t* pids, int n) {
+  for (int i = 0; i < n; ++i) kill(pids[i], SIGKILL);
+  for (int i = 0; i < n; ++i) waitpid(pids[i], 0, 0);
+}
+
 // Processes that bind one path at the same time: one gets it, and the sockets of the others
-// are as they were, free to be bound to another.
+// are as they were, free to be bound to another. Every other one has many descriptors open:
+// ikernel's name for the socket has the number of one in it, and its length decides how a
+// long path is bound.
 static void race(const char* what, const char* path) {
-  enum { ROUNDS = 50, BINDERS = 8 };
+  enum { ROUNDS = 30, BINDERS = 8, OPEN = 120 };
   g_case = what;
   struct sockaddr_un un = address(path);
   int won = 0, free_to_bind = 0;
   fflush(stdout);
   for (int round = 0; round < ROUNDS; ++round) {
     int gate[2];
-    if (pipe(gate)) return;
+    if (pipe(gate)) return rec("pipe", "failed");
     pid_t pids[BINDERS];
     for (int i = 0; i < BINDERS; ++i) {
-      if ((pids[i] = fork())) continue;
+      pids[i] = fork();
+      if (pids[i] < 0) {
+        end(pids, i);
+        return rec("fork", "failed");
+      }
+      if (pids[i]) continue;
       int s = socket(AF_UNIX, SOCK_STREAM, 0);
+      for (int n = 0; i % 2 && n < OPEN; ++n) dup(s);
       char byte, other[16];
       snprintf(other, sizeof other, "other-%d", i);
       struct sockaddr_un second = address(other);
@@ -184,51 +198,89 @@ static void race(const char* what, const char* path) {
   rec("left behind", entries(path) ? "something" : "nothing");
 }
 
-// One process removes the name and makes it anew, a listener and a plain file in turn, while
-// others bind it all the time: what it made stays, as nobody else removes anything.
-static void replace(const char* what, const char* path) {
-  enum { ROUNDS = 2000, BINDERS = 3 };
-  g_case = what;
+// Makes a listener or a plain file at `path`, and says whether it is there after `meanwhile`:
+// 1, 0, or -1 where the name was not to be had.
+static int made_stays(const char* path, int listener, void (*meanwhile)(const char*)) {
   struct sockaddr_un un = address(path);
-  pid_t pids[BINDERS];
+  int c = socket(AF_UNIX, SOCK_STREAM, 0), there = -1;
+  if (listener) {
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (!bind(s, (struct sockaddr*)&un, sizeof un) && !listen(s, 1)) {
+      if (meanwhile) meanwhile(path);
+      there = !connect(c, (struct sockaddr*)&un, sizeof un);
+    }
+    close(s);
+  } else {
+    int f = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (f >= 0) {
+      if (meanwhile) meanwhile(path);
+      connect(c, (struct sockaddr*)&un, sizeof un);  // as long as above
+      struct stat made, now;
+      there = !fstat(f, &made) && !lstat(path, &now) && made.st_ino == now.st_ino;
+      close(f);
+    }
+  }
+  close(c);
+  return there;
+}
+
+enum { REPLACERS = 3 };
+
+// Children that bind `path` `times` times each, or until they are ended (0). Returns how many.
+static int bind_all_the_time(const char* path, int times, pid_t* pids) {
+  struct sockaddr_un un = address(path);
   fflush(stdout);
-  for (int i = 0; i < BINDERS; ++i) {
-    if ((pids[i] = fork())) continue;
-    for (;;) {
+  for (int i = 0; i < REPLACERS; ++i) {
+    pids[i] = fork();
+    if (pids[i] < 0) return i;
+    if (pids[i]) continue;
+    for (int n = 0; !times || n < times; ++n) {
       int s = socket(AF_UNIX, SOCK_STREAM, 0);
       bind(s, (struct sockaddr*)&un, sizeof un);
       close(s);
-    }
-  }
-  int listeners = 0, files = 0, lost = 0;
-  for (int round = 0; round < ROUNDS; ++round) {
-    unlink(path);
-    int c = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (round % 2) {
-      int s = socket(AF_UNIX, SOCK_STREAM, 0);
-      if (!bind(s, (struct sockaddr*)&un, sizeof un)) {
-        ++listeners;
-        listen(s, 1);
-        lost += connect(c, (struct sockaddr*)&un, sizeof un) != 0;
-      }
-      close(s);
-    } else {
-      int f = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
-      if (f >= 0) {
-        ++files;
-        connect(c, (struct sockaddr*)&un, sizeof un);  // as long as above
-        struct stat made, there;
-        lost += fstat(f, &made) || lstat(path, &there) || made.st_ino != there.st_ino;
-        close(f);
+      if (!times) {
+        if (getppid() == 1) _exit(0);
+        usleep(20u << i);  // or the parent may hardly ever find the name free
       }
     }
-    close(c);
+    _exit(0);
   }
-  for (int i = 0; i < BINDERS; ++i) kill(pids[i], SIGKILL);
-  for (int i = 0; i < BINDERS; ++i) waitpid(pids[i], 0, 0);
+  return REPLACERS;
+}
+
+static void others_bind(const char* path) {
+  pid_t pids[REPLACERS];
+  int n = bind_all_the_time(path, 50, pids);
+  for (int i = 0; i < n; ++i) waitpid(pids[i], 0, 0);
+  if (n < REPLACERS) rec("fork", "failed");
+}
+
+// What has the name stays while others bind it: made before they begin, and made anew by a
+// process that removes what is there while they are at it. How often that one gets the name
+// is chance and no record, only that nothing it made was lost.
+static void replace(const char* what, const char* path) {
+  g_case = what;
+  rec("a listener", made_stays(path, 1, others_bind) == 1 ? "stays" : "does not stay");
   unlink(path);
-  rec("made", listeners && files ? "both" : "not both");
-  rec("what was made", lost ? "not always there" : "there");
+  rec("a file", made_stays(path, 0, others_bind) == 1 ? "stays" : "does not stay");
+  unlink(path);
+
+  pid_t pids[REPLACERS];
+  int n = bind_all_the_time(path, 0, pids), made[2] = {0, 0}, lost = 0;
+  if (n < REPLACERS) {
+    end(pids, n);
+    return rec("fork", "failed");
+  }
+  for (int round = 0; round < 3000; ++round) {
+    unlink(path);
+    int there = made_stays(path, round % 2, 0);
+    made[round % 2] += there >= 0;
+    lost += there == 0;
+  }
+  end(pids, n);
+  unlink(path);
+  printf("made anew: %d listeners, %d files; %d lost\n", made[1], made[0], lost);
+  rec("made anew", lost ? "does not always stay" : "stays");
 }
 
 // `dir`/ddd…/s, `size` bytes in all; makes the directory between.
@@ -287,8 +339,14 @@ int main(void) {
   path[80] = 0;
   names("long relative", path);
   race("bound at the same time", path);
-  replace("replaced while bound", path);
+  replace("while others bind it", path);
   path[80] = 'r';
+  path[70] = 0;
+  race("70 bytes at the same time", path);
+  path[70] = 'r';
+  path[71] = 0;
+  race("71 bytes at the same time", path);
+  path[71] = 'r';
   path[ROOM - 1] = 0;
   names("longest relative", path);
   if (chdir(real) || rmdir(deep) || fchdir(home)) return 1;
