@@ -63,6 +63,14 @@ public final class DesktopShapeTest {
         // nothing is saved.
         if (DesktopShape.left(new int[] {1400, 900}, 1400, 900, iphoneShapes, monitor) != DesktopShape.KEEP)
             throw new AssertionError("arrival size saved as the person's");
+        // Its opening size by display: kept on the same one (also after a save dropped it), the
+        // size it arrives at on another (moved, or a saved task recreated there), none off one.
+        int[] kept = {1224, 592}, arrived = {1400, 900};
+        if (DesktopShape.openedOn(3, 3, kept, arrived) != kept) throw new AssertionError("same display");
+        if (DesktopShape.openedOn(3, 3, null, arrived) != null) throw new AssertionError("dropped baseline retaken");
+        if (DesktopShape.openedOn(4, 3, kept, arrived) != arrived) throw new AssertionError("restored on another display");
+        if (DesktopShape.openedOn(5, -1, null, arrived) != arrived) throw new AssertionError("restored from the phone");
+        if (DesktopShape.openedOn(-1, 3, kept, null) != null) throw new AssertionError("off the desktop");
         // A Mac's shape is its panel's: an ultrawide monitor's, not 16:9.
         float ultra = DesktopShape.aspect("3440x1440@110", WIDE);
         if (Math.abs(ultra - 3440f / 1440f) > 0.001f) throw new AssertionError("panel aspect " + ultra);

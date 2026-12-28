@@ -60,6 +60,16 @@ final class DesktopShape {
     }
 
     /**
+     * The opening size left compares with for a window now on display (-1: not a desktop one)
+     * at now ({width, height}), noted on openedDisplay as opened: kept on the same display; on
+     * another, the size it arrives at, the system's (moved, or recreated there); none off one.
+     */
+    static int[] openedOn(int display, int openedDisplay, int[] opened, int[] now) {
+        if (display == openedDisplay) return opened;
+        return display < 0 ? null : now;
+    }
+
+    /**
      * Width over height of a panel spec ("WIDTHxHEIGHT@PPI", as Kernel records a Mac's), or
      * fallback when there is none or it does not parse.
      */

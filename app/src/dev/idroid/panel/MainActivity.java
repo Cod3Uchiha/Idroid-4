@@ -428,6 +428,7 @@ public class MainActivity extends Activity {
                 : DesktopWindow.openedSize(this);
         openedDisplay = savedInstanceState != null ? savedInstanceState.getInt("desktop_opened_display", -1)
                 : DesktopWindow.desktopDisplay(this);
+        desktopArrived();  // recreated on another display than the one it was saved on
         // Not the watch's window: a task of its own in :watch, opened again as nothing else.
         if (!(this instanceof WatchActivity) && DesktopWindow.reshape(this, Device.current(this), savedInstanceState)) return;
         displayManager = getSystemService(DisplayManager.class);
@@ -2073,9 +2074,12 @@ public class MainActivity extends Activity {
      */
     private void desktopArrived() {
         int display = DesktopWindow.desktopDisplay(this);
-        if (display == openedDisplay) return;
+        android.graphics.Point now = DesktopWindow.openedSize(this);
+        int[] o = DesktopShape.openedOn(display, openedDisplay,
+                openedSize == null ? null : new int[] {openedSize.x, openedSize.y},
+                now == null ? null : new int[] {now.x, now.y});
         openedDisplay = display;
-        openedSize = DesktopWindow.openedSize(this);
+        openedSize = o == null ? null : new android.graphics.Point(o[0], o[1]);
     }
 
     @Override

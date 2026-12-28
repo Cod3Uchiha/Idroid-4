@@ -148,6 +148,9 @@ final class DesktopWindow {
         if (device != Device.MAC) return device.aspect;
         String spec = Kernel.cachedMacPanelSpec();
         if (spec == null || spec.isEmpty()) {
+            // The next boot's is resolved for the display this window is on, which the boot takes
+            // too (MainActivity.syncGuestDisplay notes it as well, later), not the first monitor.
+            ExternalDisplay.setLaunchDisplayId(ExternalDisplay.activityDisplayId(a));
             try {
                 spec = Kernel.effectiveMacPanelSpec(a);
             } catch (RuntimeException e) {
