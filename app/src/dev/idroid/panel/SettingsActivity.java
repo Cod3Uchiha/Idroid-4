@@ -1584,8 +1584,10 @@ public final class SettingsActivity extends Activity {
                     });
             if (BootstrapAccounts.file(root) != null) {
                 row(jbGroup, getString(R.string.bootstrap_password_row),
-                        getString(R.string.bootstrap_password_row_detail),
-                        v -> new BootstrapPassword(this, root).change(() -> { }, () -> { }));
+                        BootstrapAccounts.pending(root)
+                                ? current.words(getString(R.string.bootstrap_password_pending)).toString()
+                                : getString(R.string.bootstrap_password_row_detail),
+                        v -> new BootstrapPassword(this, root).change(this::render, () -> { }));
             }
             row(jbGroup, getString(R.string.settings_bootstrap_uninstall),
                     getString(R.string.settings_bootstrap_uninstall_detail),
@@ -1957,7 +1959,7 @@ public final class SettingsActivity extends Activity {
             message.append("\n\n").append(Device.current(this).words(getString(R.string.bootstrap_password_default)));
             installed.setNegativeButton(android.R.string.ok, null)
                     .setPositiveButton(R.string.bootstrap_password_change, (dialog, which) ->
-                            new BootstrapPassword(this, root).change(() -> { }, () -> { }));
+                            new BootstrapPassword(this, root).change(this::render, () -> { }));
         } else {
             installed.setPositiveButton(android.R.string.ok, null);
         }

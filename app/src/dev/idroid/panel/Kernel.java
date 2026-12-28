@@ -801,12 +801,16 @@ final class Kernel {
         return expected.equals(socket);
     }
 
-    /** Finish a requested restart even if its activity goes away while the guest stops. */
+    /**
+     * Finish a requested restart even if its activity goes away while the guest stops. Where the
+     * activity asks first, the boot is its own, once the caller has made it again.
+     */
     static synchronized void restartPhone(Context c) {
         Device d = Device.current(c);
         if (!d.iphone() || !hasFirmware(c)) return;
         switchTo(c, d);
-        boot(c);
+        EndListener listener = onEnd;
+        if (listener == null || !listener.asksFirst()) boot(c);
     }
 
     /** Accept a delayed package reboot only while its original guest boot still owns it. */
@@ -908,6 +912,9 @@ final class Kernel {
     interface EndListener {
         /** iOS ended itself: the system is off and, for a restart, not yet booted. */
         void onEnd(boolean restart);
+
+        /** Whether the activity, made again for a restart, has a question to ask before it boots. */
+        boolean asksFirst();
 
         /**
          * It ended and nobody had asked for that. `ran`: it had come up, so it did not fail to

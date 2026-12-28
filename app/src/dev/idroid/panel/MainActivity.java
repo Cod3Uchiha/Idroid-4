@@ -437,16 +437,21 @@ public class MainActivity extends Activity {
                 }
                 if (mac) ExternalDisplay.setLaunchDisplayId(ExternalDisplay.activityDisplayId(MainActivity.this));
                 android.content.Context app = getApplicationContext();
-                // With the default password, the activity made again asks before it boots (one
-                // out of sight has nobody to ask, and is not to leave iOS off).
-                boolean ask = started && BootstrapAccounts.usesDefaultPassword(new java.io.File(Kernel.home(app), "root"));
-                if (ask || Kernel.boot(app) != Kernel.State.RUNNING) BackgroundService.stop();
+                if (asksFirst() || Kernel.boot(app) != Kernel.State.RUNNING) BackgroundService.stop();
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
                         recreatingAfterRestart = true;
                         recreate();
                     }
                 });
+            }
+
+            // About the default password. Out of sight there is nobody to ask, and iOS is not
+            // to stay off for it.
+            @Override
+            public boolean asksFirst() {
+                return started && BootstrapAccounts.usesDefaultPassword(
+                        new java.io.File(Kernel.home(getApplicationContext()), "root"));
             }
 
             @Override

@@ -196,14 +196,15 @@ extension GuestIrisinInstaller {
     /// not be there yet either; its programs take physical paths.
     static func ensureAccountDatabases(root: String, layout: String) throws -> Bool? {
         let etc = root + "/etc/"
-        guard let master = try modificationTime(etc + "master.passwd") else {
+        let accounts = GuestBootstrapAccounts(root: root)
+        switch try accounts.state() {
+        case .absent:
             guard layout == "roothide" else { return nil }
             throw GuestAPIError.operationFailed("RootHide account file is missing: \(etc)master.passwd")
-        }
-        if let database = try modificationTime(etc + "pwd.db"), database >= master,
-           let shadow = try modificationTime(etc + "spwd.db"), shadow >= master
-        {
+        case .current:
             return false
+        case .incomplete, .outdated:
+            break
         }
         let tool = root + "/usr/sbin/pwd_mkdb"
         guard FileManager.default.isExecutableFile(atPath: tool) else {
@@ -219,6 +220,7 @@ extension GuestIrisinInstaller {
                 )
             }
         }
+        try accounts.markCurrent()
         let id = root + "/usr/bin/id"
         if FileManager.default.isExecutableFile(atPath: id) {
             try runBootstrapTool(id, ["root"])
@@ -245,17 +247,6 @@ extension GuestIrisinInstaller {
         }
         try runBootstrapTool(tool, ["-A"])
         return true
-    }
-
-    private static func modificationTime(_ path: String) throws -> Double? {
-        var info = stat()
-        guard lstat(path, &info) == 0 else {
-            if errno == ENOENT {
-                return nil
-            }
-            throw GuestAPIError.operationFailed("Could not inspect \(path): \(String(cString: strerror(errno)))")
-        }
-        return Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000
     }
 
     /// Runs a bootstrap tool by its physical path. It loads libroothide

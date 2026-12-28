@@ -23,12 +23,14 @@ import java.nio.file.attribute.PosixFilePermissions;
  * <p>They are read and written in the guest's files, so that iOS need not run. The bootstrap's
  * programs look accounts up in databases made from that file, which {@code idroid-daemon} makes
  * again when the file is the newer one: as it starts, and when it is asked to
- * ({@link DaemonClient#refreshAccounts}).
+ * ({@link DaemonClient#refreshAccounts}). Until then a change is {@link #pending}, and the
+ * daemon does not start SSH with it (GuestBootstrapAccounts.swift).
  */
 final class BootstrapAccounts {
     static final String DEFAULT_PASSWORD = "alpine";
     /** {@link #DEFAULT_PASSWORD} as iOS's own master.passwd has it, in crypt(3)'s first method. */
     private static final String SYSTEM_DEFAULT = "/smx7MYTQIi2M";
+    private static final String[] DATABASES = {"pwd.db", "spwd.db"};
     private static final int FIELDS = 10;  // name:password:uid:gid:class:change:expire:gecos:home:shell
 
     /** Gives a new file the owner and mode iOS sees on the one it replaces. */
@@ -75,9 +77,26 @@ final class BootstrapAccounts {
         return false;
     }
 
+    /** Whether a database is older than master.passwd, and may have the passwords from before a change. */
+    static boolean pending(File root) {
+        File file = file(root);
+        if (file == null) return false;
+        try {
+            FileTime written = Files.getLastModifiedTime(file.toPath());
+            for (String name : DATABASES) {
+                Path database = file.toPath().resolveSibling(name);
+                if (Files.exists(database, LinkOption.NOFOLLOW_LINKS) && Files.getLastModifiedTime(database,
+                        LinkOption.NOFOLLOW_LINKS).compareTo(written) < 0) return true;
+            }
+            return false;
+        } catch (IOException e) {
+            return true;  // not known to be in effect
+        }
+    }
+
     /**
-     * Sets mobile's password, and root's where root has one: an account without a password to
-     * sign in with (rootless's root) does not get one here.
+     * Sets the password of root and mobile, where the account has one: one that is locked
+     * (rootless's root) stays so.
      */
     static void setPassword(File root, String password, Attributes attributes) throws IOException {
         File file = file(root);
@@ -86,12 +105,12 @@ final class BootstrapAccounts {
         boolean changed = false;
         for (int i = 0; i < lines.length; i++) {
             String[] entry = entry(lines[i]);
-            if (entry == null || "root".equals(entry[0]) && isLocked(entry[1])) continue;
+            if (entry == null || isLocked(entry[1])) continue;
             entry[1] = Sha512Crypt.hash(password);
             lines[i] = String.join(":", entry);
             changed = true;
         }
-        if (!changed) throw new IOException("no root or mobile account in " + file.getName());
+        if (!changed) throw new IOException("neither root nor mobile can sign in with a password");
         replace(file, String.join("\n", lines), attributes);
     }
 
@@ -126,7 +145,7 @@ final class BootstrapAccounts {
             attributes.copy(file, next.toFile());
             // The daemon goes by which is newer, also after the phone's clock was set back.
             long newest = System.currentTimeMillis();
-            for (String database : new String[] {"pwd.db", "spwd.db"}) {
+            for (String database : DATABASES) {
                 newest = Math.max(newest, new File(file.getParentFile(), database).lastModified() + 1000);
             }
             Files.setLastModifiedTime(next, FileTime.fromMillis(newest));

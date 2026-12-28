@@ -130,6 +130,8 @@ public final class BootstrapAccountsTest {
         check(!hashOf(after, "root").equals(hashOf(after, "mobile")), "a salt each");
         check(after.replace(hashOf(after, "root"), DES_ALPINE).replace(hashOf(after, "mobile"), DES_ALPINE).equals(before), "nothing else changes");
         check(file.lastModified() > database.lastModified(), "newer than the databases, so that they are made again");
+        check(BootstrapAccounts.pending(root), "not in effect while the databases are the old ones");
+        check(database.setLastModified(file.lastModified()) && !BootstrapAccounts.pending(root), "in effect once they are made again");
         check(!BootstrapAccounts.usesDefaultPassword(root), "no longer the default");
         check(file.getParentFile().list().length == 2, "nothing is left behind");
 
@@ -138,6 +140,22 @@ public final class BootstrapAccountsTest {
         String text = text(accountsOf(rootless, "/var/jb"));
         check(hashOf(text, "root").equals("!"), "a root that cannot sign in still cannot");
         check(Sha512Crypt.verify("new", hashOf(text, "mobile")), "mobile");
+
+        check(!BootstrapAccounts.pending(rootless), "no database with an old password");
+
+        File locked = guest("roothide", ROOTHIDE, accounts(DES_ALPINE, "*" + SHA_ALPINE));
+        BootstrapAccounts.setPassword(locked, "new", (from, to) -> { });
+        text = text(accountsOf(locked, ROOTHIDE));
+        check(hashOf(text, "mobile").equals("*" + SHA_ALPINE), "a locked mobile stays locked");
+        check(Sha512Crypt.verify("new", hashOf(text, "root")), "root beside a locked mobile");
+
+        File both = guest("rootless", "/var/jb", accounts("!", "*"));
+        try {
+            BootstrapAccounts.setPassword(both, "new", (from, to) -> { });
+            throw new AssertionError("nothing to change is reported");
+        } catch (IOException e) {
+            check(text(accountsOf(both, "/var/jb")).equals(accounts("!", "*")), "both stay locked");
+        }
 
         File failing = guest("roothide", ROOTHIDE, before);
         try {

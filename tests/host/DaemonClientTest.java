@@ -273,12 +273,11 @@ public final class DaemonClientTest {
         check(mock.requests.get(0).contains("\"force\":true"), "force:true sent");
         check(mock.requests.get(0).contains("\"reboot\":true"), "reboot:true sent");
 
-        // 6. A changed master.passwd is taken up at once, or not before the next start.
+        // 6. A changed master.passwd is taken up.
         mock = new MockTransport();
         mock.enqueueJson(200, "{\"type\":\"response\",\"id\":\"1\",\"result\":{\"current\":true}}");
-        mock.enqueueJson(200, "{\"type\":\"response\",\"id\":\"2\",\"result\":{\"current\":false}}");
         client = new DaemonClient(mock, 1L, 500L);
-        check(client.refreshAccounts() && !client.refreshAccounts(), "bootstrap.accounts result");
+        client.refreshAccounts();
         check(mock.requests.get(0).contains("\"method\":\"bootstrap.accounts\""), "bootstrap.accounts method");
     }
 

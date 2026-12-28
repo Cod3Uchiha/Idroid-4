@@ -98,15 +98,16 @@ final class BootstrapPassword {
         }, "bootstrap-password").start();
     }
 
-    /** Whether no running system goes on with the old password. Waits for its daemon; not on the main thread. */
+    /** Has a running system take the change up; whether it is in effect. Not on the main thread. */
     private boolean takenUp() {
-        if (!Kernel.running(activity)) return true;
-        try {
-            return DaemonClient.forRoot(root).refreshAccounts();
-        } catch (IOException e) {
-            Log.w("idroid", "bootstrap accounts", e);
-            return false;
+        if (Kernel.running(activity)) {
+            try {
+                DaemonClient.forRoot(root).refreshAccounts();
+            } catch (IOException e) {
+                Log.w("idroid", "bootstrap accounts", e);
+            }
         }
+        return !BootstrapAccounts.pending(root);
     }
 
     /** The activity is left: neither a dialog nor an answer of this one's comes any more. */
