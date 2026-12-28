@@ -85,6 +85,8 @@ long relative, datagram to it: ok
 bound at the same time, bound: once each time
 bound at the same time, the others: free to be bound
 bound at the same time, left behind: nothing
+replaced while bound, made: both
+replaced while bound, what was made: there
 longest relative, listener: as bound
 longest relative, bind over it: errno 48
 longest relative, its directory: one name

@@ -1819,6 +1819,7 @@ bool inet_udp(int fd) {
 
 // A stale probe describes the name only until the next bind. Keep the probe
 // and unlink together with respect to binders and other closers across fork.
+// Address::bind_host holds it as well, for names of its own.
 shm::Lock& lo_lock() {
   return *static_cast<shm::Lock*>(proc::shared_slot("loopback", sizeof(shm::Lock)));
 }
@@ -2046,23 +2047,27 @@ struct Address {
   // Binds a host socket to this address, as bind(2).
   int bind_host(int fd) {
     if (rename_to.empty()) return ::bind(fd, ptr(), len);
-    // The name is taken first, by a socket file nobody listens on, as bind itself would: of
-    // several that bind it one gets it, and the others' sockets are left unbound. A socket
-    // that is bound cannot be let go again.
-    if (mknod(rename_to.c_str(), S_IFSOCK | 0777, 0) != 0) {
-      if (errno == EEXIST) errno = EADDRINUSE;
-      return -1;
-    }
-    const char* from = reinterpret_cast<const sockaddr_un&>(storage).sun_path;
+    // One at a time, in all processes: a socket that is bound cannot be let go again, so one
+    // that comes second has to find the name taken before its own bind. The file gets its
+    // name only when it is bound and never over another, so whoever removes the name to bind
+    // it anew keeps what it bound. (Another kind of file made there in between is kept too,
+    // and the bind fails with the socket bound.)
     int e = 0;
-    if (::bind(fd, ptr(), len) != 0) {
-      e = errno;
-    } else if (rename(from, rename_to.c_str()) != 0) {
-      e = errno;
-      unlink(from);
+    {
+      shm::Hold hold(lo_lock());
+      const char* from = reinterpret_cast<const sockaddr_un&>(storage).sun_path;
+      struct stat st{};
+      if (lstat(rename_to.c_str(), &st) == 0) {
+        e = EADDRINUSE;
+      } else if (::bind(fd, ptr(), len) != 0) {
+        e = errno;
+      } else if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, rename_to.c_str(),
+                         1u /*RENAME_NOREPLACE*/) != 0) {
+        e = errno == EEXIST ? EADDRINUSE : errno;
+        unlink(from);
+      }
     }
     if (!e) return 0;
-    unlink(rename_to.c_str());
     errno = e;
     return -1;
   }

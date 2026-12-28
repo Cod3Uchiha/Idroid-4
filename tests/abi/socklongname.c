@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -183,6 +184,53 @@ static void race(const char* what, const char* path) {
   rec("left behind", entries(path) ? "something" : "nothing");
 }
 
+// One process removes the name and makes it anew, a listener and a plain file in turn, while
+// others bind it all the time: what it made stays, as nobody else removes anything.
+static void replace(const char* what, const char* path) {
+  enum { ROUNDS = 2000, BINDERS = 3 };
+  g_case = what;
+  struct sockaddr_un un = address(path);
+  pid_t pids[BINDERS];
+  fflush(stdout);
+  for (int i = 0; i < BINDERS; ++i) {
+    if ((pids[i] = fork())) continue;
+    for (;;) {
+      int s = socket(AF_UNIX, SOCK_STREAM, 0);
+      bind(s, (struct sockaddr*)&un, sizeof un);
+      close(s);
+    }
+  }
+  int listeners = 0, files = 0, lost = 0;
+  for (int round = 0; round < ROUNDS; ++round) {
+    unlink(path);
+    int c = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (round % 2) {
+      int s = socket(AF_UNIX, SOCK_STREAM, 0);
+      if (!bind(s, (struct sockaddr*)&un, sizeof un)) {
+        ++listeners;
+        listen(s, 1);
+        lost += connect(c, (struct sockaddr*)&un, sizeof un) != 0;
+      }
+      close(s);
+    } else {
+      int f = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+      if (f >= 0) {
+        ++files;
+        connect(c, (struct sockaddr*)&un, sizeof un);  // as long as above
+        struct stat made, there;
+        lost += fstat(f, &made) || lstat(path, &there) || made.st_ino != there.st_ino;
+        close(f);
+      }
+    }
+    close(c);
+  }
+  for (int i = 0; i < BINDERS; ++i) kill(pids[i], SIGKILL);
+  for (int i = 0; i < BINDERS; ++i) waitpid(pids[i], 0, 0);
+  unlink(path);
+  rec("made", listeners && files ? "both" : "not both");
+  rec("what was made", lost ? "not always there" : "there");
+}
+
 // `dir`/ddd…/s, `size` bytes in all; makes the directory between.
 static void fill(char* out, const char* dir, size_t size) {
   size_t n = strlen(dir);
@@ -239,6 +287,7 @@ int main(void) {
   path[80] = 0;
   names("long relative", path);
   race("bound at the same time", path);
+  replace("replaced while bound", path);
   path[80] = 'r';
   path[ROOM - 1] = 0;
   names("longest relative", path);
