@@ -101,8 +101,11 @@ send no new commands.
 * The host selects the longest usable lens at or below the request, with
   a small dead band when zooming out. Unavailable lenses and close focus
   can keep the original source active. The provider crops each frame by
-  the requested total factor divided by its reported optical factor, with
-  a minimum of 1. Front streams crop locally without command 7 or tag 3.
+  the calibrated capture factor divided by its reported optical factor,
+  with a minimum of 1. The main rear stream [maps the guest's 3× mark
+  to a native 3.2× stop](../../guest/camera/README.md#capture-stream-zoom)
+  before sending command 7. Both directions use physical factors on the
+  wire. Front streams crop locally without command 7 or tag 3.
 
 ### Unknown records
 

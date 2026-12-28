@@ -83,6 +83,7 @@ struct StreamState {
   int requestedMinFps;
   int requestedMaxFps;
   float maxOpticalZoom, requestedZoom, sentOpticalZoom, deliveredZoom;
+  float threeXStop;  // physical factor at the guest's 3x mark, zero for a linear scale
   bool zoomRamp;
   bool front;
   /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),
@@ -383,6 +384,22 @@ static float max_zoom(const struct StreamState *state) {
   return fmaxf(16, state->maxOpticalZoom);
 }
 
+// Only a main rear stream whose longest native stop rounds to 3.2x
+// needs this calibration. Use the measured value for lens selection.
+static float three_x_stop(int kind, float maximum) {
+  return kind == 5 && roundf(maximum * 10) == 32 ? maximum : 0;
+}
+
+// Keep AVFoundation's scale for readback and ramps. Interpolate the
+// capture scale between the adjacent whole marks so dragging across 3x
+// cannot cause a jump or a reversal, even while the wide lens is active.
+static float capture_zoom(const struct StreamState *state) {
+  float z = state->requestedZoom, stop = state->threeXStop;
+  if (!stop || z <= 2 || z >= 4) return z;
+  if (z < 3) return 2 + (z - 2) * (stop - 2);
+  return stop + (z - 3) * (4 - stop);
+}
+
 static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
                        CFTypeRef *out) {
   (void)a;
@@ -567,7 +584,7 @@ static void send_target_fps_locked(struct StreamState *state) {
 // buffer is retried at the next preview. Never append to a partial packet.
 static void send_zoom_locked(struct StreamState *state) {
   if (!state->control || state->maxOpticalZoom < 1) return;
-  float optical = fminf(state->maxOpticalZoom, state->requestedZoom);
+  float optical = fminf(state->maxOpticalZoom, capture_zoom(state));
   if (state->sentOpticalZoom == optical) return;
   uint8_t cmd[5] = {CAMERA_CMD_OPTICAL_ZOOM};
   memcpy(cmd + 1, &optical, sizeof(optical));
@@ -983,8 +1000,11 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         if (active) send_zoom_locked(state);
         // A lens switch can take effect several frames after the request.
         // Only crop the part this frame's physical lens hasn't supplied.
-        float zoom = fmaxf(opticalZoom, state->requestedZoom);
-        float digitalZoom = zoom / opticalZoom;
+        float digitalZoom = fmaxf(1, capture_zoom(state) / opticalZoom);
+        // When zooming out, a queued telephoto frame still covers the
+        // guest's 3x field. Feeding 3.2x back would reapply calibration.
+        float guestStop = opticalZoom == state->threeXStop ? 3 : opticalZoom;
+        float zoom = fmaxf(guestStop, state->requestedZoom);
         highFps = (state->maxFrameRate >= 60 && state->requestedMaxFps == 60);
         if (active && (!outputs || state->outputsChanged)) {
           previous = outputs;
@@ -1290,6 +1310,7 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     if (!front && [maximum isKindOfClass:[NSNumber class]] &&
         maximum.doubleValue >= 1 && maximum.doubleValue <= 128) {
       state->maxOpticalZoom = maximum.floatValue;
+      state->threeXStop = three_x_stop(kind, state->maxOpticalZoom);
     }
     state->device = path;
     state->port = CFRetain((CFStringRef)port);

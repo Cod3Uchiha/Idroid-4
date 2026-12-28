@@ -190,6 +190,28 @@ static void run_small_frames(CFTypeRef stream, bool zeroTimestamps) {
   fclose(input);
 }
 
+static void test_three_x_scale(void) {
+  // A nominal 3.2x stop need not be represented by exactly 3.2 on the wire.
+  const float native = 3.1996703f;
+  assert(!three_x_stop(5, 1) && !three_x_stop(5, 3) && !three_x_stop(5, 5));
+  assert(!three_x_stop(6, native) && !three_x_stop(7, native));
+  struct StreamState s = {.threeXStop = three_x_stop(5, native)};
+  float previous = 0;
+  for (int n = 1000; n <= 16000; n++) {
+    s.requestedZoom = n / 1000.0f;
+    float z = capture_zoom(&s);
+    assert(z > previous);
+    if (n <= 2000 || n >= 4000) assert(z == s.requestedZoom);
+    if (n < 3000) assert(z < native);
+    if (n == 3000) assert(z == native);
+    if (n > 3000) assert(z > native);
+    previous = z;
+  }
+  s.threeXStop = 0;
+  s.requestedZoom = 3;
+  assert(capture_zoom(&s) == 3);
+}
+
 static void test_optical_zoom(void) {
   init_stream();
   CFTypeRef stream = CFSTR("physical-lens");
@@ -200,6 +222,7 @@ static void test_optical_zoom(void) {
   CFTypeRef value = NULL;
   assert(stream_copy(stream, CFSTR("CMIOVideoZoomFactor"), NULL, &value) != 0);
   state.maxOpticalZoom = 3.2f;
+  state.threeXStop = three_x_stop(5, state.maxOpticalZoom);
   assert(!stream_copy(stream, CFSTR("MaxZoomFactor"), NULL, &value));
   assert([(NSNumber *)value doubleValue] == 16);
   CFRelease(value);
@@ -230,21 +253,32 @@ static void test_optical_zoom(void) {
   assert(recv(pair[1], cmd, sizeof(cmd), MSG_DONTWAIT) == 5 && cmd[0] == 7);
   memcpy(&factor, cmd + 1, 4);
   assert(factor == 1);
+  for (NSString *property in @[@"CMIOVideoZoomFactor", @"ZoomFactor"]) {
+    assert(!set(stream, (CFStringRef)property, (CFTypeRef)@2.99));
+    assert(recv(pair[1], cmd, sizeof(cmd), MSG_DONTWAIT) == 5 && cmd[0] == 7);
+    memcpy(&factor, cmd + 1, 4);
+    assert(factor > 3 && factor < 3.2f);
+    assert(!set(stream, (CFStringRef)property, (CFTypeRef)@3));
+    assert(recv(pair[1], cmd, sizeof(cmd), MSG_DONTWAIT) == 5 && cmd[0] == 7);
+    memcpy(&factor, cmd + 1, 4);
+    assert(factor == 3.2f && state.requestedZoom == 3);
+  }
   close(pair[0]);
   close(pair[1]);
   state.control = 0;
   assert(!set(stream, CFSTR("ZoomFactor"), (CFTypeRef)@2) && state.requestedZoom == 2);
   assert(!set(stream, CFSTR("ZoomFactor"), (CFTypeRef)@1) && state.requestedZoom == 1);
-  assert(!set(stream, key, (CFTypeRef)@6.4));
+  assert(!set(stream, key, (CFTypeRef)@3));
   __block int frames = 0;
   FrameHandler preview = ^(CVPixelBufferRef pixel, CMTime pts) {
     CFTypeRef metadata = CVBufferCopyAttachment(pixel, CFSTR("MetadataDictionary"), NULL);
     assert(metadata);
-    // Start close on the wide lens, then switch to tele. On the way
-    // back one more old-lens frame arrives before the new tag.
-    float expected = frames < 2 ? 6.4f : frames == 2 ? 3.2f : 1;
-    float digital = frames == 0 ? 6.4f : frames == 1 ? 2 : 1;
-    int crop = frames == 0 ? 20 : frames == 1 ? 64 : 128;
+    // The 3x mark covers the same field before and after the switch.
+    // Repeat at 6.4x, then allow a queued tele frame on the way back.
+    assert(frames < 6);
+    float expected = (float[]){3, 3, 6.4f, 6.4f, 3, 1}[frames];
+    float digital = (float[]){3.2f, 1, 6.4f, 2, 1, 1}[frames];
+    int crop = (int[]){40, 128, 20, 64, 128, 128}[frames];
     assert(state.cropWidth == crop && state.cropHeight == crop);
     assert([((NSDictionary *)metadata)[@"ZoomFactor"] floatValue] == expected);
     assert([((NSDictionary *)metadata)[@"DigitalZoomRatio"] floatValue] == digital);
@@ -253,7 +287,8 @@ static void test_optical_zoom(void) {
     assert(!stream_copy(stream, key, NULL, &applied));
     assert([(NSNumber *)applied floatValue] == expected);
     CFRelease(applied);
-    if (++frames == 2) assert(!set(stream, key, (CFTypeRef)@1));
+    if (++frames == 2) assert(!set(stream, key, (CFTypeRef)@6.4));
+    if (frames == 4) assert(!set(stream, key, (CFTypeRef)@1));
   };
   set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES});
   set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
@@ -264,9 +299,9 @@ static void test_optical_zoom(void) {
   struct FrameSize sizes[] = {{128,128}, {128,128}};
   assert(fwrite(sizes, sizeof(sizes), 1, input) == 1);
   uint8_t frame[1 + 8 + 128*128*3/2] = {0};
-  for (int i = 0; i < 4; ++i) {
-    if (i != 2) {
-      factor = i == 1 ? 3.2f : 1;
+  for (int i = 0; i < 6; ++i) {
+    if (i != 4) {
+      factor = i == 1 || i == 3 ? 3.2f : 1;
       assert(fputc(3, input) == 3);
       assert(fwrite(&factor, 4, 1, input) == 1);
     }
@@ -277,10 +312,11 @@ static void test_optical_zoom(void) {
   state.pumping = true;
   pump(CFRetain(stream), dup(fileno(input)), state.session, CFSTR("PortTypeBack"));
   fclose(input);
-  assert(frames == 4);
+  assert(frames == 6);
   stream_dispose(stream);
   assert(state.deliveredZoom == 1 && state.requestedZoom == 1);
   state.maxOpticalZoom = 0;
+  state.threeXStop = 0;
 }
 
 static void test_zero_timestamps(void) {
@@ -430,6 +466,7 @@ int main(void) {
   @autoreleasepool {
     test_dynamic_outputs();
     test_fps_and_flash_commands();
+    test_three_x_scale();
     test_optical_zoom();
     test_bgra_output(true, false);
     test_bgra_output(false, false);
@@ -437,6 +474,6 @@ int main(void) {
     test_bgra_output(false, true);
     test_zero_timestamps();
     test_zero_timestamps();  // A fresh stream starts its own source-frame clock.
-    puts("camera: zoom, NV12 and BGRA outputs, zero and nonzero source times, reopen: OK");
+    puts("camera: zoom, 3x to 3.2x, NV12 and BGRA outputs, zero and nonzero source times, reopen: OK");
   }
 }

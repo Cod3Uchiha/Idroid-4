@@ -75,6 +75,13 @@ a 6.4× crop if close focus keeps the 1× lens active. The front stream
 uses digital zoom alone. Preview, video data and stills use the same
 centred crop, and metering follows the visible region.
 
+When the main rear stream's longest native stop rounds to 3.2×, the
+existing 3× position selects that measured stop. The capture scale is
+linear between 2×, the measured stop at 3×, and 4×. Values outside
+that interval, the ultra-wide stream and the front stream are unchanged.
+Direct requests and ramps share the mapping. AVFoundation reads back
+the original scale, including when close focus requires a wider lens.
+
 To check on a phone, open Magnifier over a page of text. Drag from
 minimum to maximum and back, then stop between lens changes and freeze
 the image. Check that the live and frozen views agree. Repeat at a
