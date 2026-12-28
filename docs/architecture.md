@@ -646,6 +646,8 @@ its actual routes before each write. Android controls encoding and
 transmission to the physical headset. This covers media playback only.
 The guest sends in real time, also while Android's stream still starts, so
 `BluetoothPace` skips ahead when more than 300 ms are waiting.
+Samples may be louder than full scale, above all the bass of spatial audio.
+`BluetoothPeaks` lowers the sound around them instead of cutting them off.
 There is no call audio, microphone or LE Audio support.
 
 The sink also offers AVRCP absolute volume, so iOS sends full-scale samples

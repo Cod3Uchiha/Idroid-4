@@ -5,6 +5,7 @@ package dev.idroid.panel;
 /**
  * SBC frames negotiated by the virtual audio sink. A2DP 1.4.1, Appendix B.
  * Stereo or joint stereo, 16 blocks, 8 subbands, loudness, 44.1 or 48 kHz.
+ * Samples are those of 16 bits, but may be louder: BluetoothPeaks makes room for them.
  */
 final class BluetoothSbc {
     // B.8, Table 8.24. Fold the -8 synthesis gain into the prototype.
@@ -20,6 +21,8 @@ final class BluetoothSbc {
             0.045275958f, 0.027977396f, 0.013197848f, 0.001430443f, -0.007217236f, -0.012932503f, -0.015956364f, -0.016829759f,
             -0.016094603f, -0.014269738f, -0.011811214f, -0.009119401f, -0.006591356f, -0.004436962f, -0.002746051f, -0.001252603f
     };
+    private static final float LOUD = 48000; // three quarters of the highest scale
+    private static final int LOST_MAX = 25;  // frames, 70 ms
     private static final float[][] MATRIX = new float[16][8];
     static {
         for (int i = 0; i < 16; ++i)
@@ -31,6 +34,8 @@ final class BluetoothSbc {
     private final int[] scale = new int[16], bits = new int[16], need = new int[16];
     private final float[] samples = new float[16];
     private final float[][] history = new float[2][160];
+    private final float[] bass = new float[2]; // the lowest subband's last sample
+    private final int[] lost = new int[2];     // frames without it
 
     BluetoothSbc(int rate, boolean joint, int minPool, int maxPool) {
         format = (rate == 44100 ? 0xb9 : 0xf9) | (joint ? 4 : 0);
@@ -82,7 +87,7 @@ final class BluetoothSbc {
     }
 
     // B.6.6. Each block advances the polyphase filter by sixteen values.
-    private void synthesize(int channel, short[] pcm, int at) {
+    private void synthesize(int channel, float[] pcm, int at) {
         float[] v = history[channel];
         System.arraycopy(v, 0, v, 16, 144);
         for (int i = 0; i < 16; ++i) {
@@ -94,13 +99,13 @@ final class BluetoothSbc {
             float sum = 0;
             for (int k = i; k < 80; k += 16)
                 sum += WINDOW[k] * v[2 * k - i] + WINDOW[k + 8] * v[2 * k - i + 24];
-            pcm[at + 2 * i + channel] = (short) Math.max(-32768, Math.min(32767, Math.round(sum)));
+            pcm[at + 2 * i + channel] = sum;
         }
     }
 
     // Decode one complete frame to 128 interleaved stereo samples.
     // Check the header and CRC before updating filter history.
-    int decode(byte[] data, int pos, short[] pcm, int at) {
+    int decode(byte[] data, int pos, float[] pcm, int at) {
         boolean joint = (format & 4) != 0;
         int header = joint ? 13 : 12;
         if (pos < 0 || pos > data.length - header || data[pos] != (byte) 0x9c
@@ -119,6 +124,10 @@ final class BluetoothSbc {
             scale[2 * i + 1] = octet & 15;
         }
         allocate(pool);
+        // Bass over twice as loud as full scale needs a scale of 16, which iOS writes as 0. It
+        // comes and goes within a wave, so its last sample stands for it.
+        for (int i = 0; i < 2; ++i)
+            lost[i] = scale[8 * i] == 0 && Math.abs(bass[i]) > LOUD && lost[i] < LOST_MAX ? lost[i] + 1 : 0;
         int buffer = 0, count = 0;
         for (int block = 0; block < 16; ++block) {
             for (int i = 0; i < 16; ++i) {
@@ -136,6 +145,10 @@ final class BluetoothSbc {
                 int levels = (1 << width) - 1;
                 int raw = (buffer >>> count) & levels;
                 samples[i] = (1 << (scale[i] + 1)) * ((2 * raw + 1f) / levels - 1);
+            }
+            for (int i = 0; i < 2; ++i) {
+                if (lost[i] > 0) samples[8 * i] = bass[i];
+                bass[i] = samples[8 * i];
             }
             for (int i = 0; i < 7; ++i) {
                 if ((mask & (128 >> i)) == 0) continue;

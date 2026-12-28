@@ -825,7 +825,7 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
     private static void decode(boolean joint, int... tail) {
         BluetoothSbc d = new BluetoothSbc(joint ? 44100 : 48000, joint, 2, 53);
         byte[] frame = frame(joint);
-        short[] pcm = new short[256];
+        float[] pcm = new float[256];
         check(d.decode(Arrays.copyOf(frame, frame.length - 1), 0, pcm, 0) == -1);
         frame[3] ^= 1;
         check(d.decode(frame, 0, pcm, 0) == -1);

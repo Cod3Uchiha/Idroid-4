@@ -62,6 +62,8 @@ final class BluetoothSink {
     private boolean opened, streaming;
     private int rate;
     private BluetoothSbc decoder;
+    private BluetoothPeaks peaks;
+    private final float[] decoded = new float[15 * 256];
     private final short[] pcm = new short[15 * 256];
 
     BluetoothSink(Output output) { this(output, null, true, null); }
@@ -760,6 +762,7 @@ final class BluetoothSink {
         } else if (op == 6 && configuration != null && !opened && p.length == 3) {
             opened = true;
         } else if (op == 7 && opened && !streaming && channel(MEDIA).ready() && p.length == 3) {
+            peaks = new BluetoothPeaks();
             decoder = new BluetoothSbc(rate, (configuration[6] & 1) != 0, configuration[8], configuration[9]);
             streaming = true;
         } else if (op == 9 && streaming && p.length == 3) {
@@ -778,11 +781,12 @@ final class BluetoothSink {
         require(streaming && p.length >= 17 && (p[4] & 255) == 0x80 && p[16] > 0 && p[16] <= 15);
         int pos = 17, count = 0;
         for (int i = 0; i < p[16]; ++i) {
-            pos = decoder.decode(p, pos, pcm, count);
+            pos = decoder.decode(p, pos, decoded, count);
             require(pos >= 0);
             count += 256;
         }
         require(pos == p.length);
+        peaks.play(decoded, pcm, count);
         output.play(rate, pcm, count);
     }
 }
