@@ -518,13 +518,20 @@ devices can be ambiguous. The controller constructs the HCI events locally, incl
 the name in Extended Inquiry Result. Inquiry Cancel, Reset, the response
 limit and the guest's deadline all close the inquiry socket.
 
-Android Classic discovery is system-wide. The panel skips it during another
-discovery or a reported A2DP, headset or GATT connection. On API 37+ it also
-checks bonded devices for active links. It stops its own request when Android
-reports a connection. With one active A2DP output on Android 17 or later,
-the panel can instead report just that encrypted output to the guest, with
-a local RSSI placeholder of zero. It waits one inquiry interval so Settings
-can subscribe on its first visit. Closing the socket cancels the wait.
+Android Classic discovery is system-wide. The panel never starts a second
+discovery and stops its own request when Android reports a new connection.
+By default it skips Classic discovery, visibility requests and new outgoing
+bonds with an A2DP, headset or GATT connection. On API 37+ it also checks
+bonded devices for active links. In the Android app, **Settings → Hardware
+and permissions → Allow concurrent Bluetooth operations** relaxes only the
+existing-link check on the next request. Android still controls permission,
+discoverability and pairing. Audio or syncing may briefly pause.
+
+On Android 17 or later, an existing A2DP connection still takes precedence
+regardless of this setting. Instead of starting radio discovery, the panel
+can report one active encrypted output with a local RSSI placeholder of zero.
+It waits one inquiry interval so Settings can subscribe on its first visit.
+Closing the socket cancels the wait.
 To test radio discovery, put an accessory in discoverable mode before
 opening **Settings → Bluetooth** with Android idle. Look for its name under
 Devices. Leave and reopen the page for another scan. After each radio search,
@@ -542,7 +549,7 @@ ends the offer, except when `bluetoothd` suspends Inquiry to handle an
 incoming pairing request. A search alone or an idle repeat cannot request
 visibility.
 
-After recent foreground input, with Classic support and an idle adapter,
+After recent foreground input, with Classic support and an available adapter,
 the panel requests Nearby devices advertising access if needed and asks
 Android to make the phone discoverable for 45 seconds. Once the user grants
 permission, the panel waits for focus and rechecks the page and adapter.
@@ -614,7 +621,7 @@ inquiry. The controller sends `C` and the selected address on a fresh
 socket. A new Android bond requires a named audio/video device reported
 by the panel's own Classic search within 45 seconds and fresh input after
 the sighting. The panel uses the observed Android device, checks the
-adapter is idle and starts one BR/EDR bond. On success it sends `B` once.
+adapter is available and starts one BR/EDR bond. On success it sends `B` once.
 This replaces the 45-second paging deadline on both sides with a 12-second
 wait for Android to connect the selected A2DP output. Cancelling ends the
 guest request. Android can still finish the physical pairing.

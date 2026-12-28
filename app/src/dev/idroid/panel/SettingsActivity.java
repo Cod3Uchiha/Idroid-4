@@ -2436,6 +2436,12 @@ public final class SettingsActivity extends Activity {
                         BackgroundService.audioSettingsChanged();
                         button.post(this::render);
                     });
+            if (BluetoothLink.supported(this)) {
+                ui.switchRow(g, getString(R.string.bluetooth_concurrent),
+                        getString(R.string.bluetooth_concurrent_detail),
+                        prefs.getBoolean(BluetoothInquiry.CONCURRENT, false),
+                        (button, checked) -> prefs.edit().putBoolean(BluetoothInquiry.CONCURRENT, checked).apply());
+            }
         }
         if (current.ios()) {
             ui.switchRow(g, getString(R.string.settings_background_audio),
