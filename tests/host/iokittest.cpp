@@ -160,6 +160,9 @@ uint64_t absolute_time() {
 
 static constexpr uint32_t kSwapSurfBase = 100;
 static constexpr size_t kSwapSurfCount = 128;
+static constexpr uint32_t kInvalidXr10AlphaSurf = kSwapSurfBase + kSwapSurfCount - 4;
+static constexpr uint32_t kInvalidTwoPlaneSurf = kSwapSurfBase + kSwapSurfCount - 3;
+static constexpr uint32_t kXr10Surf = kSwapSurfBase + kSwapSurfCount - 2;
 static constexpr uint32_t kInvalidLayoutSurf = kSwapSurfBase + kSwapSurfCount - 1;
 static std::atomic<int> g_swap_surf_holds[kSwapSurfCount];
 static std::mutex g_swap_test_lock;
@@ -173,6 +176,8 @@ static bool g_swap_blocked = false;
 static bool g_swap_release = false;
 static bool (*g_swap_wait_hook)(uint64_t name, uint64_t value, uint32_t timeout_ms) = nullptr;
 static bool (*g_present_surface_hook)(uint32_t surface, bool* copied) = nullptr;
+static bool (*g_present_hidden_hook)(uint32_t surface, bool* copied, bool* hidden, bool pace_hidden) = nullptr;
+static gpulink::SwapResult (*g_swap_surface_hook)(uint32_t surface, bool* hidden) = nullptr;
 
 namespace gpu {
 bool available = false, excluded = false, hosted = false;
@@ -228,11 +233,16 @@ void event_signal(uint64_t name, uint64_t value) {
   }
   g_swap_test_cv.notify_all();
 }
-gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t,
-                                 uint32_t, uint64_t) {
+gpulink::SwapResult swap_surface(uint32_t surface, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t,
+                                 uint64_t, uint32_t, uint64_t, bool* hidden) {
+  if (hidden) *hidden = false;
+  if (g_swap_surface_hook) return g_swap_surface_hook(surface, hidden);
   return gpulink::SwapResult::Separate;
 }
-bool present_surface(uint32_t surface, bool* copied, uint64_t, uint64_t, uint32_t, uint64_t) {
+bool present_surface(uint32_t surface, bool* copied, uint64_t, uint64_t, uint32_t, uint64_t, bool* hidden,
+                     bool pace_hidden) {
+  if (hidden) *hidden = false;
+  if (g_present_hidden_hook) return g_present_hidden_hook(surface, copied, hidden, pace_hidden);
   if (g_present_surface_hook) return g_present_surface_hook(surface, copied);
   return false;
 }
@@ -247,6 +257,19 @@ int shown(int*, Shown* out, int max, uint32_t, unsigned) {
   return n;
 }
 bool frame_thread(bool, bool) { return false; }
+std::mutex g_color_stub_lock;
+int color_matrix_calls = 0;
+uint64_t last_color_gen = 0;
+float last_color_matrix[9] = {};
+std::vector<std::pair<uint64_t, float>> color_gen_history;
+bool color_matrix(const float m[9], uint64_t generation) {
+  std::lock_guard<std::mutex> hold(g_color_stub_lock);
+  ++color_matrix_calls;
+  last_color_gen = generation;
+  memcpy(last_color_matrix, m, sizeof last_color_matrix);
+  color_gen_history.emplace_back(generation, m[8]);
+  return true;
+}
 }  // namespace gpu
 
 static int g_changed_calls = 0;
@@ -275,7 +298,14 @@ void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void brightness(uint32_t) {}
-void color_matrix(const float[9]) {}
+static int g_hostlink_color_calls = 0;
+static float g_hostlink_last_color[9] = {};
+static std::vector<float> g_hostlink_color_b_history;
+void color_matrix(const float m[9]) {
+  ++g_hostlink_color_calls;
+  memcpy(g_hostlink_last_color, m, sizeof g_hostlink_last_color);
+  g_hostlink_color_b_history.push_back(m[8]);
+}
 static uint32_t g_sensor_rates[hostlink::kSensors + 1] = {};
 static bool g_sensor_rate_seen[hostlink::kSensors + 1] = {};
 void sensor_interval(Sensor s, uint32_t us) {
@@ -339,6 +369,7 @@ static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
 static uint32_t g_fake_cursor_format = 0x42475241u;  // 'BGRA'
 static uint32_t g_fake_cursor_width = 128;
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
+static uint8_t g_fake_desktop_xr10[64 * 64 * 5];
 
 namespace iosurface {
 static int desktop_refs = 0;
@@ -384,10 +415,22 @@ bool hold(uint32_t id, Props* out, void** base) {
     out->element_height = 1;
     out->alloc_size = sizeof g_fake_desktop_bgra;
     out->pixel_format = 0x42475241u;  // 'BGRA'
-    if (id == kInvalidLayoutSurf) out->plane_count = 2;  // rejected by valid_picture_layout
     *base = g_fake_desktop_bgra;
+    if (id == kInvalidLayoutSurf) {
+      out->plane_count = 2;  // rejected by valid_picture_layout
+    } else if (id == kXr10Surf || id == kInvalidTwoPlaneSurf || id == kInvalidXr10AlphaSurf) {
+      out->pixel_format = (id == kInvalidTwoPlaneSurf) ? 0x42475241u : 0x62336138u;  // 'BGRA' vs 'b3a8'
+      out->plane_count = 2;
+      out->alloc_size = sizeof g_fake_desktop_xr10;
+      out->planes[0] = {64, 64, 0, 64 * 4, 64 * 64 * 4, 4, 1, 1};
+      out->planes[1] = {64, 64, 64 * 64 * 4, 64, 64 * 64,
+                        static_cast<uint16_t>(id == kInvalidXr10AlphaSurf ? 2 : 1), 1, 1};
+      *base = g_fake_desktop_xr10;
+    }
     g_swap_surf_holds[id - kSwapSurfBase].fetch_add(1, std::memory_order_acq_rel);
-    if (id != kInvalidLayoutSurf && g_swap_track_presents && !pthread_equal(pthread_self(), g_swap_main_tid)) {
+    const bool invalid_surf =
+        id == kInvalidLayoutSurf || id == kInvalidTwoPlaneSurf || id == kInvalidXr10AlphaSurf;
+    if (!invalid_surf && g_swap_track_presents && !pthread_equal(pthread_self(), g_swap_main_tid)) {
       std::lock_guard<std::mutex> lock(g_swap_test_lock);
       g_swap_presented.push_back(id);
       g_swap_test_cv.notify_all();
@@ -2600,6 +2643,30 @@ static void test_credential_manager() {
   constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2);
   constexpr int32_t kNoSpace = static_cast<int32_t>(0xe00002db);
 
+  // PreBoard creates a context, queries and reads its seed, exports the
+  // identifier and stores an empty secure buffer on a no-passcode device.
+  expect("create ACM context", acm_call(conn, command(0x24), 21, reply, logged), 0);
+  const std::string context = inbandFrom(reply).substr(0, 16);
+  expect("ACM context id size", context.size(), 16);
+  std::string get = command(0x29) + context;
+  put32(get, 13);
+  get.push_back(1);
+  put32(get, 0);
+  expect("ACM seed size query", acm_call(conn, get, 4, reply, logged), 0);
+  expect("ACM seed size", reply.size() >= 8 && u32At(reply, 0) == 4 && u32At(reply, 4) == 32, 1);
+  get[get.size() - 5] = 0;
+  expect("ACM seed read", acm_call(conn, get, 32, reply, logged), 0);
+  expect("ACM seed reply size", inbandFrom(reply).size(), 32);
+  expect("ACM export", acm_call(conn, command(0x13) + context, 0, reply, logged), 0);
+  std::string set = command(0x28) + context;
+  put32(set, 7);
+  put32(set, 0);
+  put32(set, 0);
+  expect("ACM empty buffer", acm_call(conn, set, 0, reply, logged), 0);
+  expect("ACM truncated write", acm_call(conn, set.substr(0, 35), 0, reply, logged), kBadArg);
+  expect("ACM delete", acm_call(conn, command(0x02) + context, 0, reply, logged), 0);
+  expect("ACM deleted id", acm_call(conn, set, 0, reply, logged), static_cast<int32_t>(0xe00002f0));
+
   // External-form lookup (0x12: 5 bytes; 0x25: 9 bytes with tracking word).
   for (uint8_t op : {uint8_t{0x12}, uint8_t{0x25}}) {
     const uint32_t want_len = op == 0x25 ? 9u : 5u;
@@ -3610,6 +3677,51 @@ int main() {
     expect("padded method reply with scalars", payload == want, 1);
   }
 
+  // Selector 55 (IOMobileFramebufferSetMatrix) converts S31.32 fixed-point values and forwards
+  // the 3x3 matrix to both the panel link and the GPU host.
+  {
+    gpu::color_matrix_calls = 0;
+    gpu::last_color_gen = 0;
+    gpu::color_gen_history.clear();
+    hostlink::g_hostlink_color_calls = 0;
+    hostlink::g_hostlink_color_b_history.clear();
+    memset(gpu::last_color_matrix, 0, sizeof gpu::last_color_matrix);
+    memset(hostlink::g_hostlink_last_color, 0, sizeof hostlink::g_hostlink_last_color);
+    const double expected[9] = {1.0, 0.0, 0.0, 0.0, 0.875, 0.0, 0.0, 0.0, 0.625};
+    auto make_set_matrix_req = [&](const double mat[9]) {
+      std::string inband(72, '\0');
+      for (int i = 0; i < 9; ++i) {
+        const int64_t fp = static_cast<int64_t>(mat[i] * 4294967296.0);
+        memcpy(&inband[8 * i], &fp, 8);
+      }
+      std::string req;
+      put32(req, 55);  // SetMatrix
+      put32(req, 1);   // 1 input scalar
+      put64(req, 9);   // 9 elements
+      put32(req, 72);  // 72-byte in-band matrix
+      req.append(inband);
+      put64(req, 0); put64(req, 0);  // OOL input
+      put32(req, 0); put32(req, 0);  // in-band and scalar output counts
+      put64(req, 0);                 // OOL output
+      return req;
+    };
+    expect("IOMobileFramebufferSetMatrix",
+           ask(2865, static_cast<uint32_t>(fb_conn), make_set_matrix_req(expected), &payload, mig::Kobj::kIoConnect), 0);
+    bool match = gpu::color_matrix_calls == 1 && hostlink::g_hostlink_color_calls == 1 && gpu::last_color_gen > 0;
+    for (int i = 0; i < 9 && match; ++i) {
+      const float want_f = static_cast<float>(expected[i]);
+      if (gpu::last_color_matrix[i] != want_f || hostlink::g_hostlink_last_color[i] != want_f)
+        match = false;
+    }
+    expect("SetMatrix forwards converted 3x3 matrix with nonzero generation to both hostlink and gpu", match, 1);
+    const uint64_t first_gen = gpu::last_color_gen;
+    const double expected2[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    expect("IOMobileFramebufferSetMatrix second call",
+           ask(2865, static_cast<uint32_t>(fb_conn), make_set_matrix_req(expected2), &payload, mig::Kobj::kIoConnect), 0);
+    expect("SetMatrix assigns strictly increasing generations across calls",
+           gpu::last_color_gen > first_gen && hostlink::g_hostlink_color_b_history.size() == 2, 1);
+  }
+
   auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask, uint64_t requested = 0) {
     std::string inband(0x2d0, '\0');
     memcpy(&inband[0], &requested, 8);  // timestamp 1: the presentation time asked for
@@ -4188,6 +4300,179 @@ int main() {
         }
         g_swap_wait_hook = nullptr;
         g_present_surface_hook = nullptr;
+      }
+
+      // L: Two-plane XR10 (b3a8) scanout validation — accept valid b3a8 surfaces and mark
+      // Picture::xr, while rejecting two-plane non-b3a8 surfaces with matching first-plane
+      // geometry and b3a8 surfaces with an invalid alpha plane without displacing a valid frame.
+      {
+        check_child("enqueue valid two-plane b3a8 XR10 swap", sendFrame(173, kXr10Surf) == 0);
+        check_child("valid two-plane b3a8 XR10 swap presented", wait_front(kXr10Surf));
+        hostlink::Picture pic{};
+        const bool locked = hostlink::g_front_lock && hostlink::g_front_lock(&pic);
+        if (locked && hostlink::g_front_unlock) hostlink::g_front_unlock();
+        check_child("presented b3a8 XR10 picture has bgr10xr=true and colour plane geometry",
+                    locked && pic.bgr10xr && !pic.rgba16f && pic.width == 64 && pic.height == 64 &&
+                        pic.bytes_per_row == 64 * 4 && pic.pixels == g_fake_desktop_xr10);
+
+        arm_block(174);
+        check_child("enqueue blocker swap 174", sendFrame(174, 174) == 0);
+        check_child("show_swaps blocked on surface 174", wait_blocked());
+        check_child("enqueue valid swap 175", sendFrame(175, 175) == 0);
+        check_child("enqueue non-b3a8 two-plane swap", sendFrame(176, kInvalidTwoPlaneSurf) == 0);
+        check_child("enqueue bad-alpha b3a8 swap", sendFrame(177, kInvalidXr10AlphaSurf) == 0);
+        check_child("valid swap 175 preserved behind non-b3a8 and bad-alpha swaps",
+                    holds_of(175) == 1);
+        unblock();
+        check_child("valid swap 175 presented after invalid two-plane swaps", wait_front(175));
+        {
+          std::unique_lock<std::mutex> lock(g_swap_test_lock);
+          const bool drained = g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+            return holds_of(kInvalidTwoPlaneSurf) == 0 && holds_of(kInvalidXr10AlphaSurf) == 0;
+          });
+          check_child("invalid two-plane swaps drained and unheld", drained);
+        }
+        hostlink::Picture bgra{};
+        const bool bgra_locked = hostlink::g_front_lock && hostlink::g_front_lock(&bgra);
+        if (bgra_locked && hostlink::g_front_unlock) hostlink::g_front_unlock();
+        check_child("front buffer stayed valid BGRA swap 175",
+                    bgra_locked && !bgra.bgr10xr && bgra.pixels == g_fake_desktop_bgra &&
+                        holds_of(175) == 1);
+      }
+
+      // M & N: Explicit hidden display (via kPresent or combined kSwap) paces SwapEnd,
+      // keeps the latest declined frame in g_front for reconnecting/panel viewers while
+      // releasing replaced holds, opts into steady pacing on subsequent hidden presents,
+      // returns to async SwapEnd on resume, and wakes paced SwapEnd early on swaps_blank().
+      {
+        auto wait_unheld = [&](uint32_t surf_id) {
+          std::unique_lock<std::mutex> lock(g_swap_test_lock);
+          return g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [&] { return holds_of(surf_id) == 0; });
+        };
+        auto wait_sig = [&](uint64_t val) {
+          std::unique_lock<std::mutex> lock(g_swap_test_lock);
+          return g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+            for (const auto& s : g_swap_signaled)
+              if (s.first == 8 && s.second == val) return true;
+            return false;
+          });
+        };
+        auto has_front_picture = [&]() -> bool {
+          if (!hostlink::g_front_lock || !hostlink::g_front_unlock) return false;
+          hostlink::Picture pic{};
+          if (!hostlink::g_front_lock(&pic)) return false;
+          const bool ok = pic.pixels != nullptr && pic.width > 0 && pic.height > 0;
+          hostlink::g_front_unlock();
+          return ok;
+        };
+        auto send_ms = [&](uint32_t surf, uint64_t sig, int64_t* elapsed_ms) {
+          const auto t0 = std::chrono::steady_clock::now();
+          const int rc = sendFrame(surf, surf, 0x3008, sig);
+          *elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+          return rc;
+        };
+
+        // M: Hidden kPresent pacing, front-picture retention, steady opt-in, and resume.
+        static std::atomic<bool> g_case_m_hidden{true};
+        static std::atomic<int> g_case_m_last_pace{-1};
+        g_case_m_hidden.store(true);
+        g_case_m_last_pace.store(-1);
+        g_present_hidden_hook = [](uint32_t surface, bool* copied, bool* hidden, bool pace_hidden) -> bool {
+          if (surface == 0) return false;
+          g_case_m_last_pace.store(pace_hidden ? 1 : 0);
+          std::this_thread::sleep_for(std::chrono::milliseconds(80));
+          const bool is_hidden = g_case_m_hidden.load();
+          if (copied) *copied = !is_hidden;
+          if (hidden) *hidden = is_hidden;
+          return !is_hidden;
+        };
+        const int changed_before_m = g_changed_calls;
+        check_child("enqueue first hidden swap 178", sendFrame(178, 178, 0x3008, 600) == 0);
+        check_child("first hidden swap 178 kept as panel front", wait_front(178));
+        check_child("first hidden swap 178 sent pace_hidden=false", g_case_m_last_pace.load() == 0);
+        check_child("first hidden swap 178 notified panel link and stays readable",
+                    g_changed_calls > changed_before_m && has_front_picture());
+
+        const int changed_before_179 = g_changed_calls;
+        int64_t hidden_ms = 0;
+        check_child("enqueue paced hidden swap 179", send_ms(179, 601, &hidden_ms) == 0);
+        check_child("hidden SwapEnd paced caller to show_swaps wait (>= 60 ms)", hidden_ms >= 60);
+        check_child("steady hidden swap 179 sent pace_hidden=true", g_case_m_last_pace.load() == 1);
+        check_child("previous hidden swap 178 unheld and signaled when replaced",
+                    wait_unheld(178) && wait_sig(600));
+        check_child("paced hidden swap 179 notified viewer and remains readable on idle",
+                    g_changed_calls > changed_before_179 && holds_of(179) == 1 && has_front_picture());
+
+        // Resume: swap 180 clears hidden pacing; swap 181 returns to async SwapEnd.
+        g_case_m_hidden.store(false);
+        check_child("enqueue resuming swap 180", sendFrame(180, 180, 0x3008, 602) == 0);
+        g_case_m_last_pace.store(-1);
+        int64_t resume_ms = 0;
+        check_child("enqueue foreground swap 181 after resume", send_ms(181, 603, &resume_ms) == 0);
+        check_child("SwapEnd returned to async immediately after resume (< 60 ms)", resume_ms < 60);
+        check_child("resumed swap 181 completed on host with pace_hidden=false",
+                    wait_sig(603) && g_case_m_last_pace.load() == 0);
+
+        // N: Combined kSwap hide transition and swaps_blank() early wakeup.
+        static std::atomic<int> g_case_n_swaps{0};
+        static std::atomic<bool> g_case_n_entered_sleep{false};
+        static std::atomic<bool> g_case_n_release_sleep{false};
+        static std::atomic<bool> g_case_n_exited_sleep{false};
+        g_case_n_swaps.store(0);
+        g_case_m_hidden.store(true);
+        g_case_m_last_pace.store(-1);
+        const int changed_before_n = g_changed_calls;
+        g_swap_surface_hook = [](uint32_t, bool* hidden) -> gpulink::SwapResult {
+          g_case_n_swaps.fetch_add(1);
+          if (hidden) *hidden = true;
+          return gpulink::SwapResult::Panel;
+        };
+        // After Case M's copied swap 181, g_front_on_host is true and shown is empty,
+        // so 1 wait + 1 signal takes the combined kSwap path.
+        check_child("enqueue first hidden swap 182 via combined kSwap",
+                    sendFrame(182, 182, 0x3008, 604, 0x3008, 604) == 0);
+        check_child("combined kSwap hidden frame 182 kept as panel front", wait_front(182));
+        check_child("combined kSwap hook ran, notified viewer, and stays readable",
+                    g_case_n_swaps.load() == 1 && g_changed_calls > changed_before_n &&
+                        holds_of(182) == 1 && has_front_picture());
+
+        int64_t kswap_paced_ms = 0;
+        check_child("enqueue hidden swap 183 paced after kSwap transition",
+                    send_ms(183, 605, &kswap_paced_ms) == 0);
+        check_child("SwapEnd paced immediately after kSwap hide (>= 60 ms) with pace_hidden=true",
+                    kswap_paced_ms >= 60 && g_case_m_last_pace.load() == 1);
+        check_child("combined kSwap hidden frame 182 unheld when replaced by 183", wait_unheld(182));
+
+        // swaps_blank() wakes a paced hidden SwapEnd without waiting out a long hidden sleep.
+        g_case_n_entered_sleep.store(false);
+        g_case_n_release_sleep.store(false);
+        g_case_n_exited_sleep.store(false);
+        g_present_hidden_hook = [](uint32_t surface, bool* copied, bool* hidden, bool) -> bool {
+          if (surface == 0) return false;
+          if (copied) *copied = false;
+          if (hidden) *hidden = true;
+          g_case_n_entered_sleep.store(true);
+          for (int i = 0; i < 120 && !g_case_n_release_sleep.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          g_case_n_exited_sleep.store(true);
+          return false;
+        };
+        std::thread blanker([&] {
+          for (int i = 0; i < 100 && !g_case_n_entered_sleep.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          std::this_thread::sleep_for(std::chrono::milliseconds(15));
+          sendPower(0);
+        });
+        int64_t blank_ms = 0;
+        check_child("enqueue hidden swap 184 interrupted by swaps_blank", send_ms(184, 606, &blank_ms) == 0);
+        g_case_n_release_sleep.store(true);
+        blanker.join();
+        for (int i = 0; i < 100 && !g_case_n_exited_sleep.load(); ++i)
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        check_child("swaps_blank woke paced SwapEnd early (< 350 ms)", blank_ms < 350);
+        g_swap_surface_hook = nullptr;
+        g_present_hidden_hook = nullptr;
       }
       sendPower(1);  // restore shared g_panel_on state
       _exit(child_fail ? 1 : 0);
