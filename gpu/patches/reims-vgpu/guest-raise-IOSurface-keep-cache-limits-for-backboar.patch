@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qiu Daomao <qiudaomao@gmail.com>
+Date: Mon, 28 Dec 2026 14:05:18 +0800
+Subject: [PATCH] guest: raise IOSurface keep-cache limits for backboardd
+ compositor
+
+Recognize backboardd alongside WindowServer in countsClients() and give compositors a larger keep cache (32 views / 512 MiB vs 8 / 256 MiB for ordinary processes) so active display and HDR transform ring surfaces are not evicted and re-created every frame.
+
+Upstream-Status: Pending
+
+Signed-off-by: Qiu Daomao <qiudaomao@gmail.com>
+---
+ guest/bundle/src/RgfxIOSurface.mm | 54 ++++++++++++++++++++-----------
+ guest/bundle/tests/shell_tests.mm | 24 ++++++++++++++
+ 2 files changed, 60 insertions(+), 18 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index 6740d573b27d939b9e86b787a470e8253d2a6df3..b5d35e6ab005c5e4b004a54007be3d60b794ef1b 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -1556,22 +1556,26 @@ RgfxTextureDescriptor wireDescriptor(MTLTextureDescriptor *d)
+ // view is kept, and a texture made over it again is as one made while the last still lived. The
+ // surface's use count is never touched, so IOSurfaceIsInUse answers as before.
+ //
+-// WindowServer's keep also keeps a view of a cached block while another process holds its surface,
+-// by the kext's count of the surface's clients in the block's header (past WindowServer's own
+-// one), and lets it go as above once the count is down to WindowServer alone. WindowServer lets a
+-// layer's contents go as the next ones replace them, and takes them again when they come back: a
+-// ring of three 3840x2054 buffers turning at 30 Hz came back every 99 ms, and each texture asked
+-// the kext for the block again, 0.46 to 0.58 ms a frame, while the views went 50 ms past their
+-// textures (measured on the RTX 5080 boot). The other processes keep by their own holds alone:
+-// two processes that each kept a view while the other held the surface would keep each other's,
+-// each view the last hold of the surface in its process, until their caps let them go. A view of
+-// WindowServer's that another process's kept view alone holds goes once that keep lets go; while
+-// another process holds the surface of every view WindowServer keeps, its sweep comes kKeepHeldNs
+-// apart, not kKeepNs. Such views go at the region's reclaim as every kept view does, so the keep
+-// costs no block a refusal: a texture over one of their surfaces then asks the kext for its block
+-// again.
++// WindowServer's keep (and iOS/iPadOS/tvOS's compositor, backboardd) also keeps a view of a cached
++// block while another process holds its surface, by the kext's count of the surface's clients in
++// the block's header (past its own one), and lets it go as above once the count is down to the
++// compositor alone. WindowServer lets a layer's contents go as the next ones replace them, and
++// takes them again when they come back: a ring of three 3840x2054 buffers turning at 30 Hz came
++// back every 99 ms, and each texture asked the kext for the block again, 0.46 to 0.58 ms a frame,
++// while the views went 50 ms past their textures (measured on the RTX 5080 boot). Compositors
++// also keep a larger view and byte cap (kKeepCompositorMaxViews / kKeepCompositorMaxBytes) so
++// FP16 screen framebuffers and HDR/video rings do not evict each other every frame. The other
++// processes keep by their own holds alone: two processes that each kept a view while the other
++// held the surface would keep each other's, each view the last hold of the surface in its
++// process, until their caps let them go. A view of the compositor's that another process's kept
++// view alone holds goes once that keep lets go; while another process holds the surface of every
++// view the compositor keeps, its sweep comes kKeepHeldNs apart, not kKeepNs. Such views go at the
++// region's reclaim as every kept view does, so the keep costs no block a refusal: a texture over
++// one of their surfaces then asks the kext for its block again.
+ constexpr size_t kKeepMaxViews = 8;
++constexpr size_t kKeepCompositorMaxViews = 32;
+ constexpr uint64_t kKeepMaxBytes = 256ull << 20;
++constexpr uint64_t kKeepCompositorMaxBytes = 512ull << 20;
+ constexpr uint64_t kKeepNs = 50ull * 1000 * 1000;
+ constexpr uint64_t kKeepHeldNs = 1000ull * 1000 * 1000;
+ 
+@@ -1590,7 +1594,8 @@ bool viewAloneHolds(const RgfxSurfaceShadow &view)
+ }
+ 
+ /// Whether the keep keeps a cached block's view while another process holds its surface: in
+-/// WindowServer, or as the tests set it (rgfxIOSurfaceKeepCountClients); -1 until first asked.
++/// WindowServer or backboardd, or as the tests set it (rgfxIOSurfaceKeepCountClients); -1 until
++/// first asked.
+ std::atomic<int> gCountsClients{-1};
+ 
+ bool countsClients()
+@@ -1598,7 +1603,8 @@ bool countsClients()
+ 	int on = gCountsClients.load(std::memory_order_relaxed);
+ 	if (on < 0) {
+ 		const char *name = getprogname();
+-		on = name != nullptr && strcmp(name, "WindowServer") == 0;
++		on = name != nullptr &&
++		     (strcmp(name, "WindowServer") == 0 || strcmp(name, "backboardd") == 0);
+ 		int unset = -1;
+ 		if (!gCountsClients.compare_exchange_strong(unset, on, std::memory_order_relaxed))
+ 			on = unset;
+@@ -1606,6 +1612,16 @@ bool countsClients()
+ 	return on != 0;
+ }
+ 
++size_t keepMaxViews()
++{
++	return countsClients() ? kKeepCompositorMaxViews : kKeepMaxViews;
++}
++
++uint64_t keepMaxBytes()
++{
++	return countsClients() ? kKeepCompositorMaxBytes : kKeepMaxBytes;
++}
++
+ /// Whether another process holds `view`'s surface, where the keep counts them: the kext's count
+ /// of its clients in the block's header (RgfxSurfaceHeader::clients) is past this process's one.
+ /// A block not cached has no count.
+@@ -1704,13 +1720,15 @@ void keepView(const std::shared_ptr<RgfxSurfaceShadow> &view)
+ 		gone.push_back(std::move(held->view));
+ 		k.views.erase(held);
+ 	}
++	const size_t maxViews = keepMaxViews();
++	const uint64_t maxBytes = keepMaxBytes();
+ 	const uint64_t bytes = IOSurfaceGetAllocSize(view->surface);
+-	if (!view->keepVolatile.load(std::memory_order_relaxed) && bytes <= kKeepMaxBytes) {
++	if (!view->keepVolatile.load(std::memory_order_relaxed) && bytes <= maxBytes) {
+ 		k.views.push_back({view, now + kKeepNs, now + kKeepHeldNs, bytes});
+ 		k.bytes += bytes;
+ 	}
+ 	expire(k, now, false, &gone);
+-	while (k.views.size() > kKeepMaxViews || k.bytes > kKeepMaxBytes) {
++	while (k.views.size() > maxViews || k.bytes > maxBytes) {
+ 		k.bytes -= k.views.front().bytes;
+ 		gone.push_back(std::move(k.views.front().view));
+ 		k.views.erase(k.views.begin());
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 8cbd5b0fde3005859ba8fce6782e258b65574935..2640b1f04566f1c9833b66e6981debee787b6649 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -26350,6 +26350,30 @@ static void release(void *c, uint64_t offset)
+ 	CHECK(src.released.size() == 19 && src.released[17] == eBlock && src.released[18] == fBlock);
+ 	src.full = false;
+ 	region.setReclaim(nullptr, nullptr);
++
++	// The compositor keep holds up to 32 views (not 8), evicting the least recently textured past 32.
++	rgfxIOSurfaceKeepFlush();
++	drainRing(fx.ring);
++	const size_t beforeReleased = src.released.size();
++	std::vector<IOSurfaceRef> compMany;
++	for (int i = 0; i < 33; i++) {
++		compMany.push_back(IOSurfaceCreate((__bridge CFDictionaryRef)props));
++		CHECK(compMany.back() != nullptr);
++		@autoreleasepool {
++			CHECK(over(compMany.back()) != nil);
++		}
++		if (i == 15) {
++			drainRing(fx.ring);
++			CHECK(src.released.size() == beforeReleased);
++		}
++	}
++	drainRing(fx.ring);
++	CHECK(src.released.size() == beforeReleased + 1);
++	rgfxIOSurfaceKeepFlush();
++	drainRing(fx.ring);
++	for (IOSurfaceRef s : compMany)
++		CFRelease(s);
++
+ 	rgfxIOSurfaceKeepCountClients(false);
+ 	CFRelease(g);
+ 	src.cached = false;
