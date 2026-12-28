@@ -46,6 +46,33 @@ public final class DesktopShapeTest {
             throw new AssertionError("full screen saved as the window's size");
         if (DesktopShape.left(null, 2560, 1440, iphoneShapes, null) != DesktopShape.SAVE)
             throw new AssertionError("display not known: a size like any other");
+        // Resized, stopped (saved), then resized back to the opening size and left: that size is
+        // the person's now, not the system's, so the older resize does not stay.
+        int[] systemA = {1224, 592};
+        int what = DesktopShape.left(systemA, 600, 1200, iphoneShapes, monitor);
+        int[] after = DesktopShape.openedAfter(what, systemA);
+        if (what != DesktopShape.SAVE || after != null) throw new AssertionError("opening size kept after a save");
+        if (DesktopShape.left(after, 1224, 592, iphoneShapes, monitor) != DesktopShape.FORGET)
+            throw new AssertionError("back to the opening size (a given shape) not forgotten");
+        if (DesktopShape.left(DesktopShape.openedAfter(DesktopShape.SAVE, new int[] {1000, 700}), 1000, 700,
+                iphoneShapes, monitor) != DesktopShape.SAVE)
+            throw new AssertionError("back to the system's opening size not saved");
+        if (DesktopShape.openedAfter(DesktopShape.KEEP, systemA) != systemA)
+            throw new AssertionError("opening size dropped without a save");
+        // A window moved onto the monitor compares with the size it arrived at: left unresized,
+        // nothing is saved.
+        if (DesktopShape.left(new int[] {1400, 900}, 1400, 900, iphoneShapes, monitor) != DesktopShape.KEEP)
+            throw new AssertionError("arrival size saved as the person's");
+        // A Mac's shape is its panel's: an ultrawide monitor's, not 16:9.
+        float ultra = DesktopShape.aspect("3440x1440@110", WIDE);
+        if (Math.abs(ultra - 3440f / 1440f) > 0.001f) throw new AssertionError("panel aspect " + ultra);
+        if (DesktopShape.aspect(null, WIDE) != WIDE || DesktopShape.aspect("", WIDE) != WIDE
+                || DesktopShape.aspect("x@", WIDE) != WIDE || DesktopShape.aspect("0x1440@1", WIDE) != WIDE)
+            throw new AssertionError("panel aspect without a spec");
+        if (DesktopShape.aspect("1920x1080", 1f) != 1920f / 1080f) throw new AssertionError("spec without ppi");
+        int[] ultraMonitor = {0, 0, 3440, 1440};
+        if (DesktopShape.shaped(new int[] {0, 0, 2800, 1212}, 40, ultra, ultraMonitor) != null)
+            throw new AssertionError("ultrawide Mac window reshaped to 16:9");
         // Nothing to go by.
         if (DesktopShape.shaped(new int[] {0, 0, 0, 0}, 0, IPHONE, MONITOR) != null) throw new AssertionError("empty");
     }

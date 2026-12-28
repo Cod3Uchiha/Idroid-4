@@ -49,4 +49,31 @@ final class DesktopShape {
         for (int[] s : shaped) if (s[0] == width && s[1] == height) return FORGET;
         return SAVE;
     }
+
+    /**
+     * The opening size left compares with after a stop it answered what: once the person's
+     * size was saved, the size it opened at is no longer the system's (resized back to it, it
+     * is theirs again), so null.
+     */
+    static int[] openedAfter(int what, int[] opened) {
+        return what == SAVE ? null : opened;
+    }
+
+    /**
+     * Width over height of a panel spec ("WIDTHxHEIGHT@PPI", as Kernel records a Mac's), or
+     * fallback when there is none or it does not parse.
+     */
+    static float aspect(String spec, float fallback) {
+        if (spec == null) return fallback;
+        int x = spec.indexOf('x');
+        if (x <= 0) return fallback;
+        int end = spec.indexOf('@', x);
+        try {
+            int w = Integer.parseInt(spec.substring(0, x).trim());
+            int h = Integer.parseInt(spec.substring(x + 1, end < 0 ? spec.length() : end).trim());
+            return w > 0 && h > 0 ? (float) w / h : fallback;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
 }

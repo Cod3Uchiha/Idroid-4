@@ -426,6 +426,8 @@ public class MainActivity extends Activity {
         // A desktop monitor's window of another shape than the device's: opened again shaped.
         openedSize = savedInstanceState != null ? savedInstanceState.getParcelable("desktop_opened_size")
                 : DesktopWindow.openedSize(this);
+        openedDisplay = savedInstanceState != null ? savedInstanceState.getInt("desktop_opened_display", -1)
+                : DesktopWindow.desktopDisplay(this);
         // Not the watch's window: a task of its own in :watch, opened again as nothing else.
         if (!(this instanceof WatchActivity) && DesktopWindow.reshape(this, Device.current(this), savedInstanceState)) return;
         displayManager = getSystemService(DisplayManager.class);
@@ -1429,6 +1431,7 @@ public class MainActivity extends Activity {
     @Override
     public void onMultiWindowModeChanged(boolean multi, Configuration config) {
         super.onMultiWindowModeChanged(multi, config);
+        desktopArrived();
         if (panel != null) panel.windowModeChanged();
     }
 
@@ -1468,6 +1471,7 @@ public class MainActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        desktopArrived();
         if (link != null) link.refreshDisplayRotation();
         if (motionLink != null) motionLink.refreshDisplay(this);
         syncGuestDisplay();
@@ -1586,6 +1590,7 @@ public class MainActivity extends Activity {
         out.putBoolean("pin_attempted", pinAttemptedThisVisit);
         out.putBoolean("pending_quick_actions", pendingQuickActions || recreatePendingQuickActions);
         if (openedSize != null) out.putParcelable("desktop_opened_size", openedSize);
+        out.putInt("desktop_opened_display", openedDisplay);
     }
 
     @Override
@@ -2058,6 +2063,20 @@ public class MainActivity extends Activity {
      * own, not shared.
      */
     private android.graphics.Point openedSize;
+    /** The desktop display openedSize was taken on; -1 while not in a desktop window. */
+    private int openedDisplay = -1;
+
+    /**
+     * A window moved onto a desktop monitor (opened on the phone's screen, or on another
+     * monitor): the size it arrives at is the system's, not one the person gave it, as one it
+     * opened at is.
+     */
+    private void desktopArrived() {
+        int display = DesktopWindow.desktopDisplay(this);
+        if (display == openedDisplay) return;
+        openedDisplay = display;
+        openedSize = DesktopWindow.openedSize(this);
+    }
 
     @Override
     protected void onStop() {
@@ -2065,7 +2084,13 @@ public class MainActivity extends Activity {
         if (failure != null && Kernel.onEnd == end)
             failure.leave(isChangingConfigurations() || recreatingAfterRestart);
         if (timerWake != null) { timerWake.stop(); timerWake = null; }
-        if (windowDevice != null) DesktopWindow.left(this, windowDevice, openedSize);
+        if (windowDevice != null) {
+            // Once the person's size is saved, the opening size is theirs too if resized back to.
+            int what = DesktopWindow.left(this, windowDevice, openedSize);
+            if (openedSize != null
+                    && DesktopShape.openedAfter(what, new int[] {openedSize.x, openedSize.y}) == null)
+                openedSize = null;
+        }
         started = false;
         if (passwordWarning != null) {
             passwordWarning.dismiss();

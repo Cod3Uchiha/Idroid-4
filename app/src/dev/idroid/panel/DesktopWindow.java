@@ -133,10 +133,33 @@ final class DesktopWindow {
             int t = Math.max(max.top, Math.min(bounds.top, max.bottom - h));
             return new Rect(l, t, l + w, t + h);
         }
-        Rect to = shaped(a, now, p, bounds, max, device.aspect);
+        Rect to = shaped(a, now, p, bounds, max, aspect(a, device));
         if (to != null)
             p.edit().putInt(SHAPED_WIDTH + way, to.width()).putInt(SHAPED_HEIGHT + way, to.height()).apply();
         return to;
+    }
+
+    /**
+     * The shape of device's picture, width over height. A Mac's is its panel's, which follows
+     * the monitor (an ultrawide one's is wider than 16:9): the running Mac's, else the one its
+     * next boot takes; 16:9 when neither is known.
+     */
+    private static float aspect(Activity a, Device device) {
+        if (device != Device.MAC) return device.aspect;
+        String spec = Kernel.cachedMacPanelSpec();
+        if (spec == null || spec.isEmpty()) {
+            try {
+                spec = Kernel.effectiveMacPanelSpec(a);
+            } catch (RuntimeException e) {
+                spec = null;
+            }
+        }
+        return DesktopShape.aspect(spec, device.aspect);
+    }
+
+    /** The desktop display the window is on, or -1 when it is not in a desktop window. */
+    static int desktopDisplay(Activity a) {
+        return onDesktop(a) ? a.getDisplay().getDisplayId() : -1;
     }
 
     /** The size a new window opened at, as the system gave it (left compares); null off a desktop. */
@@ -172,8 +195,8 @@ final class DesktopWindow {
      * At onStop: notes the size a desktop window of device's (the system it was created for, not
      * the one chosen since) is left at, taken as the person's from then on.
      */
-    static void left(Activity a, Device device, android.graphics.Point opened) {
-        if (!onDesktop(a)) return;
+    static int left(Activity a, Device device, android.graphics.Point opened) {
+        if (!onDesktop(a)) return DesktopShape.KEEP;
         WindowMetrics now = a.getWindowManager().getCurrentWindowMetrics();
         Rect b = now.getBounds();
         String way = key(device);
@@ -193,5 +216,6 @@ final class DesktopWindow {
         else if (what == DesktopShape.SAVE)
             e.putInt(LEFT_WIDTH + way, b.width()).putInt(LEFT_HEIGHT + way, b.height());
         e.apply();
+        return what;
     }
 }
