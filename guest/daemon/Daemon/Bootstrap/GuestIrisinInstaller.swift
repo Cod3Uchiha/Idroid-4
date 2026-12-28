@@ -70,7 +70,7 @@ enum GuestIrisinInstaller {
 
     /// Has the bootstrap's programs see a master.passwd that iDroid's app
     /// changed while iOS runs. `current` is false while no package has brought
-    /// pwd_mkdb: the refresh after a package operation or a start does it then.
+    /// pwd_mkdb: the next start looks again.
     static func refreshAccounts() throws -> [String: Any] {
         installLock.lock()
         defer { installLock.unlock() }

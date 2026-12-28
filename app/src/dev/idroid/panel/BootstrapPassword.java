@@ -5,6 +5,7 @@ package dev.idroid.panel;
 import android.app.Activity;
 import android.content.DialogInterface;
 import android.graphics.drawable.GradientDrawable;
+import android.text.InputFilter;
 import android.text.InputType;
 import android.util.Log;
 import android.util.TypedValue;
@@ -120,6 +121,11 @@ final class BootstrapPassword {
         EditText field = new EditText(activity);
         field.setSingleLine(true);
         field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        // A pasted line break would be part of the password, and not to be seen.
+        field.setFilters(new InputFilter[] {(source, start, end, dest, from, to) -> {
+            String typed = source.subSequence(start, end).toString(), kept = typed.replaceAll("\\p{Cntrl}", "");
+            return kept.equals(typed) ? null : kept;
+        }});
         field.setHint(hint);
         field.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         field.setTextColor(ThemePrefs.textPrimary(activity));

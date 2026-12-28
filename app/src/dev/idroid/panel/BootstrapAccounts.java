@@ -4,7 +4,7 @@ package dev.idroid.panel;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.OutputStream;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -122,9 +122,7 @@ final class BootstrapAccounts {
         try {
             // Never to be read by others, not even before it has its name.
             Files.createFile(next, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-            try (OutputStream out = Files.newOutputStream(next, StandardOpenOption.WRITE)) {
-                out.write(text.getBytes(StandardCharsets.ISO_8859_1));
-            }
+            Files.write(next, text.getBytes(StandardCharsets.ISO_8859_1), StandardOpenOption.WRITE);
             attributes.copy(file, next.toFile());
             // The daemon goes by which is newer, also after the phone's clock was set back.
             long newest = System.currentTimeMillis();
@@ -132,6 +130,10 @@ final class BootstrapAccounts {
                 newest = Math.max(newest, new File(file.getParentFile(), database).lastModified() + 1000);
             }
             Files.setLastModifiedTime(next, FileTime.fromMillis(newest));
+            // On the disk before it has the name: a phone that dies now is not to lose the accounts.
+            try (FileChannel written = FileChannel.open(next, StandardOpenOption.WRITE)) {
+                written.force(true);
+            }
             try {
                 Files.move(next, target, StandardCopyOption.ATOMIC_MOVE);
             } catch (AtomicMoveNotSupportedException e) {
