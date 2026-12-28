@@ -521,13 +521,14 @@ final class GuestFiles {
         }
     }
 
-    /** Gives a file the owner iOS sees on another (set_owner in kernel/darwin.cpp), if one is recorded. */
-    static void copyGuestOwner(File from, File to) throws IOException {
-        final String owner = "user.idroid.owner";
-        try {
-            android.system.Os.setxattr(to.getPath(), owner, android.system.Os.getxattr(from.getPath(), owner), 0);
-        } catch (android.system.ErrnoException e) {
-            if (e.errno != android.system.OsConstants.ENODATA) throw new IOException("owner of " + to, e);
+    /** Gives a file the owner, mode and flags iOS sees on another (kernel/darwin.cpp), where recorded. */
+    static void copyGuestAttributes(File from, File to) throws IOException {
+        for (String name : new String[] {"user.idroid.owner", "user.idroid.mode", "user.idroid.flags"}) {
+            try {
+                android.system.Os.setxattr(to.getPath(), name, android.system.Os.getxattr(from.getPath(), name), 0);
+            } catch (android.system.ErrnoException e) {
+                if (e.errno != android.system.OsConstants.ENODATA) throw new IOException(name + " of " + to, e);
+            }
         }
     }
 

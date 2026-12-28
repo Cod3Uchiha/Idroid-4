@@ -115,6 +115,11 @@ final class Kernel {
         return true;
     }
 
+    /** Whether the system runs already, so that {@link #boot} would start nothing. */
+    static synchronized boolean running(Context c) {
+        return process != null && process.isAlive() || hasFirmware(c) && runsWithoutHandle(c);
+    }
+
     static synchronized State safeBoot(Context c) throws IOException {
         if (shuttingDown) return State.FAILED;
         if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))

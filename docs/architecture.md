@@ -468,6 +468,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   and embeds the DNS, location, cellular, IPA inbox, Home Screen readiness, and orientation
   lock bridges. Process-tree hook injection runs through `/usr/lib/launchdhook-idroid.dylib`
   (loaded into PID 1 by `ikernel`) and `/usr/lib/SystemHook-idroid.dylib`.
+  Either bootstrap's root and mobile come with a default password. The app looks for it in the
+  bootstrap's `etc/master.passwd` (`BootstrapAccounts.java`), warns before it starts such a
+  system, and writes another one there; the daemon makes the account databases again from that
+  file as it starts, or at once on `bootstrap.accounts`.
 - **IPA installer (`InstallActivity.java`, `Installer.java`, `guest/installer/`).** Sharing
   or opening an `.ipa` with iDroid ("Install in iOS") unpacks the `.app` into an inbox in
   the root; `idroid-daemon` (embedding `guest/installer/idroid-installd.m`)

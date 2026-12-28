@@ -56,7 +56,7 @@ extension GuestIrisinInstaller {
             created.append("/etc/master.passwd login shell: " + shells.joined(separator: ", "))
         }
 
-        switch try ensureAccountDatabases(root: root) {
+        switch try ensureAccountDatabases(root: root, layout: "roothide") {
         case true?:
             created += ["/etc/pwd.db", "/etc/spwd.db"]
         case false?:
@@ -190,11 +190,14 @@ extension GuestIrisinInstaller {
     /// Berkeley databases rather than the text files. Without them every
     /// getpwnam and getpwuid under vroot fails with EINVAL while group lookups
     /// work. They are rebuilt only when missing or older than master.passwd,
-    /// so a password changed with passwd survives a refresh. Returns nil while
-    /// the bootstrap has no pwd_mkdb.
-    private static func ensureAccountDatabases(root: String) throws -> Bool? {
+    /// so a password changed with passwd survives a refresh, and one iDroid's
+    /// app wrote to master.passwd is taken up. Returns nil while the bootstrap
+    /// has no pwd_mkdb. Rootless gets master.passwd from a package, which may
+    /// not be there yet either; its programs take physical paths.
+    static func ensureAccountDatabases(root: String, layout: String) throws -> Bool? {
         let etc = root + "/etc/"
         guard let master = try modificationTime(etc + "master.passwd") else {
+            guard layout == "roothide" else { return nil }
             throw GuestAPIError.operationFailed("RootHide account file is missing: \(etc)master.passwd")
         }
         if let database = try modificationTime(etc + "pwd.db"), database >= master,
@@ -207,7 +210,7 @@ extension GuestIrisinInstaller {
             return nil
         }
         // pwd_mkdb also regenerates /etc/passwd from master.passwd.
-        try runBootstrapTool(tool, ["-p", "/etc/master.passwd"])
+        try runBootstrapTool(tool, ["-p", layout == "roothide" ? "/etc/master.passwd" : etc + "master.passwd"])
         for (name, mode) in [("pwd.db", 0o644), ("spwd.db", 0o600)] {
             let path = etc + name
             guard chown(path, 0, 0) == 0, chmod(path, mode_t(mode)) == 0 else {

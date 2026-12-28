@@ -409,10 +409,12 @@ final class DaemonClient {
 
     /**
      * Has the running guest take up a changed master.passwd (see {@link BootstrapAccounts}), via
-     * {@code bootstrap.accounts}. Without it the change is taken up when the guest next starts.
+     * {@code bootstrap.accounts}. Where it fails or is false, the change is taken up when the
+     * guest next starts.
      */
-    void refreshAccounts() throws IOException {
-        call("bootstrap.accounts", Collections.<String, Object>emptyMap(), DEFAULT_TIMEOUT_MS);
+    boolean refreshAccounts() throws IOException {
+        return Boolean.TRUE.equals(call("bootstrap.accounts", Collections.<String, Object>emptyMap(),
+                DEFAULT_TIMEOUT_MS).get("current"));
     }
 
     /** Uninstalls the bootstrap via {@code bootstrap.uninstall}. */
