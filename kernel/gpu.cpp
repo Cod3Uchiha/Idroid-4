@@ -856,6 +856,16 @@ struct CallStats {
 std::mutex g_calls_lock;
 CallStats g_calls;
 
+// Display colour matrix deduplication cache (fork-reset; socket uses the plain pool).
+std::mutex g_color_lock;
+bool g_color_unsupported = false;
+bool g_color_sent = false;
+bool g_color_in_flight = false;
+bool g_color_pending = false;
+uint64_t g_color_gen = 0;
+float g_color_last[9] = {};
+float g_color_next[9] = {};
+
 void note_call(uint32_t selector, int32_t result, uint64_t now_us, uint64_t us) {
   CallStats report;
   {
@@ -1445,7 +1455,8 @@ GonePorts* g_gone = nullptr;
 
 // A request of no client's, on `fd`: the reply's result, kIOReturnNotReady where the host is
 // gone.
-int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
+int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr,
+                   uint64_t* out1 = nullptr) {
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = op;
@@ -1457,6 +1468,7 @@ int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, u
   if (op == gpulink::kSurfaceClientGone && (rp.scalars_out != 1 || rp.struct_out_size))
     return kIOReturnNotReady;
   if (out0) *out0 = rp.out[0];
+  if (out1) *out1 = rp.scalars_out >= 2 ? rp.out[1] : 0;
   return rp.result;
 }
 
@@ -1562,9 +1574,12 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     // hears where the surface's pixels lie in the surface RAM. One that lies in none is copied.
     shm::QuiesceGuard quiesce;
     uint64_t at = 0, length = 0;
-    if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
+    bool may_defer = false;
+    if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length, &may_defer))
       return kIOReturnUnsupported;
-    const uint64_t more[] = {in[0], in[1], in[2], in[3], in[4], in[5], at, length};
+    const uint64_t cache_flags =
+        in[5] ? (uint64_t{1} | (may_defer ? gpulink::kSurfaceBlockDefer : 0)) : 0;
+    const uint64_t more[] = {in[0], in[1], in[2], in[3], in[4], cache_flags, at, length};
     uint64_t client = 0;
     const int32_t result = host_method(selector, more, struct_in, struct_out_max, out, struct_out,
                                        op, require_open, &client);
@@ -2074,6 +2089,12 @@ void reset_after_fork() {
   }
   new (&g_calls_lock) std::mutex();
   g_calls = {};
+  new (&g_color_lock) std::mutex();
+  g_color_unsupported = false;
+  g_color_sent = false;
+  g_color_in_flight = false;
+  g_color_pending = false;
+  g_color_gen = 0;
   if (g_host.empty()) {
     // Exec retains the PID and must release its record slot. A fork child
     // only forgets its local reference (give_back checks the holder PID).
@@ -2529,7 +2550,8 @@ namespace {
 int g_display_fd = -1;
 int g_display_pid = 0;
 
-int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
+int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr,
+                     uint64_t* out1 = nullptr) {
   if (g_host.empty()) return kIOReturnUnsupported;
   if (g_display_pid != getpid()) {  // a fork's child: the parent's connection is not its own
     if (g_display_fd >= 0) ::close(g_display_fd);
@@ -2538,7 +2560,7 @@ int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_
   }
   if (g_display_fd < 0) g_display_fd = dial();
   if (g_display_fd < 0) return kIOReturnNotReady;
-  const int32_t r = plain_call(g_display_fd, op, in, out0);
+  const int32_t r = plain_call(g_display_fd, op, in, out0, out1);
   if (r == kIOReturnNotReady) {  // no answer, or the port names no event
     ::close(g_display_fd);
     g_display_fd = -1;
@@ -2556,22 +2578,24 @@ void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventS
 gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
                                  uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
                                  uint64_t signal_name, uint64_t signal_value, uint32_t swap,
-                                 uint64_t not_before_ns) {
+                                 uint64_t not_before_ns, bool* hidden) {
   // A host from before the swap's id and time takes the request without them (gpu_link.h's
   // ask_swap): its swaps are then shown as they were before, with no times told of them.
   static std::atomic<bool> g_plain_swaps{false};
-  uint64_t out = 0;
+  if (hidden) *hidden = false;
+  uint64_t out = 0, out1 = 0;
   bool plain = g_plain_swaps.load(std::memory_order_relaxed);
   const int32_t result = gpulink::ask_swap(
       [&](bool whole) {
         out = 0;
+        out1 = 0;
         if (whole)
           return display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name, wait_value, timeout_ms,
                                                signal_name, signal_value, swap, not_before_ns},
-                              &out);
+                              &out, &out1);
         return display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name, wait_value, timeout_ms,
                                              signal_name, signal_value},
-                            &out);
+                            &out, &out1);
       },
       kIOReturnBadArgument, &plain);
   if (plain && !g_plain_swaps.exchange(true, std::memory_order_relaxed))
@@ -2579,7 +2603,9 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
   if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
   // A lost reply may follow a completed present. Do not replay it.
   // The caller must retire its registered front before any recovery RPC.
-  return gpulink::swap_reply(result == 0, out);
+  const auto swap_result = gpulink::swap_reply(result == 0, out);
+  if (hidden) *hidden = (swap_result == gpulink::SwapResult::Panel && out1 == gpulink::kPresentHidden);
+  return swap_result;
 }
 
 bool frame_thread(bool compositor, bool launch) {
@@ -2595,12 +2621,74 @@ bool frame_thread(bool compositor, bool launch) {
   return r == 0;
 }
 
+bool color_matrix(const float m[9], uint64_t generation) {
+  if (g_host.empty()) return false;
+  float cur[9];
+  {
+    std::lock_guard<std::mutex> hold(g_color_lock);
+    if (g_color_unsupported) return false;
+    if (generation != 0 && generation < g_color_gen) return true;
+    if (generation != 0) g_color_gen = generation;
+    if (g_color_in_flight) {
+      // Another thread is delivering a matrix on the GPU link; hand it the latest matrix so
+      // gpu-host receives updates in order without racing concurrent pooled connections.
+      memcpy(g_color_next, m, sizeof g_color_next);
+      g_color_pending = true;
+      return true;
+    }
+    if (g_color_sent && memcmp(g_color_last, m, sizeof g_color_last) == 0) return true;
+    g_color_in_flight = true;
+    memcpy(cur, m, sizeof cur);
+  }
+  for (;;) {
+    uint64_t args[9];
+    for (int i = 0; i < 9; ++i) {
+      uint32_t bits = 0;
+      memcpy(&bits, &cur[i], sizeof bits);
+      args[i] = bits;
+    }
+    const int32_t r = any_call(
+        gpulink::kDisplayColor,
+        {args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8]});
+    std::lock_guard<std::mutex> hold(g_color_lock);
+    if (r == kIOReturnUnsupported) {
+      g_color_unsupported = true;
+      g_color_sent = false;
+      g_color_pending = false;
+      g_color_in_flight = false;
+      return false;
+    }
+    const bool ok = (r == 0);
+    if (ok) {
+      memcpy(g_color_last, cur, sizeof g_color_last);
+      g_color_sent = true;
+    } else {
+      g_color_sent = false;
+    }
+    if (!g_color_pending) {
+      g_color_in_flight = false;
+      return ok;
+    }
+    g_color_pending = false;
+    if (g_color_sent && memcmp(g_color_last, g_color_next, sizeof g_color_last) == 0) {
+      g_color_in_flight = false;
+      return true;
+    }
+    memcpy(cur, g_color_next, sizeof cur);
+  }
+}
+
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns, uint32_t swap,
-                     uint64_t not_before_ns) {
+                     uint64_t not_before_ns, bool* hidden, bool pace_hidden) {
   uint64_t out = 0;
-  const bool shown =
-      display_call(gpulink::kPresent, {surface, since_ns, period_ns, swap, not_before_ns}, &out) == 0;
+  const int32_t r =
+      pace_hidden
+          ? display_call(gpulink::kPresent,
+                         {surface, since_ns, period_ns, swap, not_before_ns, gpulink::kPresentPaceHidden}, &out)
+          : display_call(gpulink::kPresent, {surface, since_ns, period_ns, swap, not_before_ns}, &out);
+  const bool shown = r == 0;
   if (copied) *copied = shown && out == 1;
+  if (hidden) *hidden = !shown && out == gpulink::kPresentHidden;
   return shown;
 }
 
