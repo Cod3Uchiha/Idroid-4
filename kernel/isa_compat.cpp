@@ -3,6 +3,7 @@
 #include "isa_compat.h"
 
 #include <asm/sigcontext.h>
+#include <sys/mman.h>
 #include <sys/auxv.h>
 #include <sys/random.h>
 #include <sys/uio.h>
@@ -16,11 +17,13 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <new>
 
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
+#include "memobj.h"
 #include "pacga.h"
 #include "plain_forms.h"
 #include "signals.h"
@@ -156,13 +159,183 @@ plain_forms::Lacks lacks() {
   return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
 }
 
+// LDAPUR and STLUR (Armv8.4) have an offset, which no older load-acquire or store-release takes: no
+// one word stands for them. What Apple's compilers build for Apple Silicon alone is full of them
+// (Chrome: 46000, and 180000 traps a second while it draws). Each is a branch to a stub, a plain
+// access and its barriers, in memory claimed within a branch's reach of the image.
+struct StubArena { uint64_t at, end; };
+StubArena g_arenas[64];
+int g_narenas = 0;  // (under g_ranges_lock)
+struct NoRoom { uint64_t code; int64_t until; } g_no_room[32];  // by 16 MB of code: nothing free in reach (under g_ranges_lock)
+int64_t now_s() { timespec t; clock_gettime(CLOCK_MONOTONIC_COARSE, &t); return t.tv_sec; }
+constexpr uint64_t kArenaBytes = 16 * vm::kPage, kReach = (127ull << 20);
+constexpr uint64_t kPageStubs = vm::kPage / 4 * 28;  // a page of nothing else
+std::atomic_flag g_arena_making = ATOMIC_FLAG_INIT;
+
+bool is_rcpc2(uint32_t w) {
+  const unsigned size = w >> 30, opc = (w >> 22) & 3;
+  return (w & 0x3f200c00u) == 0x19000000u && !(size == 2 && opc == 3) && !(size == 3 && opc >= 2);
+}
+
+// EOR3, BCAX, RAX1 and XAR of Armv8.2's SHA3, which AES-GCM uses too: two to three older instructions.
+bool is_sha3(uint32_t w) {
+  return (w & 0xffe08000u) == 0xce000000u || (w & 0xffe08000u) == 0xce200000u ||
+         (w & 0xffe0fc00u) == 0xce608c00u || (w & 0xffe00000u) == 0xce800000u;
+}
+
+size_t emit_sha3(uint32_t* s, uint32_t w) {
+  const uint32_t rm = (w >> 16) & 31, ra = (w >> 10) & 31, rn = (w >> 5) & 31, rd = w & 31;
+  size_t n = 0;
+  const auto op = [&](uint32_t code, uint32_t d, uint32_t a, uint32_t b) { s[n++] = code | b << 16 | a << 5 | d; };
+  constexpr uint32_t kEor = 0x6e201c00u, kBic = 0x4e601c00u, kAdd = 0x4ee08400u, kShl = 0x4f005400u, kSri = 0x6f004400u;
+  const unsigned kind = (w >> 21) & 7;
+  if (kind == 0) {  // EOR3: rd may be any of the three
+    // Where rd is a source it is one operand of the first EOR; the other of the same register goes first too.
+    uint32_t v[3] = {rn, rm, ra};
+    for (int k = 0, at = 0; k < 3; ++k)
+      if (v[k] == rd) { const uint32_t x = v[at]; v[at++] = v[k]; v[k] = x; }
+    if (v[2] == rd) s[n++] = 0xd503201fu;  // all three: rd as it is
+    else op(kEor, rd, v[0], v[1]), op(kEor, rd, rd, v[2]);
+    return n;
+  }
+  uint32_t t = 16;  // a scratch register, saved below the guest's red zone
+  while (t == rm || t == rn || t == rd || (kind == 1 && t == ra)) ++t;
+  s[n++] = 0x3c800c00u | (static_cast<uint32_t>(-160) & 0x1ff) << 12 | 31u << 5 | t;  // STR q, [SP, #-160]!
+  if (kind == 1) {         // BCAX: rn ^ (rm & ~ra)
+    op(kBic, t, rm, ra), op(kEor, rd, rn, t);
+  } else if (kind == 3) {  // RAX1: rn ^ rol(rm, 1)
+    op(kAdd, t, rm, rm), op(kSri, t, rm, 128 - 63), op(kEor, rd, rn, t);
+  } else {                 // XAR: ror(rn ^ rm, imm)
+    const uint32_t r = (w >> 10) & 63;
+    op(kEor, t, rn, rm);
+    if (r) op(kShl, rd, t, 64 + (64 - r)), op(kSri, rd, t, 128 - r);
+    else s[n++] = 0x4ea01c00u | t << 16 | t << 5 | rd;
+  }
+  s[n++] = 0x3cc00400u | 160u << 12 | 31u << 5 | t;  // LDR q, [SP], #160
+  return n;
+}
+
+bool wants_stub(uint32_t w) { return (g_rcpc2 && is_rcpc2(w)) || (g_sha3 && is_sha3(w)); }
+
+// Not LDAR and STLR: before LSE2 these fault where the address is not aligned, which LDAPUR and STLUR on Apple
+// Silicon do not (kernel/entry.S). The barrier after the store keeps a later LDAR behind it, as STLR would.
+size_t emit_rcpc2(uint32_t* s, uint32_t w) {
+  const uint32_t plain = (w & 0xc0ffffffu) | 0x38000000u;  // LDUR{B,H,SB,SH,SW}, STUR{B,H}
+  size_t n = 0;
+  if (((w >> 22) & 3) == 0) s[n++] = 0xd5033bbfu, s[n++] = plain, s[n++] = 0xd5033bbfu;  // DMB ISH on both sides
+  else s[n++] = plain, s[n++] = 0xd50339bfu;                                             // DMB ISHLD after
+  return n;
+}
+
+// Room for a page's stubs near pc. Without g_ranges_lock: the allocator's lock is taken here, and its holder takes
+// g_ranges_lock when it unmaps. A thread that finds another at it does without this time.
+void ensure_arena(uint64_t pc) {
+  const auto near = [&](uint64_t a) { return a > pc ? a + kArenaBytes - pc < kReach - vm::kPage : pc - a < kReach - vm::kPage; };
+  {
+    Hold hold(g_ranges_lock);
+    const auto& none = g_no_room[(pc >> 24) & 31];
+    if (g_narenas == 64 || (none.code == pc >> 24 && now_s() < none.until)) return;
+    for (int i = g_narenas - 1; i >= 0; --i)
+      if (g_arenas[i].at + kPageStubs <= g_arenas[i].end && near(g_arenas[i].end - kArenaBytes)) return;
+  }
+  if (g_arena_making.test_and_set(std::memory_order_acquire)) return;
+  uint64_t got = 0;
+  const uint64_t here = vm::round_down(pc);
+  const auto take = [&](uint64_t a) { return vm::page_free_unlocked(a) && vm::claim_if_free(a, kArenaBytes) ? a : 0; };
+  for (uint64_t d = kArenaBytes; !got && d + kArenaBytes + 2 * vm::kPage < kReach; d += kArenaBytes) {
+    if (here > vm::kGuestLo + d) got = take(here - d);
+    if (!got) got = take(here + d);
+  }
+  if (got && mmap(reinterpret_cast<void*>(got), kArenaBytes, PROT_READ | PROT_WRITE | PROT_EXEC,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+    vm::mark(got, kArenaBytes, false);
+    got = 0;
+  }
+  if (got) memobj::bump_maps_gen();
+  {
+    Hold hold(g_ranges_lock);
+    if (got) g_arenas[g_narenas++] = {got, got + kArenaBytes};
+    else g_no_room[(pc >> 24) & 31] = {pc >> 24, now_s() + 2};
+  }
+  g_arena_making.clear(std::memory_order_release);
+}
+
+// Whether a stub of the longest kind has room within reach of site (under g_ranges_lock).
+bool stub_room(uint64_t site) {
+  for (int i = g_narenas - 1; i >= 0; --i) {
+    const uint64_t a = g_arenas[i].at;
+    if (a + 48 <= g_arenas[i].end && (a > site ? a - site : site - a) < kReach) return true;
+  }
+  return false;
+}
+
+// The branch to a new stub for w at site, or 0 where there is no room for one.
+uint32_t rcpc2_branch(uint64_t site, uint32_t w) {
+  uint32_t s[8], b = 0;
+  size_t n = is_sha3(w) ? emit_sha3(s, w) : emit_rcpc2(s, w);
+  const uint64_t bytes = (n + 2) * 4;  // the way back, then w itself (stub_original)
+  const auto near = [&](uint64_t a) { return a > site ? a - site < kReach : site - a < kReach; };
+  StubArena* to = nullptr;
+  for (int i = g_narenas - 1; i >= 0 && !to; --i)
+    if (g_arenas[i].at + bytes <= g_arenas[i].end && near(g_arenas[i].at)) to = &g_arenas[i];
+  if (!to) return 0;
+  const uint64_t at = to->at;
+  if (!pacga::encode_b(at + n * 4, site + 4, &s[n]) || !pacga::encode_b(site, at, &b)) return 0;
+  s[n + 1] = w;
+  memcpy(reinterpret_cast<void*>(at), s, bytes);
+  __builtin___clear_cache(reinterpret_cast<char*>(at), reinterpret_cast<char*>(at + bytes));
+  to->at += bytes;
+  return b;
+}
+
+// The instruction whose stub at `to` returns behind site, or 0 where none is there.
+uint32_t stub_original(uint64_t site, uint64_t to) {
+  for (int i = 0; i < g_narenas; ++i) {
+    if (to < g_arenas[i].end - kArenaBytes || to >= g_arenas[i].at) continue;
+    const auto* s = reinterpret_cast<const uint32_t*>(to);
+    for (size_t n = 0; n < 7 && to + (n + 2) * 4 <= g_arenas[i].at; ++n) {
+      uint64_t back;
+      if (pacga::decode_b(to + n * 4, s[n], &back)) return back == site + 4 ? s[n + 1] : 0;
+    }
+  }
+  return 0;
+}
+
+// Code copied from src to dst with its branches to stubs: these reach a stub from src alone, and it returns there.
+// In the copy the instruction itself is put back, to trap and get a stub of its own. Under g_ranges_lock.
+void unstub_copy(uint64_t src, uint64_t dst, uint64_t len) {
+  static uint32_t words[vm::kPage / 4];  // (under the lock)
+  for (int i = 0; g_narenas && i < g_ranges.count; ++i) {
+    const auto& r = g_ranges.ranges[i];
+    const uint64_t end = r.hi < dst + len ? r.hi : dst + len;
+    for (uint64_t lo = r.lo > dst ? r.lo : dst, hi; lo < end; lo = hi) {
+      hi = vm::round_down(lo) + vm::kPage;
+      if (hi > end) hi = end;
+      const size_t count = (hi - lo) / 4;
+      if (!trap::copy_in(words, lo, count * 4)) continue;
+      bool changed = false;
+      for (size_t k = 0; k < count; ++k) {
+        const uint64_t site = lo + k * 4 - dst + src;
+        uint64_t to;
+        if (!pacga::decode_b(site, words[k], &to)) continue;
+        if (const uint32_t w = stub_original(site, to)) words[k] = w, changed = true;
+      }
+      if (changed) vm::write_code(lo, words, count * 4);
+    }
+  }
+}
+
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
 bool rewrite_page(uint64_t pc) {
   static uint32_t words[vm::kPage / 4];  // (under the lock)
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !g_rcpc2 && !g_sha3) return false;
+  if (g_rcpc2 || g_sha3) ensure_arena(pc);
   Hold hold(g_ranges_lock);
   if (!g_ranges.contains(pc)) return false;
+  uint32_t trapped = 0;
+  if (!trap::copy_in(&trapped, pc, sizeof trapped)) return false;
+  if (wants_stub(trapped) && !stub_room(pc)) return false;  // (in software, and the page is left as it is)
   const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
   // Runs of sections are written each for itself: what lies between them may not even be mapped.
   bool done = false;
@@ -176,6 +349,8 @@ bool rewrite_page(uint64_t pc) {
     bool changed = false;
     for (size_t k = 0; k < count; ++k)
       if (const uint32_t p = plain_forms::plain_form(words[k], l)) words[k] = p, changed = true;
+      else if (wants_stub(words[k]))
+        if (const uint32_t b = rcpc2_branch(lo + k * 4, words[k])) words[k] = b, changed = true;
     if (!changed) continue;
     if (!vm::write_code(lo, words, count * 4)) continue;
     if (pc >= lo && pc < hi) done = true;
@@ -186,10 +361,12 @@ bool rewrite_page(uint64_t pc) {
 // The trap at pc was taken before another thread rewrote its page: the word is plain by now.
 bool rewritten_meanwhile(uint64_t pc) {
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !g_rcpc2 && !g_sha3) return false;
   Hold hold(g_ranges_lock);
   uint32_t insn = 0;
-  return g_ranges.contains(pc) && trap::copy_in(&insn, pc, sizeof insn) && plain_forms::is_plain(insn);
+  if (!g_ranges.contains(pc) || !trap::copy_in(&insn, pc, sizeof insn)) return false;
+  uint64_t to;
+  return plain_forms::is_plain(insn) || (pacga::decode_b(pc, insn, &to) && stub_original(pc, to));
 }
 
 // The cache already contains unsigned addresses and ikernel disables guest
@@ -442,6 +619,7 @@ void note_image(uint64_t header, uint64_t len) {
 void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
   Hold hold(g_ranges_lock);
   g_ranges.copy(src, dst, len);
+  unstub_copy(src, dst, len);
 }
 
 void forget(uint64_t addr, uint64_t len) {
@@ -449,9 +627,14 @@ void forget(uint64_t addr, uint64_t len) {
   g_ranges.forget(addr, addr + len);
 }
 
-void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
+void before_fork() { g_ranges_lock.lock(); }
+void after_fork(bool child) { if (child) reset_after_fork(); else g_ranges_lock.unlock(); }
+void reset_after_fork() { new (&g_ranges_lock) Lock(); g_arena_making.clear(); }  // (the lock may be another thread's, not here)
 
 void forget_all() {
+  g_narenas = 0;
+  memset(g_no_room, 0, sizeof g_no_room);
+  g_arena_making.clear();
   reset_after_fork();
   g_ranges.count = 0;
 }
@@ -507,7 +690,7 @@ bool emulate(ucontext_t* uc) {
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if ((g_sha3 || g_sha512) && (insn & 0xff000000u) == 0xce000000u)
-    return sha3(m, insn);
+    return (is_sha3(insn) && rewrite_page(m.pc)) || sha3(m, insn);
   if (g_generic_pac && pacga::is_pacga(insn)) {
     const unsigned rd = insn & 31;
     const unsigned rn = (insn >> 5) & 31;
@@ -521,7 +704,7 @@ bool emulate(ucontext_t* uc) {
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
   if (g_rcpc2 && (insn & 0x3f200c00u) == 0x19000000u)
-    return rcpc2(m, insn);
+    return rewrite_page(m.pc) || rcpc2(m, insn);
   if (g_address_pac && address_pac(m, insn)) return true;
   return rewritten_meanwhile(m.pc);
 }

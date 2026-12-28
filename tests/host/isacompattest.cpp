@@ -97,6 +97,10 @@ void logf(const char* fmt, ...) {
 
 namespace vm {
 bool write_code(uint64_t, const void*, size_t, bool) { return false; }
+// No room for stubs: each instruction is emulated here.
+bool page_free_unlocked(uint64_t) { return false; }
+bool claim_if_free(uint64_t, uint64_t) { return false; }
+void mark(uint64_t, uint64_t, bool) {}
 }  // namespace vm
 
 namespace loader {
