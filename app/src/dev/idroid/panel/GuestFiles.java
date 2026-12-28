@@ -109,6 +109,7 @@ final class GuestFiles {
             CarPlay.stop();
         }
         shallowFramebuffer(root);
+        disableSecureIndicator(root);
         timeZone(root, device);
         registry(c, root);
         if (enableCamera) camera(c, root);
@@ -456,8 +457,22 @@ final class GuestFiles {
      * A file there with the key is left as it is.
      */
     private static void shallowFramebuffer(File root) {
-        File f = new File(root, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist");
-        String key = "CAEnableDeepFramebuffer";
+        seedManagedBoolFalse(root, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist",
+                "CAEnableDeepFramebuffer", "cannot set the framebuffer's depth");
+    }
+
+    /**
+     * Disable Apple's hardware Exclave Secure Indicator Light ("Medina") in QuartzCore:
+     * Android has no Exclave SIL firmware, so CASecureIndicatorLayer raises
+     * CASecureIndicatorLayerInvalidName on M4 iPads (iPad16,3) unless CAEnableMedina is false.
+     */
+    private static void disableSecureIndicator(File root) {
+        seedManagedBoolFalse(root, "private/var/Managed Preferences/mobile/com.apple.coreanimation.plist",
+                "CAEnableMedina", "cannot disable Medina secure indicator");
+    }
+
+    private static void seedManagedBoolFalse(File root, String relPath, String key, String errMsg) {
+        File f = new File(root, relPath);
         try {
             if (f.exists() && new String(readAll(f), java.nio.charset.StandardCharsets.ISO_8859_1).contains(key)) return;
             if (!f.getParentFile().isDirectory() && !f.getParentFile().mkdirs()) throw new IOException("no " + f.getParent());
@@ -471,7 +486,7 @@ final class GuestFiles {
             fresh.setReadable(true, false);
             if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
         } catch (IOException e) {
-            Log.w(TAG, "cannot set the framebuffer's depth", e);
+            Log.w(TAG, errMsg, e);
         }
     }
 
