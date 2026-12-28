@@ -157,10 +157,12 @@ static void test_fps_and_flash_commands(void) {
   const uint8_t expected[] = {6, 15, 30, 6, 15, 60, 3, 1};
   assert(recv(pair[1], commands, sizeof(commands), MSG_DONTWAIT) == sizeof(expected));
   assert(!memcmp(commands, expected, sizeof(expected)));
+  assert(state.stillZooms.count == 2);
   state.control = 0;
   close(pair[0]);
   close(pair[1]);
   stream_dispose(stream);
+  assert(!state.stillZooms);
 }
 
 static FILE *small_frames(bool zeroTimestamps) {
@@ -199,7 +201,7 @@ static void test_three_x_scale(void) {
   float previous = 0;
   for (int n = 1000; n <= 16000; n++) {
     s.requestedZoom = n / 1000.0f;
-    float z = capture_zoom(&s);
+    float z = capture_zoom(&s, s.requestedZoom);
     assert(z > previous);
     if (n <= 2000 || n >= 4000) assert(z == s.requestedZoom);
     if (n < 3000) assert(z < native);
@@ -209,7 +211,7 @@ static void test_three_x_scale(void) {
   }
   s.threeXStop = 0;
   s.requestedZoom = 3;
-  assert(capture_zoom(&s) == 3);
+  assert(capture_zoom(&s, s.requestedZoom) == 3);
 }
 
 static void test_optical_zoom(void) {
@@ -263,6 +265,19 @@ static void test_optical_zoom(void) {
     memcpy(&factor, cmd + 1, 4);
     assert(factor == 3.2f && state.requestedZoom == 3);
   }
+  // Three successful shutters. Only two replies arrive before EOF. A
+  // failed send before them must not shift the FIFO.
+  state.hasStillOutput = true;
+  int savedControl = state.control;
+  state.control = -1;
+  assert(set(stream, CFSTR("StillImageCaptureNow"), NULL) != 0);
+  state.control = savedControl;
+  assert(!set(stream, key, (CFTypeRef)@2));
+  assert(!set(stream, CFSTR("StillImageCaptureNow"), NULL));
+  assert(!set(stream, key, (CFTypeRef)@6.4));
+  assert(!set(stream, CFSTR("StillImageCaptureNow"), NULL));
+  assert(!set(stream, CFSTR("StillImageCaptureNow"), NULL));
+  assert(state.stillZooms.count == 3);
   close(pair[0]);
   close(pair[1]);
   state.control = 0;
@@ -290,10 +305,25 @@ static void test_optical_zoom(void) {
     if (++frames == 2) assert(!set(stream, key, (CFTypeRef)@6.4));
     if (frames == 4) assert(!set(stream, key, (CFTypeRef)@1));
   };
-  set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES});
+  __block int photos = 0;
+  FrameHandler photo = ^(CVPixelBufferRef pixel, CMTime pts) {
+    CFTypeRef meta = CVBufferCopyAttachment(pixel, CFSTR("MetadataDictionary"), NULL);
+    assert(frames == 6 && photos < 2 && meta);
+    assert([((NSDictionary *)meta)[@"ZoomFactor"] floatValue] == (photos ? 6.4f : 2));
+    assert([((NSDictionary *)meta)[@"DigitalZoomRatio"] floatValue] == 2);
+    assert(state.deliveredZoom == 1 && state.cropWidth == 128);
+    assert(!CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly));
+    assert(*(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixel, 0) == 81);
+    CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
+    CFRelease(meta);
+    photos++;
+  };
+  set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES, @"StillImage": @YES});
   set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
+      @"StillImage": @{@"PixelBufferHandler": [[photo copy] autorelease]},
       @"PrimaryScaler": @{@"PixelBufferHandler": [[preview copy] autorelease]}});
-  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{@"PrimaryScaler": configuration(128,128)});
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
+      @"PrimaryScaler": configuration(128,128), @"StillImage": configuration(128,128)});
   FILE *input = tmpfile();
   assert(input);
   struct FrameSize sizes[] = {{128,128}, {128,128}};
@@ -307,12 +337,20 @@ static void test_optical_zoom(void) {
     }
     assert(fwrite(frame, sizeof(frame), 1, input) == 1);
   }
+  // Live zoom is now 1x. Both stills need the middle half of the frame:
+  // 2x on the main camera, then 6.4x on the native 3.2x lens.
+  frame[0] = 1;
+  for (int y = 32; y < 96; y++) memset(frame + 9 + 128 * y + 32, 81, 64);
+  assert(fwrite(frame, sizeof(frame), 1, input) == 1);
+  factor = 3.2f;
+  assert(fputc(3, input) == 3 && fwrite(&factor, 4, 1, input) == 1);
+  assert(fwrite(frame, sizeof(frame), 1, input) == 1);
   rewind(input);
   state.control = dup(fileno(input)) + 1;
   state.pumping = true;
   pump(CFRetain(stream), dup(fileno(input)), state.session, CFSTR("PortTypeBack"));
   fclose(input);
-  assert(frames == 6);
+  assert(frames == 6 && photos == 2 && !state.stillZooms);
   stream_dispose(stream);
   assert(state.deliveredZoom == 1 && state.requestedZoom == 1);
   state.maxOpticalZoom = 0;

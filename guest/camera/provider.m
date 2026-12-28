@@ -83,6 +83,7 @@ struct StreamState {
   int requestedMinFps;
   int requestedMaxFps;
   float maxOpticalZoom, requestedZoom, sentOpticalZoom, deliveredZoom;
+  NSMutableArray<NSNumber *> *stillZooms;  // successful shutter commands in wire order, under lock
   float threeXStop;  // physical factor at the guest's 3x mark, zero for a linear scale
   bool zoomRamp;
   bool front;
@@ -393,8 +394,8 @@ static float three_x_stop(int kind, float maximum) {
 // Keep AVFoundation's scale for readback and ramps. Interpolate the
 // capture scale between the adjacent whole marks so dragging across 3x
 // cannot cause a jump or a reversal, even while the wide lens is active.
-static float capture_zoom(const struct StreamState *state) {
-  float z = state->requestedZoom, stop = state->threeXStop;
+static float capture_zoom(const struct StreamState *state, float z) {
+  float stop = state->threeXStop;
   if (!stop || z <= 2 || z >= 4) return z;
   if (z < 3) return 2 + (z - 2) * (stop - 2);
   return stop + (z - 3) * (4 - stop);
@@ -584,7 +585,7 @@ static void send_target_fps_locked(struct StreamState *state) {
 // buffer is retried at the next preview. Never append to a partial packet.
 static void send_zoom_locked(struct StreamState *state) {
   if (!state->control || state->maxOpticalZoom < 1) return;
-  float optical = fminf(state->maxOpticalZoom, capture_zoom(state));
+  float optical = fminf(state->maxOpticalZoom, capture_zoom(state, state->requestedZoom));
   if (state->sentOpticalZoom == optical) return;
   uint8_t cmd[5] = {CAMERA_CMD_OPTICAL_ZOOM};
   memcpy(cmd + 1, &optical, sizeof(optical));
@@ -709,7 +710,11 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
       do {
         n = send(state->control - 1, &shutter, 1, MSG_DONTWAIT);
       } while (n < 0 && errno == EINTR);
-      if (n == 1) err = 0;
+      if (n == 1) {
+        if (!state->stillZooms) state->stillZooms = [[NSMutableArray alloc] init];
+        [state->stillZooms addObject:@(state->requestedZoom)];
+        err = 0;
+      }
     }
     pthread_mutex_unlock(&state->lock);
     return err;
@@ -748,11 +753,17 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   return 0;
 }
 typedef void (^FrameHandler)(CVPixelBufferRef, CMTime);
+static void clear_stills_locked(struct StreamState *state) {
+  [state->stillZooms release];
+  state->stillZooms = nil;
+}
+
 static int stop_stream_internal(CFTypeRef stream, bool releaseTorch) {
   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
   if (!state->lockInit) return 0;
   pthread_mutex_lock(&state->lock);
   state->session++;
+  clear_stills_locked(state);
   state->requestedZoom = state->deliveredZoom = 1;
   state->zoomRamp = false;
   // Always advance torchGen so any in-flight torch_set_level() open/wait started before
@@ -998,13 +1009,20 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         pthread_mutex_lock(&state->lock);
         active = (state->session == session && state->control != 0);
         if (active) send_zoom_locked(state);
+        // Tag 1 replies are FIFO. A JPEG can finish after the slider has
+        // moved again, even if its physical lens never changed.
+        float requested = state->requestedZoom;
+        if (active && tag == 1 && state->stillZooms.count) {
+          requested = state->stillZooms.firstObject.floatValue;
+          [state->stillZooms removeObjectAtIndex:0];
+        }
         // A lens switch can take effect several frames after the request.
         // Only crop the part this frame's physical lens hasn't supplied.
-        float digitalZoom = fmaxf(1, capture_zoom(state) / opticalZoom);
+        float digitalZoom = fmaxf(1, capture_zoom(state, requested) / opticalZoom);
         // When zooming out, a queued telephoto frame still covers the
         // guest's 3x field. Feeding 3.2x back would reapply calibration.
         float guestStop = opticalZoom == state->threeXStop ? 3 : opticalZoom;
-        float zoom = fmaxf(guestStop, state->requestedZoom);
+        float zoom = fmaxf(guestStop, requested);
         highFps = (state->maxFrameRate >= 60 && state->requestedMaxFps == 60);
         if (active && (!outputs || state->outputsChanged)) {
           previous = outputs;
@@ -1055,7 +1073,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
             continue;
           }
           bool preview = [output[@"Preview"] boolValue];
-          if (preview || supports_zoom(state)) {
+          if (!still && (preview || supports_zoom(state))) {
             pthread_mutex_lock(&state->lock);
             if (state->session == session) {
               state->deliveredZoom = zoom;
@@ -1121,6 +1139,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
       staleControl = state->control - 1;
       state->control = 0;
     }
+    clear_stills_locked(state);
     state->hasStillOutput = false;
   }
   state->hasPumpThread = false;
