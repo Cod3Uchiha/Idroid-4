@@ -1942,7 +1942,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
         epoll_arm(i);  // not delivered: still enabled, waits for the next readiness
         return false;
       }
-      if (polled > 0 && (pf.revents & POLLERR) && at_end(k, EPOLLERR)) {
+      // All of poll's flags: a shutdown since the activation is the end as well.
+      if (polled > 0 && at_end(k, static_cast<uint32_t>(pf.revents))) {
         // Never read SO_ERROR here: leave the pending error for the guest.
         out->flags |= EV_EOF;
       }
