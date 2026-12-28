@@ -567,7 +567,7 @@ uint32_t vm_stats(int32_t* out, uint32_t cap, bool* have_occupancy = nullptr) {
   v[1] = meminfo::active_pages(counts);
   v[2] = meminfo::inactive_pages(counts);
   v[3] = static_cast<uint32_t>(counts.wired_kb / 16);
-  v[34] = static_cast<uint32_t>((counts.file_active_kb + counts.file_inactive_kb) / 16);
+  v[34] = meminfo::shared_pages(counts);
   v[35] = static_cast<uint32_t>(counts.anon_kb / 16);
   const unsigned occupancy = (counts.have_free ? 1u : 0u) | (counts.have_active ? 2u : 0u) |
                              (counts.have_inactive ? 4u : 0u);

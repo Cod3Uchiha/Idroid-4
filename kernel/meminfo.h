@@ -8,7 +8,9 @@
 // leaves out the reclaimable page cache, and on a phone that cache is most of the spare memory, so
 // a guest told only MemFree hears "nearly out of memory" while the host has gigabytes to give: the
 // guest's jetsam then kills apps that had room to run. The number reported is MemFree + Cached +
-// Buffers + SReclaimable, never more than MemTotal.
+// Buffers + SReclaimable less Shmem, never more than MemTotal: shared memory is in Cached but no
+// drop frees it, so it is reported as the occupied file-backed pages instead, and no page is
+// counted in both.
 #pragma once
 
 #include <cstdio>
@@ -20,6 +22,7 @@ struct Counts {
   unsigned long long total_kb = 0;
   unsigned long long free_kb = 0;
   unsigned long long reclaimable_kb = 0;  // Cached + Buffers + SReclaimable
+  unsigned long long shmem_kb = 0;        // Shmem, part of Cached: shared memory, not freeable
   unsigned long long active_kb = 0;
   unsigned long long inactive_kb = 0;
   unsigned long long wired_kb = 0;  // Unevictable + SUnreclaim + KernelStack + PageTables
@@ -42,6 +45,7 @@ inline Counts read(FILE* f) {
     else if (!strcmp(key, "MemFree:")) { c.free_kb = kb; c.have_free = true; }
     else if (!strcmp(key, "Cached:") || !strcmp(key, "Buffers:") || !strcmp(key, "SReclaimable:"))
       c.reclaimable_kb += kb;
+    else if (!strcmp(key, "Shmem:")) c.shmem_kb = kb;
     else if (!strcmp(key, "Active:")) { c.active_kb = kb; c.have_active = true; }
     else if (!strcmp(key, "Inactive:")) { c.inactive_kb = kb; c.have_inactive = true; }
     else if (!strcmp(key, "Unevictable:") || !strcmp(key, "SUnreclaim:") ||
@@ -67,12 +71,27 @@ inline unsigned inactive_pages(const Counts& c) {
   return static_cast<unsigned>(kb / 16);
 }
 
+// The pages the host can give out now, in KiB: MemFree plus the reclaimable cache, less the
+// shared memory in that cache. A tmpfs or memfd page (iDroid's own arena among them) is held by
+// whoever mapped it and has no backing store to drop it to, so no drop can free it, and counting
+// it as available would inflate what the host says it has.
+inline unsigned long long available_kb(const Counts& c) {
+  const unsigned long long reclaimable =
+      c.reclaimable_kb > c.shmem_kb ? c.reclaimable_kb - c.shmem_kb : 0;
+  return c.free_kb + reclaimable;
+}
+
 // The free count HOST_VM_INFO64 reports, in 16 KiB guest pages: what the host can give out now,
 // never more than the memory it has.
 inline unsigned free_pages(const Counts& c) {
-  unsigned long long kb = c.free_kb + c.reclaimable_kb;
+  unsigned long long kb = available_kb(c);
   if (c.total_kb && kb > c.total_kb) kb = c.total_kb;
   return static_cast<unsigned>(kb / 16);
 }
+
+// The file-backed pages HOST_VM_INFO64 reports as occupied. The rest of the file cache is in
+// free_count (see above), so the pages left to report here are the shared ones: they are
+// file-backed, they are resident, and they are the part of the cache that cannot be given out.
+inline unsigned shared_pages(const Counts& c) { return static_cast<unsigned>(c.shmem_kb / 16); }
 
 }  // namespace idroid::meminfo

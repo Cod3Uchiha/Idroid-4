@@ -69,6 +69,48 @@ int main() {
                                     c.wired_kb;
   check(sum_kb <= c.total_kb, "free, active, inactive and wired never add up to more than MemTotal");
 
+  // A phone whose cache is mostly shared memory: iDroid's own shared arena is a memfd, and a
+  // tmpfs page is in Cached but no drop can free it. Counting it as available would hand the
+  // guest more memory than the device has, and the pages it is held in would be reported twice.
+  const char* shared = "MemTotal:        8000000 kB\n"
+                       "MemFree:          200000 kB\n"
+                       "Buffers:           20000 kB\n"
+                       "Cached:          3000000 kB\n"
+                       "Shmem:           1500000 kB\n"
+                       "SReclaimable:      80000 kB\n"
+                       "Active:          4000000 kB\n"
+                       "Inactive:        2000000 kB\n"
+                       "Active(file):    1200000 kB\n"
+                       "Inactive(file):   900000 kB\n"
+                       "Active(anon):    2000000 kB\n"
+                       "Inactive(anon):  1000000 kB\n"
+                       "Unevictable:       200000 kB\n"
+                       "SUnreclaim:        30000 kB\n"
+                       "KernelStack:        8000 kB\n"
+                       "PageTables:        12000 kB\n";
+  const Counts sh = parse(shared);
+  check(sh.shmem_kb == 1500000, "Shmem is read");
+  check(idroid::meminfo::available_kb(sh) == 200000 + (3000000 - 1500000) + 20000 + 80000,
+        "the shared memory is not counted as memory the host can give out");
+  check(idroid::meminfo::free_pages(sh) == (200000 + 1500000 + 20000 + 80000) / 16,
+        "free_count leaves the shared memory out");
+  check(idroid::meminfo::shared_pages(sh) == 1500000 / 16,
+        "the shared pages are reported as the occupied file-backed pages");
+  const unsigned long long sh_sum_kb =
+      static_cast<unsigned long long>(idroid::meminfo::free_pages(sh)) * 16 +
+      static_cast<unsigned long long>(idroid::meminfo::active_pages(sh)) * 16 +
+      static_cast<unsigned long long>(idroid::meminfo::inactive_pages(sh)) * 16 +
+      static_cast<unsigned long long>(idroid::meminfo::shared_pages(sh)) * 16 + sh.wired_kb;
+  check(sh_sum_kb <= sh.total_kb,
+        "with shared memory, free, active, inactive, the shared pages and wired stay within MemTotal");
+  // What the first version answered: the whole cache available, the shared pages in it too.
+  const unsigned long long naive_kb = sh.free_kb + sh.reclaimable_kb +
+                                      static_cast<unsigned long long>(idroid::meminfo::active_pages(sh)) * 16 +
+                                      static_cast<unsigned long long>(idroid::meminfo::inactive_pages(sh)) * 16 +
+                                      static_cast<unsigned long long>(idroid::meminfo::shared_pages(sh)) * 16 +
+                                      sh.wired_kb;
+  check(naive_kb > sh.total_kb, "counting the shared memory as available would exceed MemTotal");
+
   // A host with almost nothing cached: free is nearly what MemFree says, and the count is not
   // inflated by a cache that is not there.
   const Counts plain = parse("MemTotal: 4000000 kB\nMemFree: 3000000 kB\nCached: 100000 kB\n");
