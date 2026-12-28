@@ -56,6 +56,7 @@ public class PanelFrames {
  void layoutScreen(int w,int h){}
  void draw(){synchronized(drawLock) {alpha=shown(0);}}
  void keepMoving(){} // A completed boot has no animation to schedule another redraw.
+ void syncColorTransform(){}
  __METHODS__
  void resumeWithLateLayer() {
   frame=null;
