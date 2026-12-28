@@ -2965,11 +2965,11 @@ __attribute__((noinline)) static int chmod_extended_call(bool by_fd, const uint6
     held = hold_file(static_cast<int>(a[0]));
     if (held < 0) return d::EBADF_;
   } else {
-    char hp[path::kMax];
-    if ((e = at(d::AT_FDCWD_, a[0], true, hp))) return e;
+    char gpath[kDarwinPathMax], hp[path::kMax];
+    if ((e = copy_in_path(a[0], gpath)) || (e = at_path(d::AT_FDCWD_, gpath, true, hp))) return e;
     if (sandbox::host_path_denied(hp, true)) return d::EPERM_;
     if (d::is_read_only_host_path(hp)) return d::EROFS_;
-    held = open(hp, O_PATH | O_CLOEXEC);
+    held = open(hp, O_PATH | O_CLOEXEC | (path::names_directory(gpath) ? O_DIRECTORY : 0));
     if (held < 0) return d::err(errno);
   }
   e = sandbox::fd_denied(held, true)

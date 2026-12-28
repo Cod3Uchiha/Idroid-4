@@ -129,12 +129,25 @@ int main(void) {
   rmdir(own);
   unlink(roots_file);
   unlink(own_file);
+  unlink("/private/var/tmp/acltest/link");
   rmdir(base);
   assert(!mkdir(base, 0777) && !chmod(base, 0777));
   round_trip(dir);
   // A folder of root's is not mobile's to give an ACL.
   assert(!mkdir(dir, 0755));
   close(open(roots_file, O_CREAT | O_RDWR, 0644));
+  // A name that ends in a slash is a folder's, or a link's to one.
+  char slash[64], link[64];
+  snprintf(slash, sizeof slash, "%s/", roots_file);
+  snprintf(link, sizeof link, "%s/link", base);
+  acl_t acl = make_acl();
+  errno = 0;
+  assert(acl_set_file(slash, kExtended, acl) == -1 && errno == ENOTDIR);
+  assert(!acl_get_file(roots_file, kExtended));
+  assert(!symlink(dir, link));
+  snprintf(slash, sizeof slash, "%s/", link);
+  assert(!acl_set_file(slash, kExtended, acl) && same(acl, acl_get_file(dir, kExtended)));
+  assert(!unlink(link));
   const pid_t pid = fork();
   if (!pid) {
     if (setgid(501) || setuid(501)) _exit(2);
