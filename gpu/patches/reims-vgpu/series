@@ -62,4 +62,4 @@ graphics-use-hardware-sRGB-views-for-linear-RGB-disp.patch
 cmdbuf-forward-used-color-attachment-mask-to-runtime.patch
 graphics-pass-matrix-only-display-colour-via-flat-ve.patch
 rt_platform-report-copy-refusal-reason-instead-of-pr.patch
-Resolve-GPU-addresses-of-heaps-and-lazily-backed-buf.patch
+Resolve-host-heap-addresses-before-guest-serializati.patch
