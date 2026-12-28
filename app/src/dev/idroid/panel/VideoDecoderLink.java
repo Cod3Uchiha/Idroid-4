@@ -39,14 +39,20 @@ final class VideoDecoderLink implements Closeable {
     private static final int PAUSE_MS = 5 * 60 * 1000;
     private final File path;
     private final boolean mac;
+    private final int maxSessions;
     private final int available;
     private LocalSocket bound;
     private final HashSet<LocalSocket> current = new HashSet<>(); // guarded by this
     private volatile boolean closed;
 
     VideoDecoderLink(File path, boolean mac) {
+        this(path, mac, mac ? 2 : 1);
+    }
+
+    VideoDecoderLink(File path, boolean mac, int maxSessions) {
         this.path = path;
         this.mac = mac;
+        this.maxSessions = maxSessions;
         available = Build.VERSION.SDK_INT >= 29 ? capabilities(mac) : 0;
     }
 
@@ -66,14 +72,18 @@ final class VideoDecoderLink implements Closeable {
     private static final String ENABLED = "avc.enabled";
 
     static VideoDecoderLink forBoot(File home, java.util.List<String> requested, boolean mac) {
+        return forBoot(home, requested, mac, mac ? 2 : 1);
+    }
+
+    static VideoDecoderLink forBoot(File home, java.util.List<String> requested, boolean mac, int maxSessions) {
         File marker = new File(home, ENABLED);
         marker.delete();
         if (requested.isEmpty()) return null;
-        VideoDecoderLink link = listen(home, mac);
+        VideoDecoderLink link = listen(home, mac, maxSessions);
         if (link != null) {
-            // macOS queries VT's hardware registrations before creating
-            // a factory. Do not register codecs available only in software.
-            if (mac) requested.removeIf(flag -> !link.supportsFlag(flag));
+            // macOS queries VT's hardware registrations before creating a factory, and tvOS
+            // enables decoders automatically; do not pass flags backed only by software codecs.
+            if (mac || maxSessions > 1) requested.removeIf(flag -> !link.supportsFlag(flag));
             if (requested.isEmpty()) {
                 link.close();
                 return null;
@@ -90,12 +100,16 @@ final class VideoDecoderLink implements Closeable {
     }
 
     static VideoDecoderLink reattach(File home, boolean mac) {
-        return new File(home, ENABLED).isFile() ? listen(home, mac) : null;
+        return reattach(home, mac, mac ? 2 : 1);
     }
 
-    private static VideoDecoderLink listen(File home, boolean mac) {
+    static VideoDecoderLink reattach(File home, boolean mac, int maxSessions) {
+        return new File(home, ENABLED).isFile() ? listen(home, mac, maxSessions) : null;
+    }
+
+    private static VideoDecoderLink listen(File home, boolean mac, int maxSessions) {
         try {
-            VideoDecoderLink link = new VideoDecoderLink(new File(home, "avc.sock"), mac);
+            VideoDecoderLink link = new VideoDecoderLink(new File(home, "avc.sock"), mac, maxSessions);
             link.start();
             return link;
         } catch (IOException | RuntimeException e) {
@@ -153,10 +167,9 @@ final class VideoDecoderLink implements Closeable {
             while (!closed) {
                 LocalSocket peer = listener.accept();
                 synchronized (this) {
-                    // The macOS wallpaper player prepares the next loop while
-                    // the current one is still playing. Never queue a new
-                    // request behind a paused player.
-                    if (closed || current.size() >= (mac ? 2 : 1)) {
+                    // The macOS wallpaper player and tvOS IdleScreen prepare the next loop while
+                    // playback is active. Never queue a new request behind a paused player.
+                    if (closed || current.size() >= maxSessions) {
                         peer.close();
                         continue;
                     }

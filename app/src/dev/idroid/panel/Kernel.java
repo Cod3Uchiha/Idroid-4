@@ -158,8 +158,9 @@ final class Kernel {
         if (runsWithoutHandle(c)) {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
-            if ((current == Device.PHONE || current == Device.MAC) && video == null)
-                video = VideoDecoderLink.reattach(home(c), current == Device.MAC);
+            if ((current == Device.PHONE || current == Device.MAC || current == Device.TV) && video == null)
+                video = VideoDecoderLink.reattach(home(c), current == Device.MAC,
+                        (current == Device.MAC || current == Device.TV) ? 2 : 1);
             // A recreated :watch process finds its guest still running: the clock relay
             // starts again only in a process that boots or reattaches, so restore it here
             // with the alarm choice that guest booted with.
@@ -421,8 +422,13 @@ final class Kernel {
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
-        if (device == Device.PHONE || device == Device.MAC) {
-            video = VideoDecoderLink.forBoot(home, decoders, device == Device.MAC);
+        if (device == Device.PHONE || device == Device.MAC || device == Device.TV) {
+            if (device == Device.TV && !safe && decoders.isEmpty()) {
+                decoders.add("--avc-decoder");
+                decoders.add("--hevc-decoder");
+            }
+            video = VideoDecoderLink.forBoot(home, decoders, device == Device.MAC,
+                    (device == Device.MAC || device == Device.TV) ? 2 : 1);
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }
         try {
