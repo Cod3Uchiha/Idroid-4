@@ -419,3 +419,56 @@ func TestApplyLocaleAfterAccessibilityFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyLocaleLegacyMigrationKeepsOverride(t *testing.T) {
+	cases := []struct {
+		name      string
+		oldStamp  string
+		iosChoice string
+		wantLoc   string
+		expectLoc string
+	}{
+		{"iw to he keeps override", "iw_IL", "fr_FR", "he_IL", "fr_FR"},
+		{"ji to yi keeps override", "ji_001", "de_DE", "yi_001", "de_DE"},
+		{"in to id keeps override", "in_ID", "ja_JP", "id_ID", "ja_JP"},
+		{"he to iw keeps override", "he_IL", "fr_FR", "iw_IL", "fr_FR"},
+		{"iw to he_US writes region change", "iw_IL", "fr_FR", "he_US", "he_US"},
+		{"iw to de writes lang change", "iw_IL", "fr_FR", "de_DE", "de_DE"},
+		{"empty stamp writes he", "", "fr_FR", "he_IL", "he_IL"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			prefs := filepath.Join(root, "private/var/mobile/Library/Preferences")
+			global := filepath.Join(prefs, ".GlobalPreferences.plist")
+			if err := os.MkdirAll(prefs, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.oldStamp != "" {
+				if err := applyLocale(root, localeSettings{Locale: tc.oldStamp}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := writePlist(global, map[string]any{"AppleLocale": tc.iosChoice}); err != nil {
+				t.Fatal(err)
+			}
+			if err := applyLocale(root, localeSettings{Locale: tc.wantLoc}); err != nil {
+				t.Fatal(err)
+			}
+			if got := readDict(t, global)["AppleLocale"]; got != tc.expectLoc {
+				t.Fatalf("AppleLocale = %v, want %v", got, tc.expectLoc)
+			}
+			raw, err := os.ReadFile(filepath.Join(root, localeStamp))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved localeSettings
+			if err := json.Unmarshal(raw, &saved); err != nil {
+				t.Fatal(err)
+			}
+			if saved.Locale != tc.wantLoc {
+				t.Fatalf("stamp locale = %q, want %q", saved.Locale, tc.wantLoc)
+			}
+		})
+	}
+}

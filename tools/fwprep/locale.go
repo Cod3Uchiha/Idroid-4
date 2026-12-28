@@ -102,8 +102,13 @@ func applyLocale(root string, want localeSettings) error {
 	next := last // Omitted settings keep their stamps and any choices made in iOS.
 	v := filepath.Join(root, "private/var")
 	global := map[string]any{}
+	localeMigrated := false
 	if want.Locale != "" && want.Locale != last.Locale {
-		global["AppleLocale"] = want.Locale
+		if canonicalLocale(want.Locale) != canonicalLocale(last.Locale) {
+			global["AppleLocale"] = want.Locale
+		} else {
+			localeMigrated = true
+		}
 		next.Locale = want.Locale
 	}
 	if len(want.Languages) > 0 && strings.Join(want.Languages, ",") != strings.Join(last.Languages, ",") {
@@ -160,7 +165,7 @@ func applyLocale(root string, want localeSettings) error {
 			return err
 		}
 	}
-	if len(global) > 0 || keyboardsChanged {
+	if len(global) > 0 || keyboardsChanged || localeMigrated {
 		if err := writeLocaleStamp(root, next); err != nil {
 			return err
 		}
@@ -260,6 +265,27 @@ func writeLocaleStamp(root string, settings localeSettings) error {
 		return err
 	}
 	return writeFileAtomic(filepath.Join(root, localeStamp), raw)
+}
+
+// canonicalLocale normalizes legacy Java/Android ISO 639-1 prefixes so migrating
+// an older stamp ("in", "iw", "ji") to its modern code ("id", "he", "yi") does not
+// overwrite a locale chosen inside iOS.
+func canonicalLocale(s string) string {
+	i := strings.IndexAny(s, "_-@")
+	lang, rest := s, ""
+	if i >= 0 {
+		lang, rest = s[:i], s[i:]
+	}
+	switch lang {
+	case "in":
+		return "id" + rest
+	case "iw":
+		return "he" + rest
+	case "ji":
+		return "yi" + rest
+	default:
+		return s
+	}
 }
 
 // The first country subtag follows the language and optional script.
