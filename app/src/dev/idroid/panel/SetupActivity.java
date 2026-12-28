@@ -12,7 +12,6 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.net.ConnectivityManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -854,7 +853,7 @@ public final class SetupActivity extends Activity {
             return;
         }
         boolean running = DownloadService.running();
-        boolean warned = !running && getSystemService(ConnectivityManager.class).isActiveNetworkMetered();
+        boolean warned = !running && FirmwareDownload.metered(this);  // as at the tap below
         if (warned)
             text(body, getString(R.string.firmware_metered, total), 15, AMBER);
 
