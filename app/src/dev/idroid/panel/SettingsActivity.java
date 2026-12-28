@@ -3921,7 +3921,7 @@ public final class SettingsActivity extends Activity {
     }
 
     private void confirmRepairPermissions(Device current) {
-        if (repairingPermissions || startingSafe || deleting || bootstrapBusy) return;
+        if (repairingPermissions || safeBootOperation != null || deleting || bootstrapBusy) return;
         if (DownloadService.running()) {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
@@ -3939,7 +3939,7 @@ public final class SettingsActivity extends Activity {
     }
 
     private void runRepairPermissions(Device current) {
-        if (repairingPermissions || startingSafe || deleting || bootstrapBusy) return;
+        if (repairingPermissions || safeBootOperation != null || deleting || bootstrapBusy) return;
         repairingPermissions = true;
         final android.content.Context app = getApplicationContext();
         final java.io.File home = current.home(app);
