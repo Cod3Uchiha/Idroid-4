@@ -175,6 +175,10 @@ int peek_file(int socket) {
 // needs this: fork children do not inherit POSIX record locks.
 int peek_file(int socket, int slot) {
   if (slot < 0) return peek_file(socket);
+  // The local relay can otherwise free a lower slot just before recvmsg.
+  // Take this only after any request() for the remote queue has returned.
+  std::unique_lock relay(server_lock, std::defer_lock);
+  if (server >= 0) relay.lock();
   std::vector<int> holes;
   int minimum = 0;
   int result = -1;
