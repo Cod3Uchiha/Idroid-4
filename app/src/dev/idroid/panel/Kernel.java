@@ -234,6 +234,7 @@ final class Kernel {
         boolean packages = !safe && (device.ios() || device == Device.TV);
         PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
+        String padProPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
@@ -253,6 +254,8 @@ final class Kernel {
             // override in ikernel.args, before guestPrep runs.
             macPanelSpec = effectiveMacPanelSpec(c, extra);
             saveMacPanelSpec(c, macPanelSpec);
+        } else if (device == Device.PAD_PRO) {
+            padProPanelSpec = BootStats.resolvePanelSpec(Device.padProPanelSpec(c), extra);
         }
         String islandOverride = device == Device.PHONE ? BootStats.dynamicIslandOverride(extra) : null;
         String islandMode = device == Device.PHONE
@@ -299,6 +302,9 @@ final class Kernel {
             cmd.add(macPanelSpec);
             cmd.add("--touch-rotate");
             cmd.add("0");
+        } else if (device == Device.PAD_PRO && !PhoneDisplay.panel(extra)) {
+            cmd.add("--panel");
+            cmd.add(padProPanelSpec);
         }
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
