@@ -1272,15 +1272,26 @@ static void check_guest_null_pc_dispatch() {
   th->magic = ThreadHost::kMagic;
   th->in_call = nullptr;
   pthread_attr_t attr;
-  pthread_attr_init(&attr);
+  const int init_rc = pthread_attr_init(&attr);
+  check(init_rc == 0, "init pthread attr for null-PC dispatch test");
+  if (init_rc != 0) {
+    munmap(raw, raw_size);
+    return;
+  }
   void* stack = reinterpret_cast<void*>(base + ThreadHost::kAltStackOffset);
   const size_t stack_sz = ThreadHost::kStackSize - ThreadHost::kAltStackOffset;
-  check(pthread_attr_setstack(&attr, stack, stack_sz) == 0, "set ThreadHost-backed pthread stack");
+  const int setstack_rc = pthread_attr_setstack(&attr, stack, stack_sz);
+  check(setstack_rc == 0, "set ThreadHost-backed pthread stack");
+  if (setstack_rc != 0) {
+    pthread_attr_destroy(&attr);
+    munmap(raw, raw_size);
+    return;
+  }
   pthread_t pt;
-  check(pthread_create(&pt, &attr, guest_null_pc_worker, th) == 0,
-        "spawn null-PC dispatch worker thread");
+  const int create_rc = pthread_create(&pt, &attr, guest_null_pc_worker, th);
   pthread_attr_destroy(&attr);
-  pthread_join(pt, nullptr);
+  check(create_rc == 0, "spawn null-PC dispatch worker thread");
+  if (create_rc == 0) pthread_join(pt, nullptr);
   munmap(raw, raw_size);
 }
 
