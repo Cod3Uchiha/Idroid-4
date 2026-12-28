@@ -55,7 +55,7 @@ index 28b747b1d033c378c5533dc53d42bac7da2d622e..efa9e6f5411c95e385592d7f3af45e15
  
  /// metal2vulkan's swizzle of core's: `None` where a channel is a value it has no enumerator of.
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
-index 07adf40bb67d51a840f6269fe1a1103cade17912..620cf23ffe5d3bbf7f7ae2b5dde0ab3e5d1a6ee1 100644
+index 516372cd916da3be6d6b1ac4c6e66416a2a86c13..b43192e5674d16763c5c0a9e3a25fcd695a8af14 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
 @@ -105,6 +105,7 @@ pub fn rt_texture_descriptor(d: &TextureDesc) -> Result<rt::TextureDescriptor, S
@@ -67,7 +67,7 @@ index 07adf40bb67d51a840f6269fe1a1103cade17912..620cf23ffe5d3bbf7f7ae2b5dde0ab3e
      let mut out = rt::TextureDescriptor::new(texture_type, pixel_format, width, height);
      out.depth = word("depth", d.depth)?;
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
-index caab381f7f80fd11476d9771b85cb6b9a99ed71c..c8f0c7aa74f81f298a64dcebac39b0039eae0f45 100644
+index 918ee89f45085c0b250087c2591893d0239c3271..940e1d5f9192767456f668ea97c2f090301cbac0 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
 @@ -562,7 +562,9 @@ fn set_size(what: &str, size: MtlSize) -> Result<Option<[u32; 3]>, String> {
