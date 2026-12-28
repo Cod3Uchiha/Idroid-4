@@ -464,15 +464,19 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
   static std::atomic<uint64_t> s_file{0};
   static std::atomic<uint64_t> s_swap{0};
   static std::atomic<unsigned> s_split{0};  // which of RssAnon, RssFile, VmSwap were reported
+  // One sample at a time. The counters above are published and read under this flag, so a reply
+  // never mixes one sample's resident set with another sample's split. A thread that cannot take
+  // it reads procfs instead, or leaves the cache as it was; both are correct, only slower.
+  static std::atomic_flag s_cache_lock;
   const pid_t self_pid = hpid <= 0 ? getpid() : 0;
   uint64_t now_ms = 0;
   if (hpid <= 0) {
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
     now_ms = static_cast<uint64_t>(ts.tv_sec) * 1000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
-    if (s_cached_pid.load(std::memory_order_relaxed) == self_pid) {
+    if (!s_cache_lock.test_and_set(std::memory_order_acquire)) {
       uint64_t prev = s_last_ms.load(std::memory_order_relaxed);
-      if (prev && now_ms - prev < 50) {
+      if (s_cached_pid.load(std::memory_order_relaxed) == self_pid && prev && now_ms - prev < 50) {
         uint64_t rss = s_rss.load(std::memory_order_relaxed);
         uint64_t peak = s_rss_peak.load(std::memory_order_relaxed);
         uint64_t vsize = vm::mapped_bytes();
@@ -493,8 +497,10 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
           c.have_swap = (split & 4u) != 0;
           *counts_out = c;
         }
+        s_cache_lock.clear(std::memory_order_release);
         return;
       }
+      s_cache_lock.clear(std::memory_order_release);
     }
   }
   uint64_t host_vsize = 0, rss = 0, hwm = 0;
@@ -554,22 +560,26 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
   counts.peak = peak;
   uint64_t vsize = 0;
   if (hpid <= 0) {
-    if (s_cached_pid.exchange(self_pid, std::memory_order_relaxed) != self_pid) {
-      s_rss_peak.store(peak, std::memory_order_relaxed);
-    } else {
-      uint64_t prev_peak = s_rss_peak.load(std::memory_order_relaxed);
-      while (peak > prev_peak &&
-             !s_rss_peak.compare_exchange_weak(prev_peak, peak, std::memory_order_relaxed)) {}
-      if (prev_peak > peak) peak = prev_peak;
+    if (!s_cache_lock.test_and_set(std::memory_order_acquire)) {
+      if (s_cached_pid.load(std::memory_order_relaxed) != self_pid) {
+        s_rss_peak.store(peak, std::memory_order_relaxed);
+      } else {
+        uint64_t prev_peak = s_rss_peak.load(std::memory_order_relaxed);
+        while (peak > prev_peak &&
+               !s_rss_peak.compare_exchange_weak(prev_peak, peak, std::memory_order_relaxed)) {}
+        if (prev_peak > peak) peak = prev_peak;
+      }
+      s_cached_pid.store(self_pid, std::memory_order_relaxed);
+      s_rss.store(rss, std::memory_order_relaxed);
+      s_anon.store(counts.anon, std::memory_order_relaxed);
+      s_file.store(counts.file, std::memory_order_relaxed);
+      s_swap.store(counts.swap, std::memory_order_relaxed);
+      s_split.store((counts.have_anon ? 1u : 0u) | (counts.have_file ? 2u : 0u) |
+                        (counts.have_swap ? 4u : 0u),
+                    std::memory_order_relaxed);
+      s_last_ms.store(now_ms, std::memory_order_relaxed);
+      s_cache_lock.clear(std::memory_order_release);
     }
-    s_rss.store(rss, std::memory_order_relaxed);
-    s_anon.store(counts.anon, std::memory_order_relaxed);
-    s_file.store(counts.file, std::memory_order_relaxed);
-    s_swap.store(counts.swap, std::memory_order_relaxed);
-    s_split.store((counts.have_anon ? 1u : 0u) | (counts.have_file ? 2u : 0u) |
-                      (counts.have_swap ? 4u : 0u),
-                  std::memory_order_relaxed);
-    s_last_ms.store(now_ms, std::memory_order_relaxed);
     vsize = vm::mapped_bytes();
     if (vsize < rss) vsize = rss;
   } else {
