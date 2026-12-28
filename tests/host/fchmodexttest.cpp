@@ -279,6 +279,7 @@ int main() {
       std::atomic<int> ready{0};
       std::atomic<int> go{0};
       std::atomic<int> done{0};
+      std::atomic<int> failed{0};
     };
     RaceSync* sync = shm::make<RaceSync>();
     constexpr int kRounds = 300;
@@ -297,29 +298,39 @@ int main() {
         } else {
           cr = fchmod_extended(race_fd, 0xffffffffu, 0xffffffffu, 0600);
         }
+        if (cr != 0) {
+          sync->failed.store(1, std::memory_order_release);
+          sync->done.store(i, std::memory_order_release);
+          _exit(10);
+        }
         sync->done.store(i, std::memory_order_release);
-        if (cr != 0) _exit(10);
       }
       _exit(0);
     }
+    auto wait_eq = [&](const std::atomic<int>& field, int target) {
+      while (field.load(std::memory_order_acquire) != target) {
+        if (sync->failed.load(std::memory_order_acquire)) return false;
+      }
+      return true;
+    };
     int lost_updates = 0;
     int chown_errs = 0;
     for (int i = 1; i <= kRounds; ++i) {
       if (fchmod_extended(race_fd, 501, 502, 04755) != 0) {
         ++chown_errs;
         sync->round.store(i, std::memory_order_release);
-        while (sync->ready.load(std::memory_order_acquire) != i) {}
+        if (!wait_eq(sync->ready, i)) break;
         sync->go.store(i, std::memory_order_release);
-        while (sync->done.load(std::memory_order_acquire) != i) {}
+        if (!wait_eq(sync->done, i)) break;
         continue;
       }
       sync->round.store(i, std::memory_order_release);
-      while (sync->ready.load(std::memory_order_acquire) != i) {}
+      if (!wait_eq(sync->ready, i)) break;
       sync->go.store(i, std::memory_order_release);
       int pr = (i % 2 == 0) ? chown_fd_or_path(nullptr, race_fd, 501, 503, true)
                             : chown_fd_or_path(race_path, -1, 501, 503, true);
       if (pr != 0) ++chown_errs;
-      while (sync->done.load(std::memory_order_acquire) != i) {}
+      if (!wait_eq(sync->done, i)) break;
       if (!guest_state(race_fd, &mode, &uid, &gid) || mode != 0600) ++lost_updates;
     }
     int status = 0;
