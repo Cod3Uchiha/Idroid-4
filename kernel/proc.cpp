@@ -3415,7 +3415,7 @@ namespace {
 // The spawn child has its own Mach namespace. Resolve PSFA_FILEPORT_DUP2
 // (Darwin _psfa_action_t, XNU bsd/sys/spawn_internal.h) in the caller's
 // namespace, keeping the fileport key in unused space in our private copy.
-static int resolve_spawn_fileports(std::vector<uint8_t>& actions, bool& needed) {
+static int resolve_spawn_fileports(std::vector<uint8_t>& actions, bool setexec, bool& needed) {
   for (size_t i = 0; i < actions.size(); i += 1040) {
     int type, target;
     uint32_t name;
@@ -3424,7 +3424,7 @@ static int resolve_spawn_fileports(std::vector<uint8_t>& actions, bool& needed) 
     memcpy(&name, &actions[i + 4], 4);
     memcpy(&target, &actions[i + 8], 4);
     if (target < 0 || target >= static_cast<int>(fileport::kOpenFiles) ||
-        trap::is_internal_exec_fd(target)) return d::EBADF_;
+        (setexec && trap::is_internal_exec_fd(target))) return d::EBADF_;
     uint64_t key;
     if (ipc::kobject_of(name, &key) != mig::Kobj::kFileport) return d::EINVAL_;
     memcpy(&actions[i + 16], &key, sizeof key);
@@ -3448,7 +3448,15 @@ static int spawn_dup2(int fd, int target, bool setexec) {
 // in the parent would release its POSIX record locks on a regular file.
 static int spawn_fileport_dup2(uint64_t key, int target, bool setexec) {
   bool duplicated = false;
-  int fd = fileport::copy(key, &duplicated);
+  // SETEXEC has no separate child. Free the destination so a queued regular
+  // file can be received directly there without closing a temporary copy.
+  if (setexec) {
+    kevent::fd_gone(target);
+    trap::net_fd_closed(target);
+    fsevents::forget(target);
+    trap::close_guest_slot(target);
+  }
+  int fd = fileport::copy(key, &duplicated, setexec ? target : -1);
   if (fd < 0) return d::err(errno);
   if (!duplicated) trap::net_fd_received(fd);
   fsevents::fd_received(fd);
@@ -3735,7 +3743,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   bool has_fileports = false;
-  if (int e = resolve_spawn_fileports(fa_actions, has_fileports)) return trap::Sys::fail(e);
+  if (int e = resolve_spawn_fileports(fa_actions, setexec, has_fileports)) return trap::Sys::fail(e);
   // The caller may drop its last send right immediately after spawn returns.
   // Reuse the session setup handshake to wait until the child has copied it.
   const bool wait_setup = want_setsid || has_fileports;
@@ -4001,8 +4009,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (type == 2 || type == 4) {
       int nfd;
       memcpy(&nfd, act + 8, 4);
+      // A parent-only descriptor (e.g. kevent's epoll fd) may have been
+      // released by reset_after_fork. Check the actual destination here.
+      if (type == 4 && trap::is_internal_exec_fd(nfd)) fail_setup(d::EBADF_);
       if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || gpu::is_host_pidfd(nfd)) continue;
-      if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
+      if (static_cast<unsigned>(nfd) < 1024) keep[static_cast<unsigned>(nfd)] = true;
       else if (nfd >= 1024) keep_high.push_back(nfd);
     } else if (type != 1) {
       if (fd >= 0 && fd < 1024) keep[fd] = true;

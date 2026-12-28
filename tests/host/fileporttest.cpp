@@ -230,8 +230,26 @@ static void record_lock() {
     assert(key);
   }
   check_lock(fd);
+  // Receive into a specific vacant slot with lower gaps, using both the
+  // shared queue and the overflow queue. No transient close may drop the lock.
+  int spare = open("/dev/null", O_RDONLY);
+  assert(spare >= 0);
+  int target = fcntl(spare, F_DUPFD_CLOEXEC, 42);
+  assert(target > spare);
+  int overflow = fcntl(spare, F_DUPFD_CLOEXEC, 42);
+  assert(overflow > target);
+  close(spare);
+  close(target);
+  close(overflow);
+  assert(fileport::copy(keys[0], nullptr, target) == target);
+  assert(fcntl(spare, F_GETFD) < 0 && errno == EBADF);
+  check_lock(fd);
+  assert(fileport::copy(keys[31], nullptr, overflow) == overflow);
+  check_lock(fd);
   for (auto key : keys) fileport::port_gone(key);
   check_lock(fd);
+  close(target);
+  close(overflow);
   close(fd);
 }
 
