@@ -383,7 +383,7 @@ int main() {
                 "void pool_watch_unprotect_run_locked(",
                 "void pool_watch_protect_tex_locked(",
                 "void pool_watch_flush_pending_locked()",
-                "void pool_watch_add_block_locked(",
+                "bool pool_watch_add_block_locked(",
                 "void pool_watch_remove_block_locked(",
                 "void pool_watch_set_rpc_locked(",
                 "void pool_watch_reset_locked(",
@@ -412,12 +412,19 @@ int main() {
 #include <unistd.h>
 #include <vector>
 
+static thread_local std::atomic<uint32_t>* g_tls_pause_counter = nullptr;
 static void (*g_before_mprotect_ro_hook)(void*, size_t) = nullptr;
 static void (*g_after_mprotect_ro_hook)(void*, size_t) = nullptr;
+static void (*g_before_mprotect_rw_hook)(void*, size_t) = nullptr;
 static int test_mprotect(void* addr, size_t len, int prot) {
   if (prot == PROT_READ && g_before_mprotect_ro_hook) {
     auto hook = g_before_mprotect_ro_hook;
     g_before_mprotect_ro_hook = nullptr;
+    hook(addr, len);
+  }
+  if (prot == (PROT_READ | PROT_WRITE) && g_before_mprotect_rw_hook) {
+    auto hook = g_before_mprotect_rw_hook;
+    g_before_mprotect_rw_hook = nullptr;
     hook(addr, len);
   }
   int r = ::mprotect(addr, len, prot);
@@ -441,7 +448,10 @@ struct ShmRpcWatch {
   std::atomic<uint64_t> pool_prot[kPoolWatchWords];
   std::atomic<uint64_t> pool_dirty[kPoolWatchWords];
 };
-inline void shm_rpc_pause() { std::atomic_signal_fence(std::memory_order_seq_cst); }
+inline void shm_rpc_pause() {
+  if (g_tls_pause_counter) g_tls_pause_counter->fetch_add(1, std::memory_order_release);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+}
 }  // namespace gpulink
 
 namespace gpu {
@@ -457,7 +467,7 @@ constexpr uint32_t kRgfxHeapOverPoolSize = 56;
 constexpr uint32_t kRgfxTextureFromBufferMinSize = 104;
 constexpr uint32_t kRgfxLinearTextureFromBufferMinSize = 112;
 
-struct PoolBlock { uint64_t va; uint64_t size; };
+struct PoolBlock { uint64_t va; uint64_t size; bool watched = false; };
 std::map<uint64_t, PoolBlock> g_pool_blocks;
 
 constexpr size_t kMaxWatchBlocks = 256;
@@ -529,8 +539,9 @@ int main() {
 
   const uint64_t va = reinterpret_cast<uint64_t>(mem);
   const uint64_t poff = 0x10000;  // 64 KiB -> page 16
-  g_pool_blocks[poff] = {va, blk_size};
-  pool_watch_add_block_locked(poff, va, blk_size);
+  const bool watched0 = pool_watch_add_block_locked(poff, va, blk_size);
+  assert(watched0);
+  g_pool_blocks[poff] = {va, blk_size, watched0};
 
   // Create heap at poff and two buffers sharing host page 1 (offset hp..2*hp).
   uint8_t heap_msg[kRgfxHeapOverPoolSize] = {};
@@ -689,22 +700,22 @@ int main() {
 
   // Concurrent race #3: TWO writers call prepare_write on the same page BETWEEN claiming
   // kPoolPageProtecting and calling mprotect(PROT_READ). One claims Cancel and the second waits
-  // on Cancel; BOTH must wait for cancellation and BOTH must return true so neither syscall
-  // loses its EFAULT retry!
+  // on Cancel; synchronize deterministically on w2's pause counter so w2 is guaranteed to have
+  // observed kPoolPageCancel before the protector runs, and verify BOTH return true!
   {
     rpc->pool_prot[p_only10 >> 6].store(0);
     rpc->pool_dirty[p_only10 >> 6].store(0);
     static uint64_t race_va = 0;
     static size_t race_len = 0;
     static std::atomic<bool> w1_done{false};
-    static std::atomic<bool> w2_started{false};
+    static std::atomic<uint32_t> w2_pauses{0};
     static std::atomic<bool> w2_done{false};
     static std::thread race_w1;
     static std::thread race_w2;
     race_va = va;
     race_len = hp;
     w1_done.store(false);
-    w2_started.store(false);
+    w2_pauses.store(0);
     w2_done.store(false);
     g_before_mprotect_ro_hook = [](void*, size_t) {
       race_w1 = std::thread([] {
@@ -713,15 +724,15 @@ int main() {
       });
       while (idroid::gpu::g_watch_page_state[16].load(std::memory_order_acquire) !=
              idroid::gpu::kPoolPageCancel) {}
-      // Start second prepare_write while page is already in kPoolPageCancel!
+      // Start second prepare_write while page is already in kPoolPageCancel and wait until w2
+      // deterministically executes shm_rpc_pause() inside the Cancel wait loop.
       race_w2 = std::thread([] {
-        w2_started.store(true, std::memory_order_release);
+        g_tls_pause_counter = &w2_pauses;
         assert(idroid::gpu::prepare_write(race_va + 64, 64));
+        g_tls_pause_counter = nullptr;
         w2_done.store(true, std::memory_order_release);
       });
-      while (!w2_started.load(std::memory_order_acquire)) {}
-      // Give w2 a moment to enter the Cancel wait loop while protector holds the page.
-      for (int i = 0; i < 10000; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+      while (w2_pauses.load(std::memory_order_acquire) == 0) {}
       assert(!w1_done.load(std::memory_order_acquire));
       assert(!w2_done.load(std::memory_order_acquire));
     };
@@ -734,11 +745,65 @@ int main() {
     assert(((rpc->pool_prot[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 0);
     assert(((rpc->pool_dirty[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 1);
     assert(g_watch_page_state[p_only10].load() == kPoolPageRestored);
+    // A subsequent prepare_write on an already-Restored page must return false (no retry loop).
+    assert(!prepare_write(va, 64));
     // Real store must succeed immediately without faulting!
     const uint8_t fc_pre = g_watch_page_faults[p_only10].load();
     *reinterpret_cast<volatile uint32_t*>(va) = 0x77CC77CCu;
     assert(*reinterpret_cast<volatile uint32_t*>(va) == 0x77CC77CCu);
     assert(g_watch_page_faults[p_only10].load() == fc_pre);
+  }
+
+  // Concurrent race #4: two writers race on a Protected page (covering both Restoring wait and
+  // lost CAS -> Restored interleavings); both prepare_write calls must return true.
+  {
+    for (int iter = 0; iter < 16; ++iter) {
+      g_watch_page_faults[p_only10].store(0);
+      g_pool_watch_need_reprotect.store(true);
+      pool_watch_flush_pending_locked();
+      assert(g_watch_page_state[p_only10].load() == kPoolPageProtected);
+      std::atomic<int> ready{0};
+      std::atomic<bool> go{false};
+      auto run_writer = [&](uint64_t off) {
+        ready.fetch_add(1, std::memory_order_acq_rel);
+        while (!go.load(std::memory_order_acquire)) {}
+        assert(prepare_write(va + off, 64));
+      };
+      std::thread ta(run_writer, 0);
+      std::thread tb(run_writer, 128);
+      while (ready.load(std::memory_order_acquire) < 2) {}
+      go.store(true, std::memory_order_release);
+      ta.join();
+      tb.join();
+      assert(g_watch_page_state[p_only10].load() == kPoolPageRestored);
+      assert(!prepare_write(va, 64));
+    }
+    // Also deterministically verify waiting on Restoring via g_before_mprotect_rw_hook.
+    g_watch_page_faults[p_only10].store(0);
+    g_pool_watch_need_reprotect.store(true);
+    pool_watch_flush_pending_locked();
+    assert(g_watch_page_state[p_only10].load() == kPoolPageProtected);
+    static uint64_t rw_va = 0;
+    static std::atomic<uint32_t> rw_waiter_pauses{0};
+    static std::atomic<bool> rw_waiter_done{false};
+    static std::thread rw_waiter;
+    rw_va = va;
+    rw_waiter_pauses.store(0);
+    rw_waiter_done.store(false);
+    g_before_mprotect_rw_hook = [](void*, size_t) {
+      rw_waiter = std::thread([] {
+        g_tls_pause_counter = &rw_waiter_pauses;
+        assert(idroid::gpu::prepare_write(rw_va + 64, 64));
+        g_tls_pause_counter = nullptr;
+        rw_waiter_done.store(true, std::memory_order_release);
+      });
+      while (rw_waiter_pauses.load(std::memory_order_acquire) == 0) {}
+      assert(!rw_waiter_done.load(std::memory_order_acquire));
+    };
+    assert(prepare_write(va, 64));
+    rw_waiter.join();
+    assert(rw_waiter_done.load(std::memory_order_acquire));
+    g_watch_page_faults[p_only10].store(0);
   }
 
   // Guest protection change (BSD/Mach ordering: on_protect BEFORE host mprotect):
@@ -781,6 +846,63 @@ int main() {
   // Simulated failed MAP_FIXED: original Shared mapping is still RW, store completes cleanly!
   *reinterpret_cast<volatile uint32_t*>(va + hp) = 0x99EE99EEu;
   assert(*reinterpret_cast<volatile uint32_t*>(va + hp) == 0x99EE99EEu);
+
+  // Watch-table exhaustion: occupy all 256 g_watch_blocks slots, then add a 257th PoolBlock.
+  // pool_watch_add_block_locked must return false and textures over the unregistered 257th
+  // block must NOT be watch-protected (leaving them RW on the conservative unprotected path).
+  {
+    for (size_t i = 0; i < kMaxWatchBlocks; ++i) {
+      if (g_watch_blocks[i].active.load(std::memory_order_relaxed) == 0) {
+        g_watch_blocks[i].va = 0x10000000ull + i * 0x10000ull;
+        g_watch_blocks[i].end = g_watch_blocks[i].va + 0x10000ull;
+        g_watch_blocks[i].pool_offset = 0x1000000ull + i * 0x10000ull;
+        g_watch_blocks[i].active.store(1, std::memory_order_release);
+      }
+    }
+    void* extra_mem = mmap(nullptr, blk_size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(extra_mem != MAP_FAILED);
+    const uint64_t extra_va = reinterpret_cast<uint64_t>(extra_mem);
+    const uint64_t extra_poff = 0x8000000ull;  // 128 MiB -> page 32768
+    const bool extra_watched = pool_watch_add_block_locked(extra_poff, extra_va, blk_size);
+    assert(!extra_watched);
+    g_pool_blocks[extra_poff] = {extra_va, blk_size, extra_watched};
+
+    uint8_t extra_heap[kRgfxHeapOverPoolSize] = {};
+    uint32_t ty = kRgfxCmdHeapOverPool; memcpy(extra_heap, &ty, 4);
+    uint64_t hid = 200, epo = extra_poff, esz = blk_size;
+    memcpy(extra_heap + 16, &hid, 8);
+    memcpy(extra_heap + 32, &epo, 8);
+    memcpy(extra_heap + 40, &esz, 8);
+    pool_watch_note_message_locked(extra_heap, sizeof extra_heap);
+
+    uint8_t extra_buf[kRgfxBufferAtOffsetSize] = {};
+    ty = kRgfxCmdBufferAtOffset; memcpy(extra_buf, &ty, 4);
+    uint64_t bid = 201, boff = 0, blen = hp;
+    memcpy(extra_buf + 16, &bid, 8); memcpy(extra_buf + 24, &hid, 8);
+    memcpy(extra_buf + 32, &boff, 8); memcpy(extra_buf + 40, &blen, 8);
+    pool_watch_note_message_locked(extra_buf, sizeof extra_buf);
+
+    uint8_t extra_tex[kRgfxLinearTextureFromBufferMinSize] = {};
+    ty = kRgfxCmdLinearTextureFromBuffer; memcpy(extra_tex, &ty, 4);
+    uint64_t tid = 202, bpr = 256;
+    uint32_t h = static_cast<uint32_t>(hp / 256), mips = 1, arr = 1;
+    memcpy(extra_tex + 16, &tid, 8); memcpy(extra_tex + 32, &bid, 8);
+    memcpy(extra_tex + 48, &bpr, 8); memcpy(extra_tex + 76, &h, 4);
+    memcpy(extra_tex + 84, &mips, 4); memcpy(extra_tex + 88, &arr, 4);
+    pool_watch_note_message_locked(extra_tex, sizeof extra_tex);
+
+    pool_watch_flush_pending_locked();
+    const uint32_t p_extra = static_cast<uint32_t>(extra_poff >> 12);
+    assert(g_pool_textures.find(tid) == g_pool_textures.end());
+    assert(((rpc->pool_prot[p_extra >> 6].load() >> (p_extra & 63)) & 1) == 0);
+    // Real CPU store into the 257th block succeeds directly without faulting!
+    *reinterpret_cast<volatile uint32_t*>(extra_va) = 0xAA11BB22u;
+    assert(*reinterpret_cast<volatile uint32_t*>(extra_va) == 0xAA11BB22u);
+
+    g_pool_blocks.erase(extra_poff);
+    munmap(extra_mem, blk_size);
+  }
 
   pool_watch_reset_locked(false);
   munmap(rpc, sizeof(idroid::gpulink::ShmRpcWatch));

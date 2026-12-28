@@ -338,6 +338,7 @@ std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the
 struct PoolBlock {
   uint64_t va;
   uint64_t size;
+  bool watched = false;
 };
 std::map<uint64_t, PoolBlock> g_pool_blocks;  // pool offset -> mapped guest VA & size
 std::vector<int> g_pending_pool_fds;          // in-flight PoolTake dma-buf fds (g_lock)
@@ -583,26 +584,27 @@ void pool_watch_flush_pending_locked() {
   }
 }
 
-void pool_watch_add_block_locked(uint64_t pool_offset, uint64_t va, uint64_t size) {
-  if (!va || !size || pool_offset >= gpulink::kPoolWatchMaxBytes) return;
-  if (pool_offset + size > gpulink::kPoolWatchMaxBytes) return;
-  const uint32_t p0 = static_cast<uint32_t>(pool_offset >> 12);
-  const uint32_t p1 = static_cast<uint32_t>((pool_offset + size) >> 12);
-  for (uint32_t p = p0; p < p1; ++p) {
-    g_pool_page_refs[p] = 0;
-    g_watch_page_faults[p].store(0, std::memory_order_relaxed);
-    g_watch_page_state[p].store(kPoolPageNone, std::memory_order_relaxed);
-  }
+bool pool_watch_add_block_locked(uint64_t pool_offset, uint64_t va, uint64_t size) {
+  if (!va || !size || pool_offset >= gpulink::kPoolWatchMaxBytes) return false;
+  if (pool_offset + size > gpulink::kPoolWatchMaxBytes) return false;
   for (auto& b : g_watch_blocks) {
     if (b.active.load(std::memory_order_relaxed) == 0) {
+      const uint32_t p0 = static_cast<uint32_t>(pool_offset >> 12);
+      const uint32_t p1 = static_cast<uint32_t>((pool_offset + size) >> 12);
+      for (uint32_t p = p0; p < p1; ++p) {
+        g_pool_page_refs[p] = 0;
+        g_watch_page_faults[p].store(0, std::memory_order_relaxed);
+        g_watch_page_state[p].store(kPoolPageNone, std::memory_order_relaxed);
+      }
       b.va = va;
       b.end = va + size;
       b.pool_offset = pool_offset;
       b.active.store(1, std::memory_order_release);
       pool_watch_update_active_locked();
-      return;
+      return true;
     }
   }
+  return false;
 }
 
 void pool_watch_remove_block_locked(uint64_t pool_offset, bool restore_rw) {
@@ -741,6 +743,7 @@ void pool_watch_note_texture_locked(uint64_t tex_obj_id, uint64_t buf_obj_id, ui
   --pit;
   const uint64_t blk_poff = pit->first;
   const PoolBlock pb = pit->second;
+  if (!pb.watched) return;
   const uint64_t abs_start = bi.pool_offset + bi.offset + offset;
   const uint64_t abs_end = abs_start + tex_bytes;
   if (abs_start < blk_poff || abs_end > blk_poff + pb.size || abs_end > gpulink::kPoolWatchMaxBytes)
@@ -1763,8 +1766,8 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
           give_offset = out[1];
         } else {
           out[0] = va;
-          g_pool_blocks[out[1]] = {va, rp.map_size};
-          pool_watch_add_block_locked(out[1], va, rp.map_size);
+          const bool watched = pool_watch_add_block_locked(out[1], va, rp.map_size);
+          g_pool_blocks[out[1]] = {va, rp.map_size, watched};
           memobj::bump_maps_gen();
           return 0;
         }
@@ -2207,16 +2210,19 @@ bool prepare_write(uint64_t addr, uint64_t len) {
       if (pool_page + step > gpulink::kPoolWatchPages) break;
       const uint32_t w = static_cast<uint32_t>(pool_page >> 6);
       const uint64_t bits = step_mask << (pool_page & 63u);
-      bool waited_restore = false;
+      bool saw_protected = false;
       for (;;) {
         uint8_t st = g_watch_page_state[pool_page].load(std::memory_order_acquire);
         if (st == kPoolPageNone || st == kPoolPageGuestBlocked) break;
         if (st == kPoolPageRestored) {
-          if (waited_restore) changed = true;
+          if (saw_protected) changed = true;
           break;
         }
+        // Any protected or in-transition watch state means this caller observed a watched
+        // protection cycle; if another writer finishes restoring RW (even after a lost CAS on
+        // Protected/Protecting), preserve retry eligibility when kPoolPageRestored is reached.
+        saw_protected = true;
         if (st == kPoolPagePublishing || st == kPoolPageRestoring || st == kPoolPageCancel) {
-          if (st == kPoolPageRestoring || st == kPoolPageCancel) waited_restore = true;
           gpulink::shm_rpc_pause();
           continue;
         }
@@ -2226,7 +2232,6 @@ bool prepare_write(uint64_t addr, uint64_t len) {
           if (!g_watch_page_state[pool_page].compare_exchange_weak(
                   st, kPoolPageCancel, std::memory_order_seq_cst, std::memory_order_acquire))
             continue;
-          waited_restore = true;
           while (g_watch_page_state[pool_page].load(std::memory_order_acquire) == kPoolPageCancel)
             gpulink::shm_rpc_pause();
           const uint8_t fc = g_watch_page_faults[pool_page].load(std::memory_order_relaxed);
