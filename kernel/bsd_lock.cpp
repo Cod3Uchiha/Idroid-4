@@ -11,9 +11,12 @@
 #include <time.h>
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
+#include <unistd.h>
 
 #include "darwin.h"
+#include "log.h"
 #include "proc.h"
 #include "pthread_cancel.h"
 #include "threads.h"
@@ -21,6 +24,15 @@
 namespace idroid::trap {
 
 namespace d = idroid::darwin;
+
+void log_lock_failure(int fd, const char* call, int op, int error) {
+  char link[64], path[512];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  const ssize_t n = readlink(link, path, sizeof path - 1);
+  if (n > 0) path[n] = 0;
+  logf("ikernel: lock: %s failed on %s (fd %d, op 0x%x, errno %d: %s)", call, n > 0 ? path : "?", fd,
+       op, error, strerror(error));
+}
 
 Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
   // Darwin's struct flock: start, len, pid, type (1 read, 2 unlock, 3 write), whence.
@@ -55,7 +67,11 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
     lcmd = cmd == 10 ? F_SETLK64 : F_OFD_SETLK;
     for (;;) {
       if (fcntl(fd, lcmd, &lf) == 0) return Sys::ok();
-      if (errno != EAGAIN && errno != EACCES) return Sys::fail(d::err(errno));
+      if (errno != EAGAIN && errno != EACCES) {
+        const int error = errno;
+        log_lock_failure(fd, cmd == 10 ? "F_SETLKWTIMEOUT" : "F_OFD_SETLKWTIMEOUT", lf.l_type, error);
+        return Sys::fail(d::err(error));
+      }
       timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
       const int64_t ns = now.tv_sec * 1000000000LL + now.tv_nsec;
@@ -86,7 +102,12 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
                 ? static_cast<int>(pthread_cancel::raw_or_cancel(
                       SYS_fcntl, fd, lcmd, reinterpret_cast<long>(&lf)))
                 : fcntl(fd, lcmd, &lf);
-    if (r != 0) return Sys::fail(d::err(errno));
+    if (r != 0) {
+      const int error = errno;
+      log_lock_failure(fd, lcmd == F_GETLK64 ? "F_GETLK" : blocking ? "F_SETLKW" : "F_SETLK", lf.l_type,
+                       error);
+      return Sys::fail(d::err(error));
+    }
   }
   if (cmd == 7 || cmd == 92) {
     df.type = lf.l_type == F_RDLCK ? 1 : lf.l_type == F_WRLCK ? 3 : 2;

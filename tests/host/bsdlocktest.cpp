@@ -35,6 +35,9 @@ int g_blocking_entries = 0;
 int g_blocking_exits = 0;
 }  // namespace
 
+// kernel/bsd_lock.cpp logs a failed lock; the host build has no kernel log.
+void logf(const char*, ...) {}
+
 namespace threads {
 static void test_enter(bool* active) {
   *active = true;
