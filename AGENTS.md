@@ -96,6 +96,7 @@ scripts/test-host.sh [test...]      # ikernel's own parts
 scripts/test-guest.sh [test...]     # self-checking guest + host tests
 scripts/test-abi.sh [test...]       # ABI tests: ikernel's answers against XNU's kept records
 scripts/test-abi.sh xnu|record      # on a Mac: check / rewrite those records from its XNU
+scripts/setup.sh; scripts/boot.sh   # everything from a fresh Ubuntu to the Home Screen; boot.sh stop
 scripts/run.sh --log missing /usr/local/bin/foundation
 scripts/sym.sh 0x18053efd8          # symbolize guest address against work/fw shared cache
 ```

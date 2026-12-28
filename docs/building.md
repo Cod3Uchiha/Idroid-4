@@ -4,6 +4,18 @@ Everything is built and run on x86-64 Linux: in WSL2 on Windows 11, or on Linux 
 checkout in the Linux file system (not under `/mnt/c`), which is much faster and tells
 upper from lower case.
 
+## From nothing to the Home Screen
+
+On Ubuntu 24.04, with about 45 GB of free disk (25 GB of it for good):
+
+```sh
+scripts/setup.sh       # packages, both builds, the firmware from Apple, its unpacking
+scripts/boot.sh        # iOS in the background, its screen at http://localhost:8080
+scripts/boot.sh stop
+```
+
+In WSL2 a browser of Windows opens the same address. The rest of this page is what `setup.sh` does.
+
 ## Requirements
 
 - An x86-64 processor with AVX2 (`-march=x86-64-v3`), Linux 5.13 or later.
