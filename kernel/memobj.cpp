@@ -1229,8 +1229,9 @@ int write_guest_bytes(uint64_t dst, const void* from, uint64_t size) {
     }
     if (got < 0 && errno == ENOMEM) return kKernResourceShortage;
     // Where a guest store would have faulted into on_write_fault or make_shareable's wait:
-    // a CoW guard taken since prepare_write, or a range make_shareable holds read-only.
-    if (retries++ < 3 && (prepare_write(dst + off, size - off) || vm::write_held(dst + off))) continue;
+    // a range make_shareable holds read-only, or a CoW guard taken since prepare_write. The wait
+    // first: prepare_write also says yes for a writable pool page further on.
+    if (retries++ < 3 && (vm::write_held(dst + off) || prepare_write(dst + off, size - off))) continue;
     return write_fault_reason(dst + off);
   }
   return 0;
