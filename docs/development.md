@@ -72,6 +72,23 @@ and executed from there with its own `--scratch` directory (`run-as` is permitte
 files in the app's data directory even though the app process itself cannot), so testing a
 kernel change requires no APK rebuild.
 
+### Checking early startup without firmware
+
+With a debuggable APK installed, select the device with `ANDROID_SERIAL` and run
+`scripts/probe-startup.sh`. This runs the packaged `ikernel` under `run-as` with a new
+empty root and separate scratch directory in the app's cache. It needs `timeout` on
+the device. Keep the app idle during the probe, as starting or stopping a guest can
+terminate the probe process.
+
+The empty root deliberately has no dyld shared cache. The probe succeeds only when
+`ikernel` exits with 134 and reports the expected missing cache directory. On failure,
+look in the indicated log for an earlier error such as a failed guest address reservation
+or seccomp setup. Keep the probe directory private, as startup can create keys there.
+
+Reaching the lookup shows how far this process got under `run-as`. It does not establish
+that a guest will boot or that an older kernel implements `MAP_FIXED_NOREPLACE` when
+the requested address is already occupied. The app's kernel requirements still apply.
+
 ### Running without a device (`IDROID_TARGET=local`)
 
 On an arm64 Linux machine (a server, a CI runner) the guest tests run directly:
