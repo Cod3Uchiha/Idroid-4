@@ -193,11 +193,11 @@ static atomic_bool gHeadphonesRunning;  // iOS plays to them
 // iOS lowers a device to here, and what is below that in the samples. The driver takes the
 // second part back with a gain, so that all of the volume is the Android device's.
 //
-// Between a rise in iOS and the look that lowers the gain for it, the sound has too much of both.
-// Until that is played, Android's level stays below iOS's by as much, less 3 dB. So it follows a
-// slider that is dragged closely, and does not get louder than asked for by more than that.
+// Between a rise in iOS and the look that lowers the gain for it, the sound may have too much of
+// both. Until that is played, Android's level stays below iOS's by as much, less 3 dB. So it follows
+// a slider that is dragged closely, and does not get louder than asked for by more than that.
 #define kHeadphonesFloorDB (-30.0f)
-#define kHeadphonesDrainSeconds 0.5  // the app's buffer and that of Bluetooth
+#define kHeadphonesDrainSeconds 0.65  // the buffers of the app, the mixer and Bluetooth
 #define kHeadphonesOverDB 3.0f
 static _Atomic float gHeadphonesGain = 1;
 static pthread_mutex_t gHeadphonesLock = PTHREAD_MUTEX_INITIALIZER;  // of the two below
@@ -553,9 +553,9 @@ static int headphones_follow(void) {
   headphones_set_gain(low ? powf(10, (kHeadphonesFloorDB - all) / 20) : 1);
   const float db = low ? all : device;
   if (fabsf(db - atomic_load(&gHeadphonesTold)) < 0.3f)
-    return !atomic_load(&gHeadphonesRunning) ? 500 : low ? 50 : 100;
+    return !atomic_load(&gHeadphonesRunning) ? 500 : low ? 20 : 100;
   headphones_follow_to(db);
-  return 25;
+  return 20;
 }
 
 // Half a second's pace: the HUD and the players change it, no notification comes to a HAL
@@ -1387,16 +1387,50 @@ static int16_t clamp_s16(int32_t v) {
 #endif
 
 #if !IDROID_AUDIO_MAC
-// To the gain at once if it falls, and 6 dB in 0.1 s if it rises: Android is to be down first.
-static void headphones_gain(void* buffer, UInt32 frames) {
-  static float gain = 1;  // the IO thread's
-  const float target = atomic_load(&gHeadphonesGain);
-  if (gain == 1 && target == 1) return;
-  if (target < gain) gain = target;
-  const float rise = 1 + 0.693f * 10 * frames / kSampleRate;
-  const float end = fminf(target, gain * rise);
-  const float step = (end - gain) / frames;
+// While iOS lowers the samples, they wait here for the look that tells by how much: a rise in iOS
+// is in them at once, and would be heard at the old gain until then.
+#define kHeadphonesHeld 1920  // frames, 40 ms
+static void headphones_hold(void* buffer, UInt32 frames, bool hold) {
+  static float held[kHeadphonesHeld * kChannels], share;  // the IO thread's
+  static UInt32 at;
   const bool floats = headphones_format()->mBitsPerChannel == 32;
+  for (UInt32 i = 0; i < frames; ++i) {
+    share = hold ? fminf(1, share + 0.002f) : fmaxf(0, share - 0.002f);  // from one to the other in 10 ms
+    for (UInt32 c = 0; c < kChannels; ++c) {
+      const UInt32 k = i * kChannels + c;
+      const float now = floats ? ((float*)buffer)[k] : ((int16_t*)buffer)[k];
+      const float out = now + share * (held[at + c] - now);
+      held[at + c] = now;
+      if (floats) ((float*)buffer)[k] = out;
+      else ((int16_t*)buffer)[k] = (int16_t)out;
+    }
+    at = (at + kChannels) % (kHeadphonesHeld * kChannels);
+  }
+}
+
+// To a lower gain within the buffer. To a higher one also, but only once the samples it is for
+// are out. Samples that would still be too loud for the format get room, where cutting them off
+// is heard. It is given back by 6 dB in 0.1 s.
+static void headphones_gain(void* buffer, UInt32 frames) {
+  static float level = 1, room = 1;  // the IO thread's
+  static UInt32 waited;
+  const float target = atomic_load(&gHeadphonesGain);
+  headphones_hold(buffer, frames, level != 1 || target != 1);
+  if (level == 1 && target == 1 && room == 1) return;
+  const bool floats = headphones_format()->mBitsPerChannel == 32;
+  float peak = 0;
+  for (UInt32 k = 0; k < frames * kChannels; ++k)
+    peak = fmaxf(peak, fabsf(floats ? ((const float*)buffer)[k] : ((const int16_t*)buffer)[k] / 32768.0f));
+  const bool wait = target > level && waited < kHeadphonesHeld;
+  waited = wait ? waited + frames : 0;
+  const float next = wait ? level : target;
+  const float most = fminf(1, 1 / fmaxf(1e-6f, peak * fmaxf(level, next)));
+  room = fminf(room, most);
+  const float given = fminf(most, room * (1 + 0.693f * 10 * frames / kSampleRate));
+  float gain = level * room;
+  const float step = (next * given - gain) / frames;
+  level = next;
+  room = given;
   for (UInt32 i = 0; i < frames; ++i) {
     gain += step;
     for (UInt32 c = 0; c < kChannels; ++c) {
@@ -1410,7 +1444,6 @@ static void headphones_gain(void* buffer, UInt32 frames) {
       }
     }
   }
-  gain = end;
 }
 #endif
 
