@@ -100,6 +100,8 @@ public final class SendActivity extends Activity {
      * takes it away with the root.
      */
     static final String PARTS = "sending";
+    /** Consecutive reads of no bytes tolerated before the copy gives up (FolderStream's bound). */
+    static final int MAX_EMPTY_READS = 16;
     private static final Set<String> writing = new HashSet<>();
 
     /**
@@ -146,8 +148,15 @@ public final class SendActivity extends Activity {
      */
     static void copyStream(InputStream in, OutputStream out) throws IOException {
         byte[] buf = new byte[1 << 16];
+        int emptyReads = 0;
         for (int n; (n = in.read(buf)) != -1; ) {
-            if (n == 0) continue;
+            if (n == 0) {
+                // As FolderStream.write bounds it: a provider that never returns data would
+                // hold this thread for good, and the part file is dropped either way.
+                if (++emptyReads >= MAX_EMPTY_READS) throw new IOException("No progress reading shared file");
+                continue;
+            }
+            emptyReads = 0;
             out.write(buf, 0, n);
         }
     }

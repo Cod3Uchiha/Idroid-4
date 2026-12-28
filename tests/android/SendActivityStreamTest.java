@@ -69,5 +69,23 @@ public final class SendActivityStreamTest {
 
         byte[] empty = copy(new ScriptedInputStream(0));
         check(empty.length == 0, "an empty stream that reads zero copies nothing");
+
+        // The bound FolderStream.write keeps: fifteen empty reads are tolerated, the sixteenth
+        // ends the copy instead of holding the thread on a provider that never answers.
+        Object[] fifteen = new Object[16];
+        Arrays.fill(fifteen, 0);
+        fifteen[15] = expected;
+        check(Arrays.equals(copy(new ScriptedInputStream(fifteen)), expected),
+                "fifteen empty reads in a row still copy the file");
+
+        Object[] sixteen = new Object[16];
+        Arrays.fill(sixteen, 0);
+        try {
+            copy(new ScriptedInputStream(sixteen));
+            throw new AssertionError("sixteen empty reads in a row must end the copy");
+        } catch (IOException ended) {
+            check(ended.getMessage() != null && ended.getMessage().contains("No progress"),
+                    "sixteen empty reads in a row end the copy");
+        }
     }
 }
