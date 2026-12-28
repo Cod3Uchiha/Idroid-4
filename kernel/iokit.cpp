@@ -35,6 +35,7 @@
 
 #include "aks.h"
 #include "acm.h"
+#include "acm_password.h"
 #include "battery.h"
 #include "bluetooth.h"
 #include "carplay_touch.h"
@@ -52,6 +53,7 @@
 #include "lock.h"
 #include "log.h"
 #include "object_list.h"
+#include "open_guard.h"
 #include "path.h"
 #include "proc.h"
 #include "scaler.h"
@@ -749,6 +751,52 @@ void add_credential_manager() {
   g_nodes.push_back(std::move(n));
 }
 
+std::vector<uint8_t> read_guest_file(const std::string& guest) {
+  std::vector<uint8_t> data;
+  char host[path::kMax];
+  if (path::resolve(guest.c_str(), true, host)) return data;
+  // The guest cannot close or replace the descriptor, nor a fork's child keep it (open_guard.h).
+  int fd;
+  {
+    Hold hold(trap::g_open_lock);
+    fd = ::open(host, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return data;
+    trap::g_pending_opens.push_back(fd);
+  }
+  constexpr size_t kLimit = 1 << 20;
+  uint8_t part[4096];
+  ssize_t n;
+  while (data.size() < kLimit && (n = ::read(fd, part, sizeof part)) > 0) data.insert(data.end(), part, part + n);
+  Hold hold(trap::g_open_lock);
+  std::erase(trap::g_pending_opens, fd);
+  ::close(fd);
+  return data;
+}
+
+// Whether password is that of a Mac's local administrator, a user its admin group lists. Any
+// of them: the request does not say whose name is on the sheet. A user who is none never
+// passes, so another's name gains them nothing.
+bool mac_admin_password(const std::string& password) {
+  static const std::string kNode = "/private/var/db/dslocal/nodes/Default/";
+  for (const std::string& user : acm::group_users(read_guest_file(kNode + "groups/admin.plist"))) {
+    if (user.empty() || user[0] == '.' || user.find('/') != std::string::npos ||
+        user.find('\0') != std::string::npos)
+      continue;
+    if (acm::record_matches(read_guest_file(kNode + "users/" + user + ".plist"), password)) return true;
+  }
+  return false;
+}
+
+// A Mac's credential contexts, in the process that makes them (forget_credentials).
+struct MacCredentials {
+  std::mutex lock;
+  acm::Contexts contexts;
+};
+MacCredentials& mac_credentials() {
+  static MacCredentials credentials;
+  return credentials;
+}
+
 bool conforms(const Node& n, const std::string& cls);
 bool accepting(const std::string& cls);
 
@@ -840,18 +888,24 @@ void add_virtual_services() {
     v.s = s;
     return v;
   };
+  auto service = [&](const char* cls, const char* base = nullptr) -> Node& {
+    Node n;
+    n.name = n.cls = cls;
+    n.chain = {cls, "IOService", "IORegistryEntry", "OSObject"};
+    if (base) n.chain.insert(n.chain.begin() + 1, base);
+    n.props.dict.emplace_back("IOClass", str(cls));
+    publish(std::move(n));
+    return g_nodes.back();
+  };
+  // Where a phone's factory calibration is read from. MobileGestalt asks it for the values it has
+  // from nowhere else, and waits five seconds for the service to be published where there is none:
+  // at each boot backboardd waited so for its display's brightness, and SpringBoard for backboardd.
+  // Without the data (AppleDiagnosticDataSysCfg) the answer is at once that there is no value, as
+  // it was after the wait. A Mac's registry says so in its device tree (tools/fwprep/macos.go).
+  if (!identity::mac()) service("AppleDiagnosticDataAccessReadOnly");
   if (bluetooth::socket_path) {
     // iPhone14,7 / 24B156 service matches and HWIdentifiers reported in
     // tiann/iDroid#1684. The firmware selects its own radio image.
-    auto service = [&](const char* cls, const char* base = nullptr) -> Node& {
-      Node n;
-      n.name = n.cls = cls;
-      n.chain = {cls, "IOService", "IORegistryEntry", "OSObject"};
-      if (base) n.chain.insert(n.chain.begin() + 1, base);
-      n.props.dict.emplace_back("IOClass", str(cls));
-      publish(std::move(n));
-      return g_nodes.back();
-    };
     Value chip, ids;
     chip.t = Value::kNumber;
     chip.num = 0x4387;
@@ -1653,8 +1707,9 @@ void load() {
   configure_platform();
   size_disk();
   add_virtual_services();
-  // The iOS passcode model has no macOS prelogin context for SecurityAgent.
-  if (!identity::mac()) add_credential_manager();
+  // A Mac's authorization sheet needs it too, to check a password (acm_password.h). Login does
+  // not wait on it: SecurityAgent's prelogin variables are answered as absent (acm.h).
+  add_credential_manager();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_devices(kUsageKeyboard, g_keyboards, &Node::keyboard);
@@ -2919,8 +2974,10 @@ void frame_info_enable(bool on) {
 // and IOMobileFramebuffer.framework's kern_SwapSetEventWait and kern_SwapSetEventSignal;
 // measured: its third frame waits for the first surface's event to reach the value its
 // first swap named). A phone's framebuffer driver does both in the kernel. Here a thread of
-// the process that swaps does, in the swaps' order, so SwapEnd returns at once as the
-// driver's does; the events are the GPU's (kernel/gpu.h), a port of theirs a kernel object.
+// the process that swaps does, in the swaps' order, so SwapEnd returns at once while the
+// display is visible (and paces to show_swaps's hidden cadence while the Android app
+// explicitly has no visible display surface); the events are the GPU's (kernel/gpu.h), a
+// port of theirs a kernel object.
 struct SwapEvent {
   uint64_t name;  // the event's port's
   uint64_t value;
@@ -2943,6 +3000,7 @@ struct Swap {
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   uint64_t requested = 0;  // the presentation time it asks for, a mach continuous time (0: none)
+  uint64_t seq = 0;          // monotonic queue sequence for hidden SwapEnd pacing
   bool blank = false;        // no swap: the panel is turned off, and shows no surface
   bool held = false;         // extra queue reference if no layer holds the eventless swap's surface
   bool presentable = false;  // valid_picture_layout() held when enqueued
@@ -2950,17 +3008,48 @@ struct Swap {
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
 
-bool valid_picture_layout(const iosurface::Props& lay) {
+// Where a surface's picture rows are, for the panel link: the surface's own, or the colour plane of a
+// 10-bit extended-range BGR plane and an 8-bit alpha one (which compositors can draw on the GPU),
+// read alone by the link.
+struct PictureRows {
+  uint64_t first = 0, stride = 0;
+  bool xr = false;
+};
+
+bool plane_fits(uint64_t offset, uint64_t stride, uint32_t h, uint64_t row_bytes, uint64_t alloc_size) {
+  uint64_t tail_rows = 0;
+  return stride >= row_bytes && !__builtin_mul_overflow(uint64_t{h - 1}, stride, &tail_rows) &&
+         offset <= alloc_size && tail_rows <= alloc_size - offset &&
+         row_bytes <= alloc_size - offset - tail_rows;
+}
+
+bool picture_rows(const iosurface::Props& lay, PictureRows* rows) {
   const uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
+  if (!w || !h || w > 8192 || h > 8192 || lay.element_width != 1 || lay.element_height != 1)
+    return false;
   const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+  const iosurface::Plane& colour = lay.planes[0];
+  const iosurface::Plane& alpha = lay.planes[1];
+  const bool xr = lay.pixel_format == 0x62336138 && lay.plane_count == 2 &&  // b3a8 (RGB10A8_2P_XR10)
+                  colour.bytes_per_element == 4 && colour.element_width == 1 &&
+                  colour.element_height == 1 && colour.width >= w && colour.height >= h &&
+                  alpha.bytes_per_element == 1 && alpha.element_width == 1 &&
+                  alpha.element_height == 1 && alpha.width >= w && alpha.height >= h &&
+                  plane_fits(alpha.offset, alpha.bytes_per_row, h, uint64_t{w}, lay.alloc_size);
+  const uint64_t first = xr ? colour.offset : lay.offset;
+  const uint64_t stride = xr ? colour.bytes_per_row : lay.bytes_per_row;
   const uint64_t bpp = rgba16f ? 8 : 4;
   const uint64_t row_bytes = uint64_t{w} * bpp;
-  uint64_t tail_rows = 0;
-  return w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-         lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
-         lay.bytes_per_row >= row_bytes &&
-         !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
-         tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
+  if (!((rgba16f || lay.bytes_per_element == 4) && (lay.plane_count == 0 || xr) &&
+        (xr || lay.offset == 0) && plane_fits(first, stride, h, row_bytes, lay.alloc_size)))
+    return false;
+  *rows = {first, stride, xr};
+  return true;
+}
+
+bool valid_picture_layout(const iosurface::Props& lay) {
+  PictureRows rows;
+  return picture_rows(lay, &rows);
 }
 
 // Hold a new front buffer before sending it to the host, but publish its pixels to
@@ -2974,16 +3063,20 @@ bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* p
   }
   uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
   const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
-  if (!valid_picture_layout(lay)) {
+  PictureRows rows;
+  if (!picture_rows(lay, &rows)) {
     ILOG(kMissing,
-         "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
-         swap_id, surface_id, w, h, lay.bytes_per_element,
+         "framebuffer: swap %u surface %u invalid layout (%ux%u, format %08x, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
+         swap_id, surface_id, w, h, lay.pixel_format, lay.bytes_per_element,
          static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
          lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
     iosurface::unhold(surface_id);
     return false;
   }
-  *picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
+  if (rows.xr && !said_before(0x10B1A9E000000000ull | lay.pixel_format))
+    logf("framebuffer: surface %u is two planes (format %08x), the panel link reads the colour one (%ux%u, %llu a row)",
+         surface_id, lay.pixel_format, w, h, static_cast<unsigned long long>(rows.stride));
+  *picture = {static_cast<const uint8_t*>(base) + rows.first, w, h, rows.stride, rgba16f, rows.xr};
   return true;
 }
 
@@ -2997,8 +3090,9 @@ void wait_failed(uint32_t id, const SwapEvent& e) {
 // the swap. `not_before_ns`: the time the screen is not to show the picture
 // before (0: none; kernel/frame_pace.h).
 bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false,
-             uint64_t not_before_ns = 0) {
+             uint64_t not_before_ns = 0, bool* hidden = nullptr, bool pace_hidden = false) {
   using Result = gpulink::SwapResult;
+  if (hidden) *hidden = false;
   const bool changed = surface_id != g_front.id;
   hostlink::Picture picture{};
   const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
@@ -3008,7 +3102,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
     const auto& w = swap->waits.front();
     const auto& s = swap->signals.front();
     result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value,
-                               swap_id, not_before_ns);
+                               swap_id, not_before_ns, hidden);
     if (result == Result::Unconfirmed) {
       // The source may be writable again, even if it has the same id as the
       // previous front. Retire both holds without publishing or scanning it.
@@ -3062,11 +3156,13 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   bool copied = result == Result::Copied || result == Result::Released;
   bool on_host = copied || result == Result::Held;
   if (swap && (result == Result::Separate || result == Result::WaitFailed))
-    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns, swap_id, not_before_ns);
+    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns, swap_id, not_before_ns, hidden,
+                                   pace_hidden);
   // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
   // shown only where the host's display lets go of the GPU picture it showed before.
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
   g_front_on_host.store(on_host);
+  if (on_host && hidden) *hidden = false;
   if (!on_host) hostlink::changed();
   // The host's screen tells of its swaps itself (carry_frame_info); of any other nothing does,
   // nor of those an older host shows.
@@ -3192,6 +3288,9 @@ std::mutex g_swaps_lock;
 std::condition_variable g_swaps_changed;
 std::deque<Swap> g_swaps;
 int g_swaps_pid = 0;  // the process whose thread shows them
+std::atomic<bool> g_display_hidden{false};  // Android app explicitly reported no visible surface
+uint64_t g_swap_enqueued = 0;
+uint64_t g_swap_done = 0;
 
 // --log frames: once a second while swaps come, how many were shown, and how long they stood
 // behind the swaps before them and then waited for their pictures (mean and longest).
@@ -3242,6 +3341,14 @@ void* show_swaps(void*) {
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
   uint64_t last_present_ms = 0;
+  auto mark_done = [&](uint64_t seq) {
+    if (!seq) return;
+    {
+      std::lock_guard<std::mutex> hold(g_swaps_lock);
+      if (seq > g_swap_done) g_swap_done = seq;
+    }
+    g_swaps_changed.notify_all();
+  };
   for (;;) {
     Swap swap;
     bool superseded_evented = false;
@@ -3274,9 +3381,11 @@ void* show_swaps(void*) {
       // The GPU's host shows the surface no longer, so the compositor may let go of it
       // and any pending release signals from the previous swap can fire immediately.
       last_present_ms = 0;
+      g_display_hidden.store(false, std::memory_order_release);
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
+      mark_done(swap.seq);
       continue;
     }
     if (superseded_evented) {
@@ -3294,13 +3403,16 @@ void* show_swaps(void*) {
         if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
       for (const SwapEvent& e : swap.signals) gpu::event_signal(e.name, e.value);
       if (swap.held) iosurface::unhold(swap.surface);
+      swap.layers.clear();
       frame_info_tell(swap.id, 0, 0);
+      mark_done(swap.seq);
       continue;
     }
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
     const bool composed = Composer::composes(swap);
     bool copied = false;
+    bool hidden = false;
     // The refresh the swap asks for, and the time its picture is not to be shown before
     // (kernel/frame_pace.h): of a picture the host's display shows, whose times the screen tells.
     const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
@@ -3329,9 +3441,12 @@ void* show_swaps(void*) {
       copied = true;
     } else {
       // A previous surface still on the glass must be released first.
-      copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
+      copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns, &hidden,
+                       g_display_hidden.load(std::memory_order_acquire));
     }
     last_present_ms = frames_now_ms();
+    const bool display_hidden = hidden && !g_front_on_host.load();
+    g_display_hidden.store(display_hidden, std::memory_order_release);
     if (asked_ns && copied) {
       const uint64_t replied_ns = frames_now_ns();
       uint64_t budget_ns;
@@ -3347,6 +3462,7 @@ void* show_swaps(void*) {
              (unsigned long long)budget_ns / 1000);
     }
     if (swap.held) iosurface::unhold(swap.surface);
+    swap.layers.clear();
     if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
@@ -3361,6 +3477,7 @@ void* show_swaps(void*) {
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
     }
+    mark_done(swap.seq);
     settle = true;
   }
   return nullptr;
@@ -3378,7 +3495,6 @@ void release_swaps(std::vector<Swap>& swaps) {
 // evented ones still run, then it shows no surface.
 void swaps_blank() {
   std::vector<Swap> dropped;
-  bool pushed = false;
   {
     std::lock_guard<std::mutex> hold(g_swaps_lock);
     if (g_swaps_pid != getpid()) return;  // no swap of this process went to the GPU's host
@@ -3386,14 +3502,14 @@ void swaps_blank() {
       dropped.push_back(std::move(g_swaps.back()));
       g_swaps.pop_back();
     }
+    g_display_hidden.store(false, std::memory_order_release);
     if (g_swaps.empty() || !g_swaps.back().blank) {
       Swap blank;
       blank.blank = true;
       g_swaps.push_back(std::move(blank));
-      pushed = true;
     }
   }
-  if (pushed) g_swaps_changed.notify_one();
+  g_swaps_changed.notify_all();
   release_swaps(dropped);
 }
 
@@ -3419,6 +3535,9 @@ void swap_end(Swap swap) {
       return;
     }
     g_swaps.clear();
+    g_display_hidden.store(false, std::memory_order_relaxed);
+    g_swap_enqueued = 0;
+    g_swap_done = 0;
     pthread_t thread;
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
@@ -3467,10 +3586,23 @@ void swap_end(Swap swap) {
       g_swaps.pop_back();
     }
   }
+  const uint64_t seq = ++g_swap_enqueued;
+  swap.seq = seq;
+  const bool wait_hidden = !swap.blank && g_display_hidden.load(std::memory_order_acquire);
   g_swaps.push_back(std::move(swap));
   hold.unlock();
   g_swaps_changed.notify_all();
   release_swaps(dropped);
+  if (wait_hidden) {
+    // While the Android app explicitly has no visible surface, pace SwapEnd to
+    // show_swaps's hidden cadence so an active animation does not keep rendering
+    // at 30-120 FPS into a hidden display. Wakes immediately when the surface
+    // returns (DisplayGate::wait_until_showing) or the panel blanks.
+    hold.lock();
+    g_swaps_changed.wait_for(hold, std::chrono::seconds(2), [&] {
+      return g_swap_done >= seq || !g_display_hidden.load(std::memory_order_acquire);
+    });
+  }
 }
 
 extern std::mutex g_hid_lock;  // (input, below)
@@ -3513,6 +3645,8 @@ struct CursorImage {
   }
 };
 CursorImage g_cursor_image;
+std::mutex g_color_matrix_lock;
+uint64_t g_color_matrix_gen = 0;
 
 void update_cursor_layer(const std::string& inband, uint32_t sid, size_t delta) {
   const uint32_t panel_w = static_cast<uint32_t>(kPanelWidth);
@@ -3546,7 +3680,19 @@ void update_cursor_layer(const std::string& inband, uint32_t sid, size_t delta) 
 
 namespace { void reset_hid_after_fork(); }
 
+void forget_credentials() {
+  MacCredentials& mac = mac_credentials();
+  if (!mac.lock.try_lock()) {
+    // Held by a thread that is not here, amid a change of the table, perhaps: that one is left.
+    new (&mac) MacCredentials();
+    return;
+  }
+  mac.contexts.clear();
+  mac.lock.unlock();
+}
+
 void reset_after_fork() {
+  forget_credentials();
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
   new (&g_user_device_lock) std::mutex();
@@ -3572,6 +3718,8 @@ void reset_after_fork() {
   new (&g_swaps) std::deque<Swap>();
   g_swaps_pid = 0;
   new (&g_cursor_image) CursorImage();
+  new (&g_color_matrix_lock) std::mutex();
+  g_color_matrix_gen = 0;
   // (Its surfaces are the parent's: the child makes its own, should it show swaps.)
   new (&g_composer) Composer();
   // Held, perhaps, by the parent's panel link and button threads, which are not here.
@@ -7063,10 +7211,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // Exclude sensitive AppleKeyStore key/plaintext payloads from the raw 120-byte body hex
       // dump so keychain secrets never enter diagnostic logs.
       // A request to the credential manager can carry a credential: its own branch below logs
-      // the command's id, and the body stays out of the log.
+      // the command's id, and the body stays out of the log. So do the sizes, which give away
+      // a password's length.
+      const bool credential = cls == "AppleCredentialManager";
       const bool redact_body = (cls == "AppleKeyStore" &&
                                 (selector == 10 || selector == 11 || selector == 43)) ||
-                               cls == "AppleCredentialManager";
+                               credential;
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         if (!redact_body) {
           char hex[400] = {};
@@ -7074,8 +7224,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
           logf("  io_connect_method body(%u): %s", rq.size, hex);
         }
-        logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
-             selector, inputs.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
+        if (credential)
+          logf("IOConnectCall %s type %u selector %u", cls.c_str(), cn.type, selector);
+        else
+          logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
+               selector, inputs.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
       }
       if (inband_out > 4096) inband_out = 4096;
       scalar_out = std::min(scalar_out, gpulink::kScalars);
@@ -7382,7 +7535,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             memcpy(&v, inband.data() + 8 * i, 8);
             m[i] = static_cast<float>(static_cast<double>(v) / 4294967296.0);
           }
-          hostlink::color_matrix(m);
+          uint64_t gen = 0;
+          {
+            std::lock_guard<std::mutex> hold(g_color_matrix_lock);
+            hostlink::color_matrix(m);
+            gen = ++g_color_matrix_gen;
+          }
+          gpu::color_matrix(m, gen);
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
           // The virtual framebuffer drives the sole built-in panel.
           oscal[0] = 1;
@@ -7742,9 +7901,29 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (cls == "AppleCredentialManager") {
         // ACMKernelControl's one method: a command ('DRCS' magic, command id at +4, version
         // 2 at +7, payload from +8) in, its answer out.
-        // The command's id only: what follows it can carry a credential.
-        ILOG(kMissing, "ACM command %#x, selector %u: %zu bytes in, %u out",
-             inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0, selector, inband.size(), inband_out);
+        // The command's id only: what follows it can carry a credential, whose length its size
+        // gives away.
+        ILOG(kMissing, "ACM command %#x, selector %u",
+             inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0, selector);
+        const bool command = selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4);
+        if (command && identity::mac()) {
+          // A Mac's contexts can hold a password; what this does not answer is answered below.
+          MacCredentials& mac = mac_credentials();
+          std::lock_guard<std::mutex> hold(mac.lock);
+          std::vector<uint8_t> answer;
+          const auto served = mac.contexts.serve(
+              reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), inband_out, answer,
+              [](const std::string& password) {
+                const bool ok = mac_admin_password(password);
+                logf("iokit: the credential manager %s a password", ok ? "takes" : "refuses");
+                return ok;
+              });
+          if (served == acm::Contexts::Answer::kNoRoom) { out.ret = kIOReturnNoSpace; return true; }
+          if (served == acm::Contexts::Answer::kDone) {
+            method_reply(answer.data(), static_cast<uint32_t>(answer.size()), oscal);
+            return true;
+          }
+        }
         if (selector == 2 && scalar_out >= 1) {
           // The library's read of the kext's log level (updateLogLevelFromKext): 0.
           oscal[0] = 0;
@@ -7758,6 +7937,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = 21;
           obytes.assign(21, 0);
           if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
+          if (identity::mac()) {
+            uint8_t seed[acm::kSeedSize];
+            if (getrandom(seed, sizeof seed, 0) != sizeof seed) { out.ret = kIOReturnNoResources; return true; }
+            MacCredentials& mac = mac_credentials();
+            std::lock_guard<std::mutex> hold(mac.lock);
+            mac.contexts.add(obytes.data(), seed);
+          }
         } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
           // The commands of the client library (ACMLib's LibCall_*, by the id at +4; the
           // library's own code says which reply it reads). No passcode is set, so no
@@ -7778,6 +7964,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           //   and serialized requirement (acm.h).
           switch (static_cast<uint8_t>(inband[4])) {
             case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
+              inband_out = 0;
+              break;
+            case 0x16:  // a Mac's coreauthd sends it around a password, and reads nothing back
+              if (!identity::mac()) { out.ret = kIOReturnUnsupported; return true; }
               inband_out = 0;
               break;
             case 0x12: case 0x25: {
