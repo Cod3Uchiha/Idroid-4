@@ -327,7 +327,8 @@ extern int necp_client_action(int necp_fd, uint32_t action, uint8_t* client_id,
                               size_t client_id_len, uint8_t* buffer, size_t buffer_size)
     __asm__("_necp_client_action");
 
-#define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
+#define DEFAULT_SERVICE_ID "dev.idroid.en0"
+#define SERVICE_KEY "State:/Network/Service/" DEFAULT_SERVICE_ID "/"
 #define PROXY_KEY "State:/Network/Global/Proxies"
 
 enum { kNetRtFlags = 2, kRtfGateway = 0x2, kRtaxDst = 0, kRtaxGateway = 1, kRtaxMax = 8 };
@@ -447,9 +448,94 @@ static CFDictionaryRef dictionary(const void** keys, const void** values, CFInde
                             &kCFTypeDictionaryValueCallBacks);
 }
 
+static CFStringRef copy_service_key(CFStringRef service_id, CFStringRef entity) {
+  return CFStringCreateWithFormat(NULL, NULL, CFSTR("State:/Network/Service/%@/%@"), service_id, entity);
+}
+
+#if defined(IDROID_DNS_MAC)
+
+// The real en0 service ID in macOS preferences.plist. Publishing IPv4/DNS under
+// this UUID makes configd elect it as PrimaryService instead of a synthetic ID,
+// so SystemConfiguration clients (e.g. sysproxy-rs / Clash Verge) can match
+// PrimaryService back to SCPreferences.
+static CFStringRef mac_en0_service_id(CFDictionaryRef doc) {
+  CFDictionaryRef services = CFDictionaryGetValue(doc, CFSTR("NetworkServices"));
+  if (!services || CFGetTypeID(services) != CFDictionaryGetTypeID()) return NULL;
+  CFStringRef cur_set = CFDictionaryGetValue(doc, CFSTR("CurrentSet"));
+  if (!cur_set || CFGetTypeID(cur_set) != CFStringGetTypeID()) return NULL;
+  CFStringRef prefix = CFSTR("/Sets/");
+  CFIndex start = CFStringGetLength(prefix), length = CFStringGetLength(cur_set);
+  if (!CFStringHasPrefix(cur_set, prefix) || start == length) return NULL;
+  CFStringRef set_id = CFStringCreateWithSubstring(NULL, cur_set, CFRangeMake(start, length - start));
+  if (!set_id) return NULL;
+  CFDictionaryRef sets = CFDictionaryGetValue(doc, CFSTR("Sets"));
+  CFDictionaryRef set = sets && CFGetTypeID(sets) == CFDictionaryGetTypeID()
+                            ? CFDictionaryGetValue(sets, set_id) : NULL;
+  CFRelease(set_id);
+  if (!set || CFGetTypeID(set) != CFDictionaryGetTypeID()) return NULL;
+  CFDictionaryRef network = CFDictionaryGetValue(set, CFSTR("Network"));
+  CFDictionaryRef global = network && CFGetTypeID(network) == CFDictionaryGetTypeID()
+                               ? CFDictionaryGetValue(network, CFSTR("Global")) : NULL;
+  CFDictionaryRef ipv4 = global && CFGetTypeID(global) == CFDictionaryGetTypeID()
+                             ? CFDictionaryGetValue(global, CFSTR("IPv4")) : NULL;
+  CFArrayRef order = ipv4 && CFGetTypeID(ipv4) == CFDictionaryGetTypeID()
+                         ? CFDictionaryGetValue(ipv4, CFSTR("ServiceOrder")) : NULL;
+  if (!order || CFGetTypeID(order) != CFArrayGetTypeID()) return NULL;
+  for (CFIndex i = 0; i < CFArrayGetCount(order); ++i) {
+    CFStringRef id = CFArrayGetValueAtIndex(order, i);
+    if (!id || CFGetTypeID(id) != CFStringGetTypeID()) return NULL;
+    if (CFEqual(id, CFSTR(DEFAULT_SERVICE_ID))) continue;
+    CFDictionaryRef service = CFDictionaryGetValue(services, id);
+    if (!service) continue;
+    if (CFGetTypeID(service) != CFDictionaryGetTypeID()) return NULL;
+    CFDictionaryRef iface = CFDictionaryGetValue(service, CFSTR("Interface"));
+    if (!iface) continue;
+    if (CFGetTypeID(iface) != CFDictionaryGetTypeID()) return NULL;
+    CFStringRef device = CFDictionaryGetValue(iface, CFSTR("DeviceName"));
+    if (!device) continue;
+    if (CFGetTypeID(device) != CFStringGetTypeID()) return NULL;
+    if (!CFEqual(device, CFSTR("en0"))) continue;
+    return (CFStringRef)CFRetain(id);
+  }
+  return NULL;
+}
+
+static CFStringRef read_mac_en0_service_id(void) {
+  CFStringRef found = NULL;
+  CFURLRef url = CFURLCreateWithFileSystemPath(
+      NULL, CFSTR("/Library/Preferences/SystemConfiguration/preferences.plist"),
+      kCFURLPOSIXPathStyle, false);
+  if (url) {
+    CFReadStreamRef stream = CFReadStreamCreateWithFile(NULL, url);
+    CFRelease(url);
+    if (stream) {
+      if (CFReadStreamOpen(stream)) {
+        CFPropertyListRef plist = CFPropertyListCreateWithStream(NULL, stream, 0, kCFPropertyListImmutable, NULL, NULL);
+        CFReadStreamClose(stream);
+        if (plist) {
+          if (CFGetTypeID(plist) == CFDictionaryGetTypeID())
+            found = mac_en0_service_id((CFDictionaryRef)plist);
+          CFRelease(plist);
+        }
+      }
+      CFRelease(stream);
+    }
+  }
+  return found ? found : (CFStringRef)CFRetain(CFSTR(DEFAULT_SERVICE_ID));
+}
+
+#endif  // defined(IDROID_DNS_MAC)
+
 // Sets en0's service (lease) or takes it away (NULL); 1 where the store took the change.
-static int publish(SCDynamicStoreRef store, const struct Lease* lease, const struct DnsServers* dns_list) {
-  CFStringRef ipv4_key = CFSTR(SERVICE_KEY "IPv4"), dns_key = CFSTR(SERVICE_KEY "DNS");
+static int publish(SCDynamicStoreRef store, CFStringRef service_id, const struct Lease* lease,
+                   const struct DnsServers* dns_list) {
+  CFStringRef ipv4_key = copy_service_key(service_id, CFSTR("IPv4"));
+  CFStringRef dns_key = copy_service_key(service_id, CFSTR("DNS"));
+  if (!ipv4_key || !dns_key) {
+    if (ipv4_key) CFRelease(ipv4_key);
+    if (dns_key) CFRelease(dns_key);
+    return 0;
+  }
   Boolean done;
   if (!lease) {
     const void* keys[] = {ipv4_key, dns_key};
@@ -482,6 +568,8 @@ static int publish(SCDynamicStoreRef store, const struct Lease* lease, const str
     CFRelease(masks);
     CFRelease(addresses);
   }
+  CFRelease(dns_key);
+  CFRelease(ipv4_key);
   if (!done) fprintf(stderr, "idroid-dns: cannot publish en0's service: %s\n", sc_error_string(sc_error()));
   return done;
 }
@@ -657,8 +745,11 @@ static int publish_proxy(SCDynamicStoreRef store) {
 #endif  // !defined(IDROID_DNS_MAC)
 
 // Whether the store still has en0's service with the expected DNS ServerAddresses.
-static int still_published(SCDynamicStoreRef store, const struct DnsServers* dns_list) {
-  CFPropertyListRef dns = store_copy(store, CFSTR(SERVICE_KEY "DNS"));
+static int still_published(SCDynamicStoreRef store, CFStringRef service_id, const struct DnsServers* dns_list) {
+  CFStringRef dns_key = copy_service_key(service_id, CFSTR("DNS"));
+  if (!dns_key) return 0;
+  CFPropertyListRef dns = store_copy(store, dns_key);
+  CFRelease(dns_key);
   if (!dns) return 0;
   int ok = 0;
   if (CFGetTypeID(dns) == CFDictionaryGetTypeID()) {
@@ -683,7 +774,10 @@ static int still_published(SCDynamicStoreRef store, const struct DnsServers* dns
   }
   CFRelease(dns);
   if (!ok) return 0;
-  CFPropertyListRef ipv4 = store_copy(store, CFSTR(SERVICE_KEY "IPv4"));
+  CFStringRef ipv4_key = copy_service_key(service_id, CFSTR("IPv4"));
+  if (!ipv4_key) return 0;
+  CFPropertyListRef ipv4 = store_copy(store, ipv4_key);
+  CFRelease(ipv4_key);
   if (!ipv4) return 0;
   CFRelease(ipv4);
   return 1;
@@ -694,6 +788,7 @@ static void publish_service(void) {
   // The session is the queue's: one that failed (configd gone, or back without it) is let go,
   // and the next look opens another and publishes again.
   __block SCDynamicStoreRef store = NULL;
+  __block CFStringRef last_service_id = NULL;
   __block struct Lease last;
   __block struct DnsServers last_dns;
   memset(&last, 0, sizeof last);
@@ -708,24 +803,48 @@ static void publish_service(void) {
     // Proxy publication is independent of IPv4/DNS publication. A rejected proxy write
     // must not prevent the resolver from being registered; the next tick retries it.
     (void)publish_proxy(store);
+    CFStringRef service_id = (CFStringRef)CFRetain(CFSTR(DEFAULT_SERVICE_ID));
+#else
+    CFStringRef service_id = read_mac_en0_service_id();
 #endif
     struct Lease now;
     int up = read_lease(&now);
-    if (up < 0) return;
+    if (up < 0) {
+      CFRelease(service_id);
+      return;
+    }
     struct DnsServers dns;
     memset(&dns, 0, sizeof dns);
     if (up) read_host_dns4(&dns);
+    bool same_service = last_service_id && CFEqual(service_id, last_service_id);
     if (up == have &&
-        (!up || (!memcmp(&now, &last, sizeof now) && !memcmp(&dns, &last_dns, sizeof dns) &&
-                 still_published(store, &dns)))) {
+        (!up || (same_service && !memcmp(&now, &last, sizeof now) && !memcmp(&dns, &last_dns, sizeof dns) &&
+                 still_published(store, service_id, &dns)))) {
+      CFRelease(service_id);
       return;
     }
+    if (up && have == 1 && last_service_id && !same_service) {
+      (void)publish(store, last_service_id, NULL, NULL);
+    }
     // Remembered only once the store has it, so a refused change is made again next time.
-    if (!publish(store, up ? &now : NULL, &dns)) {
+    CFStringRef target_id = (!up && last_service_id) ? last_service_id : service_id;
+    if (!publish(store, target_id, up ? &now : NULL, &dns)) {
       CFRelease(store);
       store = NULL;
+      if (last_service_id) {
+        CFRelease(last_service_id);
+        last_service_id = NULL;
+      }
+      CFRelease(service_id);
       have = -1;
       return;
+    }
+    if (last_service_id) CFRelease(last_service_id);
+    if (up) {
+      last_service_id = service_id;
+    } else {
+      last_service_id = NULL;
+      CFRelease(service_id);
     }
     last = now;
     last_dns = dns;
