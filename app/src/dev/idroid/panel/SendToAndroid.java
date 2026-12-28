@@ -16,6 +16,7 @@ import android.os.Environment;
 import android.os.FileObserver;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.StatFs;
 import android.provider.MediaStore;
 import android.util.Log;
 import android.webkit.MimeTypeMap;
@@ -211,7 +212,7 @@ final class SendToAndroid {
             sizes.remove(f.getPath());
             closed.remove(f.getName());
             if (!f.delete()) Log.w(TAG, "send to Android: cannot remove " + f);
-            announce(f.getName(), u);
+            announce(f, u);
         }
     }
 
@@ -263,7 +264,7 @@ final class SendToAndroid {
                 continue;
             }
             sizes.remove(f.getPath());
-            announce(f.getName(), u);
+            announce(f, u);
             if (done == null) done = new HashSet<>(storedDone);
             done.add(key);
             newest = Math.max(newest, m);
@@ -291,17 +292,21 @@ final class SendToAndroid {
      * left is copied until the storage is full, thrown away and begun again at every look.
      */
     private boolean room(File f) {
-        long free = Environment.getExternalStorageDirectory().getUsableSpace();
+        long free;
+        try {
+            free = new StatFs(Environment.getExternalStorageDirectory().getPath()).getAvailableBytes();
+        } catch (IllegalArgumentException e) {
+            return true;  // it cannot be read: the copy then finds out
+        }
         String key = f.getPath() + "\n" + version(f);
-        // 0 is also the answer when it cannot be read: the copy then finds out. A small file needs
-        // little beside itself, and is not held back for the whole reserve.
-        if (free == 0 || free - Math.min(IpaSpace.RESERVE, f.length()) >= f.length()) {
+        // A small file needs little beside itself, and is not held back for the whole reserve.
+        if (free - Math.min(IpaSpace.RESERVE, f.length()) >= f.length()) {
             noRoom.remove(key);
             return true;
         }
         if (noRoom.add(key)) {
             Log.w(TAG, "send to Android: no room for " + f + ": " + f.length() + " bytes, " + free + " free");
-            notice(f.getName(), context.getString(R.string.firmware_no_space), null);
+            notice(f, context.getString(R.string.firmware_no_space), null);
         }
         return false;
     }
@@ -343,16 +348,17 @@ final class SendToAndroid {
         }
     }
 
-    private void announce(String name, Uri u) {
+    private void announce(File f, Uri u) {
+        String name = f.getName();
         Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(u, mime(name))
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-        notice(name, context.getString(R.string.send_to_android_received),
-                PendingIntent.getActivity(context, name.hashCode(), Intent.createChooser(view, name)
+        notice(f, context.getString(R.string.send_to_android_received),
+                PendingIntent.getActivity(context, f.getPath().hashCode(), Intent.createChooser(view, name)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
     }
 
-    /** One notification a file name: the copy's takes the place of the one that said there was no room. */
-    private void notice(String name, String title, PendingIntent open) {
+    /** One notification a file of iOS's (its path): the copy's takes the place of the one that said there was no room. */
+    private void notice(File f, String title, PendingIntent open) {
         NotificationManager nm = context.getSystemService(NotificationManager.class);
         if (nm == null) return;
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, context.getString(R.string.send_to_android_channel),
@@ -360,12 +366,12 @@ final class SendToAndroid {
         Notification n = new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle(title)
-                .setContentText(name)
+                .setContentText(f.getName())
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .build();
         try {
-            nm.notify(("ios-file:" + name).hashCode(), n);
+            nm.notify(f.getPath(), 0, n);
         } catch (SecurityException e) {
             Log.w(TAG, "send to Android: cannot notify", e);
         }

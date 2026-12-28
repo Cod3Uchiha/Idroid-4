@@ -31,15 +31,26 @@ STUBS = {
     "android/app/NotificationManager.java": """package android.app;
         public class NotificationManager {
             public static final int IMPORTANCE_DEFAULT = 3;
-            public static final java.util.Map<Integer, Notification> shown = new java.util.HashMap<>();
+            public static final java.util.Map<String, Notification> shown = new java.util.HashMap<>();
             public static int posts;
             public void createNotificationChannel(NotificationChannel c) {}
-            public void notify(int id, Notification n) { posts++; shown.put(id, n); }
+            public void notify(int id, Notification n) { notify(null, id, n); }
+            public void notify(String tag, int id, Notification n) { posts++; shown.put(tag + ":" + id, n); }
+            /** The notification of a title for a file name. */
+            public static Notification find(String title, String text) {
+                for (Notification n : shown.values()) if (n.title.equals(title) && n.text.equals(text)) return n;
+                return null;
+            }
         }""",
     "android/app/PendingIntent.java": """package android.app;
         public class PendingIntent {
             public static final int FLAG_IMMUTABLE = 1, FLAG_UPDATE_CURRENT = 2;
-            public static PendingIntent getActivity(android.content.Context c, int r, android.content.Intent i, int f) { return new PendingIntent(); }
+            private static final java.util.Map<Integer, PendingIntent> made = new java.util.HashMap<>();
+            public android.content.Intent intent;
+            /** As FLAG_UPDATE_CURRENT: the same request code is the same one, with the last intent. */
+            public static PendingIntent getActivity(android.content.Context c, int r, android.content.Intent i, int f) {
+                PendingIntent p = made.computeIfAbsent(r, k -> new PendingIntent()); p.intent = i; return p;
+            }
         }""",
     "android/content/ContentValues.java": """package android.content;
         public class ContentValues { public void put(String k, String v) {} public void put(String k, Integer v) {} }""",
@@ -78,8 +89,9 @@ STUBS = {
         public class Intent {
             public static final String ACTION_VIEW = "view";
             public static final int FLAG_GRANT_READ_URI_PERMISSION = 1, FLAG_ACTIVITY_NEW_TASK = 2;
+            public android.net.Uri uri;
             public Intent(String a) {}
-            public Intent setDataAndType(android.net.Uri u, String t) { return this; }
+            public Intent setDataAndType(android.net.Uri u, String t) { uri = u; return this; }
             public Intent addFlags(int f) { return this; }
             public static Intent createChooser(Intent i, CharSequence t) { return i; }
         }""",
@@ -107,6 +119,12 @@ STUBS = {
                     @Override public long getUsableSpace() { return android.content.ContentResolver.free; }
                 };
             }
+        }""",
+    "android/os/StatFs.java": """package android.os;
+        public class StatFs {
+            public static boolean unreadable;
+            public StatFs(String path) { if (unreadable) throw new IllegalArgumentException("Invalid path: " + path); }
+            public long getAvailableBytes() { return android.content.ContentResolver.free; }
         }""",
     "android/os/FileObserver.java": """package android.os;
         public abstract class FileObserver {
@@ -172,6 +190,49 @@ STUBS = {
             static final int MB = 1 << 20;
             static void check(boolean ok, String what) { if (!ok) { System.out.println("FAIL " + what); System.exit(1); } }
             static String counts() { return ContentResolver.begun + " copies begun, " + ContentResolver.written / MB + " MB written"; }
+            static File file(String folder, String name, int size) throws IOException {
+                File f = new File(IosFiles.storage, folder + "/" + name);
+                f.getParentFile().mkdirs();
+                Files.write(f.toPath(), new byte[size]);
+                if (folder.equals("Send to Android")) FileObserver.last.onEvent(FileObserver.CLOSE_WRITE, name);
+                return f;
+            }
+            /** Not a byte left, which is not the same as a storage that cannot be read. */
+            static void full(SendToAndroid it, java.lang.reflect.Method look) throws Exception {
+                file("Send to Android", "film.mp4", MB);
+                ContentResolver.free = 0;
+                for (int i = 0; i < 5; i++) look.invoke(it);
+                check(ContentResolver.begun == 0, "a full storage: " + counts());
+                check(NotificationManager.find("string 1", "film.mp4") != null, "nobody was told that the storage is full");
+                ContentResolver.free = 100 * MB;
+                look.invoke(it);
+                check(ContentResolver.published == 1 && NotificationManager.find("string 3", "film.mp4") != null, "with room again: " + counts());
+                file("Send to Android", "next.mp4", MB);
+                ContentResolver.free = 0;
+                android.os.StatFs.unreadable = true;
+                for (int i = 0; i < 3; i++) look.invoke(it);
+                check(ContentResolver.begun > 1, "a storage that cannot be read was taken for a full one");
+                System.out.println("done");
+                System.exit(0);
+            }
+            /** Two files of one name, in the two folders. */
+            static void names(SendToAndroid it, java.lang.reflect.Method look) throws Exception {
+                file("Send to Android", "report.pdf", 40 * MB);
+                file("Downloads", "report.pdf", 1000);
+                ContentResolver.free = 30 * MB;
+                for (int i = 0; i < 3; i++) look.invoke(it);
+                Notification small = NotificationManager.find("string 3", "report.pdf");
+                check(small != null, "the small file was not sent");
+                check(NotificationManager.find("string 1", "report.pdf") != null, "the other file's notice took the place of the warning");
+                android.net.Uri opens = small.open.intent.uri;
+                ContentResolver.free = 100 * MB;
+                for (int i = 0; i < 3; i++) look.invoke(it);
+                check(ContentResolver.published == 2, "with room again: " + counts());
+                check(NotificationManager.find("string 1", "report.pdf") == null, "it still says that there is no room");
+                check(NotificationManager.shown.size() == 2 && small.open.intent.uri == opens, "one file's notice opens the other");
+                System.out.println("done");
+                System.exit(0);
+            }
             public static void main(String[] a) throws Exception {
                 boolean download = a[0].equals("download");
                 IosFiles.storage = Files.createTempDirectory("storage").toFile();
@@ -182,6 +243,8 @@ STUBS = {
                 look.setAccessible(true);
                 look.invoke(it);  // the first look: the mark, the folder and its watch
                 Thread.sleep(20);
+                if (a[0].equals("full")) full(it, look);
+                if (a[0].equals("names")) names(it, look);
                 File big = new File(IosFiles.storage, (download ? "Downloads" : "Send to Android") + "/film.mp4");
                 File small = new File(big.getParentFile(), "note.txt");
                 big.getParentFile().mkdirs();
@@ -194,8 +257,7 @@ STUBS = {
                 check(ContentResolver.published == 1, "the small file was not sent");
                 check(ContentResolver.written < MB, "a file there is no room for, in 20 looks: " + counts());
                 check(big.length() == 40 * MB, "the file is gone from iOS");
-                Notification n = NotificationManager.shown.get("ios-file:film.mp4".hashCode());
-                check(n != null && n.title.equals("string 1") && n.text.equals("film.mp4"), "nobody was told that there is no room");
+                check(NotificationManager.find("string 1", "film.mp4") != null, "nobody was told that there is no room");
                 check(NotificationManager.posts == 2, "told " + NotificationManager.posts + " times");
 
                 File last = new File(big.getParentFile(), "last.txt");
@@ -211,8 +273,9 @@ STUBS = {
                 ContentResolver.free = 100 * MB;
                 for (int i = 0; i < 3; i++) look.invoke(it);
                 check(ContentResolver.published == 3 && ContentResolver.begun == 3, "with room again: " + counts());
-                n = NotificationManager.shown.get("ios-file:film.mp4".hashCode());
-                check(n.title.equals("string 3") && n.open != null, "its notice does not open it");
+                Notification n = NotificationManager.find("string 3", "film.mp4");
+                check(n != null && n.open != null, "its notice does not open it");
+                check(NotificationManager.find("string 1", "film.mp4") == null, "it still says that there is no room");
                 check(big.exists() == download, "the source: kept for a download, taken from Send to Android");
                 System.out.println("done");
                 System.exit(0);
@@ -248,6 +311,12 @@ class SendToAndroidRoomTest(unittest.TestCase):
 
     def test_send_folder(self):
         self.drive("folder")
+
+    def test_full_storage(self):
+        self.drive("full")
+
+    def test_same_name_in_both_folders(self):
+        self.drive("names")
 
 
 if __name__ == "__main__":
