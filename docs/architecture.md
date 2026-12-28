@@ -682,6 +682,13 @@ public API for this. If a hidden call fails or the headset refuses the
 channel, the guest keeps the plain audio sink. The rendered audio still
 takes the SBC path above.
 
+After pairing, iOS can have the headset sign a challenge that ends in the
+address of the phone. The headset is connected to the Android device, so it
+signs that one's. Android does not tell an app its own address, but the headset
+lists the phones it is connected to. When that is a single one, the panel keeps
+its address in `files/bluetooth-address`, and the virtual controller reports it
+to iOS from its next start on.
+
 #### Wireless iAP2 over Bluetooth
 
 This transport is on by default on Android 16 or later, as part of

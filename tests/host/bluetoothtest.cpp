@@ -110,6 +110,22 @@ int main() {
   assert(supported.size() == 71 && (supported[7] & 0x90) == 0x90);  // Create Connection and Cancel
   assert((supported[16] & 0x30) == 0x30);  // Read/Write Automatic Flush Timeout
   assert(command(0x1003)[13] & 0x40);  // Non-flushable Packet Boundary Flag
+  // The Android device's address, once it is known, in place of the guest's own.
+  Bytes guest{4,14,10,1,9,16,0,6,5,4,3,2,2};
+  command(0xfc01, Bytes(guest.begin() + 7, guest.end()));
+  assert(command(0x1009) == guest);
+  char known[100];
+  snprintf(known, sizeof known, "%s/bluetooth-address", dir);
+  auto know = [&](const Bytes& address) {
+    int file = open(known, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(file >= 0 && write(file, address.data(), address.size()) == ssize_t(address.size()));
+    close(file);
+  };
+  know({16,34,51,68,85});
+  assert(command(0x1009) == guest);  // incomplete
+  know({16,34,51,68,85,102});
+  assert(command(0x1009) == Bytes({4,14,10,1,9,16,0,102,85,68,51,34,16}));
+  assert(!unlink(known));
   command(0x0c28, {1,0,2,0}, 2);
   assert(command(0x0c14).size() == 255);
   assert(command(0xfce2, Bytes(251, 7)).size() == 258);

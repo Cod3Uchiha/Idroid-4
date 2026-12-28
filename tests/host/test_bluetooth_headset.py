@@ -40,6 +40,7 @@ STUBS = {
             ++registered;
             return null;
         }
+        public java.io.File home;
         public void unregisterReceiver(BroadcastReceiver r) {
             if (receiver != r) throw new AssertionError();
             receiver = null;
@@ -124,6 +125,7 @@ STUBS = {
             return c.getMethod(name, types).invoke(target, args);
         }
     """,
+    "dev.idroid.panel.Kernel": "static java.io.File home(android.content.Context c) { return c.home; }",
     "android.system.OsConstants": """
         public static final int EAGAIN = 11, F_SETFL = 4, O_NONBLOCK = 2048;
     """,
@@ -181,6 +183,25 @@ public class HeadsetReplay {
 
     static final android.content.Context context = new android.content.Context();
 
+    /** The headset's list of the phones it is connected to. */
+    static byte[] phones(int count, int last) {
+        byte[] list = Arrays.copyOf(bytes(4,0,4,0, 0x2e,0, 1,0, count), 9 + 8 * count);
+        for (int i = 0; i < count; ++i)
+            System.arraycopy(bytes(0x10,0x22,0x33,0x44,0x55,last + i, 2,2), 0, list, 9 + 8 * i, 8);
+        return list;
+    }
+
+    static byte[] remembered() throws Exception {
+        java.nio.file.Path p = context.home.toPath().resolve("bluetooth-address");
+        return java.nio.file.Files.exists(p) ? java.nio.file.Files.readAllBytes(p) : null;
+    }
+
+    static void address(byte[] want) throws Exception {
+        for (long end = System.nanoTime() + 5_000_000_000L; !Arrays.equals(remembered(), want); Thread.sleep(1))
+            check(System.nanoTime() < end, "this phone's address");
+        check(context.home.list().length == 1, "one file");
+    }
+
     static BluetoothDevice device() {
         BluetoothDevice d = new BluetoothDevice();
         d.context = context;
@@ -231,6 +252,7 @@ public class HeadsetReplay {
     }
 
     public static void main(String[] args) throws Exception {
+        context.home = new java.io.File(args[0]);
         BluetoothDevice other = new BluetoothDevice();
         check(BluetoothHeadset.find(context, other) == null && context.registered == 0, "other headsets stay untouched");
         BluetoothDevice changed = device();
@@ -270,6 +292,16 @@ public class HeadsetReplay {
         ready(h, sink);
         until(h, sink, 1);
         check(Arrays.equals(guest.remove(), packet(325, bytes(1, 2, 3))), "headset to guest");
+        // The address of this phone, once the headset has no other. The guest gets every message.
+        byte[][] lists = {phones(2, 1), phones(0, 0), Arrays.copyOf(phones(1, 7), 16), phones(1, 6), phones(2, 8),
+                phones(1, 9)};
+        for (byte[] list : lists) s.toHost.add(list);
+        until(h, sink, lists.length);
+        for (byte[] list : lists) check(Arrays.equals(guest.remove(), packet(325, list)), "unchanged");
+        address(bytes(0x10,0x22,0x33,0x44,0x55,9));
+        check(BluetoothHeadset.phone(phones(1, 6), 17) != null && BluetoothHeadset.phone(phones(2, 1), 25) == null
+                && BluetoothHeadset.phone(phones(0, 0), 9) == null && BluetoothHeadset.phone(new byte[1691], 17) == null,
+                "one phone only");
         byte[] big = new byte[600];
         Arrays.fill(big, (byte) 9);
         for (int i = 0; i < 3; ++i) {
@@ -337,7 +369,8 @@ class BluetoothHeadsetTest(unittest.TestCase):
                         "BluetoothRfcomm", "BluetoothRfcommClient", "BluetoothVolume")]
             subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", tmp,
                             *folder.glob("*.java"), *sources], check=True)
-            subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.HeadsetReplay"], check=True, timeout=30)
+            (folder / "home").mkdir()
+            subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.HeadsetReplay", tmp + "/home"], check=True, timeout=30)
 
 
 if __name__ == "__main__":

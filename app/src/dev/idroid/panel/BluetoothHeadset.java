@@ -16,10 +16,13 @@ import android.system.OsConstants;
 
 import org.lsposed.hiddenapibypass.HiddenApiBypass;
 
+import java.io.File;
 import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -31,8 +34,10 @@ import java.util.concurrent.TimeUnit;
  * Control channel of the Apple headset that plays the guest's audio. The
  * guest exchanges messages with the headset itself, so its model, features
  * and proof of authenticity are always the headset's own. Nothing here
- * interprets, answers or logs a message. Only the first is sent again, on a
- * new channel, when the headset stays silent.
+ * answers, changes or logs a message. Only the first is sent again, on a
+ * new channel, when the headset stays silent. The headset's proof covers the
+ * address of this phone, which Android does not tell an app. The headset
+ * does, and iOS's controller gets it the next time it starts.
  */
 final class BluetoothHeadset implements BluetoothSink.Headset {
     private static final ParcelUuid SERVICE =
@@ -48,6 +53,10 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
     // works. The same message again on the silent channel gets an error. They
     // answer within 100 ms. 24B156 gives up after six seconds.
     private static final int ANSWER_MS = 500, CHANNELS = 4;
+    // The phones the headset is connected to: their number at 8, then the
+    // address of each and two bytes about it.
+    private static final byte[] PHONES = {4, 0, 4, 0, 0x2e, 0};
+    private static final String ADDRESS = "bluetooth-address"; // kernel/bluetooth.cpp reads it
 
     // A headset keeps its identity. Look it up once per run of the app.
     private static BluetoothDevice known;
@@ -58,12 +67,14 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
 
     private final BluetoothDevice device;
     private final int[] identity;
+    private final File home;
     private final FileDescriptor[] wake;
     private Link link; // owner thread
 
-    private BluetoothHeadset(BluetoothDevice device, int[] identity) throws ErrnoException {
+    private BluetoothHeadset(BluetoothDevice device, int[] identity, File home) throws ErrnoException {
         this.device = device;
         this.identity = identity;
+        this.home = home;
         wake = Os.pipe();
         for (FileDescriptor fd : wake) Os.fcntlInt(fd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
     }
@@ -76,7 +87,7 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
     static BluetoothHeadset find(Context context, BluetoothDevice device) {
         try {
             int[] identity = identify(context, device);
-            return identity == null ? null : new BluetoothHeadset(device, identity);
+            return identity == null ? null : new BluetoothHeadset(device, identity, Kernel.home(context));
         } catch (ErrnoException | RuntimeException unavailable) {
             return null;
         }
@@ -155,6 +166,25 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
                     "createInsecureL2capSocket", BluetoothSink.HEADSET_PSM);
         } catch (Exception | LinkageError unavailable) {
             throw new IOException("No L2CAP socket", unavailable);
+        }
+    }
+
+    /** This phone's address in a message from the headset, null if it has none or not for sure. */
+    static byte[] phone(byte[] message, int length) {
+        if (length != PHONES.length + 11 || message[8] != 1) return null;
+        for (int i = 0; i < PHONES.length; ++i)
+            if (message[i] != PHONES[i]) return null;
+        return Arrays.copyOfRange(message, 9, 15);
+    }
+
+    static synchronized void remember(File home, byte[] address) {
+        File file = new File(home, ADDRESS), next = new File(home, ADDRESS + ".new");
+        try {
+            if (file.exists() && Arrays.equals(Files.readAllBytes(file.toPath()), address)) return;
+            try (FileOutputStream out = new FileOutputStream(next)) { out.write(address); }
+            if (!next.renameTo(file)) next.delete();
+        } catch (IOException unsaved) {
+            next.delete(); // the next message brings it again
         }
     }
 
@@ -296,6 +326,8 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
                 for (int n; !ended && (n = in.read(data)) > 0; ) {
                     if (!accept(s) || !input.offer(Arrays.copyOf(data, n))) break;
                     signal();
+                    byte[] phone = phone(data, n);
+                    if (phone != null) remember(home, phone);
                 }
             } catch (IOException | RuntimeException closed) {
                 // The headset or the owner closed the channel.
