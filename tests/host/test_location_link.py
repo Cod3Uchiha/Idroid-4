@@ -17,7 +17,8 @@ STUBS = {
         }
     """,
     "android.app.Activity": """
-        public void requestPermissions(String[] p, int code) {}
+        public final java.util.List<Integer> codes = new java.util.ArrayList<>();
+        public void requestPermissions(String[] p, int code) { codes.add(code); }
     """,
     "android.content.Context": """
         public static final int MODE_PRIVATE = 0;
@@ -36,7 +37,7 @@ STUBS = {
         public <T> T getSystemService(Class<T> type) {
             return type.isInstance(lm) ? type.cast(lm) : null;
         }
-        public SharedPreferences getSharedPreferences(String n, int m) { return null; }
+        public SharedPreferences getSharedPreferences(String n, int m) { return new SharedPreferences(); }
     """,
     "android.content.SharedPreferences": """
         public boolean getBoolean(String k, boolean d) { return d; }
@@ -374,6 +375,15 @@ public class LocationFilterTest {
                 "CarPlay coarse-only fallback must register NETWORK when FUSED fails: " + app.lm.registered);
         LocationLink.stop(app);
         LocationLink.setDemand(app, link2, LocationLink.DEMAND_OFF);
+
+        // The Mac's Wi-Fi name ask has its own request code, so its answer is not read as a
+        // location result (MainActivity.onRequestPermissionsResult tells them apart).
+        check(LocationLink.REQUEST_WIFI != LocationLink.REQUEST, "the Wi-Fi ask needs a code of its own");
+        android.app.Activity act = new android.app.Activity();
+        act.granted = false;
+        LocationLink.askWifi(act);
+        check(act.codes.equals(Arrays.asList(LocationLink.REQUEST_WIFI)),
+                "askWifi must request with its own code: " + act.codes);
         System.out.println("LocationFilterTest: ok");
     }
 }

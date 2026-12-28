@@ -1744,6 +1744,10 @@ public class MainActivity extends Activity {
             if (cur.ios() && !LocationLink.granted(this))
                 android.widget.Toast.makeText(this, R.string.location_denied_toast,
                         android.widget.Toast.LENGTH_LONG).show();
+        } else if (request == LocationLink.REQUEST_WIFI) {
+            // The Mac's own ask, for the name of the Wi-Fi network it is on: it says nothing
+            // about iOS location, so it neither starts that nor reports its denial.
+            if (Device.current(this) == Device.MAC && LocationLink.granted(this)) WifiLink.refresh();
         } else if (request == BluetoothPower.PERMISSION)
             bluetooth.permissionResult(results.length > 0);
         else if (request == BluetoothPairing.PERMISSION)

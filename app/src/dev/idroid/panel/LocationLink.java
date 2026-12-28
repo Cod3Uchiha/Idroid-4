@@ -33,6 +33,7 @@ final class LocationLink {
     private static final String TAG = "iDroid";
     static final int MAGIC = 0x434c4449;          // 'IDLC'
     static final int REQUEST = 41;                // Activity.requestPermissions' code
+    static final int REQUEST_WIFI = 43;           // the Mac's Wi-Fi name ask, its own code
     private static final long INTERVAL_MS = 1000;
     private static final long HIGH_ACCURACY_HOLD_NS = 3_000_000_000L;
     private static final float HIGH_ACCURACY_MAX_M = 25f;
@@ -125,7 +126,7 @@ final class LocationLink {
         if (prefs.getBoolean(WIFI_ASKED, false)) return;
         prefs.edit().putBoolean(WIFI_ASKED, true).apply();
         a.requestPermissions(new String[] {Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION}, REQUEST);
+                Manifest.permission.ACCESS_COARSE_LOCATION}, REQUEST_WIFI);
     }
 
     static boolean granted(Context c) {
