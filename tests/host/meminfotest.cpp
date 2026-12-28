@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Host test of kernel/meminfo.h: the free count HOST_VM_INFO64 reports is what the host can give
+// out now (MemFree plus the reclaimable cache), never more than it has.
+#include "../../kernel/meminfo.h"
+
+#include <cstdio>
+#include <cstring>
+
+using idroid::meminfo::Counts;
+
+static int failures = 0;
+
+static void check(bool ok, const char* what) {
+  if (!ok) {
+    fprintf(stderr, "FAIL %s\n", what);
+    ++failures;
+  } else {
+    printf("ok %s\n", what);
+  }
+}
+
+static Counts parse(const char* text) {
+  FILE* f = fmemopen(const_cast<char*>(text), strlen(text), "r");
+  Counts c = idroid::meminfo::read(f);
+  fclose(f);
+  return c;
+}
+
+int main() {
+  // A phone that is mostly cache: 1 GB of it, 120 MB free. Darwin would call that over a gigabyte
+  // available, and Linux's MemFree alone would say 120 MB.
+  const char* cached = "MemTotal:        8000000 kB\n"
+                       "MemFree:          120000 kB\n"
+                       "Buffers:           20000 kB\n"
+                       "Cached:           900000 kB\n"
+                       "SReclaimable:      80000 kB\n"
+                       "Active:          3000000 kB\n"
+                       "Inactive:        2000000 kB\n"
+                       "Active(file):    1000000 kB\n"
+                       "Inactive(file):   900000 kB\n"
+                       "Active(anon):    2000000 kB\n"
+                       "Inactive(anon):  1100000 kB\n"
+                       "Unevictable:        4000 kB\n"
+                       "SUnreclaim:        30000 kB\n"
+                       "KernelStack:        8000 kB\n"
+                       "PageTables:        12000 kB\n";
+  const Counts c = parse(cached);
+  check(c.total_kb == 8000000, "MemTotal is read");
+  check(c.free_kb == 120000, "MemFree is read");
+  check(c.reclaimable_kb == 1000000, "the reclaimable cache is MemFree's 120 MB plus 1 GB");
+  check(idroid::meminfo::free_pages(c) == (120000 + 1000000) / 16,
+        "free_count is the free memory plus the reclaimable cache, in 16 KiB pages");
+  check(c.active_kb == 3000000 && c.inactive_kb == 2000000, "the active and inactive counts are read");
+  check(c.wired_kb == 4000 + 30000 + 8000 + 12000, "the wired count sums its four lines");
+  check(c.file_kb == 1900000 && c.anon_kb == 3100000, "the file and anonymous totals are read");
+
+  // A host with almost nothing cached: free is nearly what MemFree says, and the count is not
+  // inflated by a cache that is not there.
+  const Counts plain = parse("MemTotal: 4000000 kB\nMemFree: 3000000 kB\nCached: 100000 kB\n");
+  check(idroid::meminfo::free_pages(plain) == (3000000 + 100000) / 16,
+        "a host with little cache reports close to MemFree");
+  check(plain.have_active == false && plain.have_inactive == false,
+        "a stream without the occupancy lines is not complete");
+
+  // The cap: a cache larger than the memory cannot make free_count exceed MemTotal.
+  const Counts capped = parse("MemTotal: 1000000 kB\nMemFree: 900000 kB\nCached: 900000 kB\n");
+  check(idroid::meminfo::free_pages(capped) == 1000000 / 16,
+        "free_count never exceeds MemTotal");
+
+  // Missing keys leave their counts at zero and the read does not fail.
+  const Counts empty = parse("");
+  check(empty.total_kb == 0 && empty.free_kb == 0 && empty.reclaimable_kb == 0,
+        "an empty stream reads as zeroes");
+  check(idroid::meminfo::free_pages(empty) == 0, "no memory read is no free memory");
+
+  // Lines the parser does not know, and a malformed line, are skipped.
+  const Counts odd = parse("Something: 123 kB\n"
+                           "MemFree\n"
+                           "MemTotal: 2000000 kB\n"
+                           "MemFree:  500000 kB\n");
+  check(odd.total_kb == 2000000 && odd.free_kb == 500000,
+        "unknown and malformed lines are skipped, the known ones still read");
+
+  if (failures) {
+    fprintf(stderr, "%d failure(s)\n", failures);
+    return 1;
+  }
+  printf("all meminfotest checks passed\n");
+  return 0;
+}
