@@ -131,9 +131,15 @@ public final class BootstrapAccountsTest {
         check(after.replace(hashOf(after, "root"), DES_ALPINE).replace(hashOf(after, "mobile"), DES_ALPINE).equals(before), "nothing else changes");
         check(file.lastModified() > database.lastModified(), "newer than the databases, so that they are made again");
         check(BootstrapAccounts.pending(root), "not in effect while the databases are the old ones");
-        check(database.setLastModified(file.lastModified()) && !BootstrapAccounts.pending(root), "in effect once they are made again");
+        check(database.setLastModified(file.lastModified()) && BootstrapAccounts.pending(root), "not with one that was never made");
+        write(new File(file.getParentFile(), "pwd.db"), "new");
+        check(new File(file.getParentFile(), "pwd.db").setLastModified(file.lastModified())
+                && !BootstrapAccounts.pending(root), "in effect once both are as new");
+        long first = file.lastModified();
+        BootstrapAccounts.setPassword(root, "n:w p\u00e4ss", (from, to) -> { });
+        check(file.lastModified() > first && BootstrapAccounts.pending(root), "a second change is newer than the first");
         check(!BootstrapAccounts.usesDefaultPassword(root), "no longer the default");
-        check(file.getParentFile().list().length == 2, "nothing is left behind");
+        check(file.getParentFile().list().length == 3, "nothing is left behind");
 
         File rootless = guest("rootless", "/var/jb", accounts("!", SHA_ALPINE));
         BootstrapAccounts.setPassword(rootless, "new", (from, to) -> { });
@@ -141,7 +147,11 @@ public final class BootstrapAccountsTest {
         check(hashOf(text, "root").equals("!"), "a root that cannot sign in still cannot");
         check(Sha512Crypt.verify("new", hashOf(text, "mobile")), "mobile");
 
-        check(!BootstrapAccounts.pending(rootless), "no database with an old password");
+        check(BootstrapAccounts.pending(rootless), "not in effect before there are databases");
+        File ahead = accountsOf(rootless, "/var/jb");
+        check(ahead.setLastModified(later), "setLastModified");
+        BootstrapAccounts.setPassword(rootless, "newer", (from, to) -> { });
+        check(ahead.lastModified() > later, "newer than the file it replaces, whatever the clock says");
 
         File locked = guest("roothide", ROOTHIDE, accounts(DES_ALPINE, "*" + SHA_ALPINE));
         BootstrapAccounts.setPassword(locked, "new", (from, to) -> { });

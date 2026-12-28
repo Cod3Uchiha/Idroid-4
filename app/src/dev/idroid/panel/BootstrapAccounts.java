@@ -77,7 +77,7 @@ final class BootstrapAccounts {
         return false;
     }
 
-    /** Whether a database is older than master.passwd, and may have the passwords from before a change. */
+    /** Whether master.passwd is not in the databases as it is: one is older, or was never made. */
     static boolean pending(File root) {
         File file = file(root);
         if (file == null) return false;
@@ -85,12 +85,11 @@ final class BootstrapAccounts {
             FileTime written = Files.getLastModifiedTime(file.toPath());
             for (String name : DATABASES) {
                 Path database = file.toPath().resolveSibling(name);
-                if (Files.exists(database, LinkOption.NOFOLLOW_LINKS) && Files.getLastModifiedTime(database,
-                        LinkOption.NOFOLLOW_LINKS).compareTo(written) < 0) return true;
+                if (Files.getLastModifiedTime(database, LinkOption.NOFOLLOW_LINKS).compareTo(written) < 0) return true;
             }
             return false;
         } catch (IOException e) {
-            return true;  // not known to be in effect
+            return true;  // missing, or not known to be as new
         }
     }
 
@@ -143,8 +142,9 @@ final class BootstrapAccounts {
             Files.createFile(next, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
             Files.write(next, text.getBytes(StandardCharsets.ISO_8859_1), StandardOpenOption.WRITE);
             attributes.copy(file, next.toFile());
-            // The daemon goes by which is newer, also after the phone's clock was set back.
-            long newest = System.currentTimeMillis();
+            // The daemon goes by which is newer, also after the phone's clock was set back: than the
+            // databases, and than the file they may be being made from right now.
+            long newest = Math.max(System.currentTimeMillis(), file.lastModified() + 1000);
             for (String database : DATABASES) {
                 newest = Math.max(newest, new File(file.getParentFile(), database).lastModified() + 1000);
             }

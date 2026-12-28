@@ -211,7 +211,9 @@ extension GuestIrisinInstaller {
             return nil
         }
         // pwd_mkdb also regenerates /etc/passwd from master.passwd.
-        try runBootstrapTool(tool, ["-p", layout == "roothide" ? "/etc/master.passwd" : etc + "master.passwd"])
+        try accounts.rebuild {
+            try runBootstrapTool(tool, ["-p", layout == "roothide" ? "/etc/master.passwd" : etc + "master.passwd"])
+        }
         for (name, mode) in [("pwd.db", 0o644), ("spwd.db", 0o600)] {
             let path = etc + name
             guard chown(path, 0, 0) == 0, chmod(path, mode_t(mode)) == 0 else {
@@ -220,7 +222,6 @@ extension GuestIrisinInstaller {
                 )
             }
         }
-        try accounts.markCurrent()
         let id = root + "/usr/bin/id"
         if FileManager.default.isExecutableFile(atPath: id) {
             try runBootstrapTool(id, ["root"])

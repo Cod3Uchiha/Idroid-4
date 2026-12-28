@@ -33,13 +33,15 @@ struct GuestBootstrapAccounts {
         return made.contains { $0 == nil } ? .incomplete : .current
     }
 
-    /// After pwd_mkdb: its files are as new as master.passwd also where that
-    /// was written before the clock was set back.
-    func markCurrent() throws {
-        guard let master = try modified("master.passwd") else { return }
-        for name in Self.databases {
-            guard let made = try modified(name), Self.earlier(made, master) else { continue }
-            guard utimensat(AT_FDCWD, etc + name, [master, master], 0) == 0 else { throw failure(name) }
+    /// Runs pwd_mkdb, and gives the databases the time of the master.passwd it
+    /// started from. Not of the one there afterwards: the app may have written
+    /// another meanwhile, which is then the newer one, whatever the clock says.
+    func rebuild(_ makeDatabases: () throws -> Void) throws {
+        let source = try modified("master.passwd")
+        try makeDatabases()
+        guard let source else { return }
+        for name in Self.databases where try modified(name) != nil {
+            guard utimensat(AT_FDCWD, etc + name, [source, source], 0) == 0 else { throw failure(name) }
         }
     }
 

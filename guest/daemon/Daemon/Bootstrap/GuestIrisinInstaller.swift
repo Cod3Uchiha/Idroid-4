@@ -70,15 +70,15 @@ enum GuestIrisinInstaller {
 
     /// Has the bootstrap's programs see a master.passwd that iDroid's app
     /// changed while iOS runs. `current` is false while no package has brought
-    /// pwd_mkdb: the next start looks again.
+    /// pwd_mkdb, or where the file changed again: the next start looks again.
     static func refreshAccounts() throws -> [String: Any] {
         installLock.lock()
         defer { installLock.unlock() }
         guard let installation = try completedBootstrap() else {
             throw GuestAPIError.operationFailed("No bootstrap environment was found")
         }
-        let rebuilt = try ensureAccountDatabases(root: installation.root, layout: installation.layout)
-        return ["current": rebuilt != nil]
+        _ = try ensureAccountDatabases(root: installation.root, layout: installation.layout)
+        return try ["current": GuestBootstrapAccounts(root: installation.root).state() == .current]
     }
 
     static func uninstall(expectedRoots: [String], reboot: Bool = true) throws -> [String: Any] {

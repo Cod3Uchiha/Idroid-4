@@ -115,12 +115,29 @@ enum LogicTests {
         try files.removeItem(at: etc.appendingPathComponent("pwd.db"))
         expectEqual(try accounts.state(), .outdated, "an old database beside a missing one")
 
-        // pwd_mkdb worked, with the clock set back since the change.
-        try write("pwd.db", at: 250)
-        try write("spwd.db", at: 250)
-        try accounts.markCurrent()
+        // The app changes the password again while pwd_mkdb works on the last change.
+        try accounts.rebuild {
+            try write("master.passwd", at: 400)
+            try write("pwd.db", at: 500)
+            try write("spwd.db", at: 500)
+        }
+        expectEqual(try accounts.state(), .outdated, "databases of the change before, though made after this one")
+        expectEqual(accounts.startable(jobs), ["com.example.cron.plist"], "SSH still waits")
+
+        // pwd_mkdb works undisturbed, with the clock set back since the change.
+        try accounts.rebuild {
+            try write("pwd.db", at: 250)
+            try write("spwd.db", at: 250)
+        }
         expectEqual(try accounts.state(), .current, "databases made with an earlier clock")
         expectEqual(accounts.startable(jobs), jobs, "SSH starts again")
+        struct Failed: Error {}
+        try write("master.passwd", at: 600)
+        do {
+            try accounts.rebuild { throw Failed() }
+            expect(false, "a failed pwd_mkdb is reported")
+        } catch is Failed {}
+        expectEqual(try accounts.state(), .outdated, "a failed pwd_mkdb changes nothing")
     }
 
     /// The completed-bootstrap record and its conversion from earlier JSON.

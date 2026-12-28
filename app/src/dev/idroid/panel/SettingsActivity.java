@@ -1584,7 +1584,7 @@ public final class SettingsActivity extends Activity {
                     });
             if (BootstrapAccounts.file(root) != null) {
                 row(jbGroup, getString(R.string.bootstrap_password_row),
-                        BootstrapAccounts.pending(root)
+                        BootstrapAccounts.pending(root) && !BootstrapAccounts.usesDefaultPassword(root)
                                 ? current.words(getString(R.string.bootstrap_password_pending)).toString()
                                 : getString(R.string.bootstrap_password_row_detail),
                         v -> new BootstrapPassword(this, root).change(this::render, () -> { }));
