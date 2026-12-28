@@ -10,8 +10,10 @@
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -26,7 +28,9 @@
 #include "../../kernel/trap.h"
 
 namespace idroid::trap {
-int chown_fd_or_path(const char* hp, int fd, uint32_t uid, uint32_t gid, bool follow);
+int chown_fd_or_path(const char* hp, int fd, uint32_t uid, uint32_t gid, bool follow,
+                     bool as_dir = false);
+int chmod_fd_or_path(const char* hp, int fd, uint32_t mode, bool follow, bool as_dir = false);
 }
 
 namespace idroid {
@@ -76,6 +80,7 @@ static bool guest_state(int fd, uint32_t* mode, uint32_t* uid, uint32_t* gid) {
 
 int main() {
   shm::init();
+  trap::init_ino_cache();
   proc::init_first(getpid());  // the caller's credentials, as root
 
   const char* dir = getenv("TMPDIR");
@@ -208,7 +213,13 @@ int main() {
   if (ltmp < 0) fatal("mkstemp %s: %s", link_path, strerror(errno));
   close(ltmp);
   unlink(link_path);
-  if (symlink(other, link_path) != 0) fatal("symlink %s: %s", link_path, strerror(errno));
+  const char* other_base = strrchr(other, '/');
+  other_base = other_base ? other_base + 1 : other;
+  if (symlink(other_base, link_path) != 0) fatal("symlink %s: %s", link_path, strerror(errno));
+  struct stat st_link{}, st_other{};
+  check(stat(link_path, &st_link) == 0 && fstat(other_fd, &st_other) == 0 &&
+            st_link.st_dev == st_other.st_dev && st_link.st_ino == st_other.st_ino,
+        "symlink resolves to other_fd before lchown");
 
   check(proc::assume_identity(4321, 4321) == 0,
         "caller assumes 4321:4321 (without supplementary groups)");
@@ -249,7 +260,77 @@ int main() {
   check(chown_fd_or_path(link_path, -1, 501, 502, false) == 0 &&
             guest_state(other_fd, &mode, &uid, &gid) && uid == 4321 && gid == 502 && mode == 04755,
         "lchown on symlink succeeds without touching target owner or mode");
+  check(chmod_fd_or_path(link_path, -1, 0600, false) == 0 &&
+            guest_state(other_fd, &mode, &uid, &gid) && uid == 4321 && gid == 502 && mode == 04755,
+        "no-follow chmod on symlink leaves target owner and mode untouched");
+  check(chown_fd_or_path(nullptr, -1, 501, 502, true) == EBADF, "chown invalid fd is EBADF");
+  check(chmod_fd_or_path(nullptr, -1, 0600, true) == EBADF, "chmod invalid fd is EBADF");
   check(fchmod_extended(fd, owner_uid, owner_gid, 0600) == 0, "restore fd owner");
+
+  // Concurrent chmod/fchmod_extended vs chown must serialize via AttrHold so a stale 0755 from
+  // chown's set-ID clear never overwrites a concurrent 0600 update.
+  {
+    char race_path[512];
+    snprintf(race_path, sizeof race_path, "%s/fchmodext-race-XXXXXX", dir);
+    int race_fd = mkstemp(race_path);
+    if (race_fd < 0) fatal("mkstemp %s: %s", race_path, strerror(errno));
+    struct RaceSync {
+      std::atomic<int> round{0};
+      std::atomic<int> ready{0};
+      std::atomic<int> go{0};
+      std::atomic<int> done{0};
+    };
+    RaceSync* sync = shm::make<RaceSync>();
+    constexpr int kRounds = 300;
+    pid_t child = fork();
+    if (child < 0) fatal("fork: %s", strerror(errno));
+    if (child == 0) {
+      for (int i = 1; i <= kRounds; ++i) {
+        while (sync->round.load(std::memory_order_acquire) != i) {}
+        sync->ready.store(i, std::memory_order_release);
+        while (sync->go.load(std::memory_order_acquire) != i) {}
+        int cr = 0;
+        if (i % 3 == 0) {
+          cr = chmod_fd_or_path(race_path, -1, 0600, true);
+        } else if (i % 2 == 0) {
+          cr = chmod_fd_or_path(nullptr, race_fd, 0600, true);
+        } else {
+          cr = fchmod_extended(race_fd, 0xffffffffu, 0xffffffffu, 0600);
+        }
+        sync->done.store(i, std::memory_order_release);
+        if (cr != 0) _exit(10);
+      }
+      _exit(0);
+    }
+    int lost_updates = 0;
+    int chown_errs = 0;
+    for (int i = 1; i <= kRounds; ++i) {
+      if (fchmod_extended(race_fd, 501, 502, 04755) != 0) {
+        ++chown_errs;
+        sync->round.store(i, std::memory_order_release);
+        while (sync->ready.load(std::memory_order_acquire) != i) {}
+        sync->go.store(i, std::memory_order_release);
+        while (sync->done.load(std::memory_order_acquire) != i) {}
+        continue;
+      }
+      sync->round.store(i, std::memory_order_release);
+      while (sync->ready.load(std::memory_order_acquire) != i) {}
+      sync->go.store(i, std::memory_order_release);
+      int pr = (i % 2 == 0) ? chown_fd_or_path(nullptr, race_fd, 501, 503, true)
+                            : chown_fd_or_path(race_path, -1, 501, 503, true);
+      if (pr != 0) ++chown_errs;
+      while (sync->done.load(std::memory_order_acquire) != i) {}
+      if (!guest_state(race_fd, &mode, &uid, &gid) || mode != 0600) ++lost_updates;
+    }
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "concurrent chmod/fchmod_extended child exits cleanly");
+    check(chown_errs == 0 && lost_updates == 0,
+          "concurrent chown preserves chmod 0600 without stale 0755 overwrite");
+    if (lost_updates) fprintf(stderr, "  lost_updates=%d chown_errs=%d\n", lost_updates, chown_errs);
+    close(race_fd);
+    unlink(race_path);
+  }
 
   // Drop the process credentials (keeping supplementary group 505) to confirm non-root
   // owners may chgrp to a supplementary group and still lose setgid.
