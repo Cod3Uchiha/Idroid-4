@@ -44,14 +44,14 @@ exit "${STATUS:-0}"
     def invoke(self, mode, *names, jobs=2, status=0, noclobber=False):
         args = [mode] if mode in ("xnu", "record") else []
         env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}",
-                   IDROID_TARGET=mode, IDROID_PREPARE="", IDROID_ABI_JOBS=str(jobs),
+                   IDROID_PREPARE="", IDROID_ABI_JOBS=str(jobs),
                    STATUS=str(status))
         shell = ["sh", "-C"] if noclobber else ["sh"]
         return subprocess.run([*shell, "scripts/test-abi.sh", *args, *names],
                               cwd=self.root, env=env, capture_output=True, text=True, timeout=10)
 
     def test_discovery_and_test_exit_status(self):
-        for mode in ("shell", "local", "xnu"):
+        for mode in ("ikernel", "xnu"):
             with self.subTest(mode=mode):
                 result = self.invoke(mode)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -61,7 +61,7 @@ exit "${STATUS:-0}"
                 self.assertIn("exit status: 9", result.stdout)
 
     def test_duplicate_rejected_before_preparation(self):
-        for mode in ("shell", "local", "xnu", "record"):
+        for mode in ("ikernel", "xnu", "record"):
             with self.subTest(mode=mode):
                 result = self.invoke(mode, "p", "q", "p")
                 self.assertNotEqual(result.returncode, 0)
@@ -75,7 +75,7 @@ lines=$({shutil.which('sed')} "$@") || exit 1
 printf '%s\\n' "$lines"
 case "$lines" in 'name: p'*) exit 1 ;; esac
 """)
-        for mode, jobs in (("shell", 1), ("local", 2), ("local", 3), ("xnu", 1), ("record", 1)):
+        for mode, jobs in (("ikernel", 1), ("ikernel", 2), ("ikernel", 3), ("xnu", 1), ("record", 1)):
             with self.subTest(mode=mode, jobs=jobs):
                 result = self.invoke(mode, "p", "q", jobs=jobs)
                 self.assertNotEqual(result.returncode, 0)
@@ -89,7 +89,7 @@ case "$lines" in 'name: p'*) exit 1 ;; esac
         (out / "p.txt").write_bytes(stale)
 
         # sh -C permits creating p.out but prevents replacing p.txt, even as root.
-        result = self.invoke("shell", "p", noclobber=True)
+        result = self.invoke("ikernel", "p", noclobber=True)
         self.assertEqual((out / "p.out").read_bytes(), b"noise\n@ name: p\r\n@ end: reached\r\n")
         self.assertEqual((out / "p.txt").read_bytes(), stale)
         self.assertNotEqual(result.returncode, 0, result.stdout)

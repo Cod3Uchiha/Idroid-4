@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Darwin Internet sockets and Network.framework's network path queries.
-#ifdef __ANDROID__
-#include <android/api-level.h>
-#endif
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -977,17 +974,6 @@ ssize_t icmp_recv_packet(int fd, uint8_t* dst_buf, size_t dst_cap, int flags,
   return static_cast<ssize_t>(std::min<size_t>(dst_cap, 20 + cap_icmp_len));
 }
 
-// Android 10 and later deny ordinary app UIDs access to /proc/net.
-// Keep the route-table fallback for shell, root and standalone Linux.
-bool proc_routes_allowed() {
-#ifdef __ANDROID__
-  static const int api = android_get_device_api_level();
-  const uid_t app_id = getuid() % 100000;  // Android's per-user UID range
-  if (api >= 29 && app_id >= 10000 && app_id <= 19999) return false;
-#endif
-  return true;
-}
-
 // Resolve the active non-loopback host interface backing guest en0 (index 4).
 // Prefers non-point-to-point broadcast/multicast interfaces (wlan0/eth0) so link-local IPv6
 // and multicast traffic on en0 are not misrouted to a point-to-point TUN overlay.
@@ -1023,7 +1009,7 @@ uint32_t default_host_ifindex() {
       freeifaddrs(list);
       return best;  // never substitute an unrelated interface for the hotspot
     }
-    const bool probe_routes = best <= 1 && proc_routes_allowed();
+    const bool probe_routes = best <= 1;
     if (probe_routes) {
       if (FILE* rf = fopen("/proc/net/route", "r")) {
         char line[256];

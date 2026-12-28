@@ -125,13 +125,7 @@ inline uint64_t shm_rpc_now_ns() {
 }
 
 inline void shm_rpc_pause() {
-#if defined(__aarch64__)
-  __asm__ volatile("yield" ::: "memory");
-#elif defined(__x86_64__) || defined(__i386__)
   __asm__ volatile("pause" ::: "memory");
-#else
-  std::atomic_signal_fence(std::memory_order_seq_cst);
-#endif
 }
 
 // Cross-process futex helpers (shared MAP_SHARED mapping: never use FUTEX_*_PRIVATE).

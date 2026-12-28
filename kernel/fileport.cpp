@@ -237,7 +237,7 @@ int request(uint64_t key, Op op, int fd = -1) {
 }
 
 bool can_duplicate() {
-  if (!pidfd::allowed(31) || prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 1) return false;
+  if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 1) return false;
   // On Linux a self-dup can succeed even when Yama denies a child access
   // to its parent. In that case use the same explicit transfer as Android 11.
   int policy = open("/proc/sys/kernel/yama/ptrace_scope", O_RDONLY | O_CLOEXEC);

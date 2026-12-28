@@ -11,8 +11,8 @@ XNU kernel, answers its system calls.
 | Stage | What | State |
 | --- | --- | --- |
 | 0 | Measure whether translating the code is feasible ([spikes/jit](spikes/jit/README.md)) | done |
-| 1 | `ikernel` as an x86-64 Linux program with the translator inside | in progress |
-| 2 | The first iOS programs run | |
+| 1 | `ikernel` as an x86-64 Linux program with the translator inside | done |
+| 2 | The first iOS programs run | next |
 | 3 | iOS boots to the Home Screen, drawn by the processor | |
 | 4 | Translated code kept on disk, speed | |
 | 5 | A Windows program: screen, touch, pen, keyboard, sound | |
@@ -23,6 +23,8 @@ iDroid, and in this repository's history.
 
 ## Documentation
 
+- [docs/building.md](docs/building.md), [docs/development.md](docs/development.md): building it in
+  WSL2, running and testing it
 - [docs/architecture.md](docs/architecture.md): how `ikernel` and the firmware preparation work
   (written for iDroid: what it says of the app is not here)
 - [docs/layers.md](docs/layers.md), [docs/contracts/](docs/contracts/): the interfaces between

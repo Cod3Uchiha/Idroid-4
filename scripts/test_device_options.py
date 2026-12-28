@@ -9,7 +9,6 @@ class DeviceOptionsTest(unittest.TestCase):
     def resolve(self, *args):
         result = subprocess.run(
             ["sh", "-ec", """
-                IDROID_TARGET=shell
                 . ./device.sh
                 resolve_island_fill "$@"
                 printf '%s,%s,%s' "$IDROID_ISLAND_FILL" "$IDROID_ISLAND_SCRATCH" "$IDROID_ISLAND_PACKAGES"

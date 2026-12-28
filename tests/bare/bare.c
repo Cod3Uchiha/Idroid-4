@@ -193,6 +193,21 @@ asm(".globl thread_start\nthread_start:\n  mov x19, x0\n  mov x0, x3\n  blr x2\n
     "  mov x0, #0\n  mov x1, #0\n  mov x2, #0\n  mov x3, #0\n  mov x16, #361\n  svc #0x80\n  brk #1\n");
 extern char thread_start[];
 
+// A workqueue's thread: counts, waits for the others so that each request takes a thread, and goes
+// back to the kernel (workq_kernreturn, WQOPS_THREAD_RETURN).
+asm(".globl wqthread\nwqthread:\n  mov x19, x0\n  mov x0, x4\n  bl work\n"
+    "  mov x0, #4\n  mov x1, #0\n  mov x2, #0\n  mov x3, #0\n  mov x16, #368\n  svc #0x80\n  brk #1\n");
+extern char wqthread[];
+enum { kWorkers = 3, kReused = 0x20000 /* WQ_FLAG_THREAD_REUSE */ };
+static atomic_ulong g_worked, g_reused;
+static atomic_int g_round;
+__attribute__((used)) void work(u64 flags) {
+  if (flags & kReused) atomic_fetch_add(&g_reused, 1);
+  const int round = atomic_load(&g_round);
+  atomic_fetch_add(&g_worked, 1);
+  while (atomic_load(&g_round) == round) {}
+}
+
 static atomic_ulong g_sum, g_done, g_spins;
 static atomic_int g_stop;
 static u32 g_port;
@@ -240,7 +255,7 @@ static void threads(void) {
   *(u64*)data = sizeof data;
   *(u32*)(data + 24) = 0xe0;
   *(u32*)(data + 32) = 0x18;
-  call(kBsdthreadRegister, (u64)thread_start, (u64)thread_start, 0x4000, (u64)data, sizeof data, 0);
+  call(kBsdthreadRegister, (u64)thread_start, (u64)wqthread, 0x4000, (u64)data, sizeof data, 0);
   enum { kThreads = 8 };
   int made = 0;
   for (int i = 0; i < kThreads; ++i) made += start(add_many, 1) != 0;
@@ -248,6 +263,16 @@ static void threads(void) {
   wait_for(&g_done, kThreads);
   same(g_done, kThreads, "each has its own thread pointer");
   same(g_sum, kThreads * 22000ull, "and their atomic additions are all there");
+
+  C0(367);  // workq_open
+  for (int round = 1; round <= 3; ++round) {
+    g_worked = 0;
+    check(!C4(368, 0x20 /* WQOPS_QUEUE_REQTHREADS */, 0, kWorkers, 0x800 /* user initiated */).err, "workqueue threads asked for");
+    wait_for(&g_worked, kWorkers);
+    same(g_worked, kWorkers, "and at work together");
+    atomic_store(&g_round, round);
+  }
+  check(g_reused >= 1, "a thread that went back is used again");
 
   g_done = 0;
   start(spin, 0);

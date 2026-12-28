@@ -14,7 +14,7 @@ things from Linux:
 
 | Borrowed | Used for | Mostly in |
 | --- | --- | --- |
-| seccomp and signals | catching `svc #0x80`, delivering guest signals | `trap.cpp`, `signals.cpp` |
+| signals | faults of translated code, waking and stopping guest threads | `cpu.cpp`, `signals.cpp` |
 | `fork`, threads, address spaces | an iOS process is a Linux process | `proc.cpp`, `threads.cpp`, `vm.cpp`, `memobj.cpp` |
 | futexes and shared mappings | the arena shared by all processes, and waits on it | throughout |
 | the VFS and the network stack | a guest descriptor is a Linux descriptor | `bsd_fs.cpp`, `bsd_net.cpp` |
@@ -56,7 +56,7 @@ A sketch of its extent: a few dozen functions in seven groups. Names are placeho
 
 | Group | What `core` asks for | Linux implementation today |
 | --- | --- | --- |
-| Trap | "call me with the registers when the guest makes a system call", read and write that context, resume | seccomp `RET_TRAP`, `SIGSYS`, `ucontext_t` |
+| Trap | "call me with the registers when the guest makes a system call", read and write that context, resume | the translator (`cpu.cpp`), `GuestContext` |
 | Guest memory | `copy_in`, `copy_out`, range checks, map and protect in the guest's range | direct access (guest memory is the process's own), `mmap`, `mprotect` |
 | Arena | allocate the shared state before the first process, attach to it after | `memfd_create`, `MAP_SHARED`, inherited across `fork` |
 | Wait/wake | wait on a word in the arena with a timeout, wake one or all; interruptible by a guest signal | `futex` |

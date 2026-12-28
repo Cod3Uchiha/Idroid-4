@@ -8,7 +8,7 @@ deeper references under `docs/` and `gpu/` only when your task touches those are
 iDows is to run the user space of an unmodified iOS firmware (`iOS 27.2.1` / `24B156` for
 `iPhone14,7`) on x86-64 Windows PCs, in WSL2 ([README.md](README.md) has the stages). Android and
 arm64 hosts are not supported here: code that only serves them can go. iOS code is translated by
-dynarmic ([spikes/jit/README.md](spikes/jit/README.md)). Of iDroid's parts:
+dynarmic (`kernel/cpu.cpp`; what it costs: [spikes/jit/README.md](spikes/jit/README.md)). The parts:
 
 - **`ikernel`** (`kernel/`, C++20) stands in for XNU, answering the guest's `svc #0x80`: BSD syscalls, Mach traps, Mach IPC/MIG, `kqueue`/`kevent`,
   pthread workqueues, and IOKit.
@@ -66,16 +66,17 @@ dynarmic ([spikes/jit/README.md](spikes/jit/README.md)). Of iDroid's parts:
 
 | Path | Role |
 | --- | --- |
-| `kernel/` | `ikernel` (C++20 static arm64 binary): traps, BSD, Mach/IPC/MIG, VM, IOKit, IOSurface, host links; `kernel/gen/` holds generated tables |
+| `kernel/` | `ikernel` (C++20 static x86-64 Linux binary): the translator, traps, BSD, Mach/IPC/MIG, VM, IOKit, IOSurface, host links; `kernel/gen/` holds generated tables |
 | `gpu/` | Hardware rendering: `gpu-host`, patches to `reims-vgpu`/`metal2vulkan`, iOS Metal bundle compat stubs, device records, GPU tests & perf scripts |
 | `guest/` | iDroid code running inside iOS (arm64e, iOS SDK): AirDrop to Quick Share (`guest/airdrop/`), HEVC encoder for screen mirroring (`guest/airplay/`), speaker audio and haptics plugin (`guest/audio/`), Camera2 capture provider (`guest/camera/`), mobile signal in the status bar (`guest/cellular/`), clipboard helper (`guest/clipboard/`), IPv4 DNS bridge (`guest/dns/`), GameController HID feedback plugin (`guest/gamepad/`), IPA installer daemon (`guest/installer/`), location daemon (`guest/location/`), Maps widget snapshot adapter (`guest/maps/`), Core Motion from host sensors (`guest/panel/`), IPA share sheet and Android Files provider (`guest/share/`) |
-| `spikes/jit/` | Translator measurements, and the patch to dynarmic |
+| `third_party/dynarmic/` | The patch to dynarmic (`scripts/build-dynarmic.sh save` writes it) |
+| `spikes/jit/` | Translator measurements and checks |
 | `docker/` | Boot script, firmware download and browser viewer for plain Linux |
-| `tools/fwprep/` | Firmware preparation tool (Go + cgo LZFSE), built for both Android and host |
+| `tools/fwprep/` | Firmware preparation tool (Go + cgo LZFSE) |
 | `tools/` | `panel.py` (panel/audio client), `gen_*_names.py` |
 | `fw/` | Firmware analysis (`isa_census.py`) |
-| `scripts/` | Build, deploy, boot, test, and symbolication scripts (`device.sh` defines `IDROID_TARGET`) |
-| `tests/` | `tests/guest/` (arm64e iOS self-checking tests), `tests/abi/` (programs run on both XNU and ikernel, whose records must agree) and `tests/host/` (ikernel unit tests on device) |
+| `scripts/` | Build, run, test, and symbolication scripts (`device.sh` says where the firmware is) |
+| `tests/` | `tests/guest/` (arm64e iOS self-checking tests), `tests/abi/` (programs run on both XNU and ikernel, whose records must agree) and `tests/host/` (ikernel unit tests) and `tests/bare/` (our own arm64 code, no firmware) |
 | `docs/` | Developer documentation (`architecture.md`, `building.md`, `development.md`, `gpu/`) |
 | `work/`, `build/` | Git-ignored working files (firmware, rootfs, `work/src/` reference repos) and build outputs |
 
@@ -83,18 +84,15 @@ dynarmic ([spikes/jit/README.md](spikes/jit/README.md)). Of iDroid's parts:
 
 ```sh
 # Build
-scripts/build.sh                    # ikernel -> build/android/ikernel
-scripts/build-fwprep.sh             # fwprep -> build/{android,host}/fwprep
-scripts/build-airplay.sh            # screen mirroring encoder -> build/guest-airplay
-scripts/build-audio.sh              # speaker driver -> build/guest-audio
-scripts/build-gamepad.sh            # controller feedback plugin -> build/guest-gamepad
-scripts/build-dns.sh                # DNS bridge for Network.framework -> build/guest-dns
-scripts/build-installer.sh          # IPA installer, Maps widget, share/Files, sensors -> build/guest-installer
-scripts/build-location.sh           # location daemon -> build/guest-location
-scripts/build-cellular.sh           # mobile signal in the status bar -> build/guest-cellular
+scripts/build.sh                    # dynarmic and ikernel -> build/x86_64/ikernel
+scripts/build-fwprep.sh             # fwprep -> build/host/fwprep
+# On a Mac with the iOS SDK, the programs that run inside iOS:
+scripts/build-{airplay,audio,gamepad,dns,installer,location,cellular}.sh   # -> build/guest-*
 scripts/build-guest.sh              # tests/guest -> build/guest (needs iOS SDK)
 
 # Test & debug
+scripts/test-bare.sh                # our own arm64 code under ikernel; needs no firmware
+scripts/test-host.sh [test...]      # ikernel's own parts
 scripts/test-guest.sh [test...]     # self-checking guest + host tests
 scripts/test-abi.sh [test...]       # ABI tests: ikernel's answers against XNU's kept records
 scripts/test-abi.sh xnu|record      # on a Mac: check / rewrite those records from its XNU
@@ -125,9 +123,9 @@ Load only the document that matches your current task:
 | When your task involves… | Read |
 | --- | --- |
 | `kernel/` internals, file-by-file breakdown, app internals, panel/audio links, `fwprep` pipeline | [docs/architecture.md](docs/architecture.md) |
-| Running on a host other than Android, adding a host backend, substrate, translator or presenter; changing a link's wire format or a kernel facility `ikernel` requires | [docs/layers.md](docs/layers.md) and [docs/contracts/](docs/contracts/) |
-| Toolchains, building components, `demo.sh` staging, host-side `work/` firmware layout, `fwprep` CLI | [docs/building.md](docs/building.md) |
-| `ikernel` CLI flags (`--log`, `--probe`, `--poke`, `--scratch`, etc.), `files/ikernel.args`/`.run`, `IDROID_TARGET`, `panel.py`, `prepare-data.sh`, `fwprep cache -patch-only` | [docs/development.md](docs/development.md) |
+| The interfaces between the parts; changing a link's wire format or a kernel facility `ikernel` requires | [docs/layers.md](docs/layers.md) and [docs/contracts/](docs/contracts/) |
+| Toolchains, building components, host-side `work/` firmware layout, `fwprep` CLI | [docs/building.md](docs/building.md) |
+| `ikernel` CLI flags (`--log`, `--probe`, `--poke`, `--scratch`, etc.), `panel.py`, `prepare-data.sh`, `fwprep cache -patch-only` | [docs/development.md](docs/development.md) |
 | Hardware rendering (`reims-vgpu`, `metal2vulkan`, `gpu-host`, Metal bundle), GPU build/tests/FPS benchmarks, GPU debugging | [gpu/README.md](gpu/README.md) |
 | GPU root-cause analyses & driver workarounds (e.g. Adreno in-place attachment reads) | [docs/gpu/README.md](docs/gpu/README.md) |
 | Checking a kernel behavior against real XNU, adding an ABI test, listing a deviation | [tests/abi/README.md](tests/abi/README.md) |

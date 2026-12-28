@@ -3,7 +3,7 @@
 Can `ikernel` run on an x86-64 Linux (WSL2 on a Windows PC), with a translator in place of the
 arm64 processor? This spike answers for the translator alone, before any of `ikernel` is
 ported. It uses [dynarmic](https://github.com/azahar-emu/dynarmic) (0BSD) with
-[dynarmic.patch](dynarmic.patch), and arm64 **Linux** programs in place of iOS ones. No
+[dynarmic.patch](../../third_party/dynarmic/dynarmic.patch), and arm64 **Linux** programs in place of iOS ones. No
 firmware is involved, and nothing here has run iOS code.
 
 ```sh

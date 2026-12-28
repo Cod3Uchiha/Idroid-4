@@ -26,6 +26,7 @@ FLAGS="-O2 -Wno-unused-result -Wno-format-truncation -Wno-psabi -march=x86-64-v3
 KFLAGS="-std=gnu++20 -fno-exceptions -fno-rtti -mcx16 $FLAGS"
 NINJA=build/host/build.ninja
 cat > "$NINJA" <<EOF
+builddir = build/host
 rule cxx
   command = $CXX $KFLAGS \$defs -MMD -MF \$out.d -c \$in -o \$out
   depfile = \$out.d
