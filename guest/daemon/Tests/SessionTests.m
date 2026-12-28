@@ -282,19 +282,53 @@ static void collectedProgram(void) {
     free(errors);
 
     // Input larger than the pipe buffer must not deadlock while cat echoes it.
+    // Run in its own process group with a deadline so a regression fails fast.
     size_t largeSize = 256 * 1024;
     char *large = malloc(largeSize + 1);
     if (large) {
         memset(large, 'A', largeSize);
         large[largeSize] = '\0';
-        failure = vp_spawn_collect("/bin/cat", argv, large, &status, &output, &errors);
-        expect(failure == 0, "cat ran with large stdin: %s", strerror(failure));
-        expect(output && strlen(output) == largeSize && strcmp(output, large) == 0,
-               "it echoed all %zu bytes without deadlocking", largeSize);
-        expect(errors && strcmp(errors, "") == 0, "with nothing on stderr");
-        expect(WIFEXITED(status) && WEXITSTATUS(status) == 0, "and exited cleanly");
-        free(output);
-        free(errors);
+        pid_t runner = fork();
+        expect(runner >= 0, "forked bounded large cat runner");
+        if (runner == 0) {
+            setpgid(0, 0);
+            int childFailure = vp_spawn_collect("/bin/cat", argv, large, &status, &output, &errors);
+            bool ok = childFailure == 0 && output && strlen(output) == largeSize &&
+                      strcmp(output, large) == 0 && errors && strcmp(errors, "") == 0 &&
+                      WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            free(output);
+            free(errors);
+            free(large);
+            _exit(ok ? 0 : 1);
+        } else if (runner > 0) {
+            struct timespec begin = {0}, now = {0};
+            clock_gettime(CLOCK_MONOTONIC, &begin);
+            int runnerStatus = 0;
+            bool finished = false;
+            for (;;) {
+                pid_t waited = waitpid(runner, &runnerStatus, WNOHANG);
+                if (waited == runner) {
+                    finished = true;
+                    break;
+                }
+                if (waited < 0 && errno != EINTR) break;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                double elapsed = (double)(now.tv_sec - begin.tv_sec) +
+                                 (double)(now.tv_nsec - begin.tv_nsec) / 1e9;
+                if (elapsed >= 5.0) {
+                    kill(-runner, SIGKILL);
+                    kill(runner, SIGKILL);
+                    while (waitpid(runner, &runnerStatus, 0) < 0 && errno == EINTR) {}
+                    break;
+                }
+                struct timespec delay = {.tv_sec = 0, .tv_nsec = 20000000};
+                nanosleep(&delay, NULL);
+            }
+            expect(finished, "cat ran with large stdin within 5s timeout");
+            expect(finished && WIFEXITED(runnerStatus) && WEXITSTATUS(runnerStatus) == 0,
+                   "it echoed all %zu bytes cleanly without deadlocking (status %d)",
+                   largeSize, runnerStatus);
+        }
         free(large);
     } else {
         expect(false, "allocated large stdin buffer");

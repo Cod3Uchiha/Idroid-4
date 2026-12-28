@@ -481,16 +481,16 @@ char *vp_session_evaluate(const char *source, double timeout, int *status) {
 
     struct vp_buffer collected = {0};
     int pumped = vp_pump(in[1], source, out[0], &collected, -1, NULL, timeout);
-    if (pumped == ETIMEDOUT) {
+    if (pumped != 0) {
         // The group, so a program the script started dies with it rather
-        // than outliving the session as an orphan.
+        // than outliving the session as an orphan (and reap cannot hang).
         kill(child, SIGKILL);
         kill(-child, SIGKILL);
     }
     vp_reap(child, status);
-    if (pumped == ETIMEDOUT) {
+    if (pumped != 0) {
         free(collected.data);
-        errno = ETIMEDOUT;
+        errno = pumped;
         return NULL;
     }
     return vp_buffer_finish(&collected);
