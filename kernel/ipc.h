@@ -90,6 +90,11 @@ bool exception_raise(uint64_t thread_key, uint64_t thread_id, uint32_t type, con
 // Whether a handler is set for it: a fault of a program with none needs no more than this.
 bool exception_has_handler(uint64_t thread_key, uint32_t type);
 
+// Lightweight corpse exception delivery (host_exc[EXC_CORPSE_NOTIFY] with
+// MACH_EXCEPTION_BACKTRACE_PREFERRED -> mach_exception_raise_backtrace).
+bool has_corpse_backtrace_handler();
+bool deliver_corpse_backtrace(uint64_t kcdata_slot, int64_t code0, int64_t code1);
+
 // Per-thread adopted Mach voucher (bsdthread_ctl SET_SELF, workqueue return,
 // thread_{get,set}_mach_voucher, and persona GET/INFO).
 int thread_set_voucher_by_key(uint64_t thread_key, uint32_t voucher_name);
