@@ -937,6 +937,7 @@ class Host {
                 }
                 ++surface_deferred_;
               } else {
+                pre_reg_write_locks_.erase(static_cast<uint32_t>(rq.in[i]));
                 rp.out[0] |= uint64_t{1} << i;
               }
             }
@@ -3720,6 +3721,22 @@ class Host {
     }
   }
 
+  // True when [ram_offset, ram_offset + length) in the surface RAM memfd has no allocated pages
+  // (100% sparse zero hole, guaranteed never written by any CPU process).
+  bool surface_range_is_hole(uint64_t ram_offset, uint64_t length) const {
+    if (ram_fd_ < 0 || length == 0 || ram_offset > ram_size_ || length > ram_size_ - ram_offset)
+      return false;
+    if (ram_offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) return false;
+#ifdef SEEK_DATA
+    constexpr int kSeekData = SEEK_DATA;
+#else
+    constexpr int kSeekData = 3;
+#endif
+    const off_t data = lseek(ram_fd_, static_cast<off_t>(ram_offset), kSeekData);
+    if (data == -1) return errno == ENXIO;
+    return static_cast<uint64_t>(data) >= ram_offset + length;
+  }
+
   // The kext's selector 0x109, in place: the block of the surface in[4], whose pages are the
   // in[7] bytes of the surface RAM from in[6]. A new block names them to the device, cached; a
   // block there is shared with the asker's context.
@@ -3822,7 +3839,12 @@ class Host {
     store32(region_ + offset + kSurfaceClientsAt, 1);
     RgfxPageRun run = {kSurfaceRamBase + ram_offset, length};
     memcpy(const_cast<uint8_t*>(region_) + offset + kSurfaceRunsFrom, &run, sizeof run);
-    const bool try_defer = surfaces_deferred_ && surface_range_is_hole(ram_offset, length);
+    // Keep surface in pre_reg_write_locks_ until kSurfacePoll/surface_gone retires it so a
+    // second in-flight registration after an aborted first one still sees the pre-reg write.
+    const bool had_pre_write = pre_reg_write_locks_.count(surface) > 0 || pre_reg_write_overflow_;
+    const bool allow_defer = (in[5] & gpulink::kSurfaceBlockDefer) != 0 && !had_pre_write;
+    const bool try_defer =
+        surfaces_deferred_ && allow_defer && surface_range_is_hole(ram_offset, length);
     hold.unlock();
     struct {
       RgfxSurfacePages pages;
@@ -4218,27 +4240,12 @@ class Host {
     }
   }
 
-  // True when [ram_offset, ram_offset + length) in the surface RAM memfd has no allocated pages
-  // (100% sparse zero hole, guaranteed never written by any CPU process).
-  bool surface_range_is_hole(uint64_t ram_offset, uint64_t length) const {
-    if (ram_fd_ < 0 || length == 0 || ram_offset > ram_size_ || length > ram_size_ - ram_offset)
-      return false;
-    if (ram_offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) return false;
-#ifdef SEEK_DATA
-    constexpr int kSeekData = SEEK_DATA;
-#else
-    constexpr int kSeekData = 3;
-#endif
-    const off_t data = lseek(ram_fd_, static_cast<off_t>(ram_offset), kSeekData);
-    if (data == -1) return errno == ENXIO;
-    return static_cast<uint64_t>(data) >= ram_offset + length;
-  }
-
   // Attach guest memfd pages to a deferred device cache before a CPU write/download or a
-  // non-unheld release that writes dirty GPU pixels back into the pages.
-  template <typename Gone>
+  // non-unheld release that writes dirty GPU pixels back into the pages. Once submitted, ATTACH
+  // is never aborted on a caller's exit so host `deferred` state cannot desynchronize from the
+  // device cache for surviving holders.
   std::pair<int32_t, uint32_t> attach_surface_pages(uint32_t context, uint64_t offset,
-                                                    uint64_t length, Gone&& gone) {
+                                                    uint64_t length) {
     struct {
       RgfxSurfacePages pages;
       RgfxSurfacePagesCache cache;
@@ -4254,7 +4261,7 @@ class Host {
     message.pages.length = length;
     message.cache.flags = RGFX_SURFACE_PAGES_CACHED | RGFX_SURFACE_PAGES_ATTACH;
     std::vector<uint8_t> reply;
-    const int32_t r = post(bytes_of(message), RGFX_EVT_COMPLETE, &reply, nullptr, gone);
+    const int32_t r = post(bytes_of(message), RGFX_EVT_COMPLETE, &reply, nullptr, [] { return false; });
     const uint32_t status = r == kIOReturnSuccess ? status_of(reply) : RGFX_STATUS_REFUSED;
     return {r, status};
   }
@@ -4282,7 +4289,7 @@ class Host {
       }
     }
     if (need_attach) {
-      const auto [ar, astatus] = attach_surface_pages(context, offset, length, [] { return false; });
+      const auto [ar, astatus] = attach_surface_pages(context, offset, length);
       if (ar != kIOReturnSuccess || astatus != RGFX_STATUS_OK) {
         {
           std::lock_guard<std::mutex> hold(surface_lock_);
@@ -4398,6 +4405,7 @@ class Host {
   // or overwrite a dirty device image, but if a deferred block now has CPU-written pages in memfd,
   // attach its pages before advancing cpu_gen so the next GPU use reads them.
   int32_t surface_publish(int fd, uint32_t surface) {
+    (void)fd;
     uint64_t serial = 0, offset = 0, length = 0;
     uint32_t context = 0;
     {
@@ -4418,11 +4426,12 @@ class Host {
       length = b.length;
       context = b.last_context;
     }
-    const auto [ar, astatus] =
-        attach_surface_pages(context, offset, length, [&] { return peer_gone(fd); });
+    const auto [ar, astatus] = attach_surface_pages(context, offset, length);
     const bool attached = (ar == kIOReturnSuccess && astatus == RGFX_STATUS_OK);
     {
       std::lock_guard<std::mutex> hold(surface_lock_);
+      if (!attached && ar == kIOReturnSuccess && ++surfaces_refused_ <= 8)
+        say("surface %u: attach on CPU publish refused (status %u)", surface, astatus);
       auto it = surfaces_.find(surface);
       if (it != surfaces_.end() && it->second.serial == serial) {
         SurfaceBlock& now = it->second;
@@ -4449,7 +4458,15 @@ class Host {
     auto next_check = std::chrono::steady_clock::now() + kSurfacePeerCheck;
     for (;;) {
       auto it = surfaces_.find(surface);
-      if (it == surfaces_.end()) return kIOReturnSuccess;  // no block: the pages are the surface
+      if (it == surfaces_.end()) {
+        // A write lock racing between ikernel setting kStOnGpu and surface_block inserting the
+        // SurfaceBlock must prevent the upcoming registration from deferring its pages.
+        if (!read_only) {
+          if (pre_reg_write_locks_.size() < 4096) pre_reg_write_locks_.insert(surface);
+          else pre_reg_write_overflow_ = true;
+        }
+        return kIOReturnSuccess;  // no block: the pages are the surface
+      }
       SurfaceBlock& b = it->second;
       if (!b.making && !b.releasing && !b.syncing) break;  // (one lock at a time makes the pages current)
       surface_changed_.wait_until(hold, next_check);
@@ -4509,17 +4526,25 @@ class Host {
       }
     }
     bool attached = false;
+    bool attach_refused = false;
+    uint32_t attach_status = RGFX_STATUS_OK;
     if (need_attach && result == kIOReturnSuccess) {
-      const auto [ar, astatus] =
-          attach_surface_pages(context, offset, length, [&] { return peer_gone(fd); });
-      if (ar != kIOReturnSuccess) {
-        result = ar;
-      } else if (astatus != RGFX_STATUS_OK) {
-        if (++surfaces_refused_ <= 8)
-          say("surface %u: attach on CPU lock refused (status %u)", surface, astatus);
-        result = kIOReturnUnsupported;
+      if (peer_gone(fd)) {
+        result = kIOReturnAborted;
       } else {
-        attached = true;
+        // Consume ATTACH completion regardless of peer lifetime so host `deferred` state matches
+        // the device cache for any surviving holders, then report abort separately if peer exited.
+        const auto [ar, astatus] = attach_surface_pages(context, offset, length);
+        if (ar != kIOReturnSuccess) {
+          result = ar;
+        } else if (astatus != RGFX_STATUS_OK) {
+          attach_refused = true;
+          attach_status = astatus;
+          result = kIOReturnUnsupported;
+        } else {
+          attached = true;
+          if (peer_gone(fd)) result = kIOReturnAborted;
+        }
       }
     }
     if (written && result == kIOReturnSuccess) {
@@ -4532,6 +4557,8 @@ class Host {
         say("surface %u: the device's copy was not written to its pages (status %u)", surface, status_of(reply));
     }
     hold.lock();
+    if (attach_refused && ++surfaces_refused_ <= 8)
+      say("surface %u: attach on CPU lock refused (status %u)", surface, attach_status);
     auto it = surfaces_.find(surface);
     if (it != surfaces_.end() && it->second.serial == serial) {  // (not another block of the surface's since)
       SurfaceBlock& now = it->second;
@@ -4585,6 +4612,7 @@ class Host {
         if (is_gone) return kIOReturnAborted;
       }
     }
+    pre_reg_write_locks_.erase(surface);
     return kIOReturnSuccess;
   }
 
@@ -5413,6 +5441,10 @@ class Host {
   // Selector 8 only knows the offset. Map nodes stay put from successful creation
   // through any refused releases, until the device accepts the release.
   std::unordered_map<uint64_t, SurfaceBlock*> surfaces_by_offset_;
+  // Surface IDs that saw a CPU write lock while absent from surfaces_ (racing between ikernel
+  // setting kStOnGpu and surface_block inserting the block). Cleared on register/poll/gone.
+  std::unordered_set<uint32_t> pre_reg_write_locks_;
+  bool pre_reg_write_overflow_ = false;
   SurfaceWrites surface_writes_;
   static constexpr size_t kMaxIdlePresentedBlocks = 6;
   static constexpr uint64_t kMaxIdlePresentedBytes = 80ull << 20;

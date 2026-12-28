@@ -43,13 +43,17 @@ constexpr int32_t kIOReturnBadArgument = -536870206;
 constexpr uint32_t RGFX_CMD_BLOCK_UNSHARE = 1;
 constexpr uint32_t RGFX_CMD_BLOCK_RELEASE = 2;
 constexpr uint32_t RGFX_EVT_COMPLETE = 3;
+constexpr uint32_t RGFX_CMD_SURFACE_PAGES = 4;
 constexpr uint32_t RGFX_STATUS_OK = 0;
 constexpr uint32_t RGFX_STATUS_REFUSED = 1;
 constexpr uint32_t RGFX_BLOCK_RELEASE_NO_CLIENT = 1u << 0;
 constexpr uint32_t RGFX_BLOCK_RELEASE_UNHELD = 1u << 1;
+constexpr uint32_t RGFX_SURFACE_PAGES_CACHED = 1u << 0;
+constexpr uint32_t RGFX_SURFACE_PAGES_ATTACH = 1u << 2;
 constexpr uint64_t kSurfaceTotal = 65536;
 constexpr uint64_t kSurfaceTaken = 65536;
 constexpr uint64_t kSurfaceClientsAt = 16;
+constexpr uint64_t kSurfaceRunsFrom = 64;
 
 struct RgfxMsgHeader { uint32_t type = 0; };
 struct RgfxBlockGrant {
@@ -63,9 +67,23 @@ struct RgfxBlockRelease {
   uint32_t flags = 0;
   uint64_t offset = 0, size = 0;
 };
+struct RgfxSurfacePages {
+  RgfxMsgHeader header;
+  uint32_t context = 0;
+  uint32_t run_count = 0;
+  uint64_t block_offset = 0, block_size = 0, runs_offset = 0, length = 0;
+};
+struct RgfxSurfacePagesCache {
+  uint32_t flags = 0;
+  uint32_t reserved = 0;
+};
+constexpr size_t RGFX_SURFACE_PAGES_CACHE_OFFSET = sizeof(RgfxSurfacePages);
+constexpr size_t RGFX_SURFACE_PAGES_LAYOUT_OFFSET =
+    sizeof(RgfxSurfacePages) + sizeof(RgfxSurfacePagesCache);
 struct ControlMessage { const void* data; size_t size; };
 template <typename T>
 ControlMessage bytes_of(const T& v) { return {&v, sizeof v}; }
+static void say(const char*, ...) {}
 
 struct Client {
   uint64_t id = 1;
@@ -91,6 +109,8 @@ struct SurfaceBlock {
   bool presented = false;
   bool release_refused = false;
   bool unheld = false;
+  bool deferred = false;
+  bool written = false;
   uint32_t last_context = 0;
   std::chrono::steady_clock::time_point idle_since{};
   bool syncing = false;
@@ -147,15 +167,21 @@ struct Host {
   std::atomic<size_t> idle_short_surfaces_{0};
   std::atomic<bool> idle_evict_pending_{false};
   uint64_t surface_unheld_releases_ = 0;
+  uint64_t surface_deferred_attached_ = 0;
+  uint32_t surfaces_refused_ = 0;
 
   std::mutex mock_lock_;
   std::condition_variable mock_cv_;
   bool block_release_ = false;
   bool release_entered_ = false;
   uint32_t next_status_ = RGFX_STATUS_OK;
+  uint32_t next_attach_status_ = RGFX_STATUS_OK;
   uint32_t last_flags_ = 0;
   uint32_t last_clients_at_ = 0;
   int unshare_count_ = 0;
+  int attach_count_ = 0;
+  int release_count_ = 0;
+  std::vector<uint32_t> posted_cmds_;
   uint64_t reclaimed_offset_ = 0;
   int reclaimed_count_ = 0;
 
@@ -206,12 +232,31 @@ struct Host {
   }
   template <typename Gone>
   int32_t post(ControlMessage msg, uint32_t, std::vector<uint8_t>* reply, std::nullptr_t, Gone) {
+    RgfxMsgHeader hdr{};
+    assert(msg.size >= sizeof hdr);
+    memcpy(&hdr, msg.data, sizeof hdr);
+    if (hdr.type == RGFX_CMD_SURFACE_PAGES) {
+      assert(msg.size == RGFX_SURFACE_PAGES_LAYOUT_OFFSET);
+      RgfxSurfacePages pages{};
+      RgfxSurfacePagesCache cache{};
+      memcpy(&pages, msg.data, sizeof pages);
+      memcpy(&cache, static_cast<const uint8_t*>(msg.data) + RGFX_SURFACE_PAGES_CACHE_OFFSET, sizeof cache);
+      assert(pages.run_count == 1);
+      assert(cache.flags == (RGFX_SURFACE_PAGES_CACHED | RGFX_SURFACE_PAGES_ATTACH));
+      std::lock_guard<std::mutex> g(mock_lock_);
+      ++attach_count_;
+      posted_cmds_.push_back(RGFX_CMD_SURFACE_PAGES);
+      reply->assign(1, static_cast<uint8_t>(next_attach_status_));
+      return kIOReturnSuccess;
+    }
     RgfxBlockRelease rel{};
     assert(msg.size == sizeof rel);
     memcpy(&rel, msg.data, sizeof rel);
     std::unique_lock<std::mutex> g(mock_lock_);
     last_flags_ = rel.flags;
     last_clients_at_ = load32(rel.offset + kSurfaceClientsAt);
+    ++release_count_;
+    posted_cmds_.push_back(RGFX_CMD_BLOCK_RELEASE);
     release_entered_ = true;
     mock_cv_.notify_all();
     mock_cv_.wait(g, [&] { return !block_release_; });
@@ -742,6 +787,93 @@ int main() {
       assert(c.wakes_changed.wait_for(g, std::chrono::seconds(2), [&] { return c.calls == 0; }));
     }
     h.surface_worker_.detach();
+  }
+
+  // Deferred surface release behavior:
+  //   a) unheld deferred dirty surface skips ATTACH and releases with UNHELD directly;
+  //   b) clean live deferred surface skips ATTACH and releases directly;
+  //   c) dirty live deferred surface sends ATTACH before BLOCK_RELEASE;
+  //   d) failed ATTACH aborts release, preserves deferred, marks release_refused, counts refusal.
+  {
+    auto& h = *new Host();
+    // (a) unheld + deferred + written -> no ATTACH, direct UNHELD release.
+    {
+      const uint64_t off = kSurfaceTotal;
+      auto& b = h.surfaces_[501];
+      b.surface = 501;
+      b.offset = off;
+      b.size = 4096;
+      b.length = 4096;
+      b.releasing = true;
+      b.unheld = true;
+      b.deferred = true;
+      b.written = true;
+      h.surfaces_by_offset_[off] = &b;
+      assert(h.surface_release(7, 501, off));
+      assert(h.attach_count_ == 0 && h.release_count_ == 1);
+      assert(h.last_flags_ == (RGFX_BLOCK_RELEASE_NO_CLIENT | RGFX_BLOCK_RELEASE_UNHELD));
+      assert(h.surface_unheld_releases_ == 1 && h.surface_deferred_attached_ == 0);
+    }
+    // (b) live clean deferred -> no ATTACH, direct BLOCK_RELEASE.
+    {
+      const uint64_t off = 2 * kSurfaceTotal;
+      auto& b = h.surfaces_[502];
+      b.surface = 502;
+      b.offset = off;
+      b.size = 4096;
+      b.length = 4096;
+      b.releasing = true;
+      b.unheld = false;
+      b.deferred = true;
+      b.written = false;
+      h.surfaces_by_offset_[off] = &b;
+      assert(h.surface_release(7, 502, off));
+      assert(h.attach_count_ == 0 && h.release_count_ == 2);
+      assert(h.last_flags_ == 0 && h.surface_deferred_attached_ == 0);
+    }
+    // (c) live dirty deferred -> ATTACH first, then BLOCK_RELEASE.
+    {
+      h.posted_cmds_.clear();
+      const uint64_t off = 3 * kSurfaceTotal;
+      auto& b = h.surfaces_[503];
+      b.surface = 503;
+      b.offset = off;
+      b.size = 4096;
+      b.length = 4096;
+      b.releasing = true;
+      b.unheld = false;
+      b.deferred = true;
+      b.written = true;
+      h.surfaces_by_offset_[off] = &b;
+      assert(h.surface_release(7, 503, off));
+      assert(h.attach_count_ == 1 && h.release_count_ == 3);
+      assert(h.surface_deferred_attached_ == 1);
+      assert(h.posted_cmds_.size() == 2 &&
+             h.posted_cmds_[0] == RGFX_CMD_SURFACE_PAGES &&
+             h.posted_cmds_[1] == RGFX_CMD_BLOCK_RELEASE);
+    }
+    // (d) live dirty deferred with ATTACH refused -> no BLOCK_RELEASE, deferred kept, release_refused set.
+    {
+      h.posted_cmds_.clear();
+      h.next_attach_status_ = RGFX_STATUS_REFUSED;
+      const uint64_t off = 4 * kSurfaceTotal;
+      auto& b = h.surfaces_[504];
+      b.surface = 504;
+      b.offset = off;
+      b.size = 4096;
+      b.length = 4096;
+      b.releasing = true;
+      b.unheld = false;
+      b.deferred = true;
+      b.written = true;
+      h.surfaces_by_offset_[off] = &b;
+      assert(!h.surface_release(7, 504, off));
+      assert(h.posted_cmds_.size() == 1 && h.posted_cmds_[0] == RGFX_CMD_SURFACE_PAGES);
+      assert(h.surfaces_.count(504) == 1);
+      assert(b.deferred && !b.releasing && b.release_refused);
+      assert(h.surfaces_refused_ == 1 && h.surface_deferred_attached_ == 1);
+      h.next_attach_status_ = RGFX_STATUS_OK;
+    }
   }
 
   return 0;
