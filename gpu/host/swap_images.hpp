@@ -78,19 +78,29 @@ class SwapImages {
   // A present of swap `swap` is posted at `now_ns`. `not_before_ns`: the time the screen is not
   // to show its frame before (0: none).
   void posted(uint32_t swap, int64_t now_ns, uint64_t not_before_ns) {
-    presents_.push_back({swap, now_ns, not_before_ns, 0});
-    if (presents_.size() > kKept) {
-      // It may make its image yet, so it is counted: until that many images have come, or one
-      // that is not theirs (image).
-      ++forgotten_;
-      presents_.pop_front();
-    }
+    push({swap, 0, now_ns, not_before_ns, 0});
+  }
+
+  // An internal display redraw (no guest swap; e.g. colour-only redraw) identified by `token`
+  // is posted at `now_ns`. Tracked in order so its image cannot be attributed to a later swap.
+  void posted_internal(uint64_t token, int64_t now_ns) {
+    push({0, token, now_ns, 0, 0});
   }
 
   // The present of `swap` makes no image: the device refused it.
   void refused(uint32_t swap) {
+    if (!swap) return;
     for (auto it = presents_.begin(); it != presents_.end(); ++it)
       if (it->swap == swap) {
+        presents_.erase(it);
+        break;
+      }
+  }
+
+  // The internal present of `token` makes no image: the device refused it.
+  void refused_internal(uint64_t token) {
+    for (auto it = presents_.begin(); it != presents_.end(); ++it)
+      if (it->swap == 0 && it->token == token) {
         presents_.erase(it);
         break;
       }
@@ -99,15 +109,23 @@ class SwapImages {
   // The present of `swap` saw its picture drawn, at `now_ns`: the image of every present
   // before it has been queued by then, or never will be.
   void drawn(uint32_t swap, int64_t now_ns) {
+    if (!swap) return;
     for (Present& present : presents_)
       if (present.swap == swap) present.drawn_ns = now_ns;
   }
 
+  // The internal present of `token` saw its picture drawn, at `now_ns`.
+  void drawn_internal(uint64_t token, int64_t now_ns) {
+    for (Present& present : presents_)
+      if (present.swap == 0 && present.token == token) present.drawn_ns = now_ns;
+  }
+
   // The swap to tell of for the image queued at `queued_ns` and taken now, at `now_ns` (0:
-  // none, the image being of no present kept). `*sure`: whether the image is that swap's
-  // present's for certain. Where it is, `*not_before_ns` is the time the present gave for its
-  // frame (0: none), and the screen's time of the frame is the swap's. Where it is not, the
-  // swap is the earliest the image may be of: one to tell of as shown, with no time.
+  // none, the image being of no present kept or of an internal redraw). `*sure`: whether the
+  // image is that swap's present's for certain. Where it is, `*not_before_ns` is the time the
+  // present gave for its frame (0: none), and the screen's time of the frame is the swap's.
+  // Where it is not, the swap is the earliest the image may be of: one to tell of as shown,
+  // with no time.
   uint32_t image(int64_t queued_ns, int64_t now_ns, uint64_t* not_before_ns, bool* sure) {
     *not_before_ns = 0;
     *sure = false;
@@ -138,7 +156,7 @@ class SwapImages {
     const uint64_t time = presents_.front().not_before_ns;
     // The earliest is done with: it made this image, or makes none.
     presents_.pop_front();
-    if (may == 1 && timed) {
+    if (swap && may == 1 && timed) {
       *sure = true;
       *not_before_ns = time;
     }
@@ -151,10 +169,20 @@ class SwapImages {
  private:
   struct Present {
     uint32_t swap;
+    uint64_t token;
     int64_t posted_ns;
     uint64_t not_before_ns;
     int64_t drawn_ns;  // when its picture was seen drawn (0: not, or not yet)
   };
+  void push(Present present) {
+    presents_.push_back(present);
+    if (presents_.size() > kKept) {
+      // It may make its image yet, so it is counted: until that many images have come, or one
+      // that is not theirs (image).
+      ++forgotten_;
+      presents_.pop_front();
+    }
+  }
   static constexpr size_t kKept = 16;
   std::deque<Present> presents_;  // those an image may be of yet, oldest first
   uint32_t forgotten_ = 0;        // those kept no longer that may have one to come, less the images since

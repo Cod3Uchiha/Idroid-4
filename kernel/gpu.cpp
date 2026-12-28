@@ -856,6 +856,13 @@ struct CallStats {
 std::mutex g_calls_lock;
 CallStats g_calls;
 
+// Display colour matrix deduplication cache (fork-reset; socket uses the plain pool).
+std::mutex g_color_lock;
+bool g_color_unsupported = false;
+bool g_color_sent = false;
+uint64_t g_color_seq = 0;
+float g_color_last[9] = {};
+
 void note_call(uint32_t selector, int32_t result, uint64_t now_us, uint64_t us) {
   CallStats report;
   {
@@ -2074,6 +2081,10 @@ void reset_after_fork() {
   }
   new (&g_calls_lock) std::mutex();
   g_calls = {};
+  new (&g_color_lock) std::mutex();
+  g_color_unsupported = false;
+  g_color_sent = false;
+  g_color_seq = 0;
   if (g_host.empty()) {
     // Exec retains the PID and must release its record slot. A fork child
     // only forgets its local reference (give_back checks the holder PID).
@@ -2597,46 +2608,32 @@ bool frame_thread(bool compositor, bool launch) {
 
 bool color_matrix(const float m[9]) {
   if (g_host.empty()) return false;
-  static std::mutex g_color_lock;
-  static int g_color_fd = -1;
-  static int g_color_pid = 0;
-  static bool g_color_unsupported = false;
-  static bool g_color_sent = false;
-  static float g_color_last[9] = {};
-  std::lock_guard<std::mutex> hold(g_color_lock);
-  if (g_color_unsupported) return false;
-  if (g_color_pid != getpid()) {
-    if (g_color_fd >= 0) ::close(g_color_fd);
-    g_color_fd = -1;
-    g_color_pid = getpid();
-    g_color_sent = false;
+  uint64_t seq = 0;
+  {
+    std::lock_guard<std::mutex> hold(g_color_lock);
+    if (g_color_unsupported) return false;
+    if (g_color_sent && memcmp(g_color_last, m, sizeof g_color_last) == 0) return true;
+    seq = ++g_color_seq;
   }
-  if (g_color_sent && memcmp(g_color_last, m, sizeof g_color_last) == 0) return true;
-  if (g_color_fd < 0) g_color_fd = dial();
-  if (g_color_fd < 0) return false;
   uint64_t args[9];
   for (int i = 0; i < 9; ++i) {
     uint32_t bits = 0;
     memcpy(&bits, &m[i], sizeof bits);
     args[i] = bits;
   }
-  const int32_t r = plain_call(
-      g_color_fd, gpulink::kDisplayColor,
+  const int32_t r = any_call(
+      gpulink::kDisplayColor,
       {args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8]});
+  std::lock_guard<std::mutex> hold(g_color_lock);
   if (r == kIOReturnUnsupported) {
     g_color_unsupported = true;
-    ::close(g_color_fd);
-    g_color_fd = -1;
-    return false;
-  }
-  if (r == kIOReturnNotReady) {
-    ::close(g_color_fd);
-    g_color_fd = -1;
     return false;
   }
   if (r == 0) {
-    memcpy(g_color_last, m, sizeof g_color_last);
-    g_color_sent = true;
+    if (seq == g_color_seq) {
+      memcpy(g_color_last, m, sizeof g_color_last);
+      g_color_sent = true;
+    }
     return true;
   }
   return false;

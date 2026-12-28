@@ -247,7 +247,13 @@ int shown(int*, Shown* out, int max, uint32_t, unsigned) {
   return n;
 }
 bool frame_thread(bool, bool) { return false; }
-bool color_matrix(const float[9]) { return false; }
+int color_matrix_calls = 0;
+float last_color_matrix[9] = {};
+bool color_matrix(const float m[9]) {
+  ++color_matrix_calls;
+  memcpy(last_color_matrix, m, sizeof last_color_matrix);
+  return true;
+}
 }  // namespace gpu
 
 static int g_changed_calls = 0;
@@ -276,7 +282,12 @@ void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void brightness(uint32_t) {}
-void color_matrix(const float[9]) {}
+static int g_hostlink_color_calls = 0;
+static float g_hostlink_last_color[9] = {};
+void color_matrix(const float m[9]) {
+  ++g_hostlink_color_calls;
+  memcpy(g_hostlink_last_color, m, sizeof g_hostlink_last_color);
+}
 static uint32_t g_sensor_rates[hostlink::kSensors + 1] = {};
 static bool g_sensor_rate_seen[hostlink::kSensors + 1] = {};
 void sensor_interval(Sensor s, uint32_t us) {
@@ -3609,6 +3620,39 @@ int main() {
     put64(want, 0);  // OOL output size
     expect("GetDisplaySize", ask(2865, static_cast<uint32_t>(fb_conn), req, &payload, mig::Kobj::kIoConnect), 0);
     expect("padded method reply with scalars", payload == want, 1);
+  }
+
+  // Selector 55 (IOMobileFramebufferSetMatrix) converts S31.32 fixed-point values and forwards
+  // the 3x3 matrix to both the panel link and the GPU host.
+  {
+    gpu::color_matrix_calls = 0;
+    hostlink::g_hostlink_color_calls = 0;
+    memset(gpu::last_color_matrix, 0, sizeof gpu::last_color_matrix);
+    memset(hostlink::g_hostlink_last_color, 0, sizeof hostlink::g_hostlink_last_color);
+    const double expected[9] = {1.0, 0.0, 0.0, 0.0, 0.875, 0.0, 0.0, 0.0, 0.625};
+    std::string inband(72, '\0');
+    for (int i = 0; i < 9; ++i) {
+      const int64_t fp = static_cast<int64_t>(expected[i] * 4294967296.0);
+      memcpy(&inband[8 * i], &fp, 8);
+    }
+    std::string req;
+    put32(req, 55);  // SetMatrix
+    put32(req, 1);   // 1 input scalar
+    put64(req, 9);   // 9 elements
+    put32(req, 72);  // 72-byte in-band matrix
+    req.append(inband);
+    put64(req, 0); put64(req, 0);  // OOL input
+    put32(req, 0); put32(req, 0);  // in-band and scalar output counts
+    put64(req, 0);                 // OOL output
+    expect("IOMobileFramebufferSetMatrix",
+           ask(2865, static_cast<uint32_t>(fb_conn), req, &payload, mig::Kobj::kIoConnect), 0);
+    bool match = gpu::color_matrix_calls == 1 && hostlink::g_hostlink_color_calls == 1;
+    for (int i = 0; i < 9 && match; ++i) {
+      const float want_f = static_cast<float>(expected[i]);
+      if (gpu::last_color_matrix[i] != want_f || hostlink::g_hostlink_last_color[i] != want_f)
+        match = false;
+    }
+    expect("SetMatrix forwards converted 3x3 matrix to both hostlink and gpu", match, 1);
   }
 
   auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask, uint64_t requested = 0) {

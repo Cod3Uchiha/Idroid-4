@@ -5,24 +5,26 @@ Subject: [PATCH] graphics: use hardware sRGB views for linear-RGB display
  colour matrices
 
 When DisplayColor is a 3x3 linear-RGB matrix wrapped in standard sRGB
-EOTF (PRE_GAMMA) and OETF (POST_GAMMA) with no plane gamma, sample an
-8-bit presented surface through a cached sRGB ShownView and render into
-the drawable's cached sRGB view using displayPipeColorFragment with only
+EOTF (PRE_GAMMA) and OETF (POST_GAMMA) with no plane gamma, and the
+draw is texel-aligned 1:1 (preserving displayPipeColorFragment's
+pre-gamma linear filtering order on scaled draws), sample an 8-bit
+presented surface through a cached sRGB ShownView and render into the
+drawable's cached sRGB view using displayPipeColorFragment with only
 the matrix stage enabled.
 
 Hardware texture sampling and ROP output handle sRGB <-> linear conversion
 without the 12 per-pixel SSBO LUT loads of display_pipe_gamma (cutting the
 display pass from 2.21 ms to 0.56 ms at 3x on Adreno 840) while preserving
-automatic fallback to the LUT path for non-8-bit surfaces, custom gamma
-tables, or non-mutable drawables.
+automatic fallback to the LUT path for scaled draws, non-8-bit surfaces,
+custom gamma tables, or non-mutable drawables.
 
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/reims-vgpu/src/graphics.rs       |  41 ++++++--
- crates/reims-vgpu/src/graphics/color.rs | 125 +++++++++++++++++++++++-
- crates/reims-vgpu/src/graphics/sink.rs  |  61 +++++++++---
- 3 files changed, 206 insertions(+), 21 deletions(-)
+ crates/reims-vgpu/src/graphics.rs       |  41 ++++++-
+ crates/reims-vgpu/src/graphics/color.rs | 125 ++++++++++++++++++++-
+ crates/reims-vgpu/src/graphics/sink.rs  | 140 +++++++++++++++++++++---
+ 3 files changed, 285 insertions(+), 21 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
 index ea921387bdf3d93e604da756f00f6f773000f782..f18c1325082c8831bcd195b9f1ece06eeb6606c4 100644
@@ -257,10 +259,36 @@ index 7399c5e087a20caa45b899c44893200a8351af98..7bc5d3f2e1d325c2fa8e26111434cecc
 +    }
  }
 diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
-index 3df57dc3c3b28438bc63a4d58fb058624dc1c36c..fdf4926eeb459c72b2ac3bef1ee4cad7ef90c431 100644
+index 3df57dc3c3b28438bc63a4d58fb058624dc1c36c..e6e169ee8c9f15b39f0436a5fbd599cd5602f894 100644
 --- a/crates/reims-vgpu/src/graphics/sink.rs
 +++ b/crates/reims-vgpu/src/graphics/sink.rs
-@@ -333,8 +333,10 @@ pub(crate) struct ScanoutDraw<P: Platform> {
+@@ -272,6 +272,25 @@ const LOAD_ACTION_CLEAR: u64 = 2;
+ /// `MTLStoreActionStore`.
+ const STORE_ACTION_STORE: u64 = 1;
+ 
++/// Whether drawing a presented surface of `frame` texels into a `drawable`-sized target at
++/// `place` maps each fragment 1:1 to a single source texel center without scaling. Hardware sRGB
++/// texture views decode before filtering, which matches `displayPipeColorFragment`'s pre-gamma
++/// linear filter only on unscaled, texel-aligned draws.
++fn texel_aligned_1to1(frame: (u64, u64), drawable: (u64, u64), place: ImagePlace) -> bool {
++    let region = place.region;
++    let clamped_w = region
++        .width
++        .min(drawable.0.saturating_sub(region.x.min(drawable.0)));
++    let clamped_h = region
++        .height
++        .min(drawable.1.saturating_sub(region.y.min(drawable.1)));
++    frame
++        == (
++            clamped_w.saturating_add(place.cut.0),
++            clamped_h.saturating_add(place.cut.1),
++        )
++}
++
+ /// The load action of a render pass that draws over `at` of `texture`, clipped to it: none where
+ /// `at` covers every pixel of it, which the draw then writes (no fragment function of the
+ /// display's discards, and none blends), else a clear to black first (the module doc, "Clears").
+@@ -333,8 +352,10 @@ pub(crate) struct ScanoutDraw<P: Platform> {
      color_functions: Kept<[P::Function; 4]>,
      /// The colour's pipelines, by what they draw and the drawable's pixel format.
      color_pipelines: Mutex<ColorPipelines<P>>,
@@ -273,7 +301,7 @@ index 3df57dc3c3b28438bc63a4d58fb058624dc1c36c..fdf4926eeb459c72b2ac3bef1ee4cad7
      /// The colour's table last drawn (the module doc).
      color_table: Mutex<Option<ColorTable<P>>>,
      /// The ramps the tables of surfaces are drawn from, by pixel format, made at their first use.
-@@ -932,6 +934,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+@@ -932,6 +953,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
              color_functions: Kept::new(),
              color_pipelines: Mutex::default(),
              color_buffers: Mutex::default(),
@@ -281,7 +309,7 @@ index 3df57dc3c3b28438bc63a4d58fb058624dc1c36c..fdf4926eeb459c72b2ac3bef1ee4cad7
              color_table: Mutex::new(None),
              ramps: Mutex::default(),
              scanout_ramp: Kept::new(),
-@@ -971,6 +974,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+@@ -971,6 +993,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
          self.color_functions.forget();
          self.color_pipelines.lock().clear();
          *self.color_buffers.lock() = None;
@@ -289,7 +317,7 @@ index 3df57dc3c3b28438bc63a4d58fb058624dc1c36c..fdf4926eeb459c72b2ac3bef1ee4cad7
          *self.color_table.lock() = None;
          self.ramps.lock().clear();
          self.scanout_ramp.forget();
-@@ -1621,15 +1625,32 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+@@ -1621,15 +1644,33 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
                  return None;
              };
              let drawn = match &color {
@@ -303,7 +331,8 @@ index 3df57dc3c3b28438bc63a4d58fb058624dc1c36c..fdf4926eeb459c72b2ac3bef1ee4cad7
 -                    before_encode,
 -                ),
 +                Some((changes, color)) => {
-+                    if self.is_linear_srgb_matrix(*changes, color)
++                    if texel_aligned_1to1(frame, (texture.width(), texture.height()), place)
++                        && self.is_linear_srgb_matrix(*changes, color)
 +                        && let (Some(srgb_read), Some(srgb_target)) =
 +                            (view.srgb_of(&surface), texture.srgb_drawable_view())
 +                    {
@@ -331,7 +360,7 @@ index 3df57dc3c3b28438bc63a4d58fb058624dc1c36c..fdf4926eeb459c72b2ac3bef1ee4cad7
                  None => self.encode_converted(read, texture, place, recorded, before_encode),
              };
              if let Some(drawn) = drawn {
-@@ -1831,12 +1852,26 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+@@ -1831,12 +1872,26 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
          Some(made)
      }
  
@@ -359,7 +388,7 @@ index 3df57dc3c3b28438bc63a4d58fb058624dc1c36c..fdf4926eeb459c72b2ac3bef1ee4cad7
          {
              return Some(buffers.clone_refs());
          }
-@@ -1876,7 +1911,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+@@ -1876,7 +1931,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
                  table(RGFX_COLOR_POST_GAMMA)?,
              ],
          };
@@ -368,3 +397,67 @@ index 3df57dc3c3b28438bc63a4d58fb058624dc1c36c..fdf4926eeb459c72b2ac3bef1ee4cad7
          Some(made)
      }
  
+@@ -5854,4 +5909,63 @@ mod tests {
+             );
+         }
+     }
++
++    #[test]
++    fn hardware_srgb_shortcut_requires_texel_aligned_1to1_draw() {
++        let frame = (1170, 2544);
++        // Full-screen 1:1 draw.
++        let full = ImagePlace::from(PixelRect {
++            x: 0,
++            y: 0,
++            width: 1170,
++            height: 2544,
++        });
++        assert!(texel_aligned_1to1(frame, (1170, 2544), full));
++
++        // Integer-offset unscaled draw inside a larger drawable (letterboxed).
++        let offset = ImagePlace::from(PixelRect {
++            x: 40,
++            y: 20,
++            width: 1170,
++            height: 2544,
++        });
++        assert!(texel_aligned_1to1(frame, (1250, 2600), offset));
++
++        // Cropped by drawable edge (`cut`), still 1:1 texel spacing.
++        let cropped = ImagePlace {
++            region: PixelRect {
++                x: 0,
++                y: 0,
++                width: 1170,
++                height: 2532,
++            },
++            cut: (0, 12),
++        };
++        assert!(texel_aligned_1to1(frame, (1170, 2532), cropped));
++
++        // Scaled down or up: must fall back to the LUT path to preserve filter order.
++        let scaled_down = ImagePlace::from(PixelRect {
++            x: 0,
++            y: 0,
++            width: 585,
++            height: 1272,
++        });
++        assert!(!texel_aligned_1to1(frame, (585, 1272), scaled_down));
++        let scaled_up = ImagePlace::from(PixelRect {
++            x: 0,
++            y: 0,
++            width: 1200,
++            height: 2600,
++        });
++        assert!(!texel_aligned_1to1(frame, (1200, 2600), scaled_up));
++
++        // Region extending past drawable bounds gets clamped in `encode_colored` and scales.
++        let clamped = ImagePlace::from(PixelRect {
++            x: 100,
++            y: 0,
++            width: 1170,
++            height: 2544,
++        });
++        assert!(!texel_aligned_1to1(frame, (1170, 2544), clamped));
++    }
+ }

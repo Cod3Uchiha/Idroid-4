@@ -399,6 +399,46 @@ int main() {
     check(frames.on_glass(3, &timed, &stamp) == 33 && !stamp, "no transit sample for an uncertain match");
   }
 
+  // Colour-only (internal) redraws tracked explicitly so they cannot steal a subsequent swap's
+  // deadline or glass-time feedback even if their image queues after that swap is posted.
+  {
+    SwapImages images;
+    images.posted_internal(1, kStart + 0 * kUs);
+    posted(images, 50, 500);
+    // Kept redraw queues after swap 50 was posted, before swap 50 is drawn.
+    const Told kept_img = image(images, 700);
+    check(none(kept_img) && images.waiting() == 1,
+          "a kept redraw queued after the next guest swap is posted does not steal that swap");
+    drawn(images, 50, 1200);
+    check(its(image(images, 1250), 50) && images.waiting() == 0,
+          "and the guest swap keeps its own image, deadline and certainty");
+
+    // A kept redraw drawn normally before the next guest swap.
+    images.posted_internal(2, kStart + 16000 * kUs);
+    images.drawn_internal(2, kStart + 16600 * kUs);
+    check(none(image(images, 16650)) && images.waiting() == 0,
+          "a standalone kept redraw reports no swap and drains cleanly");
+    posted(images, 51, 32000);
+    drawn(images, 51, 32600);
+    check(its(image(images, 32650), 51) && images.waiting() == 0,
+          "and the swap after it is tracked normally");
+
+    // A refused kept redraw is removed and does not affect the next swap.
+    images.posted_internal(3, kStart + 48000 * kUs);
+    images.refused_internal(3);
+    posted(images, 52, 48500);
+    check(its(image(images, 49000), 52) && images.waiting() == 0,
+          "a refused kept redraw leaves no stale entry ahead of the next swap");
+
+    // A kept redraw whose image never arrives is pruned once a later swap is seen drawn.
+    images.posted_internal(4, kStart + 64000 * kUs);
+    images.drawn_internal(4, kStart + 64500 * kUs);
+    posted(images, 53, 65000);
+    drawn(images, 53, 65600);
+    check(its(image(images, 65650), 53) && images.waiting() == 0,
+          "a kept redraw that produced no image is ruled out once a later swap is drawn");
+  }
+
   printf("%s\n", failures ? "FAILED" : "done");
   return failures ? 1 : 0;
 }

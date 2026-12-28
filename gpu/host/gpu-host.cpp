@@ -576,7 +576,7 @@ class Host {
     {
       std::lock_guard<std::mutex> hold(present_lock_);
       device_ready_ = true;
-      sync_display_color_locked(/*allow_keep=*/false);
+      sync_display_color_locked(/*claim_now=*/false);
     }
     region_fd_ = find_region_file();
     if (region_fd_ < 0) {
@@ -4635,11 +4635,16 @@ class Host {
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0) {
       // A replacement connection may hide while an older swap waits on its producer.
-      std::lock_guard<std::mutex> hold(present_lock_);
+      std::unique_lock<std::mutex> hold(present_lock_);
+      // Finish any in-flight kept redraw before hiding so ikernel cannot release the held
+      // front surface while reims-vgpu is still sampling it.
+      copy_changed_.wait(hold, [&] { return !kept_in_flight_; });
       PresentStage stage(frame);
       stage.locked();
       hide_epoch_.fetch_add(1, std::memory_order_relaxed);
       display_out_->hide();
+      shown_held_ = false;
+      color_pending_keep_ = false;
       if (shown_surface_) stage.posted(post_present(0));
       return kIOReturnSuccess;
     }
@@ -4658,6 +4663,9 @@ class Host {
       if (clamped > 0) period_ns = static_cast<uint64_t>(clamped);
     }
     std::unique_lock<std::mutex> hold(present_lock_);
+    // Serialize behind any in-flight colour-only redraw so SwapImages ordering and held-surface
+    // lifetime stay exact before this swap is posted or replaces the previous front.
+    copy_changed_.wait(hold, [&] { return !kept_in_flight_; });
     PresentStage stage(frame);
     stage.locked();
     if (epoch != hide_epoch_.load(std::memory_order_relaxed) || surface == refused_surface_)
@@ -4680,6 +4688,7 @@ class Host {
     evict.swap(present_evictions_);
     if (state == CopyState::kRefused) {
       display_out_->forget_presented(swap);
+      shown_held_ = false;
       hold.unlock();
       if (!evict.empty()) enqueue_surface_releases(std::move(evict), /*allow_sync_fallback=*/false);
       return kIOReturnUnsupported;
@@ -4689,17 +4698,31 @@ class Host {
       // No image queued from now on is an earlier present's: the display tells the frames'
       // swaps by that.
       display_out_->note_drawn(swap);
-      *copied = 1;
+      // During an active display-colour transition window, return Held (*copied = 0) so ikernel
+      // retains the front surface's release signal until replaced; colour-only redraws may then
+      // resample it without violating gpu_link.h's early-release guarantee.
+      const bool hold_for_color =
+          color_hold_until_ns_ != 0 && static_cast<int64_t>(record_now_ns()) < color_hold_until_ns_;
+      if (hold_for_color) {
+        *copied = 0;
+        shown_held_ = true;
+      } else {
+        *copied = 1;
+        shown_held_ = false;
+      }
     } else {
+      shown_held_ = false;
       // Its picture may be drawn yet, after the next present is posted: the display then cannot
       // tell that frame from the next present's, and gives it no time.
       if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
         say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, drawn_ms,
             (unsigned long long)presents_not_drawn_.load());
     }
-    if (color_pending_keep_ && copies_.empty() && shown_surface_ != 0 && display_out_->showing()) {
+    if (color_pending_keep_ && shown_held_ && copies_.empty() && shown_surface_ != 0 && display_out_->showing()) {
       color_pending_keep_ = false;
-      post_present_kept();
+      present_kept_locked(hold);
+    } else if (!shown_held_) {
+      color_pending_keep_ = false;
     }
     hold.unlock();
     if (!evict.empty()) enqueue_surface_releases(std::move(evict), /*allow_sync_fallback=*/false);
@@ -4823,12 +4846,68 @@ class Host {
     return seqno;
   }
 
-  void sync_display_color_locked(bool allow_keep) {  // present_lock_ held
-    if (!device_ready_) return;
+  // Redraws the currently held front surface with the latest staged colour state. Only called
+  // when shown_held_ is true (ikernel has not released the surface), serialized with guest
+  // presents via kept_in_flight_, and tracked explicitly in DisplayOut's SwapImages.
+  void present_kept_locked(std::unique_lock<std::mutex>& hold) {  // present_lock_ held
+    if (!display_out_ || shown_surface_ == 0 || !display_out_->showing()) return;
+    if (kept_in_flight_) {
+      color_rekeep_ = true;
+      return;
+    }
+    if (!copies_.empty()) {
+      color_pending_keep_ = true;
+      return;
+    }
+    if (!shown_held_) return;
+    kept_in_flight_ = true;
+    for (;;) {
+      color_rekeep_ = false;
+      if (!shown_held_ || shown_surface_ == 0 || !display_out_->showing()) break;
+      const bool can_apply = (taken_ & RGFX_FEATURE_DISPLAY_COLOR) != 0 && display_out_->defers_color();
+      display_out_->set_color_applied(can_apply && color_have_);
+      const uint64_t token = ++kept_tokens_;
+      display_out_->note_kept_presented(token);
+      const uint64_t seqno = post_present_kept();
+      auto pending = copies_.emplace(seqno, CopyState::kPending).first;
+      copy_changed_.wait_for(hold, std::chrono::milliseconds(present_drawn_ms_),
+                             [&] { return pending->second != CopyState::kPending; });
+      const CopyState state = pending->second;
+      copies_.erase(pending);
+      if (state == CopyState::kRefused) {
+        display_out_->forget_kept_presented(token);
+        shown_held_ = false;
+        break;
+      }
+      if (state == CopyState::kDrawn) {
+        display_out_->note_kept_drawn(token);
+      } else {
+        shown_held_ = false;
+        break;
+      }
+      if (!color_rekeep_) break;
+      sync_display_color_locked(/*claim_now=*/false);
+    }
+    kept_in_flight_ = false;
+    copy_changed_.notify_all();
+  }
+
+  // Stages display colour changes in reims-vgpu. Returns true if any stage changed.
+  // Only advertises kDisplayColorApplied once a matrix has been received AND a frame carrying
+  // that colour state is being posted (`claim_now`), keeping the panel IDCX active otherwise.
+  bool sync_display_color_locked(bool claim_now) {  // present_lock_ held
+    if (!device_ready_) return false;
     const bool can_apply = (taken_ & RGFX_FEATURE_DISPLAY_COLOR) != 0 &&
                            display_out_ != nullptr && display_out_->defers_color();
-    if (display_out_) display_out_->set_color_applied(can_apply);
-    const bool want_active = can_apply && color_have_ && !is_neutral_matrix(color_matrix_);
+    const bool gpu_owns = can_apply && color_have_;
+    if (display_out_) {
+      if (!gpu_owns) {
+        display_out_->set_color_applied(false);
+      } else if (claim_now) {
+        display_out_->set_color_applied(true);
+      }
+    }
+    const bool want_active = gpu_owns && !is_neutral_matrix(color_matrix_);
     bool staged = false;
     if (!want_active) {
       if (color_pushed_active_) {
@@ -4858,31 +4937,28 @@ class Host {
       memcpy(color_pushed_matrix_, color_matrix_, sizeof color_matrix_);
       staged = true;
     }
-    if (!staged) return;
-    if (allow_keep && shown_surface_ != 0 && display_out_ && display_out_->showing()) {
-      if (copies_.empty()) {
-        color_pending_keep_ = false;
-        post_present_kept();
-      } else {
-        color_pending_keep_ = true;
-      }
-    }
+    return staged;
   }
 
   int32_t set_display_color(const float m[9]) {
     if (!display_out_ || !(taken_ & RGFX_FEATURE_DISPLAY_COLOR)) return kIOReturnUnsupported;
-    std::lock_guard<std::mutex> hold(present_lock_);
+    std::unique_lock<std::mutex> hold(present_lock_);
     memcpy(color_matrix_, m, sizeof color_matrix_);
     color_have_ = true;
-    sync_display_color_locked(/*allow_keep=*/true);
+    const bool staged = sync_display_color_locked(/*claim_now=*/false);
+    if (staged) {
+      color_hold_until_ns_ = static_cast<int64_t>(record_now_ns()) + kColorHoldWindowNs;
+      present_kept_locked(hold);
+    }
     return kIOReturnSuccess;
   }
 
   void on_display_showing(bool showing, bool defers_color) {
     (void)defers_color;
     warm_.on_visibility(showing);
+    // Called on the display-link thread: never wait for a window draw here.
     std::lock_guard<std::mutex> hold(present_lock_);
-    sync_display_color_locked(/*allow_keep=*/true);
+    sync_display_color_locked(/*claim_now=*/false);
   }
 
   // `signal`, where given, goes after the generation's place, and says so where the surface is
@@ -4890,7 +4966,10 @@ class Host {
   // cache that holds none yet.
   uint64_t post_present(uint32_t surface, const RgfxPresentSurfaceWait* signal = nullptr) {  // present_lock_ held
     if (surface) {
-      sync_display_color_locked(/*allow_keep=*/false);
+      sync_display_color_locked(/*claim_now=*/true);
+      color_pending_keep_ = false;
+    } else {
+      shown_held_ = false;
       color_pending_keep_ = false;
     }
     struct {
@@ -4944,10 +5023,17 @@ class Host {
     if (it == presents_.end()) return false;
     if (status == RGFX_STATUS_OK) {
       refused_surface_ = 0;
+      if (it->second == 0) {
+        if (auto pending = copies_.find(seqno);
+            pending != copies_.end() && pending->second == CopyState::kPending) {
+          pending->second = CopyState::kDrawn;
+          copy_changed_.notify_all();
+        }
+      }
     } else {
       // A refused replacement leaves the previous surface on the display.
       if (seqno == shown_seqno_) shown_block_ = 0;
-      refused_surface_ = it->second;
+      if (it->second != 0) refused_surface_ = it->second;
       if (auto pending = copies_.find(seqno); pending != copies_.end()) {
         pending->second = CopyState::kRefused;
         copy_changed_.notify_all();
@@ -5303,11 +5389,17 @@ class Host {
   uint64_t shown_seqno_ = 0;
   uint64_t shown_block_ = 0;    // its in-place block's offset, 0 if unknown
   uint32_t presents_refused_ = 0;
+  static constexpr int64_t kColorHoldWindowNs = 2000000000LL;  // 2 s: covers True Tone / Night Shift ramps
   bool device_ready_ = false;
+  bool shown_held_ = false;
+  bool kept_in_flight_ = false;
   bool color_have_ = false;
   bool color_pushed_active_ = false;
   bool color_luts_loaded_ = false;
   bool color_pending_keep_ = false;
+  bool color_rekeep_ = false;
+  int64_t color_hold_until_ns_ = 0;
+  uint64_t kept_tokens_ = 0;
   uint32_t color_tx_id_ = 0;
   float color_matrix_[9] = {};
   float color_pushed_matrix_[9] = {};

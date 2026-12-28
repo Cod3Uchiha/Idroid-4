@@ -159,6 +159,24 @@ class DisplayOut {
     if (swap) presents_.drawn(swap, mono_ns());
   }
 
+  // Internal (colour-only) redraw tracking: registered in SwapImages so a kept redraw cannot be
+  // misattributed to a subsequent guest swap.
+  void note_kept_presented(uint64_t token) {
+    std::lock_guard<std::mutex> hold(lock_);
+    ++presented_;
+    presents_.posted_internal(token, mono_ns());
+  }
+
+  void forget_kept_presented(uint64_t token) {
+    std::lock_guard<std::mutex> hold(lock_);
+    presents_.refused_internal(token);
+  }
+
+  void note_kept_drawn(uint64_t token) {
+    std::lock_guard<std::mutex> hold(lock_);
+    presents_.drawn_internal(token, mono_ns());
+  }
+
   // A swap whose frame the screen has shown: when the panel lit it (CLOCK_MONOTONIC nanoseconds;
   // 0 where the app that shows it does not tell) and how long before that the screen's
   // compositor took it (0: not known).
