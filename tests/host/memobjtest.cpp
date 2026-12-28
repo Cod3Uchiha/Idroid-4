@@ -1581,6 +1581,15 @@ int main() {
       fatal("mmap cow_ro vm_copy buffers failed");
     memset(reinterpret_cast<void*>(src), 0x42, len);
     check(memobj::vm_copy(src, len, dst1) == 0, "first CoW vm_copy succeeds");
+    {
+      // A pool page that is writable already is worth another try, but no mapping changed.
+      gpu::g_prepare_write_hook = [](uint64_t, uint64_t) { return true; };
+      const uint64_t gen = memobj::g_maps_gen.load(std::memory_order_acquire);
+      check(memobj::prepare_write(dst2, len), "a writable pool page is worth another try");
+      check(memobj::g_maps_gen.load(std::memory_order_acquire) == gen,
+            "a writable pool page keeps the maps snapshots");
+      gpu::g_prepare_write_hook = nullptr;
+    }
     uint64_t entry_size = len, first_id = 0;
     uint32_t first_port = 0;
     if (memobj::make_entry(&entry_size, dst1, PROT_READ | 0x200000u, 0, &first_port) ||
