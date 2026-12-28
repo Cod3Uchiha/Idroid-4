@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <thread>
 
@@ -85,7 +86,7 @@ static bool wait_for(const std::atomic<bool>& flag, int seconds) {
   return true;
 }
 
-static std::atomic<bool> closing, forking, forked, closed;
+static std::atomic<bool> closing, forking, forked, reaped, closed;
 
 // The watcher closes the descriptor: it holds the file ports' lock and is about to take Wi-Fi's.
 extern "C" void __real__ZN6idroid4wifi12on_fd_closedEi(int fd);
@@ -103,9 +104,15 @@ extern "C" void __wrap__ZN6idroid8fileport11before_forkEv() {
   __real__ZN6idroid8fileport11before_forkEv();
 }
 
-static void take_both_locks() {
-  fileport::is_internal_fd(fileport::kPrivate);
-  wifi::is_internal_fd(fileport::kPrivate);
+// Takes the locks on another thread, which waits for ever if the fork left one held. INT_MAX is
+// nobody's descriptor: is_internal_fd answers for fileport's own endpoints without a lock.
+static void check_locks_free(const char* fileport_held, const char* wifi_held) {
+  static std::atomic<bool> fileport_free, wifi_free;
+  fileport_free = wifi_free = false;
+  std::thread([] { fileport::is_internal_fd(INT_MAX); fileport_free = true; }).detach();
+  std::thread([] { wifi::is_internal_fd(INT_MAX); wifi_free = true; }).detach();
+  if (!wait_for(fileport_free, 5)) fail(fileport_held);
+  if (!wait_for(wifi_free, 5)) fail(wifi_held);
 }
 
 static void reap(pid_t child, const char* why) {
@@ -115,6 +122,17 @@ static void reap(pid_t child, const char* why) {
 
 int main() {
   alarm(60);
+  // As main.cpp does: file ports use descriptors from kPrivate up, and their queue some from 2048
+  // up, while a shell often allows only 1024.
+  rlimit was, now;
+  constexpr rlim_t kNeeded = 2048 + 16;
+  if (!fileport::raise_open_files(was, now)) fail("cannot read the open-file limit");
+  if (now.rlim_cur < kNeeded) {
+    printf("FAILED: this test needs %llu open files, the limit is %llu (hard limit %llu)\n",
+           static_cast<unsigned long long>(kNeeded), static_cast<unsigned long long>(now.rlim_cur),
+           static_cast<unsigned long long>(now.rlim_max));
+    return 1;
+  }
   log_init();
   shm::init();
   proc::init_first(1);
@@ -139,18 +157,22 @@ int main() {
     const pid_t child = proc::fork_guest();
     if (!child) {
       alarm(10);
-      take_both_locks();
+      check_locks_free("the forked child has the file ports' lock held",
+                       "the forked child has Wi-Fi's lock held");
       _exit(0);
     }
-    reap(child, "the forked child cannot take the locks");
     forked = true;
+    reap(child, "the forked child");
+    reaped = true;
   }).detach();
   if (!wait_for(forked, 10)) fail("fork and the closing of a file port wait for each other");
   if (!wait_for(closed, 10)) fail("the descriptor was not closed");
+  if (!wait_for(reaped, 20)) fail("the forked child did not end");
   puts("ok fork while a file port's descriptor is closed");
 
   if (proc::fork_guest(2) != -1 || errno != ENOMEM) fail("a fork without memory has to fail");
-  take_both_locks();
+  check_locks_free("a refused fork leaves the file ports' lock held",
+                   "a refused fork leaves Wi-Fi's lock held");
   puts("ok a refused fork gives the locks back");
   puts("done");
   fflush(stdout);
