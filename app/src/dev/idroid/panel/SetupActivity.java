@@ -947,7 +947,11 @@ public final class SetupActivity extends Activity {
                 if (s.speed > 0) detail = getString(R.string.firmware_speed, Setup.bytes((long) s.speed),
                         Setup.duration(this, (long) ((FirmwareDownload.total(this) - done) / s.speed)));
                 break;
-            case WAITING: detail = getString(R.string.firmware_waiting, s.retryIn); color = AMBER; break;
+            case WAITING:
+                detail = s.metered ? getString(R.string.firmware_waiting_wifi)
+                        : getString(R.string.firmware_waiting, s.retryIn);
+                color = AMBER;
+                break;
             case VERIFYING: detail = getString(R.string.firmware_verifying); break;
             case PAUSED: detail = getString(R.string.firmware_paused); break;
             case FAILED:
