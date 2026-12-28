@@ -191,19 +191,39 @@ static bool headphones_object(AudioObjectID object) {
 static _Atomic float gHeadphonesDB = kHeadphonesMinDB;
 static atomic_bool gHeadphonesRunning;  // iOS plays to them
 // iOS lowers a device to here, and what is below that in the samples. The driver takes the
-// second part back with a gain, so that all of the volume is the Android device's. Android gets
-// a higher level only when nothing with more gain than that allows is left to play.
+// second part back with a gain, so that all of the volume is the Android device's.
+//
+// Between a rise in iOS and the look that lowers the gain for it, the sound has too much of both.
+// Until that is played, Android's level stays below iOS's by as much, less 3 dB. So it follows a
+// slider that is dragged closely, and does not get louder than asked for by more than that.
 #define kHeadphonesFloorDB (-30.0f)
 #define kHeadphonesDrainSeconds 0.5  // the app's buffer and that of Bluetooth
+#define kHeadphonesOverDB 3.0f
 static _Atomic float gHeadphonesGain = 1;
-static _Atomic UInt64 gHeadphonesLowered;  // when the gain last fell
+static pthread_mutex_t gHeadphonesLock = PTHREAD_MUTEX_INITIALIZER;  // of the two below
+static float gHeadphonesOver;       // the most that is too loud and not yet played, in decibels
+static UInt64 gHeadphonesLowered;  // when that was last so
 
 static bool time_passed(UInt64 since, double seconds) {
   return !since || mach_absolute_time() - since > (UInt64)(seconds * kSampleRate * gHostTicksPerFrame);
 }
 
 static void headphones_set_gain(float gain) {
-  if (atomic_exchange(&gHeadphonesGain, gain) > gain) atomic_store(&gHeadphonesLowered, mach_absolute_time());
+  pthread_mutex_lock(&gHeadphonesLock);
+  const float over = 20 * log10f(atomic_exchange(&gHeadphonesGain, gain) / gain) - kHeadphonesOverDB;
+  if (over > 0) {
+    if (over > gHeadphonesOver || time_passed(gHeadphonesLowered, kHeadphonesDrainSeconds)) gHeadphonesOver = over;
+    gHeadphonesLowered = mach_absolute_time();
+  }
+  pthread_mutex_unlock(&gHeadphonesLock);
+}
+
+// What Android can have now of a level that iOS has.
+static float headphones_allowed(float db) {
+  pthread_mutex_lock(&gHeadphonesLock);
+  if (!time_passed(gHeadphonesLowered, kHeadphonesDrainSeconds)) db -= gHeadphonesOver;
+  pthread_mutex_unlock(&gHeadphonesLock);
+  return db;
 }
 static float headphones_scalar(float db) { return 1 - db / kHeadphonesMinDB; }
 static float headphones_db(float scalar) { return (1 - scalar) * kHeadphonesMinDB; }
@@ -454,6 +474,12 @@ static void headphones_report(float db) {
   write(gVolumeDev, r, sizeof r);
 }
 
+// Down at once, up as far as it is allowed now.
+static void headphones_follow_to(float db) {
+  const float told = atomic_load(&gHeadphonesTold), allowed = headphones_allowed(db);
+  if (db < told || allowed > told) headphones_report(db < told ? db : allowed);
+}
+
 // iOS's volume for headphones and the decibels it plays them at. Measured. Headphones.java has
 // the same.
 static const float kLevels[3][2] = {{0, -76}, {0.5f, -30.4f}, {1, 0}};
@@ -510,25 +536,26 @@ static void headphones_level(void) {
 }
 
 // iOS says nothing if only the samples get quieter, so that is looked for here. The gain is what
-// iOS took off as of the last look. True if the next one is to be soon.
-static bool headphones_follow(void) {
-  if (!gHeadphonesGiven || gHeadphonesWait || !time_passed(gHeadphonesGiven, 0.5)) return false;
+// iOS took off as of the last look. Returns the milliseconds until the next one.
+static int headphones_follow(void) {
+  if (!gHeadphonesGiven || gHeadphonesWait || !time_passed(gHeadphonesGiven, 0.5)) return 500;
   float volume = -1;
   if (!headphones_active() ||
       !((BOOL(*)(id, SEL, float*, id))objc_msgSend)(gAVController, sel_registerName("getVolume:forCategory:"),
                                                     &volume, (id)CFSTR("Audio/Video")) ||
       !(volume >= 0)) {
     headphones_set_gain(1);
-    return false;
+    return 500;
   }
   const float device = atomic_load(&gHeadphonesDB), all = headphones_curve(volume, 0);
   const bool low = all < kHeadphonesFloorDB;
-  if (low && device > kHeadphonesFloorDB) return false;  // the volume of a call or a ringtone
+  if (low && device > kHeadphonesFloorDB) return 500;  // the volume of a call or a ringtone
   headphones_set_gain(low ? powf(10, (kHeadphonesFloorDB - all) / 20) : 1);
-  const float db = low ? all : device, change = db - atomic_load(&gHeadphonesTold);
-  if (fabsf(change) < 0.3f) return low && atomic_load(&gHeadphonesRunning);
-  if (change < 0 || time_passed(atomic_load(&gHeadphonesLowered), kHeadphonesDrainSeconds)) headphones_report(db);
-  return true;
+  const float db = low ? all : device;
+  if (fabsf(db - atomic_load(&gHeadphonesTold)) < 0.3f)
+    return !atomic_load(&gHeadphonesRunning) ? 500 : low ? 50 : 100;
+  headphones_follow_to(db);
+  return 25;
 }
 
 // Half a second's pace: the HUD and the players change it, no notification comes to a HAL
@@ -538,11 +565,11 @@ static void* volume_reader(void* arg) {
   while (true) {
     haptic_retry();
     headphones_level();
-    const bool follow = headphones_follow();
+    const int next = headphones_follow();
     mic_sync(true);
     if (gVolumeDev >= 0) {
       struct pollfd p = {gVolumeDev, POLLIN, 0};
-      int ready = poll(&p, 1, follow ? 100 : 500);  // half a second's pace for the preference too
+      int ready = poll(&p, 1, next);  // half a second's pace for the preference too
       if (ready < 0) {
         if (errno == EINTR) continue;
         break;
@@ -1117,9 +1144,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       atomic_store(&gHeadphonesDB, db);
       if (db > kHeadphonesFloorDB) {  // or headphones_follow has the rest of it
         headphones_set_gain(1);
-        if (db < atomic_load(&gHeadphonesTold) ||
-            time_passed(atomic_load(&gHeadphonesLowered), kHeadphonesDrainSeconds))
-          headphones_report(db);
+        headphones_follow_to(db);
       }
       static const AudioObjectPropertyAddress changed[2] = {
           {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
