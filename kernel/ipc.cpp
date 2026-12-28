@@ -4637,9 +4637,9 @@ int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t c
   return 0;
 }
 
-int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint32_t count) {
-  IpcHold h;
-  Entry* e = entry(name);
+namespace {
+int set_attributes_in(int t, uint32_t name, int32_t flavor, const int32_t* info, uint32_t count) {
+  Entry* e = entry_in(t, name);
   if (!e) return 15;       // KERN_INVALID_NAME
   if (!e->recv) return 17;  // KERN_INVALID_RIGHT
   if (flavor == 1 /*MACH_PORT_LIMITS_INFO*/) {
@@ -4652,6 +4652,19 @@ int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint
     if (ql > prev && p.count < ql) on_queue_space(e->port);
   }
   return 0;
+}
+}  // namespace
+
+int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint32_t count) {
+  IpcHold h;
+  return set_attributes_in(g_task, name, flavor, info, count);
+}
+
+int port_set_attributes_task(int task, int32_t expected_pid, uint32_t name, int32_t flavor,
+                             const int32_t* info, uint32_t count) {
+  IpcHold h;
+  if (!task_matches(task, expected_pid)) return 16;  // KERN_INVALID_TASK
+  return set_attributes_in(task, name, flavor, info, count);
 }
 
 // XNU osfmk/ipc/mach_port.c mach_port_peek and ipc_mqueue_peek_locked: the message at

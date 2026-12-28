@@ -2133,13 +2133,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(16 /*KERN_INVALID_TASK*/);
         return 0;
       }
-      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
-        n = r.simple(KERN_INVALID_ARGUMENT);
-        return 0;
-      }
       int32_t info[10] = {};
       if (cnt) memcpy(info, rq.data + 12, 4 * cnt);
-      n = r.simple(ipc::port_set_attributes(arg<uint32_t>(rq, 0), arg<int32_t>(rq, 4), info, cnt));
+      const int target = static_cast<int>(rq.kobj_data);
+      n = r.simple(target == ipc::current_task()
+                       ? ipc::port_set_attributes(arg<uint32_t>(rq, 0), arg<int32_t>(rq, 4), info, cnt)
+                       : ipc::port_set_attributes_task(target, rq.kobj_pid, arg<uint32_t>(rq, 0),
+                                                       arg<int32_t>(rq, 4), info, cnt));
       return 0;
     }
     case gen::MIG_host_request_notification:  // calendar changes: never sent here

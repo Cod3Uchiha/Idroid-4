@@ -229,6 +229,11 @@ int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint
   set_attr_val = (info && count > 0) ? info[0] : -1;
   return set_attr_rc;
 }
+int set_attr_task = -1;
+int port_set_attributes_task(int task, int32_t, uint32_t name, int32_t flavor, const int32_t* info, uint32_t count) {
+  set_attr_task = task;
+  return port_set_attributes(name, flavor, info, count);
+}
 static int extract_calls = 0;
 static int extract_task = -1;
 static int32_t extract_pid = -1;
@@ -2063,8 +2068,9 @@ int main() {
               ret == -304 && ipc::set_attr_calls == before,
           "mach_port_set_attributes rejects truncated payload with MIG_BAD_ARGUMENTS");
     check(call_set_attr(mig::Kobj::kTask, 2, 0, 0x1903, 1, 1, 1, 24, &rsize, &rid, &ret) &&
-              ret == 4 && ipc::set_attr_calls == before,
-          "mach_port_set_attributes rejects remote task with KERN_INVALID_ARGUMENT");
+              ret == 18 && ipc::set_attr_calls == before + 1 && ipc::set_attr_task == 2,
+          "mach_port_set_attributes goes to the task it names");
+    before = ipc::set_attr_calls;
     check(call_set_attr(mig::Kobj::kHost, 0, 0, 0x1903, 1, 1, 1, 24, &rsize, &rid, &ret) &&
               ret == 16 && ipc::set_attr_calls == before,
           "mach_port_set_attributes rejects non-task kobject with KERN_INVALID_TASK");
