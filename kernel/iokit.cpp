@@ -2096,12 +2096,25 @@ const Value& node_properties(int node, Value& snapshot, const uint32_t* generati
     set_prop(snapshot, "FullName", name);
     return snapshot;
   }
+  // The app can learn this device's Bluetooth address while iOS runs (kernel/bluetooth.h).
+  const char* const own = props.get("mac-address-bluetooth0") ? "mac-address-bluetooth0"
+      : g_nodes[node].name.find("bluetooth") != std::string::npos && props.get("local-mac-address")
+          ? "local-mac-address" : nullptr;
+  uint8_t address[6];
+  const bool learned = own && bluetooth::host_address(address);
+  if (learned) {
+    snapshot = props;
+    Value v;
+    v.t = Value::kData;
+    v.s.assign(reinterpret_cast<const char*>(address), sizeof address);
+    set_prop(snapshot, own, std::move(v));
+  }
   // iOS 27.2.1 (24B156), AppleMobileFileIntegrity's AMFIGetSecurityBootMode
   // and AMFIGetSecurityBootModeArmed read this property from chosen (a
   // native u32) and options (decimal bytes), respectively.
   if (g_nodes[node].name == "chosen") {
     if (const uint32_t mode = amfi::active_boot_mode(); mode != 0) {
-      snapshot = props;
+      if (!learned) snapshot = props;
       Value v;
       v.t = Value::kData;
       v.s.resize(4);
@@ -2124,6 +2137,7 @@ const Value& node_properties(int node, Value& snapshot, const uint32_t* generati
       }
     }
   }
+  if (learned) return snapshot;
   uint32_t rate_us = 0;
   const bool has_rate = motion_sensor_rate_override(node, &rate_us);
   const bool is_fastpath = motion_sensor_is_fastpath(node);

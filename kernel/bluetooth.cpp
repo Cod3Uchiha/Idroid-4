@@ -17,7 +17,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <iterator>
 #include <mutex>
 #include <utility>
@@ -35,23 +34,6 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr auto never = Clock::time_point::max();
-
-// The Android device's own address, once the app has learned it. An Apple
-// headset signs the address of the phone it is connected to, and iOS compares
-// that with its controller's. Six bytes beside the socket, in reading order.
-bool host_address(uint8_t* address) {
-  const char* name = socket_path ? strrchr(socket_path, '/') : nullptr;
-  if (!name) return false;
-  char path[sizeof(sockaddr_un::sun_path) + 32];
-  snprintf(path, sizeof path, "%.*s/bluetooth-address", int(name - socket_path), socket_path);
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  uint8_t bytes[7];
-  bool complete = read(fd, bytes, sizeof bytes) == 6;
-  close(fd);
-  if (complete) std::reverse_copy(bytes, bytes + 6, address);
-  return complete;
-}
 
 struct Controller {
   uint8_t address[6] = {2, 0, 0, 0x7a, 0xd2, 2};  // fwprep registry, HCI byte order
@@ -167,7 +149,7 @@ struct Controller {
         }
         break;
       case 0x1009:
-        host_address(address);
+        if (uint8_t own[6]; host_address(own)) std::reverse_copy(own, own + 6, address);
         read(address, sizeof address);
         break;
       case 0x0c01:

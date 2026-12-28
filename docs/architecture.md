@@ -702,8 +702,9 @@ After pairing, iOS can have the headset sign a challenge that ends in the
 address of the phone. The headset is connected to the Android device, so it
 signs that one's. Android does not tell an app its own address, but the headset
 lists the phones it is connected to. When that is a single one, the panel keeps
-its address in `files/bluetooth-address`, and the virtual controller reports it
-to iOS from its next start on.
+its address in `files/bluetooth-address`. iOS compares the signature with the
+address in its device tree, where the kernel answers with the learned one. The
+virtual controller reports the same address from its next start on.
 
 #### Wireless iAP2 over Bluetooth
 

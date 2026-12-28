@@ -37,7 +37,7 @@ import java.util.concurrent.TimeUnit;
  * answers, changes or logs a message. Only the first is sent again, on a
  * new channel, when the headset stays silent. The headset's proof covers the
  * address of this phone, which Android does not tell an app. The headset
- * does, and iOS's controller gets it the next time it starts.
+ * does, and the kernel gives it to iOS (bluetooth.h).
  */
 final class BluetoothHeadset implements BluetoothSink.Headset {
     private static final ParcelUuid SERVICE =
@@ -56,7 +56,7 @@ final class BluetoothHeadset implements BluetoothSink.Headset {
     // The phones the headset is connected to: their number at 8, then the
     // address of each and two bytes about it.
     private static final byte[] PHONES = {4, 0, 4, 0, 0x2e, 0};
-    private static final String ADDRESS = "bluetooth-address"; // kernel/bluetooth.cpp reads it
+    private static final String ADDRESS = "bluetooth-address"; // kernel/bluetooth.h reads it
 
     // A headset keeps its identity. Look it up once per run of the app.
     private static BluetoothDevice known;
