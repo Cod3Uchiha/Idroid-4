@@ -79,7 +79,7 @@ final class BluetoothLink {
     }
 
     static BluetoothLink open(Activity c, Runnable powerOn, Runnable reconcile, BluetoothPairing pairing) {
-        if (!supported(c) || !Device.current(c).iPhone()) return null;
+        if (!supported(c) || Device.current(c) != Device.PHONE) return null;
         try {
             return new BluetoothLink(c, powerOn, reconcile, pairing);
         } catch (ErrnoException | IOException | RuntimeException e) {

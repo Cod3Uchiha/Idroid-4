@@ -267,7 +267,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     }
 
     private boolean current() {
-        return Kernel.generation() == boot && Device.current(activity).iPhone()
+        return Kernel.generation() == boot && Device.current(activity) == Device.PHONE
                 && !activity.isFinishing() && !activity.isDestroyed() && !activity.isInPictureInPictureMode();
     }
 
