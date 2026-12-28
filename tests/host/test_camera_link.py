@@ -57,6 +57,7 @@ STUBS = {
     "dev.idroid.panel.R": """
         public static class string {
             public static final int camera_permission_off = 1;
+            public static final int camera_lost = 2;
         }
     """,
     "android.content.SharedPreferences": """
@@ -532,6 +533,8 @@ STUBS = {
         static void cameraTorchSet(CameraTorch t, boolean on) {}
         static void cameraClosed(CameraTorch t) {}
         static boolean isCurrentCameraRequest(CameraTorch t, boolean on) { return false; }
+        static long currentCameraTorchRequest(CameraTorch t, boolean on) { return 0; }
+        static void cameraTorchFailed(CameraTorch t, long request) {}
     """,
     "dev.idroid.panel.VideoEncoderLink": """
         static final int MODE_CAMERA_AVC = 8, MODE_SCREEN_HEVC = 9, MODE_CARPLAY_AVC = 11;
