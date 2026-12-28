@@ -57,6 +57,7 @@ final class TorchLink {
     private int maxStrength;
     private byte[] lastStatus;
     private boolean fresh;
+    private boolean noTorchLogged;  // the request was dropped for want of a camera, and said so
     private CameraTorch cameraTorch;
     private LocalSocket socket;
     private int pokeGen;
@@ -281,6 +282,7 @@ final class TorchLink {
                 Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
                 if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
                     cameraId = id;
+                    noTorchLogged = false;
                     maxStrength = max;
                     return;
                 }
@@ -293,6 +295,7 @@ final class TorchLink {
             Log.w(TAG, "cannot query camera flash", e);
         }
         cameraId = fallbackId;
+        noTorchLogged = false;
         maxStrength = fallbackMax;
     }
 
@@ -374,6 +377,14 @@ final class TorchLink {
                 return;
             }
             if (cm == null || cameraId == null) {
+                // The one place a request ends without a word: a phone whose camera list reports no
+                // flash looks the same as one that refuses the torch. Say it once, and again only
+                // after a probe finds a camera.
+                if (!noTorchLogged) {
+                    noTorchLogged = true;
+                    Log.w(TAG, "cannot set torch mode: " + (cm == null
+                            ? "no CameraManager" : "no camera reports a flash"));
+                }
                 publishStatus();
                 return;
             }
