@@ -227,6 +227,7 @@ jobs:
             app/src/dev/idroid/panel/BluetoothDiscovery.java tests/android/BluetoothDiscoveryTest.java \
             app/src/dev/idroid/panel/BluetoothAttributes.java tests/android/BluetoothAttributesTest.java \
             app/src/dev/idroid/panel/BluetoothSbc.java app/src/dev/idroid/panel/BluetoothPeaks.java app/src/dev/idroid/panel/BluetoothSink.java \
+            app/src/dev/idroid/panel/BluetoothLatm.java \
             app/src/dev/idroid/panel/BluetoothVolume.java \
             app/src/dev/idroid/panel/BluetoothFocus.java tests/android/BluetoothFocusTest.java \
             app/src/dev/idroid/panel/BluetoothRfcomm.java app/src/dev/idroid/panel/BluetoothRfcommClient.java app/src/dev/idroid/panel/BluetoothPace.java \

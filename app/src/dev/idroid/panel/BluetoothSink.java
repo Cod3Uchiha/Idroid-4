@@ -7,7 +7,7 @@ import java.util.Arrays;
 
 /**
  * One guest-facing A2DP sink with an optional iAP2 accessory. Basic
- * L2CAP and SDP (Core Vol 3 A/B), single-packet AVDTP and SBC (A2DP §4.3).
+ * L2CAP and SDP (Core Vol 3 A/B), single-packet AVDTP, SBC and AAC (A2DP §4.3, §4.5).
  * No HCI, service queries or compressed media are forwarded to the radio.
  * An Apple headset's control messages pass through unchanged, see Headset.
  */
@@ -16,6 +16,9 @@ final class BluetoothSink {
         void send(byte[] pdu) throws IOException;
         void play(int rate, short[] samples, int count) throws IOException;
         void pause();
+        // The guest's SBC overflows in bass that Spatial Audio makes louder than full scale, AAC does not.
+        default boolean aac() { return false; }
+        default void playAac(int rate, byte[] frame) throws IOException { throw new IOException(); }
         // Null leaves the volume to the guest, which then scales the samples.
         default BluetoothVolume.Level level() { return null; }
     }
@@ -43,14 +46,14 @@ final class BluetoothSink {
     static final int HEADSET_PSM = 0x1001;
     private static final int SDP = 0x40, SIGNAL = 0x41, MEDIA = 0x42, RFCOMM = 0x43, SDP_CLIENT = 0x44,
             HEADSET = 0x45, VOLUME = 0x46;
-    private static final int SEID = 1 << 2;
+    private static final int SBC = 1 << 2, AAC = 2 << 2; // stream endpoints
     private final Output output;
     private final Channel[] channels;
     private final BluetoothRfcomm rfcomm;
     private final Headset headset;
     private final BluetoothVolume volume;
     private final byte[][] identity;
-    private final boolean audio;
+    private final boolean audio, aac;
     private BluetoothRfcommClient client;
     private boolean reconnectCarPlay;
     private int guestPsm; // the guest's own control service, while this end connects to it
@@ -58,10 +61,12 @@ final class BluetoothSink {
     private boolean headsetWanted, headsetGone;
     private int serverChannel;
     private int identifier;
+    private int endpoint; // the one the guest configured
     private byte[] configuration;
     private boolean opened, streaming;
     private int rate;
     private BluetoothSbc decoder;
+    private BluetoothLatm latm;
     private BluetoothPeaks peaks;
     private final float[] decoded = new float[15 * 256];
     private final short[] pcm = new short[15 * 256];
@@ -81,6 +86,7 @@ final class BluetoothSink {
     private BluetoothSink(Output output, BluetoothRfcomm.Factory accessory, boolean audio, Headset headset) {
         this.output = output;
         this.audio = audio;
+        aac = audio && output.aac();
         this.headset = headset;
         BluetoothVolume.Level level = audio ? output.level() : null;
         volume = level == null ? null : new BluetoothVolume(level);
@@ -735,35 +741,53 @@ final class BluetoothSink {
         output.pause();
         configuration = null;
         decoder = null;
+        latm = null;
         streaming = opened = false;
     }
 
-    private static final byte[] CAPABILITIES = bytes(1,0, 7,6,0,0, 0x33,0x15,2,53);
+    private static final byte[] SBC_CAPABILITIES = bytes(1,0, 7,6,0,0, 0x33,0x15,2,53);
+    // MPEG-2 or MPEG-4 AAC LC at 44.1 or 48 kHz, stereo, up to 256 kbit/s, which fits MTU.
+    private static final byte[] AAC_CAPABILITIES = bytes(1,0, 7,8,0,2, 0xc0,1,0x84, 0x83,0xe8,0);
+
+    // Set Configuration: media transport and one codec, as offered.
+    private static boolean valid(byte[] p) {
+        if (p.length < 10 || (p[3] & 3) != 0 || (p[3] & 255) < 4 || (p[3] & 255) >= 252
+                || p[4] != 1 || p[5] != 0 || p[6] != 7 || p[7] != p.length - 8 || p[8] != 0) return false;
+        if (p[2] == AAC)
+            return p.length == 16 && p[9] == 2 && ((p[10] & 255) == 0x80 || p[10] == 0x40)
+                    && ((p[11] == 1 && p[12] == 4) || (p[11] == 0 && (p[12] & 255) == 0x84));
+        return p.length == 14 && p[9] == 0
+                && (p[10] == 0x21 || p[10] == 0x22 || p[10] == 0x11 || p[10] == 0x12)
+                && p[11] == 0x15 && p[12] >= 2 && p[13] >= p[12] && p[13] <= 53;
+    }
 
     private byte[] avdtp(byte[] p) throws IOException {
         require(p.length >= 2 && (p[0] & 15) == 0 && (p[1] & 0xc0) == 0);
         int op = p[1];
         byte[] accept = bytes(p[0] | 2, op);
-        if (op == 1 && p.length == 2) // Discover a single audio sink.
-            return append(accept, bytes(SEID | (configuration == null ? 0 : 2), 8));
-        if (p.length < 3 || p[2] != SEID) return bytes(p[0] | 3, op, 0x12);
-        if ((op == 2 || op == 12) && p.length == 3) return append(accept, CAPABILITIES);
+        if (op == 1 && p.length == 2) { // Discover the audio sinks, only one of which plays.
+            int used = configuration == null ? 0 : 2;
+            return append(accept, aac ? bytes(AAC | used, 8, SBC | used, 8) : bytes(SBC | used, 8));
+        }
+        if (p.length < 3 || (p[2] != SBC && !(aac && p[2] == AAC))) return bytes(p[0] | 3, op, 0x12);
+        if ((op == 2 || op == 12) && p.length == 3)
+            return append(accept, p[2] == AAC ? AAC_CAPABILITIES : SBC_CAPABILITIES);
+        if (configuration != null && p[2] != endpoint) return bytes(p[0] | 3, op, 0x12);
         if (op == 3 && configuration == null) {
-            // Set Configuration: media transport and one SBC codec.
-            if (p.length != 14 || (p[3] & 3) != 0 || (p[3] & 255) < 4 || (p[3] & 255) >= 252
-                    || p[4] != 1 || p[5] != 0 || p[6] != 7 || p[7] != 6 || p[8] != 0 || p[9] != 0
-                    || (p[10] != 0x21 && p[10] != 0x22 && p[10] != 0x11 && p[10] != 0x12)
-                    || p[11] != 0x15 || p[12] < 2 || p[13] < p[12] || p[13] > 53)
-                return bytes(p[0] | 3, op, 7, 0x29);
+            if (!valid(p)) return bytes(p[0] | 3, op, 7, 0x29);
+            endpoint = p[2];
             configuration = Arrays.copyOfRange(p, 4, p.length);
-            rate = (p[10] & 0x20) != 0 ? 44100 : 48000;
+            rate = endpoint == AAC ? (p[11] == 1 ? 44100 : 48000) : (p[10] & 0x20) != 0 ? 44100 : 48000;
         } else if (op == 4 && configuration != null && p.length == 3) {
             return append(accept, configuration);
         } else if (op == 6 && configuration != null && !opened && p.length == 3) {
             opened = true;
         } else if (op == 7 && opened && !streaming && channel(MEDIA).ready() && p.length == 3) {
-            peaks = new BluetoothPeaks();
-            decoder = new BluetoothSbc(rate, (configuration[6] & 1) != 0, configuration[8], configuration[9]);
+            if (endpoint == AAC) latm = new BluetoothLatm(rate);
+            else {
+                peaks = new BluetoothPeaks();
+                decoder = new BluetoothSbc(rate, (configuration[6] & 1) != 0, configuration[8], configuration[9]);
+            }
             streaming = true;
         } else if (op == 9 && streaming && p.length == 3) {
             streaming = false;
@@ -771,14 +795,19 @@ final class BluetoothSink {
         } else if ((op == 10 || (op == 8 && opened)) && p.length == 3) {
             reset();
         } else if (op == 7 || op == 9) {
-            return bytes(p[0] | 3, op, SEID, 0x31);
+            return bytes(p[0] | 3, op, p[2], 0x31);
         } else return bytes(p[0] | 3, op, 0x31);
         return accept;
     }
 
     private void media(byte[] p) throws IOException {
-        // Four-byte L2CAP header, plain RTP v2 and a whole number of SBC frames.
-        require(streaming && p.length >= 17 && (p[4] & 255) == 0x80 && p[16] > 0 && p[16] <= 15);
+        // Four-byte L2CAP header, plain RTP v2 and whole AAC or SBC frames.
+        require(streaming && p.length >= 17 && (p[4] & 255) == 0x80);
+        if (latm != null) {
+            latm.read(p, 16, frame -> output.playAac(rate, frame));
+            return;
+        }
+        require(p[16] > 0 && p[16] <= 15);
         int pos = 17, count = 0;
         for (int i = 0; i < p[16]; ++i) {
             pos = decoder.decode(p, pos, decoded, count);

@@ -63,6 +63,9 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
     private final BluetoothFocus focus;
     private BluetoothPace pace; // owner thread, as written
     private int written; // frames, wraps like the playback position
+    private BluetoothAac aac; // owner thread
+    private final short[] decoded = new short[4 * 2048];
+    private volatile boolean paused;
 
     BluetoothOutput(Context context, BluetoothDevice device, LocalSocket socket, BluetoothCarPlay.Session car) {
         this.context = context.getApplicationContext();
@@ -268,6 +271,7 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
         } finally {
             sink.close();
             if (headset != null) headset.release();
+            if (aac != null) aac.close();
             if (car == null) {
                 controlsVolume(false);
                 linked = null;
@@ -324,7 +328,21 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
         written += n / 2;
     }
 
+    @Override public boolean aac() { return BluetoothAac.available(); }
+
+    @Override public void playAac(int rate, byte[] frame) throws IOException {
+        if (aac == null || aac.rate != rate) {
+            if (aac != null) aac.close();
+            aac = null;
+            aac = new BluetoothAac(rate);
+        } else if (paused) aac.flush(); // what it still holds is from before
+        paused = false;
+        int count = aac.decode(frame, decoded);
+        if (count > 0) play(rate, decoded, count);
+    }
+
     @Override public synchronized void pause() {
+        paused = true;
         focus.release();
         AudioTrack player = track;
         track = null;

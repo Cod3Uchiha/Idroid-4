@@ -16,6 +16,17 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
     private byte[] received;
     private int opens, closes;
     private boolean refuse, offline;
+    private static boolean aac;
+    private byte[] frame;
+    private int frames;
+
+    @Override public boolean aac() { return aac; }
+
+    @Override public void playAac(int rate, byte[] frame) {
+        this.rate = rate;
+        this.frame = frame;
+        ++frames;
+    }
 
     private BluetoothSinkTest(boolean accessory) {
         this(accessory, true);
@@ -874,6 +885,87 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         check(replies.isEmpty());
     }
 
+    // An AudioMuxElement written bit by bit, see ISO/IEC 14496-3, 1.7.3.
+    private static byte[] latm(boolean version1, int rateIndex, int channels, byte[]... frames) {
+        StringBuilder b = new StringBuilder(version1 ? "010" + "0011111111" : "00"); // new configuration, fullness
+        b.append('1').append(bin(frames.length - 1, 6)).append("0000").append("000");
+        String config = "00010" + bin(rateIndex, 4) + bin(channels, 4) + "000";
+        if (version1) b.append("00").append(bin(22, 8)).append(config).append("000000"); // longer than it needs
+        else b.append(config);
+        b.append("000").append("11111111").append("0").append("0");
+        return frames(b, frames);
+    }
+
+    private static byte[] frames(StringBuilder b, byte[]... frames) {
+        for (byte[] frame : frames) {
+            for (int n = frame.length; ; n -= 255) {
+                b.append(bin(Math.min(n, 255), 8));
+                if (n < 255) break;
+            }
+            for (byte v : frame) b.append(bin(v & 255, 8));
+        }
+        while (b.length() % 8 != 0) b.append('0');
+        byte[] result = new byte[12 + b.length() / 8];
+        result[0] = (byte) 0x80; // RTP
+        for (int i = 12; i < result.length; ++i)
+            result[i] = (byte) Integer.parseInt(b.substring(8 * i - 96, 8 * i - 88), 2);
+        return result;
+    }
+
+    private static String bin(int value, int bits) {
+        return Integer.toBinaryString(1 << bits | value).substring(1);
+    }
+
+    private void aacStream() throws IOException {
+        open(65, 25);
+        send(65, 0x10,1);
+        expect(322, 0x12,1,8,8,4,8);
+        send(65, 0x20,12,8);
+        expect(322, 0x22,12,1,0,7,8,0,2,0xc0,1,0x84,0x83,0xe8,0);
+        send(65, 0x20,2,4);
+        expect(322, 0x22,2,1,0,7,6,0,0,0x33,0x15,2,53);
+        send(65, 0x20,2,12); // no such endpoint
+        expect(322, 0x23,2,0x12);
+        send(65, 0x30,3,8,8, 1,0,7,8,0,2,0x80,1,0x84,0x83,0xe8,0); // two rates
+        expect(322, 0x33,3,7,0x29);
+        send(65, 0x30,3,8,8, 1,0,7,6,0,0,0x21,0x15,2,53); // the other endpoint's codec
+        expect(322, 0x33,3,7,0x29);
+        send(65, 0x40,3,8,8, 1,0,7,8,0,2,0x80,0,0x84,0x83,0xe8,0);
+        expect(322, 0x42,3);
+        send(65, 0x50,1);
+        expect(322, 0x52,1,10,8,6,8);
+        send(65, 0x50,6,4); // not the one configured
+        expect(322, 0x53,6,0x12);
+        send(65, 0x50,6,8);
+        expect(322, 0x52,6);
+        open(66, 25);
+        send(65, 0x60,7,8);
+        expect(322, 0x62,7);
+        byte[] one = new byte[700], two = {1, 2, 3}, full = new byte[255];
+        for (int i = 0; i < one.length; ++i) one[i] = (byte) (i * 7);
+        rejects(packet(66, frames(new StringBuilder("1"), two))); // no configuration yet
+        sink.receive(packet(66, latm(true, 3, 2, one)));
+        check(frames == 1 && rate == 48000 && Arrays.equals(frame, one));
+        sink.receive(packet(66, frames(new StringBuilder("1"), full)));
+        check(frames == 2 && Arrays.equals(frame, full));
+        sink.receive(packet(66, latm(false, 3, 2, one, two)));
+        check(frames == 4 && Arrays.equals(frame, two));
+        rejects(packet(66, latm(true, 4, 2, one))); // another rate
+        rejects(packet(66, latm(true, 3, 1, one))); // mono
+        rejects(packet(66, Arrays.copyOf(latm(true, 3, 2, one), 500)));
+        check(frames == 4);
+        send(65, 0x70,9,8);
+        expect(322, 0x72,9);
+        rejects(packet(66, latm(true, 3, 2, one)));
+        send(65, 0x80,10,8);
+        expect(322, 0x82,10);
+        send(65, 0x90,3,4,8, 1,0,7,6,0,0,0x21,0x15,2,53); // then SBC
+        expect(322, 0x92,3);
+        check(replies.isEmpty() && pauses == 2 && samples == 0);
+        check(Arrays.equals(BluetoothLatm.config(48000), bytes(0x11,0x90)));
+        check(Arrays.equals(BluetoothLatm.config(44100), bytes(0x12,0x10)));
+    }
+
     public static void main(String[] args) throws IOException, InterruptedException {
         reader(0);
         reader(1537);
@@ -909,6 +1001,10 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         BluetoothSinkTest serial = new BluetoothSinkTest(true, false);
         serial.serialOnly();
         serial.accessoryStream();
+        aac = true;
+        new BluetoothSinkTest(false).aacStream();
+        new BluetoothSinkTest(new Phone(), new Headset()).aacStream();
+        aac = false;
         new BluetoothSinkTest(true, false).initiate();
         new BluetoothSinkTest(true, false).restartCarPlay();
         new BluetoothSinkTest(true, false).carPlayDisconnectRace();

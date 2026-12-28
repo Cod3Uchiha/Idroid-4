@@ -639,15 +639,18 @@ through a Skywalk user pipe. The kernel supports one keyed instance for
 these two services on Bluetooth-enabled boots. The two channels use
 fixed-size packet rings backed by a private sequenced-packet socket.
 The virtual controller reassembles ACL fragments and forwards complete
-L2CAP packets. The panel provides SDP and an AVDTP sink for stereo or
-joint-stereo SBC at 44.1 or 48 kHz. Media requires guest encryption.
+L2CAP packets. The panel provides SDP and an AVDTP sink for AAC LC and for
+stereo or joint-stereo SBC, at 44.1 or 48 kHz. Media requires guest encryption.
 The panel decodes the stream to PCM for an Android `AudioTrack` and checks
 its actual routes before each write. Android controls encoding and
 transmission to the physical headset. This covers media playback only.
 The guest sends in real time, also while Android's stream still starts, so
 `BluetoothPace` skips ahead when more than 300 ms are waiting.
 Samples may be louder than full scale, above all the bass of spatial audio.
-`BluetoothPeaks` lowers the sound around them instead of cutting them off.
+The guest's SBC encoder overflows from 6 dB above it, so 24B156 gets AAC to
+choose, which it prefers. Android's software decoder plays it and lowers the
+sound around such peaks. SBC stays for phones without that decoder, where
+`BluetoothPeaks` does the same.
 There is no call audio, microphone or LE Audio support.
 
 The sink also offers AVRCP absolute volume, so iOS sends full-scale samples
@@ -698,7 +701,7 @@ if another app on the phone already has one, as HyperOS does. The app then
 opens the next and sends the guest's first message there. Android has no
 public API for this. If a hidden call fails or the headset refuses the
 channel, the guest keeps the plain audio sink. The rendered audio still
-takes the SBC path above.
+takes the path above.
 
 After pairing, iOS can have the headset sign a challenge that ends in the
 address of the phone. The headset is connected to the Android device, so it
