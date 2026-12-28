@@ -3918,6 +3918,8 @@ public final class SettingsActivity extends Activity {
         } else {
             android.widget.Toast.makeText(target, operation.error, android.widget.Toast.LENGTH_LONG).show();
         }
+    }
+
     private void confirmRepairPermissions(Device current) {
         if (repairingPermissions || startingSafe || deleting || bootstrapBusy) return;
         if (DownloadService.running()) {
