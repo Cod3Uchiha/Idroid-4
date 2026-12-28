@@ -437,7 +437,10 @@ public class MainActivity extends Activity {
                 }
                 if (mac) ExternalDisplay.setLaunchDisplayId(ExternalDisplay.activityDisplayId(MainActivity.this));
                 android.content.Context app = getApplicationContext();
-                if (Kernel.boot(app) != Kernel.State.RUNNING) BackgroundService.stop();
+                // With the default password, the activity made again asks before it boots (one
+                // out of sight has nobody to ask, and is not to leave iOS off).
+                boolean ask = started && BootstrapAccounts.usesDefaultPassword(new java.io.File(Kernel.home(app), "root"));
+                if (ask || Kernel.boot(app) != Kernel.State.RUNNING) BackgroundService.stop();
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
                         recreatingAfterRestart = true;
@@ -1107,7 +1110,7 @@ public class MainActivity extends Activity {
      * a pause alone (a dialog, a permission) is not an entry and does not set this.
      */
     private boolean lockEntryPending = true;
-    private boolean started;
+    private volatile boolean started;
     private boolean lockReceiverRegistered;
     private final android.content.BroadcastReceiver lockReceiver =
             new android.content.BroadcastReceiver() {

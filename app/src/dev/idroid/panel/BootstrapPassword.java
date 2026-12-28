@@ -78,27 +78,35 @@ final class BootstrapPassword {
 
     private void set(String password, Runnable changed, Runnable kept) {
         new Thread(() -> {
-            IOException failure = null;
-            boolean running = false, current = false;
+            String message;
+            Runnable next = changed;
             try {
                 BootstrapAccounts.setPassword(root, password, GuestFiles::copyGuestAttributes);
-                running = DaemonClient.isReachable(root);
-                if (running) current = DaemonClient.forRoot(root).refreshAccounts();
+                message = words(takenUp() ? R.string.bootstrap_password_changed
+                        : R.string.bootstrap_password_next_start).toString();
             } catch (IOException e) {
                 Log.w("idroid", "bootstrap password", e);
-                // Written, but not taken up by the running system: it is at the next start.
-                if (!running) failure = e;
+                message = activity.getString(R.string.bootstrap_password_failed, String.valueOf(e.getMessage()));
+                next = kept;
             }
-            String message = failure != null
-                    ? activity.getString(R.string.bootstrap_password_failed, String.valueOf(failure.getMessage()))
-                    : words(running && !current ? R.string.bootstrap_password_next_start
-                            : R.string.bootstrap_password_changed).toString();
-            Runnable next = failure != null ? kept : changed;
+            String said = message;
+            Runnable then = next;
             activity.runOnUiThread(() -> {
-                Toast.makeText(activity.getApplicationContext(), message, Toast.LENGTH_LONG).show();
-                if (!dismissed && !activity.isFinishing() && !activity.isDestroyed()) next.run();
+                Toast.makeText(activity.getApplicationContext(), said, Toast.LENGTH_LONG).show();
+                if (!dismissed && !activity.isFinishing() && !activity.isDestroyed()) then.run();
             });
         }, "bootstrap-password").start();
+    }
+
+    /** Whether no running system goes on with the old password. Waits for its daemon; not on the main thread. */
+    private boolean takenUp() {
+        if (!Kernel.running(activity)) return true;
+        try {
+            return DaemonClient.forRoot(root).refreshAccounts();
+        } catch (IOException e) {
+            Log.w("idroid", "bootstrap accounts", e);
+            return false;
+        }
     }
 
     /** The activity is left: neither a dialog nor an answer of this one's comes any more. */
