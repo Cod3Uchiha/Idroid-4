@@ -306,7 +306,11 @@ class BackgroundService extends Context {
 class Kernel {
     enum State { NO_FIRMWARE, RUNNING, FAILED, SWIPED_AWAY }
     enum End { HALT, RESTART, UNKNOWN }
-    interface EndListener { void onEnd(boolean restart); void onFailure(boolean ran, boolean phantom, String why); }
+    interface EndListener {
+        void onEnd(boolean restart);
+        void onFailure(boolean ran, boolean phantom, String why);
+        default boolean asksFirst() { return false; }  // no question about a default password
+    }
     static final String TAG = "test";
     static final Object bootLock = new Object();
     static boolean shuttingDown;
