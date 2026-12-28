@@ -450,24 +450,37 @@ uint64_t host_page_size() {
   return cached;
 }
 
+// The self-query cache behind read_task_mem, at namespace scope so a fork can reset it. Self
+// queries cache RSS, peak and the split for 50 ms keyed by host PID, so a guest polling its own
+// footprint does not open procfs every time. One sample at a time: the counters are published
+// and read under s_cache_lock, so a reply never mixes one sample's resident set with another
+// sample's split. A thread that cannot take the lock reads procfs instead, or leaves the cache
+// as it was; both are correct, only slower.
+std::atomic<pid_t> s_cached_pid{0};
+std::atomic<uint64_t> s_last_ms{0};
+std::atomic<uint64_t> s_rss{0};
+std::atomic<uint64_t> s_rss_peak{0};
+std::atomic<uint64_t> s_anon{0};
+std::atomic<uint64_t> s_file{0};
+std::atomic<uint64_t> s_swap{0};
+std::atomic<unsigned> s_split{0};  // which of RssAnon, RssFile, VmSwap were reported
+std::atomic_flag s_cache_lock;
+
+// A child that forked while a thread held the cache lock inherits the flag set and not the
+// thread that would have cleared it: every later query would fail to take it and read procfs
+// for the rest of its life. after_fork() clears it here and drops the parent's PID with it, so
+// the child's first sample is its own.
+void reset_task_mem_cache() {
+  s_cache_lock.clear(std::memory_order_release);
+  s_cached_pid.store(0, std::memory_order_relaxed);
+  s_last_ms.store(0, std::memory_order_relaxed);
+}
+
 // Stack-only /proc/<pid>/status reader for RSS and peak RSS (VmHWM), paired with
 // vm::mapped_bytes() for guest virtual_size (excluding vm::reserve_all()'s PROT_NONE
-// reservation). Self queries cache RSS, peak and the split for 50 ms keyed by host PID (reset
-// on fork), so a guest polling its own footprint does not open procfs every time.
+// reservation).
 void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_t* rss_peak_out,
                    statusmem::Counts* counts_out = nullptr) {
-  static std::atomic<pid_t> s_cached_pid{0};
-  static std::atomic<uint64_t> s_last_ms{0};
-  static std::atomic<uint64_t> s_rss{0};
-  static std::atomic<uint64_t> s_rss_peak{0};
-  static std::atomic<uint64_t> s_anon{0};
-  static std::atomic<uint64_t> s_file{0};
-  static std::atomic<uint64_t> s_swap{0};
-  static std::atomic<unsigned> s_split{0};  // which of RssAnon, RssFile, VmSwap were reported
-  // One sample at a time. The counters above are published and read under this flag, so a reply
-  // never mixes one sample's resident set with another sample's split. A thread that cannot take
-  // it reads procfs instead, or leaves the cache as it was; both are correct, only slower.
-  static std::atomic_flag s_cache_lock;
   const pid_t self_pid = hpid <= 0 ? getpid() : 0;
   uint64_t now_ms = 0;
   if (hpid <= 0) {
@@ -2562,7 +2575,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
 void before_fork() { g_cpuidle_mu.lock(); }
 
 void after_fork(bool child) {
-  if (child) g_cpuidle_track.clear();
+  if (child) {
+    g_cpuidle_track.clear();
+    // The parent may have forked while a thread held the memory-sample cache lock, and only the
+    // child's thread survived the fork: without this the child would never take it again.
+    reset_task_mem_cache();
+  }
   g_cpuidle_mu.unlock();
 }
 
