@@ -14,6 +14,7 @@ import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.net.LocalSocket;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -31,9 +32,17 @@ import java.util.Locale;
 
 /** One foreground guest link, either verified A2DP or a selected secure iAP2 socket. */
 final class BluetoothOutput implements BluetoothSink.Output, Runnable {
-    private static final AudioAttributes MEDIA = new AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
+    private static final AudioAttributes MEDIA = media();
+
+    // iOS makes the sound for this headset, Spatial Audio included. Android's would come on top.
+    private static AudioAttributes media() {
+        AudioAttributes.Builder media = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC);
+        if (Build.VERSION.SDK_INT >= 32)
+            media.setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER);
+        return media.build();
+    }
 
     private final Context context;
     private final BluetoothDevice device;

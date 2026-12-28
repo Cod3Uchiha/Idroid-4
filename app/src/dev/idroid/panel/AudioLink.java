@@ -194,6 +194,7 @@ final class AudioLink {
     }
 
     private AudioDeviceInfo headset;
+    private boolean wireless;  // to Bluetooth headphones
     private AudioTrack active;
 
     // Both input and audio device callbacks can be first on plug or unplug.
@@ -201,9 +202,18 @@ final class AudioLink {
     void devicesChanged(Context context) {
         if (!running) return;
         AudioDeviceInfo device = Headphones.output(context);
+        boolean bluetooth = Headphones.wireless(context);
         synchronized (this) {
             if (!running) return;
             headset = device;
+            if (wireless != bluetooth) {
+                boolean before = normalMixer();
+                wireless = bluetooth;
+                if (active != null && normalMixer() != before) {
+                    try { socket.close(); } catch (IOException ignored) { }
+                    return;  // the next track is made for them
+                }
+            }
             if (active != null) route();
         }
     }
@@ -237,6 +247,15 @@ final class AudioLink {
         return app != null && Device.current(app) == Device.PHONE
                 && app.getSharedPreferences("panel", 0)
                 .getBoolean(MainActivity.AUDIO_EFFECTS, false);
+    }
+
+    /**
+     * Whether the track goes through the normal mixer. Bluetooth headphones are late anyway, and
+     * what the device does to other apps' sound there can make it much louder.
+     */
+    private boolean normalMixer() {
+        return systemAudioEffects()
+                || wireless && app != null && Device.current(app) == Device.PHONE;
     }
 
     /** The socket a system serves the speaker on, beside the device's root (--audio-socket). */
@@ -471,9 +490,10 @@ final class AudioLink {
                 if (minBytes <= 0) throw new IOException("AudioTrack.getMinBufferSize: " + minBytes);
                 int bufBytes = Math.max(minBytes, rate * BUFFER_MS / 1000 * frame);
                 bufBytes += (frame - bufBytes % frame) % frame;
-                // Opt-in: normal mixer keeps OEM/system effects (Dolby, spatial audio)
-                // applied to this track, as on v0.7.1. Default stays low latency so the
-                // haptic-sync timing introduced in #1568/#741 is unchanged.
+                // The normal mixer keeps OEM/system effects (Dolby, spatial audio) applied to
+                // this track, as on v0.7.1. It is opt-in but for Bluetooth headphones. Default
+                // stays low latency so the haptic-sync timing introduced in #1568/#741 is
+                // unchanged.
                 AudioTrack.Builder builder = new AudioTrack.Builder()
                         .setAudioAttributes(new AudioAttributes.Builder()
                                 .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -483,7 +503,7 @@ final class AudioLink {
                                 .setEncoding(encoding).build())
                         .setBufferSizeInBytes(bufBytes)
                         .setTransferMode(AudioTrack.MODE_STREAM);
-                if (!systemAudioEffects()) {
+                if (!normalMixer()) {
                     builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
                 }
                 track = builder.build();

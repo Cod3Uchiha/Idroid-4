@@ -45,6 +45,11 @@ final class Headphones {
         return device != null;
     }
 
+    /** Whether what iOS plays to its headphones goes out over Bluetooth. */
+    static synchronized boolean wireless(Context context) {
+        return present(context) && bluetooth(device.getType());
+    }
+
     /** Tells iOS what is new. Main thread, once a second. True if iOS is to have headphones. */
     static synchronized boolean update(Context context, VolumeLink link) {
         boolean present = present(context);

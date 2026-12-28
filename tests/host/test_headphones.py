@@ -82,9 +82,11 @@ SOURCES = {
                 Headphones.update(app, link);
                 sent("none, once", 1f);
                 check(Headphones.output(app) == null, "Android picks the output");
+                check(!Headphones.wireless(app), "a speaker is not wireless");
 
                 devices(speaker, wired);
                 check(Headphones.update(app, link), "wired");
+                check(!Headphones.wireless(app), "a cable is not wireless");
                 Headphones.update(app, link);
                 sent("their level, once", -20f);
                 app.audio.step = 10;
@@ -114,6 +116,7 @@ SOURCES = {
                 Headphones.update(app, link);
                 sent("Bluetooth", 0f);
                 check(Headphones.output(app) == null, "Android plays to them");
+                check(Headphones.wireless(app), "Bluetooth is wireless");
                 // The same share of the volume on both sides, whatever Android takes a step for.
                 float[] share = {-76, -76 + 91.2f * 3 / 15, -30.4f + 60.8f * (9 / 15f - 0.5f), 0};
                 int[] steps = {0, 3, 9, 15};
@@ -133,6 +136,7 @@ SOURCES = {
                 check(!Headphones.update(app, link), "iOS's own headset");
                 sent("gone, iOS has it by itself", 1f);
                 check(Headphones.output(app) == speaker, "the speaker's sound stays out of the headset");
+                check(!Headphones.wireless(app), "the headset is iOS's own");
                 devices(speaker, pods, wired);
                 check(Headphones.update(app, link), "both");
                 Headphones.update(app, link);
