@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -118,7 +119,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.terminusd",
 
 	// Pure telemetry, analytics, and diagnostic uploaders.
-	"com.apple.osanalytics.osanalyticshelper",
 	"com.apple.osanalytics.osanalyticshelper.agent",
 	"com.apple.analyticsagent",
 	"com.apple.audioanalyticsd",
@@ -391,7 +391,13 @@ var accountServiceLabels = []string{
 //	thread, and never gets an answer while the service is missing: Settings hangs. It was
 //	disabled from before the guest had Bluetooth, without which it spins, so an iPad's and a
 //	TV's cache still leave it out (pruneLaunchdCache).
+//	com.apple.osanalytics.osanalyticshelper: ReportCrashService hands finished .ips crash
+//	reports to it over XPC (com.apple.osanalytics.osanalyticshelper) to write under
+//	/var/mobile/Library/Logs/CrashReporter. With it disabled, crash reports generated for
+//	EXC_CORPSE_NOTIFY are dropped. Its LaunchEvents is preserved because libxpc asserts on
+//	its declared XPC activities when stripped.
 var launchdReenabledLabels = append([]string{
+	"com.apple.osanalytics.osanalyticshelper",
 	"com.apple.cloudpaird",
 	"com.apple.fitcore",
 	"com.apple.passd",
@@ -762,6 +768,7 @@ var watchDisabledLabels = []string{
 	"com.apple.passd",
 	"com.apple.fitcore",
 	"com.apple.cloudpaird",
+	"com.apple.osanalytics.osanalyticshelper",
 }
 
 // productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
@@ -835,9 +842,10 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 				delete(job, "RunAtLoad")
 			}
 			delete(job, "KeepAlive")
-			// On iOS, weatherd relies on the firmware's XPC activity and background
-			// URL session events to wake before Weather opens.
-			if watch || label != "com.apple.weatherd" {
+			// On iOS, weatherd and osanalyticshelper rely on their LaunchEvents XPC
+			// activity declarations (osanalyticshelper asserts on its XPC activities
+			// when LaunchEvents is stripped).
+			if watch || (label != "com.apple.weatherd" && label != "com.apple.osanalytics.osanalyticshelper") {
 				delete(job, "LaunchEvents")
 			}
 			// registry.go strips filesystems:e-apfs so usermanagerd boots on the single Data
@@ -1099,6 +1107,22 @@ func phoneRoot(root string) bool {
 	return false
 }
 
+// Screen Time (#4524) needs foreground intervals from contextstored and both
+// other jobs to report them. Respect an explicit opt-out on the next boot.
+// New roots have no preference yet and can enable tracking during setup.
+func screenTimeUsageEnabled(root string) bool {
+	if name := productName(root); name != "iPhone OS" && name != "iOS" {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.ScreenTimeAgent.plist"))
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	var prefs map[string]any
+	_, err = plist.Unmarshal(raw, &prefs)
+	return err == nil && prefs["ScreenTimeEnabled"] != false
+}
+
 func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
@@ -1247,13 +1271,33 @@ func jobCmd(args []string) (result error) {
 		restored["com.apple.carkitd"] = true
 		restored["com.apple.caraccessoryd"] = true
 	}
+	// Restore on demand alongside the other optional jobs, only at guest boot.
+	withoutUsage := restored
+	if screenTimeUsageEnabled(*root) {
+		restored = maps.Clone(restored)
+		restored["com.apple.contextstored"] = true
+		restored["com.apple.coreduetd"] = true
+		restored["com.apple.UsageTrackingAgent"] = true
+	}
 	if len(restored) == 0 {
 		if err := syncRestoredJobs(*root, nil); err != nil {
 			packagesErr = errors.Join(packagesErr, fmt.Errorf("optional firmware jobs are still registered: %w", err))
 		}
 	}
+	// Not worth a boot: what it cannot restore stays as it was. What it did restore goes to
+	// the log, as the only trace of an owner lost.
+	if phoneRoot(*root) {
+		res, err := repairOwners(*root, []verifiedFileSpec{keychainOwnerSpec})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot restore the keychain's owner: %v\n", err)
+		}
+		if res.repaired > 0 {
+			fmt.Fprintf(os.Stderr, "fwprep: restored the owner of %d keychain files\n", res.repaired)
+		}
+	}
 	stageErr := stageSystemApps(*root)
-	jobErr := disableDaemonsBut(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), restored)
+	launchdDB := filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")
+	jobErr := disableDaemonsBut(launchdDB, isWatch(*root), restored)
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
@@ -1291,7 +1335,16 @@ func jobCmd(args []string) (result error) {
 	// Once the cache is whole and made of the firmware's again, where it had to be: the jobs
 	// requested by CarPlay, the watch companion or packages' IOKit services.
 	if len(restored) > 0 {
-		if err := syncRestoredJobs(*root, restored); err != nil {
+		err := syncRestoredJobs(*root, restored)
+		if err != nil && phone && len(restored) > len(withoutUsage) {
+			// A damaged .orig may only be needed for Screen Time. Retry the
+			// original requests before telling the app to stop CarPlay.
+			fmt.Fprintf(os.Stderr, "fwprep: retrying without Screen Time usage jobs: %v\n", err)
+			if err = syncRestoredJobs(*root, withoutUsage); err == nil {
+				err = disableDaemonsBut(launchdDB, isWatch(*root), withoutUsage)
+			}
+		}
+		if err != nil {
 			if phone {
 				// CarPlay is on by default: without its jobs the rest of a boot's
 				// preparation still runs, and the app leaves CarPlay out of this one.
