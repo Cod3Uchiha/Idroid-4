@@ -617,18 +617,32 @@ int main() {
   assert(g_pool_page_refs[p_shared] == 0);
   assert(g_watch_page_faults[p_shared].load() == 0);
 
-  // Concurrent race regression: force a real write fault RIGHT AFTER mprotect(PROT_READ)
-  // and BEFORE pool_watch_protect_tex_locked publishes pool_prot.
+  // Concurrent race #1: force a real write fault on a second thread RIGHT AFTER
+  // mprotect(PROT_READ) and BEFORE pool_watch_protect_tex_locked publishes pool_prot.
   // The writable page must NOT end up marked protected (pool_prot must stay 0, dirty == 1)!
   make_buf(4, 0, hp);
   make_tex(12, 4, hp);
   rpc->pool_prot[p_only10 >> 6].store(0);
   rpc->pool_dirty[p_only10 >> 6].store(0);
-  g_after_mprotect_ro_hook = [](void* addr, size_t) {
-    // Fault right in the window between mprotect(PROT_READ) and bitmap publication!
-    *reinterpret_cast<volatile uint32_t*>(addr) = 0x55AA55AAu;
-  };
-  pool_watch_flush_pending_locked();
+  {
+    static void* post_fault_addr = nullptr;
+    static std::atomic<bool> post_fault_done{false};
+    static std::thread post_fault_thread;
+    post_fault_done.store(false);
+    g_after_mprotect_ro_hook = [](void* addr, size_t) {
+      post_fault_addr = addr;
+      post_fault_thread = std::thread([] {
+        *reinterpret_cast<volatile uint32_t*>(post_fault_addr) = 0x55AA55AAu;
+        post_fault_done.store(true, std::memory_order_release);
+      });
+      while (idroid::gpu::g_watch_page_state[16].load(std::memory_order_acquire) !=
+             idroid::gpu::kPoolPageCancel) {}
+      assert(!post_fault_done.load(std::memory_order_acquire));
+    };
+    pool_watch_flush_pending_locked();
+    post_fault_thread.join();
+    assert(post_fault_done.load(std::memory_order_acquire));
+  }
   assert(*reinterpret_cast<volatile uint32_t*>(va) == 0x55AA55AAu);
   assert(((rpc->pool_prot[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 0);
   assert(((rpc->pool_dirty[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 1);
@@ -638,37 +652,85 @@ int main() {
   *reinterpret_cast<volatile uint32_t*>(va) = 0x66BB66BBu;
   assert(g_watch_page_faults[p_only10].load() == fc_before);
 
-  // Concurrent race #2: invoke prepare_write on a second thread BETWEEN claiming
-  // kPoolPageProtecting and calling mprotect(PROT_READ). The writer must wait for cancellation
-  // and a real store afterwards must succeed with pool_prot == 0 and pool_dirty == 1!
+  // Concurrent race #2: a delayed hardware fault from a previous cycle enters
+  // handle_pool_write_fault AFTER the next cycle claims kPoolPageProtecting and BEFORE
+  // mprotect(PROT_READ) executes. It must cancel and wait for the protector to restore RW so a
+  // real store completes without stranding the page read-only!
+  {
+    rpc->pool_prot[p_only10 >> 6].store(0);
+    rpc->pool_dirty[p_only10 >> 6].store(0);
+    static uint64_t delay_va = 0;
+    static std::atomic<bool> delay_done{false};
+    static std::thread delay_thread;
+    delay_va = va;
+    delay_done.store(false);
+    g_before_mprotect_ro_hook = [](void*, size_t) {
+      delay_thread = std::thread([] {
+        assert(idroid::gpu::handle_pool_write_fault(SIGSEGV, SEGV_ACCERR, 0, delay_va));
+        delay_done.store(true, std::memory_order_release);
+      });
+      while (idroid::gpu::g_watch_page_state[16].load(std::memory_order_acquire) !=
+             idroid::gpu::kPoolPageCancel) {}
+      assert(!delay_done.load(std::memory_order_acquire));
+    };
+    g_pool_watch_need_reprotect.store(true);
+    pool_watch_flush_pending_locked();
+    delay_thread.join();
+    assert(delay_done.load(std::memory_order_acquire));
+    assert(((rpc->pool_prot[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 0);
+    assert(((rpc->pool_dirty[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 1);
+    assert(g_watch_page_state[p_only10].load() == kPoolPageRestored);
+    // Real store must complete immediately without faulting (PTE is RW, not stranded RO)!
+    const uint8_t fc_pre = g_watch_page_faults[p_only10].load();
+    *reinterpret_cast<volatile uint32_t*>(va) = 0x67BC67BCu;
+    assert(*reinterpret_cast<volatile uint32_t*>(va) == 0x67BC67BCu);
+    assert(g_watch_page_faults[p_only10].load() == fc_pre);
+  }
+
+  // Concurrent race #3: TWO writers call prepare_write on the same page BETWEEN claiming
+  // kPoolPageProtecting and calling mprotect(PROT_READ). One claims Cancel and the second waits
+  // on Cancel; BOTH must wait for cancellation and BOTH must return true so neither syscall
+  // loses its EFAULT retry!
   {
     rpc->pool_prot[p_only10 >> 6].store(0);
     rpc->pool_dirty[p_only10 >> 6].store(0);
     static uint64_t race_va = 0;
     static size_t race_len = 0;
-    static std::atomic<bool> writer_started{false};
-    static std::atomic<bool> writer_done{false};
-    static std::thread race_writer;
+    static std::atomic<bool> w1_done{false};
+    static std::atomic<bool> w2_started{false};
+    static std::atomic<bool> w2_done{false};
+    static std::thread race_w1;
+    static std::thread race_w2;
     race_va = va;
     race_len = hp;
-    writer_started.store(false);
-    writer_done.store(false);
+    w1_done.store(false);
+    w2_started.store(false);
+    w2_done.store(false);
     g_before_mprotect_ro_hook = [](void*, size_t) {
-      race_writer = std::thread([] {
-        writer_started.store(true, std::memory_order_release);
+      race_w1 = std::thread([] {
         assert(idroid::gpu::prepare_write(race_va, race_len));
-        writer_done.store(true, std::memory_order_release);
+        w1_done.store(true, std::memory_order_release);
       });
-      while (!writer_started.load(std::memory_order_acquire)) {}
-      while (idroid::gpu::g_watch_page_state[race_va == 0 ? 0 : 16].load(std::memory_order_acquire) !=
+      while (idroid::gpu::g_watch_page_state[16].load(std::memory_order_acquire) !=
              idroid::gpu::kPoolPageCancel) {}
-      // Confirm writer is blocked waiting for mprotect(PROT_READ) + cancel completion!
-      assert(!writer_done.load(std::memory_order_acquire));
+      // Start second prepare_write while page is already in kPoolPageCancel!
+      race_w2 = std::thread([] {
+        w2_started.store(true, std::memory_order_release);
+        assert(idroid::gpu::prepare_write(race_va + 64, 64));
+        w2_done.store(true, std::memory_order_release);
+      });
+      while (!w2_started.load(std::memory_order_acquire)) {}
+      // Give w2 a moment to enter the Cancel wait loop while protector holds the page.
+      for (int i = 0; i < 10000; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+      assert(!w1_done.load(std::memory_order_acquire));
+      assert(!w2_done.load(std::memory_order_acquire));
     };
     g_pool_watch_need_reprotect.store(true);
     pool_watch_flush_pending_locked();
-    race_writer.join();
-    assert(writer_done.load(std::memory_order_acquire));
+    race_w1.join();
+    race_w2.join();
+    assert(w1_done.load(std::memory_order_acquire));
+    assert(w2_done.load(std::memory_order_acquire));
     assert(((rpc->pool_prot[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 0);
     assert(((rpc->pool_dirty[p_only10 >> 6].load() >> (p_only10 & 63)) & 1) == 1);
     assert(g_watch_page_state[p_only10].load() == kPoolPageRestored);
@@ -704,14 +766,21 @@ int main() {
   assert(!handle_pool_write_fault(SIGSEGV, SEGV_ACCERR, 0, va));
   assert(mprotect(reinterpret_cast<void*>(va), hp, PROT_READ | PROT_WRITE) == 0);
 
-  // Guest unmap (on_unmap) also invalidates watch state and clears pool_prot.
+  // Guest unmap / MAP_FIXED (on_unmap BEFORE replacement mmap):
+  // Invalidates watch state, clears pool_prot, AND restores RW so if MAP_FIXED subsequently
+  // fails (e.g. bad fd), the original Shared pool mapping stays writable without faulting!
   make_buf(5, hp, hp);
   make_tex(13, 5, hp);
   pool_watch_flush_pending_locked();
   assert(((rpc->pool_prot[p_shared >> 6].load() >> (p_shared & 63)) & 1) == 1);
   on_unmap(va + hp, hp);
   assert(((rpc->pool_prot[p_shared >> 6].load() >> (p_shared & 63)) & 1) == 0);
+  assert(((rpc->pool_dirty[p_shared >> 6].load() >> (p_shared & 63)) & 1) == 1);
   assert(!handle_pool_write_fault(SIGSEGV, SEGV_ACCERR, 0, va + hp));
+  assert(!prepare_write(va + hp, hp));
+  // Simulated failed MAP_FIXED: original Shared mapping is still RW, store completes cleanly!
+  *reinterpret_cast<volatile uint32_t*>(va + hp) = 0x99EE99EEu;
+  assert(*reinterpret_cast<volatile uint32_t*>(va + hp) == 0x99EE99EEu);
 
   pool_watch_reset_locked(false);
   munmap(rpc, sizeof(idroid::gpulink::ShmRpcWatch));
