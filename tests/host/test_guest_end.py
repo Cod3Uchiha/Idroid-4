@@ -26,6 +26,8 @@ REAL = [
     "enum End ",
     "static End takeEnd(",
     "private static void watchEnd(",
+    "static final class DisplayFailure ",
+    "static DisplayFailure displayFailure(",
     "private static void watchDisplay(",
     "private static synchronized void displayEnded(",
     "private static synchronized boolean guestEnded(",
@@ -85,6 +87,9 @@ final class Kernel {
     static final int HALT_STATUS = 'H', RESTART_STATUS = 'R';
     static Process process;
     static boolean shuttingDown;
+    static DisplayFailure failedDisplay;
+    enum State { RUNNING, FAILED }
+    static State bootResult = State.RUNNING;
     static final long PHANTOM_SETTLE_MS = 10;
     static File home(Context c) { return null; }
     static final java.util.EnumMap<Device, BootWait.DisplayRecovery> displayRecovery =
@@ -106,7 +111,7 @@ final class Kernel {
     static void closeVideo() {}
     static void stopForBoot(Context c) { did.add("shutdown, the companion too"); }
     static void awaitPanelGone(Context c) { did.add("await"); }
-    static void boot(Context c) { did.add("boot"); }
+    static State boot(Context c) { did.add("boot"); return bootResult; }
     static void killAll(boolean others, boolean watch) { did.add("kill " + others + " " + watch); }
     static String why(Context c) { return "why"; }
     static boolean inspectUnexpectedExit(Context c, Process p, int boot, int status) {
@@ -280,10 +285,27 @@ final class Kernel {
         display(marker, () -> ++generation);
         display(marker, () -> shutdown(new Context()), "shutdown, the companion too");
         display(marker, nothing, "saved", "shutdown, the companion too", "await", "restarted");
-        display(marker, nothing, "saved", "shutdown, the companion too", "await", "did not start, host (137) · lost");
+        check(BackgroundService.running, "lost foreground service during restart");
+        onEnd = null; // replacement host fails before the new Activity attaches
+        display(marker, nothing, "saved", "kill true false", "await");
+        check(!BackgroundService.running, "service still running after repeated failure");
+        DisplayFailure card = displayFailure();
+        check(card != null && card.detail.equals("host (137) · lost"), "failure not retained");
+        card.leave(true);
+        check(displayFailure() == card, "recreation lost failure");
+        card.leave(false);
+        check(displayFailure() == null, "reopen still blocked");
+        onEnd = activity;
+        display(marker, nothing, "saved", "kill true false", "await", "did not start, host (137) · lost");
         displayRecovery.clear();
         onEnd = null;
         display(marker, nothing, "saved", "shutdown, the companion too", "await", "boot");
+        check(BackgroundService.running, "lost background service without listener");
+        check(displayFailure() == null, "failure from an earlier generation");
+        bootResult = State.FAILED;
+        displayRecovery.clear();
+        display(marker, nothing, "saved", "shutdown, the companion too", "await", "boot");
+        check(!BackgroundService.running, "failed background restart retained service");
         System.out.println("guest end OK");
     }
 }

@@ -89,7 +89,7 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
-        if (shuttingDown) return State.FAILED;
+        if (shuttingDown || displayFailure() != null) return State.FAILED;
         if (WatchActivity.companion) {
             return WatchActivity.locked(c, () -> {
                 if (!WatchActivity.available(c) || !panelAnswers(new File(c.getFilesDir(), "panel.sock")))
@@ -957,6 +957,32 @@ final class Kernel {
         t.start();
     }
 
+    // The failure belongs to a visit, not an Activity. The UI can retire the
+    // exact failure it showed without waiting on the boot lock in onStop.
+    static final class DisplayFailure {
+        final int boot;
+        final boolean ran;
+        final String detail;
+        private volatile boolean left;
+
+        DisplayFailure(int boot, boolean ran, int status) {
+            this.boot = boot;
+            this.ran = ran;
+            detail = Gpu.HOST + " (" + status + ") · " + LogShare.LOST_GPU;
+        }
+
+        void leave(boolean recreating) {
+            if (!recreating) left = true;
+        }
+    }
+
+    private static volatile DisplayFailure failedDisplay;
+
+    static DisplayFailure displayFailure() {
+        DisplayFailure failure = failedDisplay;
+        return failure != null && failure.boot == generation && !failure.left ? failure : null;
+    }
+
     private static final java.util.EnumMap<Device, BootWait.DisplayRecovery> displayRecovery =
             new java.util.EnumMap<>(Device.class);
 
@@ -989,14 +1015,19 @@ final class Kernel {
         Log.e(TAG, "GPU host exited with status " + status + (restart ? ", restarting" : ", stopping"));
         LogShare.saveTail(home(app), "gpu-host.log", LogShare.LOST_GPU);
         boolean ran = stats != null && stats.wasShown();
-        shutdown(app);
+        // A background restart cannot count on an Activity to start the
+        // foreground service again. Keep it until the replacement boot fails.
+        // Giving up ends this device alone, leaving its companion running.
+        if (!restart) failedDisplay = new DisplayFailure(generation, ran, status);
+        powerOff(app, restart);
         awaitPanelGone(app);
         EndListener listener = onEnd;
         if (restart) {
             if (listener != null) listener.onEnd(true);
-            else boot(app);
-        } else if (listener != null) {
-            listener.onFailure(ran, false, Gpu.HOST + " (" + status + ") · " + LogShare.LOST_GPU);
+            else if (boot(app) != State.RUNNING) BackgroundService.stop();
+        } else {
+            BackgroundService.stop();
+            if (listener != null) listener.onFailure(ran, false, failedDisplay.detail);
         }
     }
 
