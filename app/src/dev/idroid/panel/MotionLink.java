@@ -185,7 +185,8 @@ final class MotionLink implements SensorEventListener {
             float[] v = event.values;
             if (i == 5) {
                 SensorManager.getQuaternionFromVector(quaternion, v);
-                headingError = v.length > 4 && v[4] >= 0 ? (float)Math.toDegrees(v[4]) : -1;
+                headingError = v.length > 4 && Float.isFinite(v[4]) && v[4] >= 0
+                        ? (float)Math.toDegrees(v[4]) : -1;
             } else System.arraycopy(v, 0, values, 3 * i, 3);
             if (i == 2) accuracy = event.accuracy;
             times[i] = event.timestamp;
