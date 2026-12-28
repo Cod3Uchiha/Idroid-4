@@ -652,6 +652,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             cancelTouches();
             syncRotation();  // upright there, the display's way elsewhere
         }
+        updateMouseCapture();  // a desktop window's mouse is not captured
     }
 
     /**
@@ -2847,6 +2848,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onGenericMotionEvent(MotionEvent e) {
         if (vision != null && (isMouseEvent(e) || e.getActionMasked() == MotionEvent.ACTION_SCROLL))
             return visionEvent(e);
+        if (desktopMouse(e)) return desktopPointer(e);
         if (!watch && !mac && Mouse.motion(e)) return mouseEvent(e, false);
         int action = e.getActionMasked();
         if ((pencil || penMouse) && e.getPointerCount() > 0 && isStylus(e, 0)
@@ -3230,6 +3232,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             return visionEvent(e);
         }
+        if (desktopMouse(e)) return desktopPointer(e);
         if (remote != null) {
             int action = e.getActionMasked();
             synchronized (lock) {
@@ -3407,8 +3410,39 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         link.mouseReport(nanos, slot, buttons, dx, dy, sx, sy);
     }
 
+    /** An iPhone's or iPad's desktop window (desktop). */
+    private boolean iosDesktop() {
+        return desktop && !watch && !mac && !homeView && remote == null;
+    }
+
+    /**
+     * A mouse over an iPhone's or iPad's desktop window (desktop). Such a window is one among
+     * others, so its mouse is not captured: it must be able to leave the window, and reach the
+     * window's own controls (its caption's buttons).
+     */
+    private boolean desktopMouse(MotionEvent e) {
+        return iosDesktop() && !hasPointerCapture() && isMouseEvent(e);
+    }
+
+    /**
+     * The uncaptured mouse of a desktop window: a press, its drag and release are a touch where
+     * the cursor is (placed on the panel as any touch is, whichever way iOS is turned). iOS's
+     * own pointer is not moved and the wheel not passed on: an absolute pointer is placed as
+     * iOS's interface is turned, which an app may turn inside the window, and the panel does
+     * not know that way yet. Hovering, the wheel and the buttons' own events are taken here so
+     * that they do not reach iOS another way.
+     */
+    private boolean desktopPointer(MotionEvent e) {
+        if (link == null) return true;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE
+                || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
+            sendContacts(e);
+        return true;
+    }
+
     private void updateMouseCapture() {
-        if (!mice.shouldCapture()) {
+        if (!mice.shouldCapture() || iosDesktop()) {
             if (hasPointerCapture()) releasePointerCapture();
         } else if (!hasPointerCapture() && hasWindowFocus()) {
             setFocusableInTouchMode(true);
