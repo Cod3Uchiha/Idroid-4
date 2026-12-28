@@ -103,8 +103,10 @@ final class CameraLink implements Closeable {
         Boolean sentStillJpeg;
         Float userGuestZoom;
         // One set of native stops per stream. Only the legacy peer also reads requestedOptical.
-        List<Lens> lenses;
+        List<Lens> lenses, highFpsLenses;
         Lens selected;
+        float focusedDiopters;
+        boolean baselineHasFlash;
         volatile float requestedOptical;
         int pendingStillImages;
         // Socket sender only. A change precedes the first frame from that reader.
@@ -179,8 +181,8 @@ final class CameraLink implements Closeable {
     private volatile Float pendingGuestZoom;
     private final Runnable applyZoomTask = this::applyPendingZoom;
     private String lastPhysicalId;
-    private float focusedDiopters;
     private boolean firstResult;
+    private boolean waitingForLens;
     private long lastFocusLogMs;
     private int lastLoggedAf = -1;
     private boolean lensChangeQueued;
@@ -521,8 +523,11 @@ final class CameraLink implements Closeable {
                     : preferWide ? Request.PREFER_WIDE : Request.BACK;
             Source original = sources(activity, manager, request, client.sentCameraId).selected();
             if (original != null) {
+                client.baselineHasFlash = Boolean.TRUE.equals(
+                        original.info.get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
                 if (!client.front && client.lenses == null) client.lenses = opticalLenses(manager, original);
                 Lens lens = client.selected;
+                waitingForLens = lens != null;
                 if (lens != null) handler.postDelayed(lensTimeout, 4000);
                 Source source = lens == null ? original : physicalSource(manager, original, lens, client);
                 if (source == null) {
@@ -1050,6 +1055,31 @@ final class CameraLink implements Closeable {
         return new Source(lens.standalone ? lens.id : base.id, c, sizes, client.sentStill, null);
     }
 
+    // The dimensions are fixed for the life of the connection. Cache the
+    // compatible subset separately so returning to 30 fps restores all stops.
+    private List<Lens> eligibleLenses(Client client, FpsRequest fps) {
+        if (fps == null || fps.max != 60) return client.lenses;
+        if (client.highFpsLenses == null) {
+            client.highFpsLenses = new ArrayList<>();
+            CameraManager manager = activity.getSystemService(CameraManager.class);
+            if (manager == null) return client.highFpsLenses;
+            for (Lens lens : client.lenses) {
+                try {
+                    CameraCharacteristics info = manager.getCameraCharacteristics(lens.id);
+                    Size preview = client.sentPreview, still = client.sentStill;
+                    boolean jpeg = !still.equals(preview) && supportsSize(jpegSizes(info), still);
+                    Size[] sizes = yuvSizes(info);
+                    if (supportsSize(sizes, preview) && (jpeg || supportsSize(sizes, still))
+                            && resolveFpsRange(info, preview, still, jpeg, fps) != null)
+                        client.highFpsLenses.add(lens);
+                } catch (CameraAccessException | IllegalArgumentException | SecurityException e) {
+                    // This output cannot be verified at 60 fps.
+                }
+            }
+        }
+        return client.highFpsLenses;
+    }
+
     private void requestOpticalZoom(Client client, float zoom) {
         if (client != current || closed || client.front) return;
         boolean first = client.requestedOptical == 0;
@@ -1082,25 +1112,30 @@ final class CameraLink implements Closeable {
         Client c = activeClient;
         if (c == null || current != c || paused || closed || c.requestedOptical <= 0
                 || c.lenses == null || session == null || c.sentPreview == null) return;
-        Lens next = CameraSelection.selectLens(c.lenses, c.requestedOptical, c.selected, focusedDiopters);
+        boolean flashFallback = !c.pendingStillShots.isEmpty()
+                && needsFlashFallback(c, c.pendingStillShots.peekFirst());
+        List<Lens> eligible = eligibleLenses(c, c.requestedFps);
+        Lens next = flashFallback ? null
+                : CameraSelection.selectLens(eligible, c.requestedOptical, c.selected, c.focusedDiopters);
         Log.d("iDroidCamera", "zoom decision requested=" + c.requestedOptical
                 + " current=" + (c.selected == null ? "baseline" : c.selected.id)
                 + " target=" + (next == null ? "baseline" : next.id)
                 + " native=" + (next == null ? 1 : next.factor)
-                + " max=" + CameraSelection.maximum(c.lenses) + " focusedD=" + focusedDiopters
+                + " max=" + CameraSelection.maximum(eligible) + " focusedD=" + c.focusedDiopters
                 + " pendingStills=" + (c.pendingStillImages + c.pendingStillShots.size())
                 + " flash=" + activeFlashCaptureMode);
         if (next == c.selected) {
             if (next == null && c.requestedOptical > 1) {
-                Lens farther = CameraSelection.selectLens(c.lenses, c.requestedOptical, null, 0);
+                Lens farther = CameraSelection.selectLens(eligible, c.requestedOptical, null, 0);
                 if (farther != null)
-                    Log.i("iDroidCamera", "Keeping baseline for close focus (" + focusedDiopters
+                    Log.i("iDroidCamera", "Keeping baseline for close focus (" + c.focusedDiopters
                             + " D, lens " + farther.id + " limit " + farther.closestDiopters + " D)");
             }
             return;
         }
         if (activeFlashCaptureMode != 0 || c.previewShots.isBusyForNextFlash() ||
-                !c.pendingStillShots.isEmpty() || c.inFlightJpegStills != 0 || c.pendingStillImages > 0) {
+                (!flashFallback && !c.pendingStillShots.isEmpty())
+                || c.inFlightJpegStills != 0 || c.pendingStillImages > 0) {
             scheduleLensChange();
             return;
         }
@@ -1111,12 +1146,18 @@ final class CameraLink implements Closeable {
     }
 
     private void rejectLens(Client client, String reason) {
+        restoreBaseline(client, reason, false);
+    }
+
+    private void restoreBaseline(Client client, String reason, boolean highFpsOnly) {
         Lens lens = client.selected;
         if (lens == null || client != current || client != activeClient) return;
         Log.w("iDroidCamera", "Physical camera " + lens.id + " unavailable (" + reason + "), restoring baseline");
-        client.lenses.remove(lens);
+        if (!highFpsOnly) client.lenses.remove(lens);
+        if (client.highFpsLenses != null) client.highFpsLenses.remove(lens);
+        // Preserve the requested factor. The restored session will try the
+        // next compatible lens even if the guest never moves the slider.
         client.selected = null;
-        client.requestedOptical = 1;
         releaseCamera();
         handler.post(() -> open(client));
     }
@@ -1160,11 +1201,12 @@ final class CameraLink implements Closeable {
         Lens lens = client.selected;
         if (lens != null && !lens.standalone && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             CaptureResult physical = result.getPhysicalCameraResults().get(lens.id);
-            if (physical != null) actual = physical;
+            if (physical == null) return;
+            actual = physical;
         }
         // Logical results can describe another sensor. Compare a bound
         // physical output only against its own metadata.
-        if (firstResult && lens != null && (lens.standalone || actual != result)) {
+        if (firstResult && lens != null) {
             Rect crop = actual.get(CaptureResult.SCALER_CROP_REGION);
             Rect sensor = cameraInfo.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
             Float ratio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
@@ -1176,15 +1218,16 @@ final class CameraLink implements Closeable {
             }
         }
         Integer af = actual.get(CaptureResult.CONTROL_AF_STATE);
-        if (lens == null && af != null && (af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+        if (af != null && (af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
                 af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED)) {
             Float distance = actual.get(CaptureResult.LENS_FOCUS_DISTANCE);
             Integer calibration = cameraInfo.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION);
-            if (distance != null && calibration != null && Float.isFinite(distance) &&
+            if (distance != null && calibration != null && Float.isFinite(distance) && distance >= 0 &&
                     calibration != CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED) {
-                Lens before = CameraSelection.selectLens(client.lenses, client.requestedOptical, null, focusedDiopters);
-                focusedDiopters = distance;
-                if (before != CameraSelection.selectLens(client.lenses, client.requestedOptical, null, distance))
+                List<Lens> eligible = eligibleLenses(client, client.requestedFps);
+                Lens before = CameraSelection.selectLens(eligible, client.requestedOptical, lens, client.focusedDiopters);
+                client.focusedDiopters = distance;
+                if (before != CameraSelection.selectLens(eligible, client.requestedOptical, lens, distance))
                     scheduleLensChange();
             }
         }
@@ -1335,6 +1378,12 @@ final class CameraLink implements Closeable {
         Size still = stillReader != null ? new Size(stillReader.getWidth(), stillReader.getHeight()) : null;
         FpsRequest req = client.requestedFps;
         android.util.Range<Integer> resolved = resolveFpsRange(cameraInfo, preview, still, stillReaderIsJpeg, req);
+        if (client.requestedOptical > 0) {
+            // A live YUV fallback may be slower than the preferred JPEG pair.
+            if (client.selected != null && req != null && req.max == 60 && resolved == null)
+                eligibleLenses(client, req).remove(client.selected);
+            scheduleLensChange();
+        }
         if (resolved == null ? targetFpsRange == null : resolved.equals(targetFpsRange)) return;
         targetFpsRange = resolved;
         Log.i("iDroidCamera", "Camera2 target FPS -> "
@@ -1503,8 +1552,15 @@ final class CameraLink implements Closeable {
                     Size pairedStill = stillReader != null ? new Size(stillReader.getWidth(), stillReader.getHeight()) : null;
                     client.supportsHighFps = advertisedMaxFrameRate(
                             activity, cameraInfo, previewSize, pairedStill, stillReaderIsJpeg) >= 60;
-                    targetFpsRange = resolveFpsRange(
-                            cameraInfo, previewSize, pairedStill, stillReaderIsJpeg, client.requestedFps);
+                    FpsRequest fps = client.requestedFps;
+                    targetFpsRange = resolveFpsRange(cameraInfo, previewSize, pairedStill, stillReaderIsJpeg, fps);
+                    // FPS may have changed during open, or a JPEG session
+                    // may have stepped down to a slower paired YUV stream.
+                    if (client.selected != null && fps != null && fps.max == 60 && targetFpsRange == null) {
+                        eligibleLenses(client, fps);
+                        restoreBaseline(client, "configured outputs cannot sustain 60 fps", true);
+                        return;
+                    }
                     ImageReader still = stillReader != null ? stillReader : reader;
                     boolean swap = copyRotation == 90 || copyRotation == 270;
                     ByteBuffer dimensions = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
@@ -1757,6 +1813,18 @@ final class CameraLink implements Closeable {
                 for (;;) {
                     Image next = ordered ? source.acquireNextImage() : source.acquireLatestImage();
                     if (next == null) return;
+                    if (waitingForLens) {
+                        // Both a native capture result and a preview image
+                        // must arrive before we commit any queued shutter.
+                        if (firstResult) {
+                            next.close();
+                            return;
+                        }
+                        waitingForLens = false;
+                        handler.removeCallbacks(lensTimeout);
+                        if (!client.pendingStillShots.isEmpty())
+                            handler.post(() -> drainDeferredStillShots(client));
+                    }
                     int action = client.previewShots.onFrameAcquired(next.getTimestamp(), sending);
                     if (ordered && !client.previewShots.awaitingFlash()) {
                         handler.removeCallbacks(previewFlashTimeout);
@@ -1786,7 +1854,6 @@ final class CameraLink implements Closeable {
             }
 
             private void send(ImageReader source, Image next) {
-                if (tag == 0 && client.selected != null) handler.removeCallbacks(lensTimeout);
                 try (Image image = next) {
                     retries = errors = 0;
                     header.putLong(1, image.getTimestamp());
@@ -1831,11 +1898,21 @@ final class CameraLink implements Closeable {
         return images;
     }
 
+    private boolean needsFlashFallback(Client client, int flashMode) {
+        return flashMode == CameraFlash.CMD_STILL_FLASH_ON && client.selected != null
+                && client.baselineHasFlash && !cameraHasFlash;
+    }
+
     private void captureStill(Client client, int flashMode) {
         if (current != client || closed) return;
-        if (activeClient != client || session == null) {
+        if (activeClient != client || session == null || waitingForLens) {
             // If a shutter arrives while paused/reopening, keep it queued on the surviving Client.
             client.pendingStillShots.addLast(flashMode);
+            return;
+        }
+        if (needsFlashFallback(client, flashMode)) {
+            client.pendingStillShots.addLast(flashMode);
+            scheduleLensChange();
             return;
         }
         if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) {
@@ -1879,12 +1956,17 @@ final class CameraLink implements Closeable {
         handler.removeCallbacks(afCaptureTimeout);
         afTimeoutScheduled = false;
         Client client = activeClient;
-        if (client == null || current != client || session == null || client.pendingStillShots.isEmpty()) return;
+        if (client == null || current != client || session == null || waitingForLens
+                || client.pendingStillShots.isEmpty()) return;
         if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) return;
         // A synchronous capture failure can close the session and requeue the same shutter.
         while (session != null && activeClient == client && current == client
                 && !client.pendingStillShots.isEmpty() && activeFlashCaptureMode == 0) {
             if (stillReader == null && client.previewShots.isBusyForNextFlash()) break;
+            if (needsFlashFallback(client, client.pendingStillShots.peekFirst())) {
+                scheduleLensChange();
+                break;
+            }
             int flashMode = client.pendingStillShots.removeFirst();
             startStillCapture(client, flashMode);
         }
@@ -2149,7 +2231,7 @@ final class CameraLink implements Closeable {
         handler.removeCallbacks(changeLens);
         handler.removeCallbacks(lensTimeout);
         lensChangeQueued = false;
-        focusedDiopters = 0;
+        waitingForLens = false;
         lastFocusLogMs = 0;
         lastLoggedAf = -1;
         if (activeClient != null) activeClient.pendingStillImages = 0;

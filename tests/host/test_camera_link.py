@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Verify CameraLink listener shutdown, socket-path ownership, and startup cleanup."""
+"""Verify CameraLink listener lifecycle and lens changes on a live stream."""
 
 from pathlib import Path
 import subprocess
@@ -96,6 +96,8 @@ STUBS = {
     """,
     "android.util.DisplayMetrics": "public int widthPixels, heightPixels;",
     "android.util.Log": """
+        public static final int DEBUG = 3;
+        public static boolean isLoggable(String tag, int level) { return false; }
         public static int v(String t, String s) { return 0; }
         public static int d(String t, String s) { return 0; }
         public static int i(String t, String s) { return 0; }
@@ -128,6 +130,8 @@ STUBS = {
         public Size(int w, int h) { this.w = w; this.h = h; }
         public int getWidth() { return w; }
         public int getHeight() { return h; }
+        public boolean equals(Object o) { return o instanceof Size && ((Size)o).w == w && ((Size)o).h == h; }
+        public int hashCode() { return 31 * w + h; }
     """,
     "android.util.SizeF": """
         private final float w, h;
@@ -141,6 +145,10 @@ STUBS = {
         public Rect() {}
         public Rect(int l, int t, int r, int b) { left = l; top = t; right = r; bottom = b; }
         public boolean isEmpty() { return left >= right || top >= bottom; }
+        public boolean contains(Rect other) {
+            return !isEmpty() && left <= other.left && top <= other.top
+                    && right >= other.right && bottom >= other.bottom;
+        }
         public int width() { return right - left; }
         public int height() { return bottom - top; }
     """,
@@ -160,9 +168,15 @@ STUBS = {
     """,
     "android.media.ImageReader": """
         public interface OnImageAvailableListener { void onImageAvailable(ImageReader reader); }
-        public static ImageReader newInstance(int w, int h, int fmt, int max) { return new ImageReader(); }
-        public int getWidth() { return 0; }
-        public int getHeight() { return 0; }
+        private int width, height;
+        public static ImageReader newInstance(int w, int h, int fmt, int max) {
+            ImageReader r = new ImageReader();
+            r.width = w;
+            r.height = h;
+            return r;
+        }
+        public int getWidth() { return width; }
+        public int getHeight() { return height; }
         public android.view.Surface getSurface() { return new android.view.Surface(); }
         public void setOnImageAvailableListener(OnImageAvailableListener l, android.os.Handler h) {}
         public Image acquireLatestImage() { return null; }
@@ -179,8 +193,17 @@ STUBS = {
     "android.os.Handler": """
         public Handler(Looper looper) {}
         public boolean post(Runnable r) { r.run(); return true; }
-        public boolean postDelayed(Runnable r, long delay) { return true; }
-        public void removeCallbacks(Runnable r) {}
+        private static Runnable pending;
+        public boolean postDelayed(Runnable r, long delay) {
+            if (delay == 100) pending = r;
+            return true;
+        }
+        public void removeCallbacks(Runnable r) { if (pending == r) pending = null; }
+        public static void tick() {
+            Runnable next = pending;
+            pending = null;
+            if (next != null) next.run();
+        }
     """,
     "android.os.HandlerThread": """
         extends Thread
@@ -363,15 +386,20 @@ STUBS = {
             if (srv != null) srv.wake();
         }
     """,
+    "android.os.SystemClock": """
+        public static long elapsedRealtime() { return System.nanoTime() / 1000000; }
+    """,
     "android.hardware.camera2.CameraAccessException": "extends Exception",
     "android.hardware.camera2.CameraCharacteristics": """
         public static final class Key<T> {}
         public static final int LENS_FACING_FRONT = 0, LENS_FACING_BACK = 1;
+        public static final int LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED = 0;
         public static final int REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE = 6;
         public static final Key<Integer> LENS_FACING = new Key<>();
         public static final Key<Integer> SENSOR_ORIENTATION = new Key<>();
         public static final Key<Boolean> FLASH_INFO_AVAILABLE = new Key<>();
         public static final Key<Float> LENS_INFO_MINIMUM_FOCUS_DISTANCE = new Key<>();
+        public static final Key<Integer> LENS_INFO_FOCUS_DISTANCE_CALIBRATION = new Key<>();
         public static final Key<float[]> LENS_INFO_AVAILABLE_APERTURES = new Key<>();
         public static final Key<float[]> LENS_INFO_AVAILABLE_FOCAL_LENGTHS = new Key<>();
         public static final Key<int[]> LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION = new Key<>();
@@ -403,6 +431,10 @@ STUBS = {
         public static final int METERING_WEIGHT_MAX = 1000;
         public MeteringRectangle(int x, int y, int w, int h, int weight) {}
     """,
+    "android.hardware.camera2.params.OutputConfiguration": """
+        public OutputConfiguration(android.view.Surface surface) {}
+        public void setPhysicalCameraId(String id) {}
+    """,
     "android.hardware.camera2.CaptureRequest": """
         public static final class Key<T> {}
         public static final int CONTROL_AE_MODE_ON = 1, CONTROL_AE_MODE_ON_AUTO_FLASH = 2,
@@ -413,6 +445,7 @@ STUBS = {
                 CONTROL_AF_MODE_CONTINUOUS_PICTURE = 4;
         public static final int CONTROL_AF_TRIGGER_START = 1, CONTROL_AF_TRIGGER_CANCEL = 2;
         public static final int CONTROL_AWB_MODE_AUTO = 1;
+        public static final int CONTROL_VIDEO_STABILIZATION_MODE_OFF = 0;
         public static final int EDGE_MODE_HIGH_QUALITY = 2;
         public static final int NOISE_REDUCTION_MODE_HIGH_QUALITY = 2;
         public static final int LENS_OPTICAL_STABILIZATION_MODE_ON = 1;
@@ -427,6 +460,7 @@ STUBS = {
         public static final Key<android.hardware.camera2.params.MeteringRectangle[]> CONTROL_AF_REGIONS = new Key<>();
         public static final Key<Integer> CONTROL_AF_TRIGGER = new Key<>();
         public static final Key<Integer> CONTROL_AWB_MODE = new Key<>();
+        public static final Key<Integer> CONTROL_VIDEO_STABILIZATION_MODE = new Key<>();
         public static final Key<Float> CONTROL_ZOOM_RATIO = new Key<>();
         public static final Key<Integer> EDGE_MODE = new Key<>();
         public static final Key<Integer> FLASH_MODE = new Key<>();
@@ -435,10 +469,12 @@ STUBS = {
         public static final Key<Integer> LENS_OPTICAL_STABILIZATION_MODE = new Key<>();
         public static final Key<Integer> NOISE_REDUCTION_MODE = new Key<>();
         public static final Key<Integer> SCALER_ROTATE_AND_CROP = new Key<>();
+        public int flash;
         public static class Builder {
+            private final CaptureRequest request = new CaptureRequest();
             public void addTarget(android.view.Surface s) {}
-            public <T> void set(Key<T> k, T v) {}
-            public CaptureRequest build() { return new CaptureRequest(); }
+            public <T> void set(Key<T> k, T v) { if (k == FLASH_MODE) request.flash = (Integer)v; }
+            public CaptureRequest build() { return request; }
         }
     """,
     "android.hardware.camera2.CaptureResult": """
@@ -446,17 +482,28 @@ STUBS = {
         public static final int CONTROL_AE_STATE_INACTIVE = 0, CONTROL_AE_STATE_CONVERGED = 2,
                 CONTROL_AE_STATE_LOCKED = 3, CONTROL_AE_STATE_FLASH_REQUIRED = 4;
         public static final int CONTROL_AF_STATE_INACTIVE = 0, CONTROL_AF_STATE_PASSIVE_SCAN = 1,
-                CONTROL_AF_STATE_ACTIVE_SCAN = 3;
+                CONTROL_AF_STATE_PASSIVE_FOCUSED = 2, CONTROL_AF_STATE_ACTIVE_SCAN = 3,
+                CONTROL_AF_STATE_FOCUSED_LOCKED = 4;
         public static final Key<Integer> CONTROL_AE_STATE = new Key<>();
+        public static final Key<Integer> CONTROL_AF_MODE = new Key<>();
         public static final Key<Integer> CONTROL_AF_STATE = new Key<>();
+        public static final Key<Float> CONTROL_ZOOM_RATIO = new Key<>();
         public static final Key<Float> LENS_APERTURE = new Key<>();
+        public static final Key<Float> LENS_FOCAL_LENGTH = new Key<>();
+        public static final Key<Float> LENS_FOCUS_DISTANCE = new Key<>();
         public static final Key<String> LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID = new Key<>();
+        public static final Key<android.graphics.Rect> SCALER_CROP_REGION = new Key<>();
         public static final Key<Long> SENSOR_EXPOSURE_TIME = new Key<>();
         public static final Key<Integer> SENSOR_SENSITIVITY = new Key<>();
         public <T> T get(Key<T> key) { return null; }
         public long getFrameNumber() { return 0; }
     """,
-    "android.hardware.camera2.TotalCaptureResult": "extends CaptureResult",
+    "android.hardware.camera2.TotalCaptureResult": """
+        extends CaptureResult
+        public java.util.Map<String, CaptureResult> getPhysicalCameraResults() {
+            return java.util.Collections.emptyMap();
+        }
+    """,
     "android.hardware.camera2.CaptureFailure": "",
     "android.hardware.camera2.CameraDevice": """
         public static final int TEMPLATE_PREVIEW = 1, TEMPLATE_STILL_CAPTURE = 2;
@@ -471,6 +518,9 @@ STUBS = {
             return new CaptureRequest.Builder();
         }
         public void createCaptureSession(java.util.List<android.view.Surface> outputs,
+                CameraCaptureSession.StateCallback cb, android.os.Handler h) throws CameraAccessException {}
+        public void createCaptureSessionByOutputConfigurations(
+                java.util.List<android.hardware.camera2.params.OutputConfiguration> outputs,
                 CameraCaptureSession.StateCallback cb, android.os.Handler h) throws CameraAccessException {}
         public void close() {}
     """,
@@ -545,6 +595,12 @@ STUBS = {
 DRIVER = """package dev.idroid.panel;
 
 import android.app.Activity;
+import android.hardware.camera2.*;
+import android.hardware.camera2.params.StreamConfigurationMap;
+import android.os.Handler;
+import android.util.Range;
+import android.util.Size;
+import android.util.SizeF;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.HandlerThread;
@@ -577,10 +633,154 @@ public class CameraLinkLifecycleTest {
         HandlerThread.failStartName = null;
     }
 
+    // Simulate a main camera with flash, a fast 2x and a 5x whose paired
+    // YUV still output limits it to 30 fps. All three use the same wire sizes.
+    static class Cameras extends CameraManager {
+        String opened;
+        CameraCaptureSession session;
+        CameraCaptureSession.CaptureCallback preview;
+        Runnable configure;
+        final java.util.List<String> shots = new java.util.ArrayList<>();
+        public String[] getCameraIdList() { return new String[]{"1", "2", "5"}; }
+        public CameraCharacteristics getCameraCharacteristics(String id) {
+            return new CameraCharacteristics() {
+                public java.util.Set<String> getPhysicalCameraIds() {
+                    return new java.util.HashSet<>(java.util.Arrays.asList("2", "5"));
+                }
+                @SuppressWarnings("unchecked") public <T> T get(Key<T> key) {
+                    if (key == LENS_FACING) return (T)Integer.valueOf(LENS_FACING_BACK);
+                    if (key == FLASH_INFO_AVAILABLE) return (T)Boolean.valueOf(id.equals("1"));
+                    if (key == LENS_INFO_FOCUS_DISTANCE_CALIBRATION) return (T)Integer.valueOf(1);
+                    if (key == LENS_INFO_MINIMUM_FOCUS_DISTANCE) return (T)Float.valueOf(id.equals("5") ? 2 : 8);
+                    if (key == LENS_INFO_AVAILABLE_FOCAL_LENGTHS) return (T)new float[]{Float.parseFloat(id)};
+                    if (key == SENSOR_INFO_PHYSICAL_SIZE) return (T)new SizeF(4, 3);
+                    if (key == REQUEST_AVAILABLE_CAPABILITIES)
+                        return (T)new int[]{REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE};
+                    if (key == CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) return (T)new Range[]{new Range<>(15, 60)};
+                    if (key == SCALER_STREAM_CONFIGURATION_MAP) return (T)new StreamConfigurationMap() {
+                        public Size[] getOutputSizes(int format) {
+                            return format == android.graphics.ImageFormat.JPEG ? null
+                                    : new Size[]{new Size(16, 16), new Size(2048, 1536)};
+                        }
+                        public long getOutputMinFrameDuration(int format, Size size) {
+                            return id.equals("5") && size.getWidth() == 2048 ? 33333333 : 16666666;
+                        }
+                    };
+                    return null;
+                }
+            };
+        }
+        public void openCamera(String id, CameraDevice.StateCallback cb, Handler handler) {
+            opened = id;
+            cb.onOpened(new CameraDevice() {
+                public String getId() { return id; }
+                public void createCaptureSession(java.util.List<android.view.Surface> outputs,
+                        CameraCaptureSession.StateCallback callback, Handler h) {
+                    session = new CameraCaptureSession() {
+                        public int setRepeatingRequest(CaptureRequest r, CaptureCallback callback, Handler h) {
+                            preview = callback;
+                            return 0;
+                        }
+                        public int capture(CaptureRequest r, CaptureCallback callback, Handler h) {
+                            shots.add(id + "/" + r.flash);
+                            return 0;
+                        }
+                    };
+                    configure = () -> callback.onConfigured(session);
+                    if (!id.equals("5")) configure.run();
+                }
+            });
+        }
+        void result(float ratio, float distance) {
+            preview.onCaptureCompleted(session, null, new TotalCaptureResult() {
+                @SuppressWarnings("unchecked") public <T> T get(Key<T> key) {
+                    if (key == CONTROL_ZOOM_RATIO) return (T)Float.valueOf(ratio);
+                    if (key == CONTROL_AF_STATE) return (T)Integer.valueOf(CONTROL_AF_STATE_PASSIVE_FOCUSED);
+                    if (key == LENS_FOCUS_DISTANCE) return (T)Float.valueOf(distance);
+                    return null;
+                }
+            });
+        }
+    }
+
+    // Interleave real socket commands with deterministic Camera2 callbacks.
+    private static void zoomStream(Cameras cameras, Object... steps) throws Exception {
+        resetStubs();
+        // Rear stream (5), optical zoom (7), then 5.0f in little endian.
+        java.util.List<Object> script = new java.util.ArrayList<>(java.util.Arrays.asList(5, 7, 0, 0, 160, 64));
+        script.addAll(java.util.Arrays.asList(steps));
+        java.util.concurrent.CountDownLatch finished = new java.util.concurrent.CountDownLatch(1);
+        Activity activity = new Activity() {
+            public int checkSelfPermission(String permission) { return 0; }
+        };
+        activity.cameraManager = cameras;
+        LocalSocket peer = new LocalSocket() {
+            public java.io.InputStream getInputStream() {
+                return new java.io.InputStream() {
+                    int i;
+                    public int read() {
+                        while (i < script.size()) {
+                            Object step = script.get(i++);
+                            if (step instanceof Integer) return (Integer)step;
+                            ((Runnable)step).run();
+                        }
+                        finished.countDown();
+                        return -1;
+                    }
+                };
+            }
+        };
+        LocalServerSocket.queuedPeer = peer;
+        try (CameraLink link = new CameraLink(activity)) {
+            check(peer.closedLatch.await(3, TimeUnit.SECONDS), "zoom stream did not finish");
+            check(finished.getCount() == 0, "camera peer aborted before consuming the script");
+        }
+    }
+
+    private static void testSwitches() throws Exception {
+        Runnable tick = Handler::tick;
+        int still = CameraFlash.CMD_STILL_FLASH_OFF, fpsCommand = CameraFlash.CMD_TARGET_FPS;
+        Cameras rejected = new Cameras();
+        zoomStream(rejected, tick, still, (Runnable)() -> rejected.configure.run(),
+                still, (Runnable)() -> rejected.result(1.5f, 1));
+        check(rejected.shots.equals(java.util.Arrays.asList("1/0", "1/0")),
+                "both shutters must wait for fallback: " + rejected.shots);
+
+        Cameras remaining = new Cameras();
+        zoomStream(remaining, tick, (Runnable)() -> {
+            remaining.configure.run();
+            remaining.result(1.5f, 1);
+        }, tick);
+        check("2".equals(remaining.opened), "retry shorter stop at unchanged zoom");
+
+        Cameras near = new Cameras();
+        zoomStream(near, (Runnable)() -> near.result(1, 4), tick, tick);
+        check("2".equals(near.opened), "close focus survives the intermediate reopen");
+        Cameras far = new Cameras();
+        zoomStream(far, (Runnable)() -> far.result(1, 4), tick, tick, (Runnable)() -> far.result(1, 1), tick);
+        check("5".equals(far.opened), "calibrated 2x result can release close focus");
+
+        Cameras fps = new Cameras();
+        zoomStream(fps, fpsCommand, 15, 60, tick);
+        check("2".equals(fps.opened), "paired YUV duration excludes 5x at 60 fps");
+        Cameras slower = new Cameras();
+        zoomStream(slower, fpsCommand, 15, 60, tick, fpsCommand, 15, 30, tick);
+        check("5".equals(slower.opened), "30 fps restores 5x without moving the slider");
+        Cameras faster = new Cameras();
+        zoomStream(faster, tick, (Runnable)() -> faster.configure.run(), tick, fpsCommand, 15, 60, tick);
+        check("2".equals(faster.opened), "60 fps moves off a slow live camera");
+
+        Cameras flash = new Cameras();
+        zoomStream(flash, tick, CameraFlash.CMD_STILL_FLASH_ON, (Runnable)() -> flash.configure.run(), tick);
+        check(flash.shots.equals(java.util.Collections.singletonList("1/1")),
+                "forced flash needs the main camera: " + flash.shots);
+    }
+
     public static void main(String[] args) throws Exception {
         File home = new File(args[0]);
         Kernel.homeDir = home;
         File sockFile = new File(home, "camera.sock");
+        testSwitches();
 
         // 1. close() wakes blocked accept() via SHUT_RDWR, closes listener/bound only on
         //    camera-link thread, does not unlink camera.sock, and is idempotent.

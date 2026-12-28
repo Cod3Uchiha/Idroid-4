@@ -75,6 +75,12 @@ a 6.4× crop if close focus keeps the 1× lens active. The front stream
 uses digital zoom alone. Preview, video data and stills use the same
 centred crop, and metering follows the visible region.
 
+Each still uses the zoom at shutter time, even if the slider moves before
+the JPEG arrives. During a lens change, shutters wait for a native preview
+or the fallback session. A forced flash can temporarily return capture to
+the original flash-capable camera. At 60 fps, lens selection also checks
+the preview and paired still sizes against the frame-rate limit.
+
 When the main rear stream's longest native stop rounds to 3.2×, the
 existing 3× position selects that measured stop. The capture scale is
 linear between 2×, the measured stop at 3×, and 4×. Values outside
