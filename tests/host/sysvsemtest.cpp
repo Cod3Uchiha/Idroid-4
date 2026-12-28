@@ -388,11 +388,49 @@ void test_supplementary_group_permissions() {
   check(!sv::control(id, 0, Remove, 0).err, "remove supplementary group test set");
 }
 
+void test_blocking_preserves_entry_cred() {
+  reset_identity(1000, 3000, 511);
+  auto r = sv::get(0x2006, 1, kCreate | 0660);
+  check(!r.err, "create 0660 set for blocking credential snapshot test");
+  int id = static_cast<int>(r.v0);
+  check(!sv::control(id, 0, SetVal, 1).err, "seed blocking credential set to 1");
+  Op take_undo[1] = {{0, -1, kUndo}};
+  check(!sv::operate(id, reinterpret_cast<uint64_t>(take_undo), 1).err,
+        "owner acquires semaphore with SEM_UNDO");
+
+  reset_identity(2000, 2000, 512);
+  g_cred.ngroups = 1;
+  g_cred.groups[0] = 3000;
+  std::atomic<int> err{-1};
+  std::thread waiter([&] {
+    Op dec[1] = {{0, -1, 0}};
+    err.store(sv::operate(id, reinterpret_cast<uint64_t>(dec), 1).err);
+  });
+  for (int i = 0; i < 50 && sv::control(id, 0, GetNcnt, 0).v0 == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  check(sv::control(id, 0, GetNcnt, 0).v0 == 1,
+        "supplementary member blocks in semop before group drop");
+
+  // Drop supplementary group 3000 while waiter is asleep, then wake via SEM_UNDO release.
+  __atomic_store_n(&g_cred.groups_seq, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_cred.ngroups, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_cred.groups[0], 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_cred.groups_seq, 2, __ATOMIC_RELEASE);
+  sv::release(511);
+  waiter.join();
+
+  reset_identity(1000, 3000, 511);
+  check(err.load() == 0 && sv::control(id, 0, GetVal, 0).v0 == 0,
+        "blocked semop keeps entry-time supplementary group credentials across wakeup");
+  check(!sv::control(id, 0, Remove, 0).err, "remove blocking credential test set");
+}
+
 int main() {
   shm::init();
   sv::init();
   test_get_and_permissions();
   test_supplementary_group_permissions();
+  test_blocking_preserves_entry_cred();
   test_control_and_faults();
   test_operate_atomicity_and_undo();
   test_blocking_waiters();
