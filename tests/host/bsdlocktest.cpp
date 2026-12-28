@@ -323,6 +323,28 @@ static void test_posix_fork_contention(const char* path) {
   close(fd);
 }
 
+// The name a failed lock prints has to be the Darwin one. The host's strerror() reads the number
+// as a Linux errno, and the two disagree exactly where a lock fails: Darwin's EAGAIN is 35, which
+// Linux calls EDEADLK, and Darwin's ETIMEDOUT is 60, which Linux calls ENOSTR.
+static bool errno_named(int error, const char* want) {
+  const char* got = trap::errno_name(error);
+  return got != nullptr && strcmp(got, want) == 0;
+}
+
+static void test_errno_names() {
+  check(errno_named(d::EAGAIN_, "EAGAIN"), "Darwin EAGAIN (35) is named EAGAIN, not the host's 35");
+  check(errno_named(d::EDEADLK_, "EDEADLK"), "Darwin EDEADLK (11) is named EDEADLK");
+  check(errno_named(d::EINTR_, "EINTR"), "Darwin EINTR (4) is named EINTR");
+  check(errno_named(d::EBADF_, "EBADF"), "Darwin EBADF (9) is named EBADF");
+  check(errno_named(d::ETIMEDOUT_, "ETIMEDOUT"), "Darwin ETIMEDOUT (60) is named ETIMEDOUT, not the host's 60");
+  check(errno_named(d::ENOTSUP_, "ENOTSUP"), "Darwin ENOTSUP (45) is named ENOTSUP, not the host's 45");
+  check(errno_named(d::ENOLCK_, "ENOLCK"), "Darwin ENOLCK (77) is named ENOLCK, not the host's 77");
+  // Anything the table does not name prints as the number alone, never as a host name.
+  check(trap::errno_name(0) == nullptr, "errno 0 has no name");
+  check(trap::errno_name(9999) == nullptr, "errno 9999 has no name");
+  check(trap::errno_name(d::EIO_) == nullptr, "a Darwin errno the table does not name has no name");
+}
+
 int main() {
   threads::t_constrained_worker = true;
   threads::g_blocking_enter = threads::test_enter;
@@ -334,6 +356,7 @@ int main() {
   test_invalid_types_and_faults(fd);
   close(fd);
 
+  test_errno_names();
   test_timed_lock_xnu_semantics(path);
   test_ofd_lock_semantics(path);
   test_posix_fork_contention(path);

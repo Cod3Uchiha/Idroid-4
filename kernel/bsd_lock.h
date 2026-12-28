@@ -18,4 +18,10 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg);
 // "{errno}d" instead of the value, and the descriptor alone names nothing afterwards.
 void log_lock_failure(int fd, const char* call, int op, int error);
 
+// The Darwin errno's name for a number a failed lock can carry, or nullptr for one this does
+// not name. strerror() reads the number as a Linux errno, and the two disagree exactly where a
+// lock fails: Darwin's EAGAIN is 35, which Linux calls EDEADLK, and Darwin's ETIMEDOUT is 60,
+// which Linux calls ENOSTR.
+const char* errno_name(int error);
+
 }  // namespace idroid::trap

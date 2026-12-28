@@ -25,13 +25,32 @@ namespace idroid::trap {
 
 namespace d = idroid::darwin;
 
+const char* errno_name(int error) {
+  switch (error) {
+    case d::EAGAIN_: return "EAGAIN";
+    case d::EDEADLK_: return "EDEADLK";
+    case d::EINTR_: return "EINTR";
+    case d::EBADF_: return "EBADF";
+    case d::ETIMEDOUT_: return "ETIMEDOUT";
+    case d::ENOTSUP_: return "ENOTSUP";
+    case d::ENOLCK_: return "ENOLCK";
+    default: return nullptr;
+  }
+}
+
 void log_lock_failure(int fd, const char* call, int op, int error) {
   char link[64], path[512];
   snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
   const ssize_t n = readlink(link, path, sizeof path - 1);
   if (n > 0) path[n] = 0;
-  logf("ikernel: lock: %s failed on %s (fd %d, op 0x%x, errno %d: %s)", call, n > 0 ? path : "?", fd,
-       op, error, strerror(error));
+  const char* name = errno_name(error);
+  if (name) {
+    logf("ikernel: lock: %s failed on %s (fd %d, op 0x%x, errno %d: %s)", call, n > 0 ? path : "?",
+         fd, op, error, name);
+  } else {
+    logf("ikernel: lock: %s failed on %s (fd %d, op 0x%x, errno %d)", call, n > 0 ? path : "?", fd,
+         op, error);
+  }
 }
 
 Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
