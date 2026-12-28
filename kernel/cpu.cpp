@@ -2,7 +2,11 @@
 
 #include "cpu.h"
 
+#include <cpuid.h>
+#include <fcntl.h>
 #include <sys/random.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <csetjmp>
@@ -451,6 +455,79 @@ void share(const vm::Range* ranges, int n, const uint64_t* varying, int nvarying
   g_shared_ranges = code;
   g_shared = true;
   A64::Jit::SetShared(std::move(code));
+}
+
+const char* g_translations;
+
+namespace {
+
+uint64_t mix(uint64_t h, uint64_t word) {
+  h = (h ^ word) * 0x9E3779B97F4A7C15;
+  return h ^ (h >> 29);
+}
+
+// This program, which translated code calls functions of, and what the translator asks of the
+// processor.
+uint64_t program_and_processor(uint64_t h) {
+  const int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  static uint64_t words[1 << 13];
+  ssize_t n;
+  while ((n = read(fd, words, sizeof words)) > 0) {
+    for (ssize_t i = 0; i < n / 8; ++i) h = mix(h, words[i]);
+    h = mix(h, static_cast<uint64_t>(n));
+  }
+  close(fd);
+  if (n < 0) return 0;
+  unsigned a, b, c, d;
+  for (unsigned leaf : {1u, 7u, 0x80000001u}) {
+    for (unsigned sub = 0; sub < (leaf == 7 ? 2u : 1u); ++sub) {
+      if (!__get_cpuid_count(leaf, sub, &a, &b, &c, &d)) continue;
+      if (leaf == 1) b = 0;  // which processor of the machine this is
+      h = mix(mix(h, uint64_t{a} << 32 | b), uint64_t{c} << 32 | d);
+    }
+  }
+  return h ? h : 1;
+}
+
+// Writes a file of a gigabyte, so not for every few blocks: soon where much is new, else seldom.
+[[noreturn]] void write_translations(uint64_t key, uint64_t kept, pid_t parent) {
+  constexpr int kLook = 30, kSeldom = 300;
+  for (int since = 0;; since += kLook) {
+    for (int i = 0; i < kLook; ++i) {
+      sleep(1);
+      if (getppid() != parent) _exit(0);
+    }
+    const uint64_t now = A64::Jit::Stats().shared_blocks;
+    const uint64_t added = now - kept;
+    if (added < 10000 || (added < now / 20 && since < kSeldom)) continue;
+    if (!A64::Jit::SaveShared(g_translations, key)) {
+      logf("ikernel: translations not written to %s: errno %d", g_translations, errno);
+      _exit(1);
+    }
+    kept = now;
+    since = 0;
+  }
+}
+
+}  // namespace
+
+void keep_translations(uint64_t cache) {
+  static bool done;
+  if (!g_translations || done) return;
+  done = true;
+  const uint64_t key = program_and_processor(cache);
+  if (!key) return;
+  const bool there = A64::Jit::RestoreShared(g_translations, key);
+  const uint64_t blocks = A64::Jit::Stats().shared_blocks;
+  if (there) logf("ikernel: %llu translations of an earlier boot", static_cast<unsigned long long>(blocks));
+  // (This process may have threads: the child does nothing that takes a lock of the library's.)
+  const pid_t parent = getpid();
+  const pid_t child = static_cast<pid_t>(syscall(SYS_fork));
+  if (child != 0) return;
+  syscall(SYS_setpriority, 0, 0, 10);
+  syscall(SYS_close_range, 3u, ~0u, 0u);
+  write_translations(key, blocks, parent);
 }
 
 void changes(uint64_t addr, uint64_t len) {

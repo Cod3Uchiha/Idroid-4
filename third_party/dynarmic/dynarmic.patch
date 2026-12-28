@@ -752,7 +752,7 @@ index 00000000..9dce36e4
 +
 +}  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
-index b9373f79..8bb2219c 100644
+index b9373f79..2876796c 100644
 --- a/src/dynarmic/backend/x64/a64_interface.cpp
 +++ b/src/dynarmic/backend/x64/a64_interface.cpp
 @@ -3,22 +3,27 @@
@@ -787,7 +787,7 @@ index b9373f79..8bb2219c 100644
  #include "dynarmic/frontend/A64/translate/a64_translate.h"
  #include "dynarmic/interface/A64/a64.h"
  #include "dynarmic/ir/basic_block.h"
-@@ -28,107 +33,436 @@ namespace Dynarmic::A64 {
+@@ -28,107 +33,460 @@ namespace Dynarmic::A64 {
  
  using namespace Backend::X64;
  
@@ -933,8 +933,8 @@ index b9373f79..8bb2219c 100644
 +        const u32 was = resets;
 +        state->pc = A64::LocationDescriptor{location}.PC();
 +        const CodePtr target = Lookup(state);
-+        // The code of all processes knows only itself
-+        if (was == resets && (site >= CodeSpace::half_size || CodeSpace::Offset(target) < CodeSpace::half_size)) {
++        // The code of all processes knows only itself (and is let alone while it is being saved)
++        if (was == resets && (site >= CodeSpace::half_size || (CodeSpace::Offset(target) < CodeSpace::half_size && !space.Saving()))) {
 +            A64EmitX64::SetSite(CodeSpace::At(site), target);
 +        }
 +        return target;
@@ -1007,12 +1007,18 @@ index b9373f79..8bb2219c 100644
 -            if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
 -                jit_state.rsb_ptr = new_rsb_ptr;
 -                return reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
+-            }
 +    void SetShared(std::vector<CodeRange> ranges) {
 +        InvalidateAll();
 +        const std::unique_lock lock{mutex};
 +        generation++;
 +        shared = std::move(ranges);
 +    }
+ 
+-            return GetCurrentBlock();
+-        }();
++    bool RestoreShared(const char* path, u64 key) { return space.Restore(path, WholeKey(key)); }
++    bool SaveShared(const char* path, u64 key) { return space.Save(path, WholeKey(key)); }
 +
 +    void SetVarying(u64 address) {
 +        const std::unique_lock lock{mutex};
@@ -1021,45 +1027,69 @@ index b9373f79..8bb2219c 100644
 +            varying.push_back(page);
 +        }
 +    }
-+
+ 
+-        const HaltReason hr = block_of_code.RunCode(&jit_state, current_code_ptr);
 +    const CodeSpace::FaultRecord* FindFault(u64 rip) const { return space.FindFault(rip); }
-+
+ 
+-        PerformRequestedCacheInvalidation(hr);
 +    void BeforeFork() {
 +        mutex.lock();
 +        states_mutex.lock();
 +    }
-+
+ 
+-        return hr;
 +    void AfterFork(bool child, State* own) {
 +        if (child) {
 +            states.clear();
 +            if (own) {
 +                states.push_back(own);
-             }
++            }
 +            space.AfterForkInChild();
 +        }
 +        states_mutex.unlock();
 +        mutex.unlock();
-+    }
+     }
  
--            return GetCurrentBlock();
--        }();
+-    HaltReason Step() {
+-        ASSERT(!is_executing);
+-        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
 +    CodeStats Stats() const {
 +        return {space.Blocks(CodeSpace::Half::Shared), space.Used(CodeSpace::Half::Shared),
 +                space.Blocks(CodeSpace::Half::Private), space.Used(CodeSpace::Half::Private)};
 +    }
  
--        const HaltReason hr = block_of_code.RunCode(&jit_state, current_code_ptr);
+-        is_executing = true;
+-        SCOPE_EXIT {
+-            this->is_executing = false;
 +private:
 +    static constexpr u64 page_size = 0x4000;  // the guest's; no block is of two (A64::Translate)
- 
--        PerformRequestedCacheInvalidation(hr);
++
 +    struct Block {
 +        u64 location;
 +        u64 first, last;  // of its instructions' bytes
 +        u32 entry;
 +    };
- 
--        return hr;
++
++    /// `key` with what is this library's own: where the prelude has what, and the layout of the space.
++    u64 WholeKey(u64 key) const {
++        const auto mix = [&key](u64 word) {
++            key = (key ^ word) * 0x9E3779B97F4A7C15;
++            key ^= key >> 29;
+         };
++        mix(CodeSpace::half_size);
++        mix(CodeSpace::private_size);
++        mix(conf.cntfrq_el0);
++        mix(conf.ctr_el0);
++        mix(conf.dczid_el0);
++        const u8* const prelude = CodeSpace::At(0);
++        for (size_t i = 0; i < prelude_used; i += 8) {
++            u64 word;
++            std::memcpy(&word, prelude + i, 8);
++            mix(word);
++        }
++        return key;
++    }
++
 +    bool IsShared(u64 pc) const {
 +        for (const auto& range : shared) {
 +            if (pc >= range.begin && pc < range.end) {
@@ -1067,17 +1097,10 @@ index b9373f79..8bb2219c 100644
 +            }
 +        }
 +        return false;
-     }
- 
--    HaltReason Step() {
--        ASSERT(!is_executing);
--        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
++    }
++
 +    static u64 PC(IR::LocationDescriptor location) { return A64::LocationDescriptor{location}.PC(); }
- 
--        is_executing = true;
--        SCOPE_EXIT {
--            this->is_executing = false;
--        };
++
 +    CodePtr Find(IR::LocationDescriptor location) const {
 +        if (IsShared(PC(location))) {
 +            if (const CodePtr found = space.Find(CodeSpace::Half::Shared, location.Value())) {
@@ -1086,8 +1109,7 @@ index b9373f79..8bb2219c 100644
 +        }
 +        return space.Find(CodeSpace::Half::Private, location.Value());
 +    }
- 
--        const HaltReason hr = block_of_code.StepCode(&jit_state, GetCurrentSingleStep());
++
 +    A64EmitX64::Target FindTarget(IR::LocationDescriptor target) const {
 +        if (emitting == CodeSpace::Half::Private) {
 +            return {Find(target), false};
@@ -1097,8 +1119,7 @@ index b9373f79..8bb2219c 100644
 +        }
 +        return {space.Find(CodeSpace::Half::Shared, target.Value()), false};
 +    }
- 
--        PerformRequestedCacheInvalidation(hr);
++
 +    /// Lets a Reset go on without this thread: its caller holds on to no code.
 +    void Park(State* state) {
 +        state->where = State::Parked;
@@ -1106,8 +1127,7 @@ index b9373f79..8bb2219c 100644
 +            usleep(50);
 +        }
 +    }
- 
--        return hr;
++
 +    /// Takes the lock at a point where the private half may go away
 +    std::unique_lock<std::mutex> LockParked(State* state) {
 +        for (;;) {
@@ -1118,26 +1138,18 @@ index b9373f79..8bb2219c 100644
 +                return lock;
 +            }
 +        }
-     }
++    }
  
--    void ClearCache() {
--        std::unique_lock lock{invalidation_mutex};
--        invalidate_entire_cache = true;
--        HaltExecution(HaltReason::CacheInvalidation);
+-        const HaltReason hr = block_of_code.StepCode(&jit_state, GetCurrentSingleStep());
 +    void WantReset() {
 +        reset_wanted = true;
 +        const std::unique_lock lock{states_mutex};
 +        for (State* const state : states) {
 +            Atomic::Or(&state->halt_reason, static_cast<u32>(HaltReason::CacheInvalidation));
 +        }
-     }
++    }
  
--    void InvalidateCacheRange(u64 start_address, size_t length) {
--        std::unique_lock lock{invalidation_mutex};
--        const auto end_address = static_cast<u64>(start_address + length - 1);
--        const auto range = boost::icl::discrete_interval<u64>::closed(start_address, end_address);
--        invalid_cache_ranges.add(range);
--        HaltExecution(HaltReason::CacheInvalidation);
+-        PerformRequestedCacheInvalidation(hr);
 +    /// With the lock held, which it lets go of meanwhile. `self` is the calling thread's state.
 +    void Reset(State* self) {
 +        stopping = true;
@@ -1199,7 +1211,8 @@ index b9373f79..8bb2219c 100644
 +            }
 +            Optimization::IdentityRemovalPass(block);
 +            Optimization::VerificationPass(block);
-+
+ 
+-        return hr;
 +            const auto lock = LockParked(state);
 +            if (made_of != generation) {
 +                continue;
@@ -1233,14 +1246,16 @@ index b9373f79..8bb2219c 100644
 +        }
      }
  
--    void Reset() {
--        ASSERT(!is_executing);
--        jit_state = {};
+-    void ClearCache() {
+-        std::unique_lock lock{invalidation_mutex};
+-        invalidate_entire_cache = true;
+-        HaltExecution(HaltReason::CacheInvalidation);
 +    const UserConfig conf;
 +    CodeSpace space;
 +    BlockOfCode code;
 +    A64EmitX64 emitter;
 +    const Optimization::PolyfillOptions polyfill_options;
++    const size_t prelude_used = CodeSpace::Offset(code.getCurr());
 +    CodeSpace::Half emitting = CodeSpace::Half::Private;
 +
 +    std::mutex mutex;  // for translating, and for what follows
@@ -1282,25 +1297,35 @@ index b9373f79..8bb2219c 100644
 +        jit_state.tpidr_el0 = conf.tpidr_el0;
 +        jit_state.tpidrro_el0 = conf.tpidrro_el0;
 +        engine->Add(&jit_state);
-+    }
-+
+     }
+ 
+-    void InvalidateCacheRange(u64 start_address, size_t length) {
+-        std::unique_lock lock{invalidation_mutex};
+-        const auto end_address = static_cast<u64>(start_address + length - 1);
+-        const auto range = boost::icl::discrete_interval<u64>::closed(start_address, end_address);
+-        invalid_cache_ranges.add(range);
+-        HaltExecution(HaltReason::CacheInvalidation);
 +    ~Impl() {
 +        engine->Remove(&jit_state);
 +        DeleteState(&jit_state);
-+    }
-+
+     }
+ 
+-    void Reset() {
+-        ASSERT(!is_executing);
+-        jit_state = {};
 +    HaltReason Run() {
 +        return engine->Run(&jit_state);
      }
  
      void HaltExecution(HaltReason hr) {
-@@ -225,109 +559,14 @@ public:
+@@ -225,109 +583,14 @@ public:
      }
  
      bool IsExecuting() const {
 -        return is_executing;
--    }
--
++        return jit_state.where != State::Out;
+     }
+ 
 -    void DumpDisassembly() const {
 -        const size_t size = reinterpret_cast<const char*>(block_of_code.getCurr()) - reinterpret_cast<const char*>(block_of_code.GetCodeBegin());
 -        Common::DumpDisassembledX64(block_of_code.GetCodeBegin(), size);
@@ -1384,9 +1409,8 @@ index b9373f79..8bb2219c 100644
 -            invalid_cache_ranges.clear();
 -            invalidate_entire_cache = false;
 -        }
-+        return jit_state.where != State::Out;
-     }
- 
+-    }
+-
 -    bool is_executing = false;
 -
 -    const UserConfig conf;
@@ -1407,7 +1431,7 @@ index b9373f79..8bb2219c 100644
  
  Jit::~Jit() = default;
  
-@@ -335,22 +574,6 @@ HaltReason Jit::Run() {
+@@ -335,22 +598,6 @@ HaltReason Jit::Run() {
      return impl->Run();
  }
  
@@ -1430,7 +1454,7 @@ index b9373f79..8bb2219c 100644
  void Jit::HaltExecution(HaltReason hr) {
      impl->HaltExecution(hr);
  }
-@@ -439,12 +662,47 @@ bool Jit::IsExecuting() const {
+@@ -439,12 +686,55 @@ bool Jit::IsExecuting() const {
      return impl->IsExecuting();
  }
  
@@ -1457,6 +1481,14 @@ index b9373f79..8bb2219c 100644
 +
 +void Jit::ClearCache() {
 +    engine->InvalidateAll();
++}
++
++bool Jit::RestoreShared(const char* path, u64 key) {
++    return engine->RestoreShared(path, key);
++}
++
++bool Jit::SaveShared(const char* path, u64 key) {
++    return engine->SaveShared(path, key);
 +}
 +
 +void Jit::SetShared(std::vector<CodeRange> ranges) {
@@ -1932,22 +1964,25 @@ index 716555da..d1ecc577 100644
  }  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/code_space.cpp b/src/dynarmic/backend/x64/code_space.cpp
 new file mode 100644
-index 00000000..cad77c8b
+index 00000000..7c02ff1d
 --- /dev/null
 +++ b/src/dynarmic/backend/x64/code_space.cpp
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,447 @@
 +/* This file is part of the dynarmic project.
 + * SPDX-License-Identifier: 0BSD
 + */
 +
 +#include "dynarmic/backend/x64/code_space.h"
 +
++#include <fcntl.h>
 +#include <signal.h>
 +#include <sys/mman.h>
 +#include <unistd.h>
 +
 +#include <algorithm>
 +#include <cerrno>
++#include <cstdio>
++#include <cstring>
 +
 +#include <mcl/assert.hpp>
 +
@@ -1956,7 +1991,7 @@ index 00000000..cad77c8b
 +namespace {
 +
 +constexpr u64 header_size = 1 << 20;
-+constexpr u64 shared_table_entries = 1 << 22;
++constexpr u64 shared_table_entries = 1 << 23;
 +constexpr u64 private_table_entries = 1 << 20;
 +
 +template<typename T>
@@ -1976,15 +2011,66 @@ index 00000000..cad77c8b
 +    return h ^ (h >> 32);
 +}
 +
-+// Where a block's search begins: near those of the blocks near it, as code that runs is, so that a
-+// process touches few pages of its table.
-+u64 Place(u64 key) {
-+    return Hash(key >> 14) * 1024 + (key >> 4 & 1023);
++// Where a block's search begins. The blocks of 64 bytes of code are in one line of the shared table,
++// and lines are anywhere: what is kept together over more than that makes runs of full entries, which
++// a search has to go through (4M entries, 3/4 full, code of 16 KiB together: 499 entries a search).
++// The private table keeps the blocks of 4 KiB in one page, as each process has pages of its own.
++u64 Place(CodeSpace::Half half, u64 key) {
++    if (half == CodeSpace::Half::Shared) {
++        return Hash(key >> 6) * 4 + (key >> 2 & 3);
++    }
++    return Hash(key >> 12) * 256 + (Hash(key) & 255);
 +}
 +
 +// Only the processes that write one chunk after another compare these.
 +u32 Self() {
 +    return static_cast<u32>(getpid());
++}
++
++// The first bytes of a file of translations, before the constants and the shared half's header,
++// table and chunks, one after another.
++struct FileHeader {
++    std::array<char, 8> magic;
++    u64 key;
++    u64 end;  // the offset of the last chunk's end
++    u64 sum;  // of all that follows
++};
++constexpr std::array<char, 8> file_magic{'t', 'r', 'a', 'n', 's', 'l', '0', '1'};
++constexpr size_t piece_size = 1 << 20;
++
++u64 Sum(u64 sum, const u8* data, size_t size) {
++    std::array<u64, 4> lanes{sum, 1, 2, 3};
++    for (size_t i = 0; i + 32 <= size; i += 32) {
++        for (size_t lane = 0; lane < 4; lane++) {
++            u64 word;
++            std::memcpy(&word, data + i + lane * 8, 8);
++            lanes[lane] = (lanes[lane] ^ word) * 0x9E3779B97F4A7C15;
++            lanes[lane] ^= lanes[lane] >> 29;
++        }
++    }
++    return Hash(lanes[0] + Hash(lanes[1] + Hash(lanes[2] + Hash(lanes[3]))));
++}
++
++bool ReadAll(int fd, void* data, size_t size) {
++    for (size_t done = 0; done < size;) {
++        const ssize_t n = read(fd, static_cast<u8*>(data) + done, size - done);
++        if (n <= 0) {
++            return false;
++        }
++        done += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++bool WriteAll(int fd, const void* data, size_t size) {
++    for (size_t done = 0; done < size;) {
++        const ssize_t n = write(fd, static_cast<const u8*>(data) + done, size - done);
++        if (n <= 0) {
++            return false;
++        }
++        done += static_cast<size_t>(n);
++    }
++    return true;
 +}
 +
 +}  // namespace
@@ -1999,11 +2085,11 @@ index 00000000..cad77c8b
 +    constexpr u64 shared_table = shared_header + header_size;
 +    parts[0] = {Pointer<Header>(shared_header), Pointer<Entry>(shared_table), shared_table_entries,
 +                static_cast<u32>((shared_table + shared_table_entries * sizeof(Entry) + granule - 1) / granule * granule),
-+                static_cast<u32>(half_size), nullptr};
++                static_cast<u32>(half_size), nullptr, false};
 +    constexpr u64 private_table = half_size + header_size;
 +    parts[1] = {Pointer<Header>(half_size), Pointer<Entry>(private_table), private_table_entries,
 +                static_cast<u32>((private_table + private_table_entries * sizeof(Entry) + granule - 1) / granule * granule),
-+                static_cast<u32>(half_size + private_size), nullptr};
++                static_cast<u32>(half_size + private_size), nullptr, false};
 +    for (auto& part : parts) {
 +        part.header->next = part.begin;
 +    }
@@ -2011,7 +2097,7 @@ index 00000000..cad77c8b
 +
 +const void* CodeSpace::Find(Half half, u64 key) const {
 +    const Part& part = parts[static_cast<size_t>(half)];
-+    for (u64 i = Place(key);; i++) {
++    for (u64 i = Place(half, key);; i++) {
 +        const Entry& entry = part.table[i & (part.entries - 1)];
 +        const u64 there = entry.key.load(std::memory_order_acquire);
 +        if (there == key) {
@@ -2026,7 +2112,7 @@ index 00000000..cad77c8b
 +
 +const void* CodeSpace::Publish(Half half, u64 key, const void* code) {
 +    Part& part = parts[static_cast<size_t>(half)];
-+    for (u64 i = Place(key);; i++) {
++    for (u64 i = Place(half, key);; i++) {
 +        Entry& entry = part.table[i & (part.entries - 1)];
 +        u64 there = entry.key.load(std::memory_order_acquire);
 +        if (there == 0 && entry.key.compare_exchange_strong(there, key)) {
@@ -2045,7 +2131,7 @@ index 00000000..cad77c8b
 +
 +void CodeSpace::Erase(u64 key) {
 +    const Part& part = parts[static_cast<size_t>(Half::Private)];
-+    for (u64 i = Place(key);; i++) {
++    for (u64 i = Place(Half::Private, key);; i++) {
 +        Entry& entry = part.table[i & (part.entries - 1)];
 +        const u64 there = entry.key.load(std::memory_order_relaxed);
 +        if (there == key) {
@@ -2100,6 +2186,9 @@ index 00000000..cad77c8b
 +
 +bool CodeSpace::Begin(Half half, size_t size, u8*& at, u8*& limit) {
 +    Part& part = parts[static_cast<size_t>(half)];
++    if (half == Half::Shared && Saving()) {
++        return false;
++    }
 +    // A table that is all but full is slow to search
 +    if (part.header->blocks.load(std::memory_order_relaxed) > part.entries / 4 * 3) {
 +        return false;
@@ -2107,12 +2196,16 @@ index 00000000..cad77c8b
 +    Chunk*& chunk = part.current;
 +    if (!chunk || chunk->used + size + chunk->records * sizeof(FaultRecord) >= chunk->end) {
 +        Chunk* const next = [&]() -> Chunk* {
-+            if (half == Half::Shared) {
-+                if (Chunk* const left = TakeOver(part, size)) {
-+                    return left;
++            // A process leaves one chunk, so each takes over one. It is a search through them all.
++            const auto left = [&] { return half == Half::Shared ? TakeOver(part, size) : nullptr; };
++            if (!part.looked) {
++                part.looked = true;
++                if (Chunk* const found = left()) {
++                    return found;
 +                }
 +            }
-+            return Allocate(part, size);
++            Chunk* const made = Allocate(part, size);
++            return made ? made : left();
 +        }();
 +        if (!next) {
 +            return false;
@@ -2179,6 +2272,118 @@ index 00000000..cad77c8b
 +
 +void CodeSpace::AfterForkInChild() {
 +    parts[static_cast<size_t>(Half::Shared)].current = nullptr;
++    parts[static_cast<size_t>(Half::Shared)].looked = false;
++}
++
++bool CodeSpace::Restore(const char* path, u64 key) {
++    Part& part = parts[static_cast<size_t>(Half::Shared)];
++    ASSERT(part.header->blocks == 0);
++    const int fd = open(path, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        return false;
++    }
++    // The prelude has constants already, and is to find them where they are
++    static std::array<u8, constants_size> constants;
++    std::memcpy(constants.data(), At(prelude_size), constants_size);
++    FileHeader file;
++    bool good = ReadAll(fd, &file, sizeof(file)) && file.magic == file_magic && file.key == key
++             && file.end >= part.begin && file.end <= part.end && file.end % granule == 0;
++    if (good) {
++        u64 sum = 0;
++        for (u64 at = prelude_size; good && at < file.end; at += piece_size) {
++            const size_t size = std::min<u64>(piece_size, file.end - at);
++            good = ReadAll(fd, At(static_cast<u32>(at)), size);
++            sum = Sum(sum, At(static_cast<u32>(at)), size);
++        }
++        good = good && sum == file.sum && part.header->next == file.end;
++        for (size_t i = 0; good && i < constants_size; i += 16) {
++            constexpr std::array<u8, 16> none{};
++            good = std::memcmp(&constants[i], none.data(), 16) == 0 || std::memcmp(&constants[i], At(static_cast<u32>(prelude_size + i)), 16) == 0;
++        }
++        if (!good) {
++            if (madvise(At(prelude_size), half_size - prelude_size, MADV_REMOVE) != 0) {
++                ASSERT_FALSE("dynarmic: cannot give back the code space");
++            }
++            std::memcpy(At(prelude_size), constants.data(), constants_size);
++            part.header->next = part.begin;
++        }
++    }
++    close(fd);
++    if (!good) {
++        return false;
++    }
++    part.header->saving = 0;
++    // Its writers are gone, and their numbers may be other processes' now
++    for (u32 at = part.begin; at < file.end;) {
++        if (part.header->chunk_of[(at - part.begin) / granule] != at) {
++            at += granule;
++            continue;
++        }
++        Chunk* const chunk = reinterpret_cast<Chunk*>(At(at));
++        if (chunk->owner != 0) {
++            chunk->owner = 0x7FFFFFFF;  // more than any process's
++        }
++        at = chunk->end;
++    }
++    return true;
++}
++
++// Whatever the copy of the table has is whole in the copy of the chunks, which is made after it: it
++// was published after it was written. And so is all that such code is linked to: a link that is made
++// before `saving` is set is to a block published before, and one made as a block is written is to a
++// block published before that block.
++bool CodeSpace::Save(const char* path, u64 key) {
++    Part& part = parts[static_cast<size_t>(Half::Shared)];
++    static std::array<char, 4096> temporary;
++    alignas(64) static std::array<u8, piece_size> piece;
++    if (std::snprintf(temporary.data(), temporary.size(), "%s.new", path) >= static_cast<int>(temporary.size())) {
++        return false;
++    }
++    const int fd = open(temporary.data(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++    if (fd < 0) {
++        return false;
++    }
++    part.header->saving.store(1);
++    FileHeader file{file_magic, key, 0, 0};
++    const u64 table = Offset(part.table), after_table = table + part.entries * sizeof(Entry);
++    static_assert(piece_size == header_size);
++    const auto offset_in_file = [](u64 at) { return static_cast<off_t>(sizeof(FileHeader) + at - prelude_size); };
++    // The sum is of the pieces in their order in the file, and the table is to be read first: its
++    // pieces are written first and read again from the file for the sum.
++    bool good = true;
++    const auto copy = [&](u64 from, u64 to) {
++        good = good && lseek(fd, offset_in_file(from), SEEK_SET) >= 0;
++        for (u64 at = from; good && at < to; at += piece_size) {
++            const size_t size = std::min<u64>(piece_size, to - at);
++            std::memcpy(piece.data(), At(static_cast<u32>(at)), size);
++            good = WriteAll(fd, piece.data(), size);
++        }
++    };
++    copy(table, after_table);
++    file.end = part.header->next.load();
++    copy(prelude_size, table);
++    copy(after_table, file.end);
++    part.header->saving.store(0);
++    // The header's copy may have room that was given out since
++    const u32 next = static_cast<u32>(file.end);
++    good = good && pwrite(fd, &next, sizeof(next), offset_in_file(Offset(&part.header->next))) == sizeof(next);
++    const int again = good ? open(temporary.data(), O_RDONLY | O_CLOEXEC) : -1;
++    good = again >= 0 && lseek(again, sizeof(file), SEEK_SET) >= 0;
++    for (u64 at = prelude_size; good && at < file.end; at += piece_size) {
++        const size_t size = std::min<u64>(piece_size, file.end - at);
++        good = ReadAll(again, piece.data(), size);
++        file.sum = Sum(file.sum, piece.data(), size);
++    }
++    if (again >= 0) {
++        close(again);
++    }
++    good = good && pwrite(fd, &file, sizeof(file), 0) == sizeof(file) && fsync(fd) == 0;
++    good = close(fd) == 0 && good;
++    if (!good) {
++        unlink(temporary.data());
++        return false;
++    }
++    return rename(temporary.data(), path) == 0;
 +}
 +
 +const void* CodeSpace::Constant(u64 lower, u64 upper) {
@@ -2212,10 +2417,10 @@ index 00000000..cad77c8b
 +}  // namespace Dynarmic::Backend::X64
 diff --git a/src/dynarmic/backend/x64/code_space.h b/src/dynarmic/backend/x64/code_space.h
 new file mode 100644
-index 00000000..d19eaf40
+index 00000000..74c22bb5
 --- /dev/null
 +++ b/src/dynarmic/backend/x64/code_space.h
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,117 @@
 +/* This file is part of the dynarmic project.
 + * SPDX-License-Identifier: 0BSD
 + */
@@ -2247,8 +2452,8 @@ index 00000000..d19eaf40
 +    static constexpr u64 base = 0x1000'0000'0000;
 +    static constexpr u64 prelude_size = 8 << 20;
 +    static constexpr u64 constants_size = 4 << 20;
-+    static constexpr u64 half_size = u64{1} << 30;
-+    static constexpr u64 private_size = u64{768} << 20;
++    static constexpr u64 half_size = u64{1536} << 20;
++    static constexpr u64 private_size = u64{480} << 20;
 +    static constexpr u64 granule = 128 << 10;
 +
 +    /// Code at `rip` accessed guest memory. Offsets are from base.
@@ -2286,6 +2491,15 @@ index 00000000..d19eaf40
 +    /// A constant that is there for as long as any code, or null if there is no room.
 +    const void* Constant(u64 lower, u64 upper);
 +
++    /// The shared half as Save left it, if that was made with the same `key`: which is to stand for
++    /// all that translations depend on. Before anything is published in it, and before any fork.
++    bool Restore(const char* path, u64 key);
++    /// Writes the shared half to `path`, whole or not at all, while other processes go on. What they
++    /// translate meanwhile is put in their private halves. Neither allocates nor takes a lock.
++    bool Save(const char* path, u64 key);
++    /// The shared half is being written to a file: no code of it is to be linked to other code now.
++    bool Saving() const { return parts[0].header->saving.load(std::memory_order_acquire) != 0; }
++
 +    size_t Used(Half half) const;
 +    size_t Blocks(Half half) const;
 +
@@ -2303,6 +2517,7 @@ index 00000000..d19eaf40
 +    struct Header {
 +        std::atomic<u32> next;  // offset of the first granule not in a chunk
 +        std::atomic<u32> blocks;
++        std::atomic<u32> saving;
 +        std::array<std::atomic<u32>, half_size / granule> chunk_of;  // by granule: the chunk's offset
 +    };
 +    struct Part {
@@ -2311,6 +2526,7 @@ index 00000000..d19eaf40
 +        size_t entries;
 +        u32 begin, end;
 +        Chunk* current;
++        bool looked;  // for a chunk that a process left (Begin)
 +    };
 +
 +    static FaultRecord* Record(const Chunk* chunk, u32 index);
@@ -3231,7 +3447,7 @@ index 00000000..7f951b17
 +
 +}  // namespace Dynarmic::A64
 diff --git a/src/dynarmic/interface/A64/a64.h b/src/dynarmic/interface/A64/a64.h
-index a150da84..94a702d9 100644
+index a150da84..9088493c 100644
 --- a/src/dynarmic/interface/A64/a64.h
 +++ b/src/dynarmic/interface/A64/a64.h
 @@ -18,6 +18,14 @@
@@ -3281,7 +3497,7 @@ index a150da84..94a702d9 100644
      /**
       * Stops execution in Jit::Run.
       */
-@@ -119,14 +102,40 @@ public:
+@@ -119,14 +102,49 @@ public:
       */
      bool IsExecuting() const;
  
@@ -3296,30 +3512,39 @@ index a150da84..94a702d9 100644
 +
 +    // What is translated is the process's, for all of its threads (and see SetShared). Any thread
 +    // may call these, also in a callback.
- 
--    /*
--     * Disassemble the instructions following the current pc and return
--     * the resulting instructions as a vector of their string representations.
++
 +    /**
 +     * Makes the translator, which the first Jit does otherwise. Processes forked after this share
 +     * it. Every Jit's callbacks are to be of one class, and its configuration this one but for the
 +     * callbacks and the thread registers.
-      */
--    std::vector<std::string> Disassemble() const;
++     */
 +    static void Prepare(const UserConfig& conf);
 +
 +    /// The guest's code there changed. Threads go on with the block they are in.
 +    static void InvalidateCacheRange(std::uint64_t address, std::uint64_t length);
 +    /// All of it did, or it is not the same code as before.
 +    static void ClearCache();
-+
+ 
+-    /*
+-     * Disassemble the instructions following the current pc and return
+-     * the resulting instructions as a vector of their string representations.
 +    /**
 +     * What is code in these ranges is, in every process that says so, the same code: it is
 +     * translated once for all of them. SetVarying takes the page of an address out of it, and is to
 +     * be called in each process before it calls this. An empty list ends it for this process.
-+     */
+      */
+-    std::vector<std::string> Disassemble() const;
 +    static void SetShared(std::vector<CodeRange> ranges);
 +    static void SetVarying(std::uint64_t address);
++    /**
++     * The translations that processes share, kept in a file. `key` is to be another one wherever a
++     * translation might be: for other code in the ranges of SetShared, other pages of SetVarying,
++     * another program or another processor. RestoreShared is for the first process, before any of
++     * its code runs. SaveShared may be called in any that is forked from it, while they run; one
++     * call at a time.
++     */
++    static bool RestoreShared(const char* path, std::uint64_t key);
++    static bool SaveShared(const char* path, std::uint64_t key);
 +
 +    static void BeforeFork();
 +    static void AfterFork(bool child, const Jit* own);

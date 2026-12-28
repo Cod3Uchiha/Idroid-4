@@ -19,6 +19,34 @@ if [ "$1" = save ]; then
   mv "$PATCH.new" "$PATCH"
   exit
 fi
+# What the source has changed, as a patch without the lines that depend on git's version
+changes() {
+  git -C "$SRC" add -A -N src
+  git -C "$SRC" diff "$COMMIT" -- src | grep -v '^index '
+}
+# A source with an earlier version of the patch gets this one. Changes that are in no version are
+# someone's work: they stay.
+if [ -d "$SRC" ]; then
+  changes > "$OUT/has"
+  grep -v '^index ' "$PATCH" > "$OUT/wants"
+  if ! cmp -s "$OUT/has" "$OUT/wants"; then
+    known=
+    for c in $(git log --format=%H -- third_party/dynarmic/dynarmic.patch); do
+      if git show "$c:third_party/dynarmic/dynarmic.patch" 2>/dev/null | grep -v '^index ' | cmp -s - "$OUT/has"; then
+        known=1
+        break
+      fi
+    done
+    if [ -n "$known" ]; then
+      echo "dynarmic's patch is a new one: applying it"
+      git -C "$SRC" reset -q --hard "$COMMIT"
+      git -C "$SRC" apply "$PATCH"
+    else
+      echo "note: $SRC has changes that are not in the patch: they stay, and the patch is not applied" >&2
+    fi
+  fi
+  rm -f "$OUT/has" "$OUT/wants"
+fi
 mkdir -p "$OUT"
 if [ ! -d "$SRC" ]; then
   rm -rf "$SRC.part"

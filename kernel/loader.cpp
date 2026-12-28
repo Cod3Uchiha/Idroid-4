@@ -536,6 +536,29 @@ void apply_cache_words(const char* host_dir, const char* file) {
   logf("ikernel: %d cache words applied (%s/%s)", count, host_dir, file);
 }
 
+// Another number for another cache, or for this one changed in place (fwprep cache -patch-only): its
+// files as they are, and those of the words above.
+uint64_t cache_identity(const char* host_dir) {
+  uint64_t all = 0;
+  for (unsigned char c : g_cache.uuid) all = (all ^ c) * 0x100000001B3;
+  DIR* d = opendir(host_dir);
+  if (!d) return all;
+  while (dirent* e = readdir(d)) {
+    struct stat st;
+    if ((!is_cache_file(e->d_name) && strncmp(e->d_name, "idroid-", 7) != 0) || fstatat(dirfd(d), e->d_name, &st, 0) != 0)
+      continue;
+    uint64_t one = 0xCBF29CE484222325;
+    for (const char* c = e->d_name; *c; ++c) one = (one ^ static_cast<unsigned char>(*c)) * 0x100000001B3;
+    for (uint64_t v : {uint64_t(st.st_size), uint64_t(st.st_ino), uint64_t(st.st_mtim.tv_sec), uint64_t(st.st_mtim.tv_nsec)}) {
+      one = (one ^ v) * 0x9E3779B97F4A7C15;
+      one ^= one >> 29;
+    }
+    all += one;  // (in whatever order the directory has them)
+  }
+  closedir(d);
+  return all;
+}
+
 // Tells the processor which code of the cache is everybody's: all of it, but for the pages that a
 // process may have changed above, whether this one did or not.
 void share_cache_code(const char* host_dir) {
@@ -547,6 +570,7 @@ void share_cache_code(const char* host_dir) {
       const int count = read_cache_words(host_dir, file, words);
       for (int i = 0; i < count; i++) varying.push_back(words[i].addr);
     }
+    cpu::keep_translations(cache_identity(host_dir));
   }
   cpu::share(g_exec_maps, g_nexec_maps, varying.data(), static_cast<int>(varying.size()));
 }

@@ -26,6 +26,12 @@ iDows is forked; where a section speaks of a phone or its app, that part is not 
   (`cpu::share`), in memory that every process has at the same address; a process that writes to
   its own copy of a page of the cache leaves this for translations of its own (`cpu::changes`).
   Without it a hundred processes with a thousand threads need more than 13 GB for translations.
+  Once the memory for them is full (3 million blocks were too few) every process translates for
+  itself, which is seen as an iOS that is slow everywhere.
+- **Translations outlive the boot** with `--translations FILE` (`cpu::keep_translations`): a
+  process beside iOS writes the shared ones to it while iOS runs, and the next boot reads them if
+  the program, the processor and the shared cache's files are the same. A file that is damaged is
+  not used.
 - **Translated code is dropped** (`cpu::invalidate`) where its memory is unmapped, loses
   `PROT_EXEC`, is replaced or is written by `ikernel`, and by the guest's own `ic ivau`.
 - **What the guest's processor can do** is one table, `kernel/guest_hwcap.h`: what the commpage

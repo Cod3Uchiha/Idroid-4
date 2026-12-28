@@ -57,6 +57,13 @@ void reset();
 void share(const vm::Range* ranges, int n, const uint64_t* varying, int nvarying);
 void changes(uint64_t addr, uint64_t len);
 
+// --translations FILE: those shared translations are kept in it from one boot to the next. The
+// first process reads it before its first share (keep_translations), if it was written by this
+// very program on this processor for the cache that `cache` stands for, and starts a process of the
+// host's that writes it as translations are added, for as long as the first one lives.
+extern const char* g_translations;
+void keep_translations(uint64_t cache);
+
 void before_fork();
 void after_fork(bool child);
 

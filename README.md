@@ -14,8 +14,8 @@ XNU kernel, answers its system calls.
 | 0 | Measure whether translating the code is feasible ([spikes/jit](spikes/jit/README.md)) | done |
 | 1 | `ikernel` as an x86-64 Linux program with the translator inside | done |
 | 2 | The first iOS programs run | done |
-| 3 | iOS boots to the Home Screen, drawn by the processor | works on a Linux machine; WSL2 to be tried |
-| 4 | Translated code kept on disk, speed | next |
+| 3 | iOS boots to the Home Screen, drawn by the processor | done, in WSL2 too |
+| 4 | Translated code kept on disk, speed | kept on disk; speed goes on |
 | 5 | A Windows program: screen, touch, pen, keyboard, sound | |
 | 6 | Drawing by the graphics processor | |
 

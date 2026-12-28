@@ -37,7 +37,7 @@ esac
 [ -e "$D/root/sbin/launchd" ] || { echo "no firmware in $D/root: scripts/setup.sh" >&2; exit 1; }
 stop
 dput build/x86_64/ikernel "$IK"
-setsid "$IK" --root "$D/root" --panel-port "$PANEL" "$@" /sbin/launchd >"$LOG" 2>&1 </dev/null &
+setsid "$IK" --root "$D/root" --panel-port "$PANEL" --translations "$D/translations" "$@" /sbin/launchd >"$LOG" 2>&1 </dev/null &
 setsid python3 docker/web-panel.py --panel-port "$PANEL" --listen-host 127.0.0.1 --listen-port "$WEB" \
   >"$D/viewer.log" 2>&1 </dev/null &
 echo $! >"$VIEWER"
