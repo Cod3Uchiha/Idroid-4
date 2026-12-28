@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Mon, 28 Dec 2026 16:22:21 +0000
+Subject: [PATCH] Order Turnip reads after unflagged colour writes
+
+On Adreno 830 the bundled Turnip loses the fills of macOS window
+controls on hover. With only the reader flagged, raster_order_repro
+misses 46,080 of 46,080 blended texels. A by-region barrier before
+the read brings this and both scissor cases to zero wrong texels.
+
+Reuse RasterOrderWrites for Turnip driverVersion 0x06863063. This
+orders dependent reads without changing pipeline flags or affecting
+other Turnip versions. Bump RUNTIME_VERSION to 2720 for the change
+to barrier recording.
+
+Signed-off-by: Lancy <i@lancy.me>
+Upstream-Status: Pending
+---
+ crates/metal2vulkan-runtime/README.md         |  9 +++++----
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 13 +++++++++++-
+ crates/metal2vulkan-runtime/src/floor.rs      |  7 +++----
+ .../src/tests/driver_bugs.rs                  | 20 +++++++++++++++++--
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ 5 files changed, 39 insertions(+), 12 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index ffeedea8bfac68b96f3386a9e695e18fa7919930..05b4c0715b99fba5e1ceab82c00efeb7761d8c1b 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -8690,12 +8690,13 @@ cache is answered compile-required on both.
+   reads none takes no flag in that subpass. A fragment reading an input attachment then sees
+   colour writes from earlier primitives of the same draw at its pixel, and from every earlier draw
+   of the pass, so such a read records no barrier for them: a pass records one at its first draw
+-  that reads a colour it cleared, whose clear no fragment wrote, and no other. Qualcomm's driver
+-  is the exception, by the driver-bug row `floor::DriverBug::RasterOrderWrites`: on an Adreno 840
++  that reads a colour it cleared, whose clear no fragment wrote, and no other. The driver-bug
++  rows for `floor::DriverBug::RasterOrderWrites` are exceptions. On an Adreno 840
+   (512.842.3) such a read missed what an earlier draw wrote through a pipeline without the flag,
+   which Vulkan orders before it. There, where Metal orders the read after such a draw's write of
+-  the colour it reads, the pass records the by-region barrier before it. The row holds every
+-  version of that driver; Mesa's Turnip has none. The no inputs form takes neither flag.
++  the colour it reads, the pass records the by-region barrier before it. This applies to all
++  Qualcomm proprietary versions and to Mesa Turnip at `0x06863063`, where an Adreno 830 also
++  missed those writes. The no inputs form takes neither flag.
+   Each draw that reads so counts in `Metrics::attachment_in_place_reads`. Any other read of an
+   attachment of the pass takes the copy form above: a slot read beyond the fragment's own pixel,
+   of a view of another format, level, layer or components, of a format its image holds otherwise
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index cddb4c2588119c3cfed1154315bcd0c12c1587f8..11dda79d883f90b90b70a95b024d70789ff5b09d 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -224,7 +224,7 @@ const ROWS: &[Row] = rows! {
+     // repro's blended draws missed all 46,080 texels there, none with the barrier or with both
+     // flags. Every other version is unmeasured. The range is the whole of the driver, as a
+     // missed one draws a wrong picture and one too many costs a barrier. No fixed driver is
+-    // known. Mesa's Turnip, which drives the same GPUs, has an ID of its own and no row.
++    // known for Qualcomm's proprietary driver.
+     // On an affected driver such a read records that barrier.
+     DriverBug {
+         bug: DriverBug::RasterOrderWrites,
+@@ -232,6 +232,17 @@ const ROWS: &[Row] = rows! {
+         versions: 0..,
+         repro: "crates/metal2vulkan-devtools/examples/raster_order_repro.rs",
+     },
++    // iDroid #5494. On Adreno 830 with the bundled Turnip (Mesa 27.0.0-devel,
++    // git-43a9c2cffd), the reader's flag alone missed all 46,080 blended texels of
++    // raster_order_repro and 4,608 of 46,080 in each scissor case. A by-region barrier
++    // before the read left zero wrong in all three. Keep other driver versions unchanged.
++    DriverBug {
++        bug: DriverBug::RasterOrderWrites,
++        driver: vk::DriverId::MESA_TURNIP,
++        versions: 0x0686_3063..0x0686_3064,
++        repro: "crates/metal2vulkan-devtools/examples/raster_order_repro.rs",
++        dies: "turnip_raster_order_writes_range",
++    },
+     // KosmicKrisp, Mesa's driver over Metal: `vkCmdDrawIndirect` of a tessellated draw of several
+     // instances runs some patches of a later instance on an earlier one's control points, where
+     // `vkCmdDraw` of the same draw is right. On an Apple M3 Max at Mesa 26.3.1 (0x6803001) the repro
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 6358592c45a00692fd1b27980162b4a242f34bc5..56a2d5c3bcea6a95a020ee78d36121288766e64f 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1437,13 +1437,12 @@ pub enum DriverBug {
+     /// ([`Limit::TextureContentsSamples`](crate::Limit::TextureContentsSamples)), as their samples
+     /// pass through such a copy.
+     MultisampleStencilCopy,
+-    /// Qualcomm's driver (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), every version: a draw whose pipeline
++    /// Qualcomm's proprietary driver and Mesa Turnip at `0x06863063`: a draw whose pipeline
+     /// orders its input attachment reads in primitive order
+     /// (`VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT`) can
+     /// miss what an earlier draw of the pass wrote through a pipeline without the flag, which
+-    /// Vulkan orders before it. Measured on an Adreno 840 at 512.842.3; the row holds every other
+-    /// version too, where the fault is not measured. Where Metal orders such a read after such a
+-    /// write, the pass records one by-region barrier before it
++    /// Vulkan orders before it. Measured on Adreno 840 at 512.842.3 and Adreno 830 on Turnip.
++    /// The pass records one by-region barrier before a read that depends on such a write
+     /// ([`Metrics::in_pass_barriers`](crate::Metrics::in_pass_barriers)), as on a device without
+     /// [`Capabilities::raster_order`].
+     RasterOrderWrites,
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 8e6c1f27a5c0a5bbedda1514a9e2e766d19ff1b6..1d3beae1af5090e30d82abf7781bfc8e927b5b4c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -9,6 +9,20 @@ use crate::driver_bugs::{applying, applying_to};
+ use crate::floor::DriverBug;
+ use crate::texture::{misread_pitch, SLICE_BYTES, SLICE_TEXELS};
+ 
++#[test]
++fn turnip_raster_order_writes_range() {
++    let turnip = vk::DriverId::MESA_TURNIP;
++    let version = 0x0686_3063;
++    let affected = |id, v| applying_to(id, v, b"").contains(&DriverBug::RasterOrderWrites);
++    assert!(!affected(turnip, version - 1));
++    assert_eq!(
++        applying_to(turnip, version, b"Mesa 27.0.0-devel (git-43a9c2cffd)"),
++        [DriverBug::RasterOrderWrites]
++    );
++    assert!(!affected(turnip, version + 1));
++    assert!(!affected(vk::DriverId::MESA_RADV, version));
++}
++
+ #[test]
+ fn secondary_in_dynamic_rendering_bug_range() {
+     let driver = vk::DriverId::IMAGINATION_PROPRIETARY;
+@@ -100,6 +114,7 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
+             DriverBug::DrawlessResolve,
+             DriverBug::CaptureReplay,
+         ],
++        vk::DriverId::MESA_TURNIP if version == 0x0686_3063 => &[DriverBug::RasterOrderWrites],
+         MESA_KOSMICKRISP => &[DriverBug::IndirectPatchInstances],
+         vk::DriverId::MESA_PANVK => &[DriverBug::OptimalColorAfbc],
+         vk::DriverId::IMAGINATION_PROPRIETARY if version == 0x006a_5136 => &[
+@@ -124,8 +139,8 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
+ /// Windows at 101.2140, where part of a stencil was copied, and at every version past it, its range
+ /// being open at the end, at none below it, which are not measured, and to no other driver ID. The
+ /// raster-order writes, input attachment reads, and drawless resolve rows apply to Qualcomm's
+-/// driver at 512.842.3 and at every version below and past it, and not to Turnip's ID, which
+-/// drives the same GPUs.
++/// driver at 512.842.3 and at every version below and past it, and only the raster-order writes
++/// row also applies to Turnip at 0x06863063.
+ /// The indirect patch instances row applies to KosmicKrisp at Mesa 26.3.1, where a later
+ /// instance's patches ran on an earlier one's control points, and at every version below and past
+ /// it, and not to MoltenVK's ID, which drives the same GPUs.
+@@ -143,6 +158,7 @@ fn each_row_applies_to_its_own_driver_alone() {
+         MESA_26_3_2 - 1,
+         MESA_26_3_2,
+         MESA_26_3_2 + 1,
++        0x0686_3063,
+         vk::make_api_version(0, 27, 0, 0),
+         nvidia(615, 71, 9),
+         nvidia(620, 70, 6),
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 508f2f3a3d68cd3b18ab2af3106f7ebc58419999..f45e395c9cba0082271c0300f4af7217982372f0 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2719;
++pub const RUNTIME_VERSION: u32 = 2720;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

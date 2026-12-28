@@ -644,7 +644,10 @@ the copy-form reference from about 73,662 differing pixels to zero.
 - Clear `DontCare` colour loads to zero.
 - Without the feedback loop, [upstream](https://github.com/steelbrain/metal2vulkan/pull/62)
   enables `VK_EXT_rasterization_order_attachment_access` where available. With this
-  feature, iDroid skips per-draw barriers after the first load-to-read barrier.
+  feature, iDroid normally skips per-draw barriers after the first load-to-read barrier.
+  On Qualcomm's proprietary driver and Turnip at `0x06863063`, a read can miss an
+  earlier write by a pipeline without the ordering flag. `RasterOrderWrites` adds a
+  `BY_REGION` barrier when a read depends on such a write.
 - Always order the load before the first in-place read with a `BY_REGION` barrier.
   On ARM's proprietary Mali driver every pipeline of an ordered own-inputs subpass takes the
   rasterization-order flag, so no later read needs a barrier after a draw that reads nothing
