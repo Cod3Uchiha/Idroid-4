@@ -51,9 +51,23 @@ int main() {
   check(c.reclaimable_kb == 1000000, "the reclaimable cache is MemFree's 120 MB plus 1 GB");
   check(idroid::meminfo::free_pages(c) == (120000 + 1000000) / 16,
         "free_count is the free memory plus the reclaimable cache, in 16 KiB pages");
-  check(c.active_kb == 3000000 && c.inactive_kb == 2000000, "the active and inactive counts are read");
+  check(c.active_kb == 3000000 && c.inactive_kb == 2000000, "the active and inactive totals are read");
   check(c.wired_kb == 4000 + 30000 + 8000 + 12000, "the wired count sums its four lines");
-  check(c.file_kb == 1900000 && c.anon_kb == 3100000, "the file and anonymous totals are read");
+  check(c.file_active_kb == 1000000 && c.file_inactive_kb == 900000,
+        "the file pages are read apart, active from inactive");
+  check(c.anon_kb == 3100000, "the anonymous total is read");
+
+  // The file cache is in free_count, so it is not also in active or inactive: a page counted in
+  // both would let the guest's own numbers add up to more memory than the device has.
+  check(idroid::meminfo::active_pages(c) == (3000000 - 1000000) / 16,
+        "active_count leaves out the file pages that free_count already carries");
+  check(idroid::meminfo::inactive_pages(c) == (2000000 - 900000) / 16,
+        "inactive_count leaves out the file pages that free_count already carries");
+  const unsigned long long sum_kb = static_cast<unsigned long long>(idroid::meminfo::free_pages(c)) * 16 +
+                                    static_cast<unsigned long long>(idroid::meminfo::active_pages(c)) * 16 +
+                                    static_cast<unsigned long long>(idroid::meminfo::inactive_pages(c)) * 16 +
+                                    c.wired_kb;
+  check(sum_kb <= c.total_kb, "free, active, inactive and wired never add up to more than MemTotal");
 
   // A host with almost nothing cached: free is nearly what MemFree says, and the count is not
   // inflated by a cache that is not there.

@@ -23,8 +23,9 @@ struct Counts {
   unsigned long long active_kb = 0;
   unsigned long long inactive_kb = 0;
   unsigned long long wired_kb = 0;  // Unevictable + SUnreclaim + KernelStack + PageTables
-  unsigned long long file_kb = 0;  // Active(file) + Inactive(file)
-  unsigned long long anon_kb = 0;  // Active(anon) + Inactive(anon)
+  unsigned long long file_active_kb = 0;    // Active(file)
+  unsigned long long file_inactive_kb = 0;  // Inactive(file)
+  unsigned long long anon_kb = 0;           // Active(anon) + Inactive(anon)
   bool have_free = false, have_active = false, have_inactive = false;
 };
 
@@ -46,12 +47,24 @@ inline Counts read(FILE* f) {
     else if (!strcmp(key, "Unevictable:") || !strcmp(key, "SUnreclaim:") ||
              !strcmp(key, "KernelStack:") || !strcmp(key, "PageTables:"))
       c.wired_kb += kb;
-    else if (!strcmp(key, "Active(file):") || !strcmp(key, "Inactive(file):"))
-      c.file_kb += kb;
-    else if (!strcmp(key, "Active(anon):") || !strcmp(key, "Inactive(anon):"))
-      c.anon_kb += kb;
+    else if (!strcmp(key, "Active(file):")) c.file_active_kb = kb;
+    else if (!strcmp(key, "Inactive(file):")) c.file_inactive_kb = kb;
+    else if (!strcmp(key, "Active(anon):") || !strcmp(key, "Inactive(anon):")) c.anon_kb += kb;
   }
   return c;
+}
+
+// The active and inactive counts HOST_VM_INFO64 reports, in 16 KiB guest pages. The file cache is
+// in free_count (see above), so it is taken out of these two: a page counted in both would let the
+// guest's own numbers add up to more memory than the device has, and jetsam reads them together.
+inline unsigned active_pages(const Counts& c) {
+  const unsigned long long kb = c.active_kb > c.file_active_kb ? c.active_kb - c.file_active_kb : 0;
+  return static_cast<unsigned>(kb / 16);
+}
+
+inline unsigned inactive_pages(const Counts& c) {
+  const unsigned long long kb = c.inactive_kb > c.file_inactive_kb ? c.inactive_kb - c.file_inactive_kb : 0;
+  return static_cast<unsigned>(kb / 16);
 }
 
 // The free count HOST_VM_INFO64 reports, in 16 KiB guest pages: what the host can give out now,

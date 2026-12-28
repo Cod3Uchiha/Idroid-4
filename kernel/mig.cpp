@@ -564,10 +564,10 @@ uint32_t vm_stats(int32_t* out, uint32_t cap, bool* have_occupancy = nullptr) {
   // free_count is what the host can give out now, which is not Linux's MemFree alone: see
   // kernel/meminfo.h. The other counts are the same pages the kernel reports.
   v[0] = meminfo::free_pages(counts);
-  v[1] = static_cast<uint32_t>(counts.active_kb / 16);
-  v[2] = static_cast<uint32_t>(counts.inactive_kb / 16);
+  v[1] = meminfo::active_pages(counts);
+  v[2] = meminfo::inactive_pages(counts);
   v[3] = static_cast<uint32_t>(counts.wired_kb / 16);
-  v[34] = static_cast<uint32_t>(counts.file_kb / 16);
+  v[34] = static_cast<uint32_t>((counts.file_active_kb + counts.file_inactive_kb) / 16);
   v[35] = static_cast<uint32_t>(counts.anon_kb / 16);
   const unsigned occupancy = (counts.have_free ? 1u : 0u) | (counts.have_active ? 2u : 0u) |
                              (counts.have_inactive ? 4u : 0u);
