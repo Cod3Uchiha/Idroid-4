@@ -842,7 +842,7 @@ public final class SetupActivity extends Activity {
                 updateProgress();
             } else {
                 button(body, getString(R.string.install_start), v -> {
-                    DownloadService.start(this);
+                    DownloadService.start(this, false);
                     FirmwareInstall.status.phase = FirmwareInstall.Phase.RUNNING;
                     main.postDelayed(this::render, 100);
                 });
@@ -854,7 +854,8 @@ public final class SetupActivity extends Activity {
             return;
         }
         boolean running = DownloadService.running();
-        if (!running && getSystemService(ConnectivityManager.class).isActiveNetworkMetered())
+        boolean warned = !running && getSystemService(ConnectivityManager.class).isActiveNetworkMetered();
+        if (warned)
             text(body, getString(R.string.firmware_metered, total), 15, AMBER);
 
         progress = ui.progress(body, dp(20));
@@ -881,7 +882,9 @@ public final class SetupActivity extends Activity {
                 if (Build.VERSION.SDK_INT >= 33
                         && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
                     requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
-                DownloadService.start(this);
+                // Asked again here: the page can be older than the network. Without the line above
+                // it, or on Wi-Fi by now, the download waits rather than use mobile data.
+                DownloadService.start(this, warned && FirmwareDownload.metered(this));
                 FirmwareDownload.status.phase = FirmwareDownload.Phase.CONNECTING;
                 // The last install's failure is acted on now: do not show it beside the download.
                 FirmwareInstall.status.phase = FirmwareInstall.Phase.IDLE;
@@ -948,7 +951,7 @@ public final class SetupActivity extends Activity {
                         Setup.duration(this, (long) ((FirmwareDownload.total(this) - done) / s.speed)));
                 break;
             case WAITING:
-                detail = s.metered ? getString(R.string.firmware_waiting_wifi)
+                detail = s.metered ? Setup.waitingForWifi(this)
                         : getString(R.string.firmware_waiting, s.retryIn);
                 color = AMBER;
                 break;

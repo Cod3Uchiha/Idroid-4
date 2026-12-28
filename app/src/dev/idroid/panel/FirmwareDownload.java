@@ -78,21 +78,21 @@ final class FirmwareDownload {
     private final int connectTimeoutMs;
     private final int readTimeoutMs;
     private final long deadlineNanos;  // 0 when unbounded
-    /** The network was metered as the user started this, and the guide said so: any will do. */
+    /** The guide said that the network is metered, and the user started this on it: any will do. */
     private final boolean anyNetwork;
     private volatile boolean stopped;
     private volatile boolean timedOut;
     private final Set<HttpURLConnection> connections = Collections.synchronizedSet(new HashSet<>());
     private String etag;
 
-    FirmwareDownload(Context c) {
+    FirmwareDownload(Context c, boolean anyNetwork) {
         context = c.getApplicationContext();
         device = Device.current(context);
         rangeConnections = FirmwareConnectionChooser.get(context);
         connectTimeoutMs = 20000;
         readTimeoutMs = 30000;
         deadlineNanos = 0;
-        anyNetwork = metered(context);
+        this.anyNetwork = anyNetwork;
     }
 
     private FirmwareDownload(Device device, int connectTimeoutMs, int readTimeoutMs, long deadlineNanos) {
@@ -106,7 +106,7 @@ final class FirmwareDownload {
     }
 
     /** Whether the network Android would use now is metered. A lost one, or one it says nothing of, is not. */
-    private static boolean metered(Context c) {
+    static boolean metered(Context c) {
         try {
             ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
             NetworkCapabilities caps = cm.getNetworkCapabilities(cm.getActiveNetwork());
@@ -898,6 +898,8 @@ final class FirmwareDownload {
             if (!FirmwareRange.sameArchive(FirmwareRange.singleContentRange(headers),
                     device.ipswSize, from, to))
                 throw new Failed("the firmware on Apple's server is not the expected one", false);
+            // The network may have changed while this connected.
+            if (!anyNetwork && metered(context)) throw new Metered();
             if (etag == null) etag = FirmwareRange.strongETag(headers);
             return c;
         } catch (IOException e) {

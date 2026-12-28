@@ -48,7 +48,7 @@ STUBS = {
         static java.io.File home(android.content.Context c) { return home; }
     """,
     "dev.idroid.panel.Setup": "static long freeStorage(android.content.Context c) { return 1L << 40; }",
-    "dev.idroid.panel.FirmwareConnectionChooser": "static int get(android.content.Context c) { return 2; }",
+    "dev.idroid.panel.FirmwareConnectionChooser": "static int count = 2; static int get(android.content.Context c) { return count; }",
     "dev.idroid.panel.Device": """
         static final int SIZE = 48 << 20;
         static final Device ONE = new Device();
@@ -78,6 +78,7 @@ public final class Driver {
     static final NetworkCapabilities WIFI = new NetworkCapabilities(false, 1), MOBILE = new NetworkCapabilities(true, 0),
             VPN_WIFI = new NetworkCapabilities(true, 4, 1), VPN_MOBILE = new NetworkCapabilities(true, 4, 0);
     static final AtomicLong sent = new AtomicLong();
+    static volatile Runnable inFlight;  // run once, as a range is asked for and not yet answered
     static volatile int network;  // a connection made on one does not outlive it
 
     static void check(boolean ok, String what) {
@@ -97,9 +98,18 @@ public final class Driver {
             check(System.nanoTime() < end, what);
     }
 
-    static Thread start(Context c) throws Exception {
+    /** The user is told that the network is metered, and taps: anyNetwork. An app that does not ask here has no such argument. */
+    static FirmwareDownload download(Context c, boolean anyNetwork) throws Exception {
+        try {
+            return FirmwareDownload.class.getDeclaredConstructor(Context.class, boolean.class).newInstance(c, anyNetwork);
+        } catch (NoSuchMethodException e) {
+            return FirmwareDownload.class.getDeclaredConstructor(Context.class).newInstance(c);
+        }
+    }
+
+    static Thread start(Context c, boolean anyNetwork) throws Exception {
         Kernel.home = Files.createTempDirectory(new File(System.getProperty("work")).toPath(), "home").toFile();
-        FirmwareDownload d = new FirmwareDownload(c);
+        FirmwareDownload d = download(c, anyNetwork);
         Thread t = new Thread(d::run);
         t.setDaemon(true);
         t.start();
@@ -124,6 +134,11 @@ public final class Driver {
             String[] r = x.getRequestHeaders().getFirst("Range").substring(6).split("-");
             long at = Long.parseLong(r[0]), end = Long.parseLong(r[1]);
             int mine = network;
+            Runnable change = end - at > 4 ? inFlight : null;
+            if (change != null) {
+                inFlight = null;
+                change.run();
+            }
             x.getResponseHeaders().set("Content-Range", "bytes " + at + "-" + end + "/" + Device.SIZE);
             x.sendResponseHeaders(206, end - at + 1);
             byte[] magic = "AEA1".getBytes("US-ASCII"), buf = new byte[1 << 16];
@@ -151,7 +166,7 @@ public final class Driver {
         for (NetworkCapabilities[] net : new NetworkCapabilities[][] {{WIFI, MOBILE}, {VPN_WIFI, VPN_MOBILE}}) {
             c.cm.caps = net[0];
             long start = sent.get();
-            Thread first = start(c);
+            Thread first = start(c, false);
             await(() -> sent.get() - start > 4 << 20, 20, "the download begins on Wi-Fi");
             c.cm.caps = null;  // the Wi-Fi goes, and with it its connections
             network++;
@@ -167,19 +182,43 @@ public final class Driver {
             check(s.phase == FirmwareDownload.Phase.DONE, "it goes on by itself on Wi-Fi");
         }
 
+        // Tapped on Wi-Fi, which is lost before the service starts the download.
+        c.cm.caps = MOBILE;
+        long tapped = sent.get();
+        run = start(c, false);
+        Thread late = run;
+        await(() -> s.phase == FirmwareDownload.Phase.WAITING || !late.isAlive(), 20, "it waits from the start");
+        check(sent.get() == tapped, (sent.get() - tapped) + " bytes came over mobile data after a tap on Wi-Fi");
+        c.cm.caps = WIFI;
+        run.join(40_000);
+        check(s.phase == FirmwareDownload.Phase.DONE, "it goes on by itself on Wi-Fi");
+
+        // The network changes while a connection is made.
+        FirmwareConnectionChooser.count = 1;
+        inFlight = () -> c.cm.caps = MOBILE;
+        long asked = sent.get();
+        run = start(c, false);
+        Thread changed = run;
+        await(() -> s.phase == FirmwareDownload.Phase.WAITING || !changed.isAlive(), 20, "it waits after the change");
+        check(sent.get() - asked < 8 << 20, (sent.get() - asked) + " bytes came over a connection made during the change");
+        c.cm.caps = WIFI;
+        run.join(40_000);
+        check(s.phase == FirmwareDownload.Phase.DONE, "it goes on by itself on Wi-Fi");
+        FirmwareConnectionChooser.count = 2;
+
         // Started on mobile data, which the guide says: the user has agreed.
         c.cm.caps = MOBILE;
-        run = start(c);
+        run = start(c, true);
         run.join(40_000);
         check(s.phase == FirmwareDownload.Phase.DONE, "a download started on mobile data goes on there");
 
         // No network that Android names is a lost connection, no metered one.
         c.cm.caps = null;
-        run = start(c);
+        run = start(c, false);
         run.join(40_000);
         check(s.phase == FirmwareDownload.Phase.DONE, "an unnamed network does not stop it");
         c.cm.broken = true;
-        run = start(c);
+        run = start(c, false);
         run.join(40_000);
         check(s.phase == FirmwareDownload.Phase.DONE, "a phone that will not say does not stop it");
     }
