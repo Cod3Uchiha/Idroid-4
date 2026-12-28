@@ -639,8 +639,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
     }
 
-    // Large displays can ignore the activity orientation request. Keep frames, touch
-    // coordinates and sensor reports in the same orientation even in a wide window.
     /** The window may have moved display, or come to fill it, or stopped. */
     void windowModeChanged() {
         if (refreshDesktop()) {
@@ -664,6 +662,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return true;
     }
 
+    // Large displays can ignore the activity orientation request. Keep frames, touch
+    // coordinates and sensor reports in the same orientation even in a wide window.
     void setPortraitLocked(boolean locked) {
         if (portraitLocked == locked) return;
         cancelTouches();

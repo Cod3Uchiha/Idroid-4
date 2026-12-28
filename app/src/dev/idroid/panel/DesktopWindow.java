@@ -21,8 +21,9 @@ import android.view.WindowMetrics;
  * device (by way of DesktopReshape), and closed.
  *
  * The shape is the device's, upright. A shape the person gave the window is theirs: the size
- * it had when last left is noted for that device, and the window is opened at it again; the size it was opened again at is not one the
- * person gave it. Each device has its own, as the system keeps only one size for the app.
+ * it had when last left is noted for that device, and the window is opened at it again; the
+ * size it was opened again at is not one the person gave it. Each device has its own, as the
+ * system keeps only one size for the app.
  */
 final class DesktopWindow {
     /** On the intent opened again, so it is shaped only once. */
@@ -36,7 +37,7 @@ final class DesktopWindow {
      * seen, DeX's (40dp).
      */
     private static final String CAPTION = "caption";
-    /** The size the window opened at, as the system gave it: not changed by the person. */
+    /** DeX's caption height, until one is seen. */
     private static final int CAPTION_DP = 40;
 
     private DesktopWindow() {}

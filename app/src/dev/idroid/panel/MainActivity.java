@@ -423,12 +423,13 @@ public class MainActivity extends Activity {
             finish();
             return;
         }
-        // A desktop monitor's window of another shape than the device's: opened again shaped.
+        // A desktop window's opening size and display, which DesktopWindow.left compares with.
         openedSize = savedInstanceState != null ? savedInstanceState.getParcelable("desktop_opened_size")
                 : DesktopWindow.openedSize(this);
         openedDisplay = savedInstanceState != null ? savedInstanceState.getInt("desktop_opened_display", -1)
                 : DesktopWindow.desktopDisplay(this);
         desktopArrived();  // recreated on another display than the one it was saved on
+        // A desktop monitor's window of another shape than the device's: opened again shaped.
         // Not the watch's window: a task of its own in :watch, opened again as nothing else.
         if (!(this instanceof WatchActivity) && DesktopWindow.reshape(this, Device.current(this), savedInstanceState)) return;
         displayManager = getSystemService(DisplayManager.class);
