@@ -1633,12 +1633,14 @@ bool prepare_datagram(int fd, const iovec* iov, int count, int flags) {
   // The cheaper question first: with many ranges to look through, that is the host call.
   const bool many = memobj::ranges_to_search() > 100;
   if (many ? !datagrams() || !held() : __builtin_expect(!held(), 1) || !datagrams()) return true;
-  // Not a peek, which would take the socket's pending error from the call. MSG_OOB is an error of
-  // its own, which the host's call gives.
+  // MSG_OOB is an error on all of them but UDP, whose receive does not look at it.
+  int protocol = 0;
+  socklen_t size = sizeof protocol;
+  if ((flags & MSG_OOB) && (getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &size) != 0 || protocol != IPPROTO_UDP))
+    return true;
+  // Not a peek, which would take the socket's pending error from the call.
   pollfd queued{fd, POLLIN, 0};
-  if (!(flags & MSG_OOB) && poll(&queued, 1, 0) == 0 &&
-      ((flags & MSG_DONTWAIT) || (fcntl(fd, F_GETFL) & O_NONBLOCK)))
-    return false;
+  if (poll(&queued, 1, 0) == 0 && ((flags & MSG_DONTWAIT) || (fcntl(fd, F_GETFL) & O_NONBLOCK))) return false;
   for (int i = 0; i < count; ++i)
     memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), iov[i].iov_len);
   return true;

@@ -53,7 +53,6 @@
 #include "cpu_topo.h"
 #include "diskimage.h"
 #include "fsevents.h"
-#include "guest_read.h"
 #include "fileport.h"
 #include "gpu.h"
 #include "iosurface.h"
@@ -3914,9 +3913,34 @@ __attribute__((noinline)) static Sys fsevents_ioctl(int fd, uint32_t req, uint64
   return e ? Sys::fail(e) : Sys::ok();
 }
 
-template <typename ReadOn>
-static ssize_t read_guest(int fd, iovec* iov, int count, ReadOn&& read_on) {
-  return read_into_guest(fd, iov, count, read_on, memobj::first_protected, memobj::prepare_write);
+// Before a read of a file, at *offset or at the file's own position: Linux ends the read short at
+// a protected page (memobj.h), which looks like the file's end. So the protected pages it will
+// store to are let go first, and nothing where the call cannot store: at the end of the file, or
+// on a descriptor not open for reading. A second call for the rest instead could begin at a
+// position another reader has moved, or read what dup2 has put at fd meanwhile. Only regular
+// files, as others may end a read short anywhere; procfs says 0 for a file's size.
+static void prepare_file_read(int fd, const iovec* iov, int count, const off_t* offset) {
+  // Within one page the read fails whole, with EFAULT, and is then made again.
+  const uint64_t first = reinterpret_cast<uint64_t>(iov->iov_base);
+  if (count == 1 && (!iov->iov_len || !((first ^ (first + iov->iov_len - 1)) & ~uint64_t{4095}))) return;
+  bool held = false;
+  for (int i = 0; i < count && !held; ++i) {
+    const uint64_t at = reinterpret_cast<uint64_t>(iov[i].iov_base), len = iov[i].iov_len;
+    held = len && memobj::first_protected(at, len) < at + len;
+  }
+  if (__builtin_expect(!held, 1)) return;
+  const int flags = fcntl(fd, F_GETFL);
+  struct stat st;
+  if (flags < 0 || (flags & O_PATH) || (flags & O_ACCMODE) == O_WRONLY || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+    return;
+  const off_t from = offset ? *offset : lseek(fd, 0, SEEK_CUR);
+  if (from < 0 || from >= st.st_size) return;
+  uint64_t left = static_cast<uint64_t>(st.st_size - from);
+  for (int i = 0; i < count && left; ++i) {
+    const uint64_t len = std::min<uint64_t>(left, iov[i].iov_len);
+    memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), len);
+    left -= len;
+  }
 }
 
 // put(at, from, n) stores n bytes of the read at at, counted from addr.
@@ -3972,15 +3996,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const int fd = static_cast<int>(a[0]);
       threads::BlockingGuard bg(threads::fd_may_block(fd));
       if (const uint64_t watcher = fsevents::watcher(fd)) return read_watcher(watcher, fd, a[1], a[2], copy_out);
-      iovec iov{gp<void>(a[1]), a[2]};
+      const iovec iov{gp<void>(a[1]), a[2]};
       if (!prepare_datagram(fd, &iov, 1, 0)) return Sys::fail(d::EAGAIN_);
-      auto do_read = [&](const iovec* left, int, size_t) {
+      prepare_file_read(fd, &iov, 1, nullptr);
+      auto do_read = [&] {
         return pthread_cancel::use_cancel_syscall()
                    ? static_cast<ssize_t>(pthread_cancel::raw_or_cancel(
-                         SYS_read, fd, reinterpret_cast<long>(left->iov_base), static_cast<long>(left->iov_len)))
-                   : read(fd, left->iov_base, left->iov_len);
+                         SYS_read, fd, static_cast<long>(a[1]), static_cast<long>(a[2])))
+                   : read(fd, gp<void>(a[1]), a[2]);
       };
-      return transfer(a[0], false, host(read_guest(fd, &iov, 1, do_read)));
+      ssize_t r = do_read();
+      if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2])) r = do_read();
+      return transfer(a[0], false, host(r));
     }
     case B_write: case B_write_nocancel: case B_guarded_write_np: {
       int fd = static_cast<int>(a[0]);
@@ -4040,11 +4067,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_pread: case B_pread_nocancel: {
       if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
-      const int fd = static_cast<int>(a[0]);
-      iovec iov{gp<void>(a[1]), a[2]};
-      return transfer(a[0], false, host(read_guest(fd, &iov, 1, [&](const iovec* left, int, size_t done) {
-        return pread(fd, left->iov_base, left->iov_len, static_cast<off_t>(a[3] + done));
-      })));
+      const iovec iov{gp<void>(a[1]), a[2]};
+      const off_t offset = static_cast<off_t>(a[3]);
+      prepare_file_read(static_cast<int>(a[0]), &iov, 1, &offset);
+      ssize_t r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
+      if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
+        r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
+      return transfer(a[0], false, host(r));
     }
     case B_pwrite: case B_pwrite_nocancel:
       if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
@@ -4054,10 +4083,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
       iovec iovs[1024];
       if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
-      const int fd = static_cast<int>(a[0]);
-      return transfer(a[0], false, host(read_guest(fd, iovs, cnt, [&](const iovec* left, int n, size_t done) {
-        return preadv(fd, left, n, static_cast<off_t>(a[3] + done));
-      })));
+      const off_t offset = static_cast<off_t>(a[3]);
+      prepare_file_read(static_cast<int>(a[0]), iovs, cnt, &offset);
+      ssize_t r = preadv(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]));
+      if (r < 0 && errno == EFAULT) {
+        bool hit = false;
+        for (int i = 0; i < cnt; ++i)
+          hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iovs[i].iov_base), iovs[i].iov_len);
+        if (hit) r = preadv(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]));
+      }
+      return transfer(a[0], false, host(r));
     }
     case B_pwritev: case B_pwritev_nocancel: {
       int cnt = static_cast<int>(a[2]);
@@ -4079,13 +4114,21 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       threads::BlockingGuard bg(threads::fd_may_block(fd));
       if (const uint64_t watcher = fsevents::watcher(fd)) return readv_watcher(watcher, fd, iovs, cnt);
       if (!prepare_datagram(fd, iovs, cnt, 0)) return Sys::fail(d::EAGAIN_);
-      auto do_readv = [&](const iovec* left, int n, size_t) {
+      prepare_file_read(fd, iovs, cnt, nullptr);
+      auto do_readv = [&] {
         return pthread_cancel::use_cancel_syscall()
                    ? static_cast<ssize_t>(pthread_cancel::raw_or_cancel(
-                         SYS_readv, fd, reinterpret_cast<long>(left), n))
-                   : readv(fd, left, n);
+                         SYS_readv, fd, reinterpret_cast<long>(iovs), cnt))
+                   : readv(fd, iovs, cnt);
       };
-      return transfer(a[0], false, host(read_guest(fd, iovs, cnt, do_readv)));
+      ssize_t r = do_readv();
+      if (r < 0 && errno == EFAULT) {
+        bool hit = false;
+        for (int i = 0; i < cnt; ++i)
+          hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iovs[i].iov_base), iovs[i].iov_len);
+        if (hit) r = do_readv();
+      }
+      return transfer(a[0], false, host(r));
     }
     case B_writev: case B_writev_nocancel: case B_guarded_writev_np: {
       int fd = static_cast<int>(a[0]);
@@ -5829,7 +5872,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           copy_in,
           vm::range_in_guest,
           memobj::prepare_write,
-          memobj::first_protected,
+          prepare_file_read,
           proc::signal_self,
           kLogFd,
       };

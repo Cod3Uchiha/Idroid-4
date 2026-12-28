@@ -101,8 +101,13 @@ static bool test_prepare_write(uint64_t addr, size_t n) {
          0;
 }
 
-static uint64_t test_first_protected(uint64_t addr, size_t n) {
-  return g_prep_addr >= addr && g_prep_addr < addr + n ? g_prep_addr : addr + n;
+// Lets go of a protected page that begins inside the buffer; one at its start is left to EFAULT.
+static off_t g_read_offset = -1;
+static void test_prepare_read(int, const iovec* iov, int, const off_t* offset) {
+  g_read_offset = *offset;
+  const uint64_t buf = reinterpret_cast<uint64_t>(iov->iov_base);
+  if (g_prep_addr > buf && g_prep_addr < buf + iov->iov_len)
+    test_prepare_write(g_prep_addr, 1);
 }
 
 static void test_deliver_signal(int dsig) {
@@ -123,7 +128,7 @@ static const Ops kOps{
     test_copy_in,
     test_range_in_guest,
     test_prepare_write,
-    test_first_protected,
+    test_prepare_read,
     test_deliver_signal,
     1000,
 };
@@ -581,7 +586,8 @@ int main() {
     check(run(B_aio_read, ptr(&hcb)).err == 0, "aio_read into a protected page");
     r = run(B_aio_return, ptr(&hcb));
     check(r.err == 0 && r.v0 == page * 2 && memcmp(two, want.data() + 8, page * 2) == 0,
-          "aio_read goes on past the protected page");
+          "aio_read reads past the protected page");
+    check(g_read_offset == 8, "aio_read prepares for its own offset");
     g_prep_addr = 0;
   }
   if (long_file >= 0) close(long_file);

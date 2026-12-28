@@ -23,7 +23,6 @@
 #include <span>
 
 #include "darwin.h"
-#include "guest_read.h"
 #include "pthread_cancel.h"
 #include "shm.h"
 #include "signals.h"
@@ -201,14 +200,14 @@ int execute_validated(uint64_t uaiocbp, const DarwinAiocb& cb, Kind kind, const 
     r = -1;
     errno = EFAULT;
   } else if (kind == Kind::kRead) {
+    const iovec iov{reinterpret_cast<void*>(cb.buf), nbytes};
+    const off_t offset = static_cast<off_t>(cb.offset);
+    ops.prepare_read(cb.fildes, &iov, 1, &offset);
     do {
-      iovec iov{reinterpret_cast<void*>(cb.buf), nbytes};
-      r = read_into_guest(
-          cb.fildes, &iov, 1,
-          [&](const iovec* left, int, size_t done) {
-            return pread(cb.fildes, left->iov_base, left->iov_len, static_cast<off_t>(cb.offset + done));
-          },
-          ops.first_protected, ops.prepare_write);
+      r = pread(cb.fildes, reinterpret_cast<void*>(cb.buf), nbytes, static_cast<off_t>(cb.offset));
+      if (r < 0 && errno == EFAULT && ops.prepare_write && ops.prepare_write(cb.buf, nbytes)) {
+        r = pread(cb.fildes, reinterpret_cast<void*>(cb.buf), nbytes, static_cast<off_t>(cb.offset));
+      }
     } while (r < 0 && errno == EINTR);
   } else if (kind == Kind::kWrite) {
     const bool append = (meta.fl & O_APPEND) != 0;
