@@ -49,8 +49,8 @@ final class OrientationLockSyncState {
     /**
      * SpringBoard puts back the lock it kept from the last boot shortly after confirming the
      * Home Screen's push (seen from 0.7 s to 1.84 s after on a Galaxy S26): a change this soon
-     * after is taken for that, and the push is sent once more, not for a choice made in Control
-     * Center, which is not opened this soon after the Home Screen first comes up.
+     * after is taken for that, and the push is sent once more, unless the person has pressed on
+     * iOS since (onUserPress), as Control Center is opened by one.
      */
     static final long BOOT_RESTORE_WINDOW_MS = 5000L;
 
@@ -368,6 +368,15 @@ final class OrientationLockSyncState {
         awaitingOrientation = false;
         awaitingLift = false;
         resyncedWhileLocked = false;
+    }
+
+    /**
+     * The person pressed on iOS (a touch, a pen, a mouse button): a lock change from now on may
+     * be theirs, made in Control Center, not SpringBoard putting its kept lock back.
+     */
+    void onUserPress() {
+        homePush = false;
+        bootRestoreUntilMs = 0L;
     }
 
     private void setPending(boolean locked) {

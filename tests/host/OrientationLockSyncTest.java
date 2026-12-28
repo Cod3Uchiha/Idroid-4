@@ -589,6 +589,25 @@ public final class OrientationLockSyncTest {
         OrientationLockSyncState.Decision cc = late.onGuestReport(true, 1050L + restore + 1);
         check(!cc.shouldPush && late.effectiveLocked(), "a lock after the restore window is iOS's own");
 
+        // Within the window, after the person pressed on iOS (Control Center opened): theirs.
+        OrientationLockSyncState touched = new OrientationLockSyncState(false, false);
+        touched.onHomeReady(true, 1000L);
+        touched.onPushSent(1000L);
+        touched.onGuestReport(false, 1050L);
+        touched.onUserPress();
+        OrientationLockSyncState.Decision own = touched.onGuestReport(true, 4500L);
+        check(!own.shouldPush && touched.effectiveLocked() && own.activityMode == OrientationLockSyncState.MODE_LOCKED_PORTRAIT,
+                "a lock within the window after a press on iOS is the person's");
+
+        // A press before the push was confirmed: no window at all.
+        OrientationLockSyncState early = new OrientationLockSyncState(false, false);
+        early.onHomeReady(true, 1000L);
+        early.onPushSent(1000L);
+        early.onUserPress();
+        early.onGuestReport(false, 1050L);
+        OrientationLockSyncState.Decision first = early.onGuestReport(true, 1500L);
+        check(!first.shouldPush && early.effectiveLocked(), "no restore window after an early press");
+
         // Not for a push made by changing Android's setting.
         OrientationLockSyncState live = synced(false, false, 100L);
         live.onAndroidChanged(true, true, 10000L);
