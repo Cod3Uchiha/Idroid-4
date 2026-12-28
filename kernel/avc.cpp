@@ -22,11 +22,12 @@ struct Table;
 struct Video;
 void log_line(const char* msg, Size len);
 constexpr int kBadData = -12909, kUnsupported = -12910, kFailed = -12911;
-constexpr unsigned kMaxBytes = 4 * 1024 * 1024, kCapacity = 64, k420v = 0x34323076;
+constexpr unsigned kMaxBytes = 4 * 1024 * 1024, kCapacity = 64, k420v = 0x34323076, k420f = 0x34323066;
 constexpr unsigned kDoNotOutput = 2, kAsynchronous = 1, kDropped = 2;
 
 using Factory = int (*)(unsigned, Ref, Ref*);
 constexpr unsigned kX420 = 0x78343230;  // 10-bit video-range bi-planar YCbCr
+constexpr unsigned kXf20 = 0x78663230;  // 10-bit full-range bi-planar YCbCr (e.g. Dolby Vision Profile 5)
 constexpr bool packet_codec(unsigned codec) { return codec == kVp9 || codec == kAv1; }
 
 template <class F>
@@ -293,11 +294,13 @@ struct Video {
                      : codec == kAv1 ? 0x49414f31 : 0x49415631;
     surfaces = active.surfaces && api.CVPixelBufferGetIOSurface && api.IOSurfaceGetID && api.ioctl;
     if (surfaces) magic |= 0x80000000u;
+    if (!aerial) magic |= 0x00800000u;  // accepts status 1 (420f) and 11 (xf20) full-range formats
     if (!put(magic) || !put(width) || !put(height)) return false;
     if (aerial && (!put(active.panel_width) || !put(active.panel_height))) return false;
     if (!(packet_codec(codec) ? sendRecord() : sendParameters())) return false;
     uint32_t status;
-    if (!get(status) || (status != 0 && !(codec != kAvc && status == 10))) return false;
+    if (!get(status) || (status != 0 && status != 1 && !(codec != kAvc && (status == 10 || status == 11))))
+      return false;
     if (aerial) {
       uint32_t limit, w, h;
       if (status != 0 || !get(limit) || !limit || limit > 7 || (temporalLimit && temporalLimit != limit) ||
@@ -308,11 +311,12 @@ struct Video {
       width = w;
       height = h;
     }
-    // 重建会话时不能改变既有像素池的位深。P010 与 x420 的有效位均在高 10 位。
-    unsigned next = status == 10 ? kX420 : k420v;
+    // 重建会话时不能改变既有像素池的位深与色域范围。P010 与 x420/xf20 的有效位均在高 10 位。
+    bool full = status == 1 || status == 11;
+    unsigned next = (status == 10 || status == 11) ? (full ? kXf20 : kX420) : (full ? k420f : k420v);
     if (pixelFormat && pixelFormat != next) return false;
     pixelFormat = next;
-    rowBytes = width * (pixelFormat == kX420 ? 2 : 1);
+    rowBytes = width * (pixelFormat == kX420 || pixelFormat == kXf20 ? 2 : 1);
     if (!scratch) scratch = static_cast<uint8_t*>(api.malloc(rowBytes * kChunkRows));
     return scratch != nullptr;
   }

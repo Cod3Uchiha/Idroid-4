@@ -89,17 +89,60 @@ STUBS = {
         public MediaCodecList(int kind) {}
         public MediaCodecInfo[] getCodecInfos() { return new MediaCodecInfo[0]; }
     """,
+    "android.hardware.HardwareBuffer": """
+        implements AutoCloseable
+        public void close() {}
+    """,
+    "android.os.Looper": "public static class dummy {}",
+    "android.os.HandlerThread": """
+        public HandlerThread(String name) {}
+        public void start() {}
+        public Looper getLooper() { return new Looper(); }
+        public boolean quitSafely() { return true; }
+    """,
+    "android.os.Handler": "public Handler(Looper looper) {}",
     "android.media.MediaCodec": """
         public static final int BUFFER_FLAG_END_OF_STREAM = 4, BUFFER_FLAG_CODEC_CONFIG = 2,
-                BUFFER_FLAG_KEY_FRAME = 1;
+                BUFFER_FLAG_KEY_FRAME = 1, CONFIGURE_FLAG_USE_BLOCK_MODEL = 2;
         public static final int INFO_OUTPUT_FORMAT_CHANGED = -2, INFO_TRY_AGAIN_LATER = -1;
         public static class CodecException extends RuntimeException {
             public static final int ERROR_RECLAIMED = 1101;
             public int getErrorCode() { return 0; }
         }
-        public static class BufferInfo { public int offset, size, flags; public long presentationTimeUs; }
+        public static class BufferInfo {
+            public int offset, size, flags;
+            public long presentationTimeUs;
+            public void set(int o, int s, long pts, int f) {
+                offset = o; size = s; presentationTimeUs = pts; flags = f;
+            }
+        }
+        public static abstract class Callback {
+            public abstract void onInputBufferAvailable(MediaCodec mc, int index);
+            public abstract void onOutputBufferAvailable(MediaCodec mc, int index, BufferInfo info);
+            public abstract void onError(MediaCodec mc, CodecException e);
+            public abstract void onOutputFormatChanged(MediaCodec mc, MediaFormat format);
+        }
+        public static class LinearBlock {
+            public static LinearBlock obtain(int capacity, String[] codecs) { return new LinearBlock(); }
+            public java.nio.ByteBuffer map() { return java.nio.ByteBuffer.allocate(64); }
+            public void recycle() {}
+        }
+        public static class QueueRequest {
+            public QueueRequest setLinearBlock(LinearBlock b, int o, int s) { return this; }
+            public QueueRequest setPresentationTimeUs(long pts) { return this; }
+            public QueueRequest setFlags(int f) { return this; }
+            public void queue() {}
+        }
+        public static class OutputFrame {
+            public int getFlags() { return 0; }
+            public MediaFormat getFormat() { return new MediaFormat(); }
+            public android.hardware.HardwareBuffer getHardwareBuffer() { return null; }
+            public long getPresentationTimeUs() { return 0; }
+        }
         public static MediaCodec createByCodecName(String n) throws java.io.IOException { return new MediaCodec(); }
         public static MediaCodec createDecoderByType(String t) throws java.io.IOException { return new MediaCodec(); }
+        public void setCallback(Callback cb) {}
+        public void setCallback(Callback cb, android.os.Handler handler) {}
         public void configure(MediaFormat f, Object s, Object c, int flags) {}
         public void start() {}
         public void stop() {}
@@ -109,8 +152,10 @@ STUBS = {
         public java.util.List<String> getSupportedVendorParameters() { return java.util.Collections.emptyList(); }
         public int dequeueInputBuffer(long t) { return -1; }
         public java.nio.ByteBuffer getInputBuffer(int i) { return null; }
+        public QueueRequest getQueueRequest(int i) { return new QueueRequest(); }
         public void queueInputBuffer(int i, int o, int s, long pts, int f) {}
         public int dequeueOutputBuffer(BufferInfo info, long t) { return -1; }
+        public OutputFrame getOutputFrame(int i) { return new OutputFrame(); }
         public Image getOutputImage(int i) { return null; }
         public MediaFormat getOutputFormat() { return new MediaFormat(); }
         public String getName() { return "hw.decoder"; }
@@ -243,6 +288,7 @@ STUBS = {
         boolean direct;
         VideoFrames(Object... args) {}
         void write(java.io.DataOutputStream out, int tag, Object... args) throws java.io.IOException {}
+        void writeHardwareBuffer(java.io.DataOutputStream out, int tag, Object... args) throws java.io.IOException {}
         public void close() {}
     """,
 }

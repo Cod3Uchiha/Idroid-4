@@ -176,6 +176,66 @@ public final class AvcProtocolTest {
                 () -> AvcProtocol.encoderParameterSets(ByteBuffer.wrap(large), b));
     }
 
+    private static ByteBuffer hevcSized(int magic, int w, int h, String sps) {
+        ByteBuffer data = ByteBuffer.allocate(1024).putInt(magic).putInt(w).putInt(h);
+        for (String nal : new String[]{"40010c", sps, "4401c172b46240"}) data.putInt(nal.length() / 2).put(hex(nal));
+        return data;
+    }
+
+    private static String buildMinimalHevcSps10(int w, int h, boolean fullRange) {
+        StringBuilder bits = new StringBuilder();
+        bits.append("00000001"); // sps_video_parameter_set_id=0, max_sub_layers_minus1=0, temporal_id_nesting=1
+        for (int i = 0; i < 96; i++) bits.append('0'); // profile_tier_level (96 bits)
+        appendUe(bits, 0); // sps_seq_parameter_set_id
+        appendUe(bits, 1); // chroma_format_idc = 4:2:0
+        appendUe(bits, w);
+        appendUe(bits, h);
+        bits.append('0'); // conformance_window_flag = 0
+        appendUe(bits, 2); // bit_depth_luma_minus8 = 2 (10-bit)
+        appendUe(bits, 2); // bit_depth_chroma_minus8 = 2 (10-bit)
+        appendUe(bits, 4); // log2_max_pic_order_cnt_lsb_minus4
+        bits.append('0'); // sps_sub_layer_ordering_info_present_flag
+        appendUe(bits, 1); appendUe(bits, 0); appendUe(bits, 0); // ordering info
+        for (int i = 0; i < 6; i++) appendUe(bits, 0); // min/max luma/transform/hierarchy
+        bits.append('0'); // scaling_list_enabled_flag
+        bits.append("00"); // amp, sao
+        bits.append('0'); // pcm_enabled_flag
+        appendUe(bits, 0); // num_short_term_ref_pic_sets
+        bits.append('0'); // long_term_ref_pics_present_flag
+        bits.append("00"); // temporal_mvp, strong_intra_smoothing
+        bits.append('1'); // vui_parameters_present_flag
+        bits.append('0'); // aspect_ratio_info_present_flag
+        bits.append('0'); // overscan_info_present_flag
+        bits.append('1'); // video_signal_type_present_flag
+        bits.append("101"); // video_format = 5 (unspecified)
+        bits.append(fullRange ? '1' : '0'); // video_full_range_flag
+        bits.append('0'); // colour_description_present_flag
+        bits.append('1'); // rbsp trailing stop bit
+        while (bits.length() % 8 != 0) bits.append('0');
+        byte[] rbsp = new byte[bits.length() / 8];
+        for (int i = 0; i < rbsp.length; i++)
+            rbsp[i] = (byte) Integer.parseInt(bits.substring(i * 8, i * 8 + 8), 2);
+        StringBuilder hex = new StringBuilder("4201"); // HEVC SPS NAL header
+        int zeros = 0;
+        for (byte b : rbsp) {
+            int v = b & 255;
+            if (zeros == 2 && v <= 3) {
+                hex.append("03");
+                zeros = 0;
+            }
+            hex.append(String.format("%02x", v));
+            zeros = v == 0 ? zeros + 1 : 0;
+        }
+        return hex.toString();
+    }
+
+    private static void appendUe(StringBuilder bits, int value) {
+        int code = value + 1;
+        int len = 31 - Integer.numberOfLeadingZeros(code);
+        for (int i = 0; i < len; i++) bits.append('0');
+        for (int i = len; i >= 0; i--) bits.append(((code >> i) & 1) != 0 ? '1' : '0');
+    }
+
     private static ByteBuffer hevc(String sps) {
         ByteBuffer data = ByteBuffer.allocate(1024).putInt(0x49485631).putInt(322).putInt(194);
         for (String nal : new String[]{"40010c", sps, "4401c172b46240"}) data.putInt(nal.length() / 2).put(hex(nal));
@@ -188,8 +248,27 @@ public final class AvcProtocolTest {
         sample(data, 1, idr);
         AvcProtocol stream = open(data.putInt(0));
         byte[] config = hex("0000000140010c00000001" + SPS8 + "000000014401c172b46240");
-        if (!stream.hevc || stream.tenBit || !stream.csd0.equals(ByteBuffer.wrap(config)))
+        if (!stream.hevc || stream.tenBit || stream.keepFullRange
+                || !stream.csd0.equals(ByteBuffer.wrap(config)))
             throw new AssertionError("HEVC Main configuration");
+        // Verify full-range capability bit (0x00800000) keeps limited SPS as video range,
+        // and detects VUI video_full_range_flag=1 when advertised by the guest.
+        AvcProtocol limitedWithFlag = open(hevc(SPS10).putInt(0, 0x49485631 | 0x00800000));
+        if (!limitedWithFlag.tenBit || limitedWithFlag.keepFullRange)
+            throw new AssertionError("limited-range HEVC SPS flagged as full range");
+        // Synthetic minimal HEVC Main 10 SPS (320x192, 0 sub-layers, 0 short-term RPS) with VUI
+        // video_signal_type_present_flag=1, video_format=5, video_full_range_flag=1 (and =0 variant).
+        String fullSps = buildMinimalHevcSps10(320, 192, true);
+        String limSps = buildMinimalHevcSps10(320, 192, false);
+        AvcProtocol fullStream = open(hevcSized(0x49485631 | 0x00800000, 320, 192, fullSps));
+        if (!fullStream.tenBit || !fullStream.keepFullRange)
+            throw new AssertionError("full-range HEVC VUI not detected");
+        AvcProtocol legacyGuest = open(hevcSized(0x49485631, 320, 192, fullSps));
+        if (!legacyGuest.tenBit || legacyGuest.keepFullRange)
+            throw new AssertionError("full range enabled without guest capability bit");
+        AvcProtocol limStream = open(hevcSized(0x49485631 | 0x00800000, 320, 192, limSps));
+        if (!limStream.tenBit || limStream.keepFullRange)
+            throw new AssertionError("limited-range VUI flagged as full range");
         submit(stream, 1, idr);
         if (stream.readSample() != 0 || stream.takeTag(1000) != 1) throw new AssertionError("HEVC EOS");
         stream.checkReply(true, false);

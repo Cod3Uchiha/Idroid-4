@@ -58,7 +58,7 @@ final class AvcProtocol {
     private static final byte[] VIDEO_Y = videoLevels(235);
     private static final byte[] VIDEO_UV = videoLevels(240);
     final int width, height, panelWidth, panelHeight;
-    final boolean hevc, tenBit, aerial, surfaces, vp9, av1;
+    final boolean hevc, tenBit, aerial, surfaces, keepFullRange, vp9, av1;
     final ByteBuffer sps, pps, csd0;
     private final DataInputStream in;
     private final HashSet<Long> pending = new HashSet<>();
@@ -140,7 +140,8 @@ final class AvcProtocol {
     AvcProtocol(DataInputStream in, int magic, boolean aerialReady) throws IOException {
         this.in = in;
         surfaces = (magic & 0x80000000) != 0;
-        magic &= 0x7fffffff;
+        boolean supportsFull = (magic & 0x00800000) != 0;
+        magic &= 0x7f7fffff;
         aerial = magic == 0x49485632;
         if (aerial != aerialReady) throw new IOException("Unexpected Aerial header");
         hevc = aerial || magic == 0x49485631;
@@ -160,6 +161,7 @@ final class AvcProtocol {
             byte[] record = new byte[n];
             in.readFully(record);
             tenBit = n != 0 && configurationDepth(record);
+            keepFullRange = false;
             sps = pps = null;
             // MediaCodec accepts av1C. Its optional VP9 CodecPrivate is
             // a different format from vpcC, so use the in-band headers.
@@ -168,7 +170,9 @@ final class AvcProtocol {
             ByteBuffer vps = parameter(32);
             sps = parameter(33);
             pps = parameter(34);
-            tenBit = new HevcSps(sps.array()).tenBit(width, height);
+            HevcSps parsed = new HevcSps(sps.array());
+            tenBit = parsed.tenBit(width, height);
+            keepFullRange = supportsFull && !aerial && parsed.vuiFullRange();
             csd0 = ByteBuffer.allocate(vps.remaining() + sps.remaining() + pps.remaining());
             csd0.put(vps).put(sps.duplicate()).put(pps.duplicate());
             csd0.flip();
@@ -177,6 +181,7 @@ final class AvcProtocol {
             pps = parameter(8);
             csd0 = sps;
             tenBit = false;
+            keepFullRange = false;
         }
     }
 
@@ -284,8 +289,10 @@ final class AvcProtocol {
             return (1 << n) - 1 + read(n);
         }
 
+        private int layers;
+
         boolean tenBit(int width, int height) throws IOException {
-            int layers = (read(8) >> 1) & 7;
+            layers = (read(8) >> 1) & 7;
             if (layers > 6) throw new IOException("Bad HEVC sub-layer count");
             pos += 96; // general profile, compatibility, constraints and level
             int subBits = 0;
@@ -301,6 +308,61 @@ final class AvcProtocol {
             if (w != width || h != height || depth != ue() || (depth != 0 && depth != 2))
                 throw new IOException("Unsupported HEVC geometry or bit depth");
             return depth == 2;
+        }
+
+        // Best-effort H.265 §7.3.2.2.1 / §E.2.1 VUI video_full_range_flag parse.
+        // Preserving full range end-to-end avoids double range conversion on DV Profile 5.
+        boolean vuiFullRange() {
+            try {
+                int log2MaxPoc = ue() + 4;
+                if (log2MaxPoc > 16) return false;
+                boolean subOrdering = read(1) != 0;
+                for (int i = subOrdering ? 0 : layers; i <= layers; i++) {
+                    ue(); ue(); ue();
+                }
+                for (int i = 0; i < 6; i++) ue();
+                if (read(1) != 0 && read(1) != 0) return false; // custom scaling list
+                read(2); // amp_enabled_flag, sample_adaptive_offset_enabled_flag
+                if (read(1) != 0) { // pcm_enabled_flag
+                    read(8); ue(); ue(); read(1);
+                }
+                int numStRps = ue();
+                if (numStRps > 64) return false;
+                int[] rpsSizes = new int[numStRps];
+                for (int i = 0; i < numStRps; i++) {
+                    if (i != 0 && read(1) != 0) {
+                        read(1); ue();
+                        int refCount = rpsSizes[i - 1] + 1, count = 0;
+                        // Short-circuit || matches H.265 §7.3.7: use_delta_flag is read only
+                        // when used_by_curr_pic_flag is 0.
+                        for (int j = 0; j < refCount; j++) {
+                            if (read(1) != 0 || read(1) != 0) count++;
+                        }
+                        rpsSizes[i] = count;
+                    } else {
+                        int neg = ue(), posPics = ue();
+                        for (int j = 0; j < neg; j++) { ue(); read(1); }
+                        for (int j = 0; j < posPics; j++) { ue(); read(1); }
+                        rpsSizes[i] = neg + posPics;
+                    }
+                }
+                if (read(1) != 0) { // long_term_ref_pics_present_flag
+                    int numLt = ue();
+                    if (numLt > 32) return false;
+                    for (int i = 0; i < numLt; i++) { read(log2MaxPoc); read(1); }
+                }
+                read(2); // sps_temporal_mvp_enabled_flag, strong_intra_smoothing_enabled_flag
+                if (read(1) == 0) return false; // vui_parameters_present_flag
+                if (read(1) != 0 && read(8) == 255) { read(16); read(16); } // aspect_ratio_info
+                if (read(1) != 0) read(1); // overscan_info
+                if (read(1) != 0) { // video_signal_type_present_flag
+                    read(3); // video_format
+                    return read(1) != 0; // video_full_range_flag
+                }
+            } catch (IOException ignored) {
+                return false;
+            }
+            return false;
         }
     }
 
