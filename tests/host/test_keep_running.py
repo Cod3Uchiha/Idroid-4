@@ -75,6 +75,8 @@ class BackgroundService {
 class Kernel {
     enum State { NO_FIRMWARE, RUNNING, FAILED }
     static boolean shuttingDown;
+    static Object displayFailure;  // the panel shows that the GPU host ended again
+    static Object displayFailure() { return displayFailure; }
     static java.util.function.Supplier<State> preparation;
     static boolean panelAnswers(File f) { return true; }
     static State boot(Context c, boolean safe) { return preparation.get(); }
@@ -125,6 +127,19 @@ class Test {
         boot(false, true, Kernel.State.RUNNING);
         check(!Context.foreground && Log.warnings == 1, "a refused service was not reported");
 
+        // A boot that is refused at once has no say in the service: it neither starts nor ends it.
+        BackgroundService.stop();
+        Kernel.displayFailure = new Object();
+        boot(true, true, Kernel.State.FAILED);
+        check(BackgroundService.running == null && !BackgroundService.wanted, "a refused boot started the service");
+        Kernel.displayFailure = null;
+        boot(true, true, Kernel.State.RUNNING);
+        Kernel.displayFailure = new Object();
+        boot(true, true, Kernel.State.FAILED);
+        check(Context.foreground && BackgroundService.wanted, "a refused boot ended the service of an iOS that runs");
+        Kernel.displayFailure = null;
+        BackgroundService.stop();
+
         Kernel.shuttingDown = true;
         boot(true, true, Kernel.State.FAILED);
         check(!Context.foreground, "a service while all shuts down");
@@ -167,6 +182,8 @@ ANDROID = {
             }
             public static class TaskInfo { public android.content.Intent baseIntent; }
         }""",
+    "android/os/SystemClock.java": """package android.os;
+        public class SystemClock { public static long elapsedRealtime() { return 0; } }""",
     "android/widget/Toast.java": """package android.widget;
         public class Toast {
             public static final int LENGTH_LONG = 1;
@@ -201,9 +218,11 @@ class Context {
 class Log {
     static void w(String tag, String what, Throwable t) { throw new AssertionError(what, t); }
     static void i(String tag, String what) {}
+    static void e(String tag, String what) {}
 }
 enum Device {
     PHONE;
+    boolean iphone() { return true; }
     static Device current(Context c) { return PHONE; }
     static void select(Context c, Device d) {}
     File home(Context c) { return new File("."); }
@@ -212,7 +231,25 @@ class InstallJobs { static volatile boolean busy; InstallJobs(File home) {} bool
 class Installer { static volatile boolean busy; static boolean busy() { return busy; } static int busyMessage() { return 0; } }
 class DownloadService { static volatile boolean running; static boolean running() { return running; } }
 class Setup { static boolean needed(Context c) { return false; } }
+class LogShare { static final String LOST_GPU = "lost"; static void saveTail(File home, String from, String to) {} }
+class BootStats { boolean wasShown() { return true; } }
+class BootWait {
+    static boolean again;  // the GPU host may end once more
+    static String rebootRequest(File marker) { return null; }
+    static class DisplayRecovery { boolean restart(long now) { return again; } }
+}
+/** launchd's process. */
+class Child extends Process {
+    public java.io.OutputStream getOutputStream() { return null; }
+    public java.io.InputStream getInputStream() { return null; }
+    public java.io.InputStream getErrorStream() { return null; }
+    public int waitFor() { return 0; }
+    public int exitValue() { return 0; }
+    public void destroy() {}
+    @Override public boolean isAlive() { return true; }
+}
 class Gpu {
+    static final String HOST = "host";
     enum Probe {
         WORKS, REFUSED;
         boolean cpuRendering() { return this == REFUSED; }
@@ -269,13 +306,15 @@ class BackgroundService extends Context {
 class Kernel {
     enum State { NO_FIRMWARE, RUNNING, FAILED, SWIPED_AWAY }
     enum End { HALT, RESTART, UNKNOWN }
-    interface EndListener { void onEnd(boolean restart); }
+    interface EndListener { void onEnd(boolean restart); void onFailure(boolean ran, boolean phantom, String why); }
     static final String TAG = "test";
     static final Object bootLock = new Object();
     static boolean shuttingDown;
     static volatile int generation;
     static volatile EndListener onEnd;
-    static Object stats;
+    static BootStats stats;
+    static volatile DisplayFailure failedDisplay;
+    static final java.util.EnumMap<Device, BootWait.DisplayRecovery> displayRecovery = new java.util.EnumMap<>(Device.class);
     static Process process;
     static String activeMacPanelSpec;
     static volatile boolean iOS, safeMode;  // it runs, and how
@@ -288,17 +327,19 @@ class Kernel {
     static void saveMacPanelSpec(Context c, String spec) {}
     static void closeVideo() {}
     static void killAll() { iOS = false; }
-    static void powerOff(Context c, boolean companion) { Test.at("end"); iOS = false; stats = null; }
+    static void powerOff(Context c, boolean companion) { Test.at("end"); iOS = false; stats = null; process = null; }
     static End takeEnd(File marker, int status) { return End.RESTART; }
     static void offline(Context c) { switchTo(c, Device.PHONE); }
     static void restartsItself(Context c) { guestEnded(c, null, new File("none"), generation); }
+
+    static void hostEnds(Context c) { displayEnded(c, process = new Child(), new File("none"), generation, 137); }
 
     /** The order of the real one: what an earlier boot left goes, the boot gets its number, the preparation follows. */
     static State boot(Context c, boolean safe) {
         if (iOS) return State.RUNNING;
         Test.at("clean-up");
         synchronized (bootLock) { ++generation; }
-        stats = new Object();
+        stats = new BootStats();
         Test.at("preparation");
         iOS = true;
         safeMode = safe;
@@ -493,6 +534,27 @@ class Test {
         onMain(Test::swipe); removed(); Kernel.restartsItself(app);
         order("iOS restarts itself, swiped away before Kernel sees it", "normal");
         check(BackgroundService.wanted, "iOS restarted without its service");
+        // The GPU host ends again, and iOS with it: the panel says so, and no boot starts until it is left.
+        fresh(true);
+        BootWait.again = false;
+        Kernel.hostEnds(app);
+        check(!BackgroundService.wanted, "the service outlived iOS");
+        Kernel.boot(app);
+        order("the panel that shows the failure", "off");
+        check(!BackgroundService.wanted, "a refused boot started the service");
+        Kernel.restartPhone(app);
+        order("a restart from the menu of that panel", "normal");
+        check(BackgroundService.wanted, "that restart has no service");
+        fresh(true);
+        Kernel.hostEnds(app);
+        safe().run(); callback();
+        order("safe mode after that failure", "safe, reopened");
+        fresh(true);
+        Kernel.hostEnds(app);
+        Kernel.displayFailure().leave(false);
+        onMain(Test::open); Kernel.boot(app);
+        order("the panel left and opened again after that failure", "normal");
+        BootWait.again = true;
         check(orders.length() == 0, orders.toString());
     }
 
@@ -508,6 +570,8 @@ class Test {
         Kernel.safeMode = false;
         SettingsActivity.reopened = android.widget.Toast.shown = 0;
         Kernel.stats = null;
+        Kernel.process = null;
+        Kernel.failedDisplay = null;
         Gpu.result = Gpu.Probe.WORKS;
         ActivityManager.tasks.clear();
         onMain(() -> { open(); if (running) { BackgroundService.start(app); deliver(); } });
@@ -516,10 +580,13 @@ class Test {
     public static void main(String[] args) throws Exception {
         Start first = () -> Kernel.boot(app);
         Start itself = () -> Kernel.restartsItself(app);
+        Start host = () -> Kernel.hostEnds(app);
         Start menu = () -> Kernel.restartPhone(app);
         Start safe = () -> safe().run();
         Object[][] starts = {{"a boot", first, false}, {"iOS's own restart", itself, true},
+                {"a restart after the GPU host's end", host, true},
                 {"a restart from the menu", menu, true}, {"safe mode", safe, true}};
+        BootWait.again = true;
         StringBuilder wrong = new StringBuilder();
         for (Object[] s : starts) for (String when : new String[] {"probe", "end", "gone", "clean-up", "preparation"}) {
             if (s[1] == first && (when.equals("end") || when.equals("gone")) || s[1] != safe && when.equals("probe")) continue;
@@ -599,7 +666,8 @@ class KeepRunningTest(unittest.TestCase):
                         "static synchronized State safeBoot(", "static int generation()", "static synchronized void switchTo(",
                         "private static void switchLocked(",
                         "static synchronized void restartPhone(", "private static synchronized boolean guestEnded(",
-                        "static synchronized void shutdown(", "static synchronized void restart(")
+                        "static synchronized void shutdown(", "static synchronized void restart(", "static final class DisplayFailure ",
+                        "static DisplayFailure displayFailure(", "private static synchronized void displayEnded(")
 
         shown = "\n".join(line for line in blocks("MainActivity.java", "protected void onStart()").splitlines()
                           if "BackgroundService.opened(" in line)
