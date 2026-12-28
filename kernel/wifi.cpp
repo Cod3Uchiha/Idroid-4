@@ -8,6 +8,7 @@
 // Darwin ABI struct layouts and ioctl numbers follow XNU headers (sys/sockio.h,
 // net/if.h, sys/kern_event.h) and observed iOS 27.2.1 (24B156) wifid/configd calls.
 #include "wifi.h"
+#include "wifi_band.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -254,18 +255,19 @@ bool g_scoped_watching = false;
 std::atomic<uint32_t> g_kev_id_counter{1};
 
 uint32_t freq_to_channel(uint32_t freq) {
-  if (freq == 2484) return 14;
-  if (freq >= 2412 && freq <= 2472) return (freq - 2407) / 5;
-  if (freq >= 5180 && freq <= 5885) return (freq - 5000) / 5;
-  if (freq >= 5955 && freq <= 7115) return (freq - 5950) / 5;
-  return 36;
+  const Channel ch = channel_of(freq);
+  return ch.number ? ch.number : 36;  // an unreported frequency keeps the channel it had
 }
 
 A80211Channel make_channel(uint32_t freq) {
   A80211Channel ch{};
   ch.version = 1;
-  ch.channel = freq_to_channel(freq);
-  if (freq >= 2400 && freq < 3000)
+  const Channel c = channel_of(freq);
+  ch.channel = c.number ? c.number : 36;
+  // The guest is offered 2.4 and 5 GHz entries only (band_reported_to_guest), so a 6 GHz
+  // frequency reaches this only as the network the phone is associated to, which keeps the
+  // channel and the 5 GHz flags it was given before.
+  if (c.band == Band::k2GHz)
     ch.flags = kChanFlag2GHz | kChanFlag20MHz | kChanFlagActive;
   else
     ch.flags = kChanFlag5GHz | kChanFlag80MHz | kChanFlagActive;
@@ -753,15 +755,29 @@ static constexpr uint16_t kSupportedFreqs[] = {
 constexpr size_t kNumSupportedFreqs = sizeof(kSupportedFreqs) / sizeof(kSupportedFreqs[0]);
 
 void snapshot_scans_locked(const uint32_t* channels = nullptr, uint32_t count = 0) {
-  g_shared->has_active_scans = g_shared->has_latest_scans;
-  g_shared->active_scan_count = g_shared->latest_scan_count;
+  // The guest is offered the bands kSupportedFreqs says the adapter has. An entry on another
+  // band stays in latest_scans, where the network the phone is associated to is looked up and
+  // its own beacon elements are kept, but is never enumerated as a nearby network: reported as
+  // a 5 GHz network it would sit on a channel that belongs to a different network.
+  g_shared->active_scan_count = 0;
+  for (uint32_t i = 0; i < g_shared->latest_scan_count; ++i) {
+    const ScanEntry& e = g_shared->latest_scans[i];
+    if (!band_reported_to_guest(channel_of(e.frequency).band)) continue;
+    g_shared->active_scans[g_shared->active_scan_count++] = e;
+  }
+  g_shared->has_active_scans = g_shared->active_scan_count > 0;
+  g_shared->scan_index = 0;
+  // Only the snapshot taken for SCAN_REQ is restricted to its channels.
+  g_shared->scan_channel_count = count;
+  if (count) std::copy_n(channels, count, g_shared->scan_channels);
+  g_shared->deferred_scan_pending = false;
+}
   g_shared->scan_index = 0;
   // Only the snapshot taken for SCAN_REQ is restricted to its channels.
   // Android announces subsequent tables separately, even when deferred until EIO.
   g_shared->scan_channel_count = count;
   if (count) std::copy_n(channels, count, g_shared->scan_channels);
   g_shared->deferred_scan_pending = false;
-  std::copy_n(g_shared->latest_scans, g_shared->active_scan_count, g_shared->active_scans);
 }
 
 bool channel_matches_scan_locked(uint32_t ch) {
