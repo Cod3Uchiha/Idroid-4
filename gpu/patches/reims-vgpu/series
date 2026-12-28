@@ -64,3 +64,5 @@ graphics-pass-matrix-only-display-colour-via-flat-ve.patch
 rt_platform-report-copy-refusal-reason-instead-of-pr.patch
 guest-raise-IOSurface-keep-cache-limits-for-backboar.patch
 guest-block-pre-commit-waitUntilScheduled-Completed-.patch
+swapchain-allow-opt-in-R16G16B16A16_SFLOAT-for-AHB-a.patch
+display-encode-extended-sRGB-RGhA-frames-to-BT.2020-.patch

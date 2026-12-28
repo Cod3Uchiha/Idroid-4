@@ -239,6 +239,7 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t, uint64_t, uint64_t,
   if (g_swap_surface_hook) return g_swap_surface_hook(surface, hidden);
   return gpulink::SwapResult::Separate;
 }
+void set_edr_headroom(float, float) {}
 bool present_surface(uint32_t surface, bool* copied, uint64_t, uint64_t, uint32_t, uint64_t, bool* hidden,
                      bool pace_hidden) {
   if (hidden) *hidden = false;

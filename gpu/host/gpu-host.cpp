@@ -893,6 +893,23 @@ class Host {
           rp.result = valid ? set_display_color(m) : kIOReturnBadArgument;
           break;
         }
+        case gpulink::kSetEdrHeadroom: {
+          if (rq.scalars_in != 1 && rq.scalars_in != 2) {
+            rp.result = kIOReturnBadArgument;
+            break;
+          }
+          const float h = rq.in[0] > 65536u
+                              ? std::min(16.0f, static_cast<float>(rq.in[0]) / 65536.0f)
+                              : 1.0f;
+          if (rq.scalars_in >= 2 && rq.in[1] > 0) {
+            const float nits = std::clamp(static_cast<float>(rq.in[1]) / 65536.0f, 100.0f, 1000.0f);
+            edr_nits_sdr_.store(nits, std::memory_order_release);
+          }
+          edr_controlled_.store(true, std::memory_order_release);
+          edr_headroom_.store(h, std::memory_order_release);
+          rp.result = kIOReturnSuccess;
+          break;
+        }
         case gpulink::kSurfaceRam:
           if (!surfaces_in_place_) {
             rp.result = kIOReturnUnsupported;
@@ -2628,6 +2645,10 @@ class Host {
         if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
           RgfxTextureFromIOSurface texture;
           memcpy(&texture, struct_in, sizeof texture);
+          {
+            std::lock_guard<std::mutex> shold(surface_lock_);
+            surface_pixel_formats_[texture.iosurface_id] = texture.desc.pixel_format;
+          }
           constexpr uint32_t kShaderRead = 1;
           if (texture.desc.usage == kShaderRead && !wait_for_surface_writers(c, texture.iosurface_id, gone))
             return kIOReturnAborted;  // no view was posted
@@ -2773,6 +2794,12 @@ class Host {
           if (h.size == 0 || h.size != rgfxSubmitBatchSize(h.type) || h.size > size - at)
             return kIOReturnBadArgument;
           if ((obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) return kIOReturnBadArgument;
+          if (h.type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && h.size >= sizeof(RgfxTextureFromIOSurface)) {
+            RgfxTextureFromIOSurface texture;
+            memcpy(&texture, struct_in + at, sizeof texture);
+            std::lock_guard<std::mutex> shold(surface_lock_);
+            surface_pixel_formats_[texture.iosurface_id] = texture.desc.pixel_format;
+          }
           at += h.size;
         }
         if (g_trace)
@@ -4619,6 +4646,10 @@ class Host {
       }
     }
     cpu_written_surfaces_.erase(surface);
+    {
+      std::lock_guard<std::mutex> shold(surface_lock_);
+      surface_pixel_formats_.erase(surface);
+    }
     return kIOReturnSuccess;
   }
 
@@ -4867,10 +4898,48 @@ class Host {
     stage.locked();
     if (epoch != hide_epoch_.load(std::memory_order_relaxed) || surface == refused_surface_)
       return kIOReturnUnsupported;
+    bool hdr_active = false;
+    const bool edr_ctrl = edr_controlled_.load(std::memory_order_acquire);
+    const float edr = edr_headroom_.load(std::memory_order_acquire);
+    const bool edr_active = edr_ctrl && (edr > 1.25f);
+    uint32_t pf = 0;
+    {
+      std::lock_guard<std::mutex> shold(surface_lock_);
+      auto fit = surface_pixel_formats_.find(surface);
+      pf = fit != surface_pixel_formats_.end() ? fit->second : 0;
+    }
+    if (edr_ctrl) {
+      // iOS OLED FP16 RGhA (115) is Apple kCGColorSpaceExtendedSRGB normalized to 1.0 = live
+      // NitsSDR (~203 nits from SwapEnd). Encode active EDR frames directly to ITU-R BT.2020
+      // ST.2084 PQ with scale_nits = NitsSDR; keep SDR frames on pure ADATASPACE_SRGB.
+      hdr_active = edr_active;
+      const float nits_sdr = edr_nits_sdr_.load(std::memory_order_acquire);
+      rvg_android_set_hdr_scale_nits(edr_active ? (pf == 115 ? nits_sdr : edr * nits_sdr) : -1.0f);
+      static bool s_logged_pq_init = false;
+      static bool s_logged_pq_active = false;
+      static float s_logged_pq_nits = 0.0f;
+      if (!s_logged_pq_init || edr_active != s_logged_pq_active ||
+          (edr_active && std::abs(nits_sdr - s_logged_pq_nits) >= 10.0f)) {
+        s_logged_pq_init = true;
+        s_logged_pq_active = edr_active;
+        s_logged_pq_nits = nits_sdr;
+        say("the display: OLED HDR PQ %s (edr=%.2fx nits_sdr=%.1f pf=%u)",
+            edr_active ? "on" : "off", edr, nits_sdr, pf);
+      }
+    } else {
+      // tvOS (and non-EDR): MTLPixelFormatRGBA16Float (115) is extended-range HDR10 at 100 nits.
+      hdr_active = (pf == 115);
+      rvg_android_set_hdr_scale_nits(0.0f);
+    }
     // Stage display colour before noting and posting the present so SwapImages binds the exact
     // baked matrix that reims-vgpu will render for this frame (immune to later presents or PanVK
-    // acquire-fence waits overwriting a shared colour slot).
-    const DisplayColorState frame_color = sync_display_color_locked();
+    // acquire-fence waits overwriting a shared colour slot). Active HDR10 PQ frames bypass the
+    // displayPipeColorFragment pass in reims-vgpu, so clear `applied` on those frames.
+    DisplayColorState frame_color = sync_display_color_locked();
+    if (hdr_active) {
+      frame_color.hdr = true;
+      frame_color.applied = false;
+    }
     display_out_->note_presented(swap, not_before_ns, frame_color);
     const uint64_t seqno = stage.posted(post_present(surface, signal));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
@@ -5444,6 +5513,7 @@ class Host {
   std::condition_variable surface_changed_;
   size_t surface_retire_waiters_ = 0;  // under surface_lock_
   std::map<uint32_t, SurfaceBlock> surfaces_;  // by IOSurfaceID
+  std::unordered_map<uint32_t, uint32_t> surface_pixel_formats_;  // IOSurfaceID -> MTLPixelFormat
   // Selector 8 only knows the offset. Map nodes stay put from successful creation
   // through any refused releases, until the device accepts the release.
   std::unordered_map<uint64_t, SurfaceBlock*> surfaces_by_offset_;
@@ -5482,6 +5552,9 @@ class Host {
   FrameHint frame_hint_{say, g_guest_work_hint};
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
   std::atomic<uint64_t> hide_epoch_{0};  // advanced under present_lock_, sampled before waiting
+  std::atomic<bool> edr_controlled_{false};  // true once ikernel drives EDR via kSetEdrHeadroom
+  std::atomic<float> edr_headroom_{1.0f};    // live iOS OLED EDR headroom from kSetEdrHeadroom
+  std::atomic<float> edr_nits_sdr_{203.0f};  // live iOS OLED NitsSDR baseline from kSetEdrHeadroom
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
   std::vector<SurfaceReturn> present_evictions_;  // deferred idle evictions from first-present promotion
