@@ -861,12 +861,11 @@ void exit_with_fileport() {
   _exit(31);
 }
 
-// A process can be killed after it dropped the last right to a file port and before it said so.
-// Whoever collects it closes the file.
-void killed_dropping_fileport() {
+// A process exits with a file port that nobody has taken yet: the first process keeps the file.
+void exit_with_untaken_fileport() {
   fflush(stdout);
   pid_t host = ::fork();
-  check(host >= 0, "fork for file port cleanup");
+  check(host >= 0, "fork for an untaken file port");
   if (!host) {
     alarm(10);
     namespace fp = idroid::fileport;
@@ -874,25 +873,35 @@ void killed_dropping_fileport() {
     rlimit was{}, now{};
     check(fp::raise_open_files(was, now), "fileport descriptor limit");
     fp::init();
+    auto* key = shm::make<uint64_t>();
     int ends[2];
     check(!pipe(ends), "file port's pipe");
-    Child c = child(false, false);
-    auto key = fp::keep(ends[1]);
-    check(key && fp::share(key), "file port");
+    Child c = reserve_child(false, p::g_self);
+    fp::before_fork();
+    c.host = ::fork();
+    fp::after_fork(!c.host);
+    check(c.host >= 0, "fork the sender");
+    if (!c.host) {
+      p::g_self = c.slot;
+      ipc::become_task(c.task);
+      *key = fp::keep(ends[1]);
+      p::on_exit(0);
+      _exit(!*key);
+    }
     close(ends[1]);
-    fp::ending(key);
-    check(!::kill(c.host, SIGKILL), "kill the process that drops the port");
-    host_ended(c);
-    p::poll_children();
-    pollfd end{ends[0], POLLIN, 0};
-    char b;
-    check(poll(&end, 1, 3000) == 1 && !::read(ends[0], &b, 1), "the pipe's reader sees the end");
-    check(waitpid(c.host, nullptr, 0) == c.host, "collect the killed child");
+    int status;
+    check(waitpid(c.host, &status, 0) == c.host && !status, "the sender exits");
+    int fd = fp::copy(*key);
+    check(fd >= 0 && ::write(fd, "a", 1) == 1, "the file of a process that has exited");
+    close(fd);
+    fp::port_gone(*key);
+    char b[2];
+    check(::read(ends[0], b, 2) == 1 && b[0] == 'a' && !::read(ends[0], b, 1), "its pipe ends with the port");
     _exit(0);
   }
   int status;
-  check(waitpid(host, &status, 0) == host && !status, "a collected process's file port is ended");
-  puts("ok the file port a killed process was dropping");
+  check(waitpid(host, &status, 0) == host && !status, "an untaken file port outlives its maker");
+  puts("ok the file port of a process that has exited");
 }
 
 // During detached teardown, a survivor can run finish_cleanup after the
@@ -1940,7 +1949,7 @@ int main(int argc, char** argv) {
     detached_undo_waiter();
     guest_abort();
     silent_termination();
-    killed_dropping_fileport();
+    exit_with_untaken_fileport();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
   }
   if (!strcmp(group, "all") || !strcmp(group, "dyld")) {

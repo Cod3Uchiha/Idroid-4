@@ -229,10 +229,8 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
   // XNU rejects kqueues, including duplicates, before creating a fileport.
   if (kevent::is_kqueue(fd)) return Sys::fail(d::EINVAL_);
   uint64_t key = fileport::keep(fd);
-  uint32_t name = key ? ipc::kobject_port(mig::Kobj::kFileport, key) : 0;
-  if (!key || (name && !fileport::share(key))) {
+  if (!key) {
     int error = errno;
-    if (name) ipc::port_deallocate(name);
     // A child inherits the warning state, but has its own descriptor table.
     static std::atomic<pid_t> warned{0};
     pid_t pid = getpid();
@@ -240,6 +238,7 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
       logf("ikernel: %s: no fileport for fd %d: %s", g_exe_path, fd, strerror(error));
     return Sys::fail(d::err(error));
   }
+  uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, key);
   if (!name || idroid_guest_store32(reinterpret_cast<void*>(name_out), name) < 0) {
     if (name) ipc::port_deallocate(name);
     else fileport::port_gone(key);

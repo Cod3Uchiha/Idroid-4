@@ -43,7 +43,6 @@
 #include "bluetooth_audio.h"
 #include "commpage.h"
 #include "darwin.h"
-#include "fileport.h"
 #include "fsevents.h"
 #include "gen/trap_names.inc"
 #include "identity.h"
@@ -1974,7 +1973,6 @@ int lo_convert(int fd, uint32_t port) {
       return d::err(e);
     }
     kevent::fd_replaced(aliases[i]);
-    fileport::replaced(aliases[i]);
   }
   close(s);
   return 0;

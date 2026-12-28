@@ -19,27 +19,19 @@ bool is_internal_fd(int fd);
 // For one caller (fsevents::init): only the last fd given is remembered as an endpoint.
 int add_endpoint(int fd);
 
-// Called once before the first guest fork. Without try_pidfd every file is taken from the relay.
+// Called once before the first guest fork. Without try_pidfd every file goes through the relay.
 void init(bool try_pidfd = true);
 void before_fork();
 void after_fork(bool child);
 void collect();
+// Before this process exits: files of its ports that no receiver has taken yet stay for them.
+void hand_over();
 
-// Keep an open file description for a Mach fileport, or return 0 with errno set. Until
-// share it lasts only as long as this process (but for a regular file in an inherited queue).
-// Call share once the port exists: a process killed before has then left nothing for ever, and
-// one killed later leaves a port, whose end is port_gone. If share fails (errno set), end the port.
+// Keep an open file description for a Mach fileport, or return 0 with errno set.
 uint64_t keep(int fd);
-bool share(uint64_t key);
-// Another file has taken this descriptor's place (dup3). If it is a port's, the port has that file now.
-void replaced(int fd);
 // During single-threaded SETEXEC, receive queued regular files directly
 // into the already vacated slot to preserve POSIX record locks.
 int copy(uint64_t key, bool* duplicated = nullptr, int exec_slot = -1);
 void port_gone(uint64_t key);
-// The last right to a port goes, and port_gone will follow. Should this process be killed before
-// that is done, whoever collects it does the rest (finish_ended).
-void ending(uint64_t key);
-void finish_ended();
 
 }  // namespace idroid::fileport

@@ -162,7 +162,6 @@ void task_gone(int) {}
 }
 namespace fileport {
 void collect() {}
-void ending(uint64_t) {}
 void port_gone(uint64_t) {}
 }
 namespace iosurface {

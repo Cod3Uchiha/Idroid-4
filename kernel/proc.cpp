@@ -445,7 +445,6 @@ void release_process_state(int32_t pid) {
 void finish_cleanup(int slot, int task, int32_t pid) {
   // A reaping parent must see SEM_UNDO even if task destruction is deferred.
   release_process_state(pid);
-  fileport::finish_ended();
   if (g_self != 0) {
     int32_t lost_initial = 0;
     Wakes w;  // the initial process's EVFILT_PROC watchers, if this finds it gone
@@ -1988,6 +1987,7 @@ void note_tweak_culprit(const char* dylib_name, bool from_backtrace) {
 void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
+  fileport::hand_over();
   if (g) {
     if (self().pid == 1 || log_on(Log::kLoad))
       logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
