@@ -171,6 +171,10 @@ int exception_ports_swap(ExcTarget target, uint64_t tid, int32_t pid, uint32_t m
   *out = exc_reply;
   return 0;
 }
+bool exception_has_handler(uint64_t, uint32_t) { return false; }
+bool exception_raise(uint64_t, uint64_t, uint32_t, const int64_t[2], uint32_t[kThreadState64Words]) {
+  return false;
+}
 static int tv_get_calls = 0, tv_set_calls = 0;
 static uint32_t tv_last_thread = 0, tv_last_voucher = 0, tv_last_disp = 0;
 static uint64_t tv_last_key = 0;
