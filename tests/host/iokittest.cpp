@@ -30,6 +30,7 @@
 #include "../../kernel/acm_password.h"
 #include "../../kernel/aks.h"
 #include "../../kernel/battery.h"
+#include "../../kernel/bluetooth.h"
 #include "../../kernel/carplay_touch.h"
 #include "../../kernel/commpage.h"
 #include "../../kernel/gpu.h"
@@ -3103,6 +3104,7 @@ int main() {
       {"planes", Val(1)},
       {"props", Val::dictOf({
           {"display-scale", Val::data(std::string("\x03\0\0\0", 4))},
+          {"mac-address-bluetooth0", Val::data("made up")},
           {"Numeric", Val(100)},
           {"Flag", Val(true)},
           {"Text", Val("hello")},
@@ -3566,6 +3568,35 @@ int main() {
   if (payload.size() < 8 || u32At(payload, 0) != 4 || u32At(payload, 4) != 2) {
     printf("FAIL chosen display-scale: expected 2x\n");
     ++failures;
+  }
+  {
+    // An Apple headset vouches for the address iOS has here. The app learns it while iOS runs.
+    std::string own;
+    putCStr(own, "mac-address-bluetooth0");
+    put32(own, 16);
+    auto has = [&](const char* what, const std::string& want) {
+      expect(what, ask(2812, 1, own, &payload), 0);
+      if (payload.size() < 4 + want.size() || u32At(payload, 0) != want.size() ||
+          payload.substr(4, want.size()) != want) {
+        printf("FAIL %s: another address\n", what);
+        ++failures;
+      }
+    };
+    char socket[path::kMax], known[path::kMax];
+    snprintf(socket, sizeof socket, "%s/discovery.sock", root);
+    snprintf(known, sizeof known, "%s/bluetooth-address", root);
+    bluetooth::socket_path = socket;
+    has("bluetooth address not learned", "made up");
+    FILE* f = fopen(known, "wb");
+    fwrite("\x10\x22\x33\x44\x55", 1, 5, f);
+    fflush(f);
+    has("bluetooth address incomplete", "made up");
+    fwrite("\x66", 1, 1, f);
+    fclose(f);
+    has("bluetooth address learned", "\x10\x22\x33\x44\x55\x66");
+    bluetooth::socket_path = nullptr;
+    has("no bluetooth", "made up");
+    unlink(known);
   }
   std::string miss;
   putCStr(miss, "Missing");
