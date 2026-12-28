@@ -69,6 +69,7 @@ struct Ops {
   bool (*copy_in)(void* dst, uint64_t src, size_t n);
   bool (*range_in_guest)(uint64_t addr, size_t n);
   bool (*prepare_write)(uint64_t addr, size_t n);
+  uint64_t (*first_protected)(uint64_t addr, size_t n);
   void (*deliver_signal)(int darwin_sig);
   int log_fd = 1000;
 };
