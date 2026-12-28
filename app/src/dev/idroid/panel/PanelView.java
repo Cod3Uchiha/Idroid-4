@@ -775,7 +775,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (!hasExternal) {
             DisplayLink.surface(this, holder.getSurface());
-            color.setSuppressed(DisplayLink.colorApplied(this));
+            color.setGpuBaked(DisplayLink.bakedColor(this));
             color.target(this);
             syncCursorLayer();
             placeLayer();
@@ -890,7 +890,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             if (targetChanged) {
                 DisplayLink.surface(this, activeView, activeSurface);
-                color.setSuppressed(activeSurface != null && DisplayLink.colorApplied(this));
+                color.setGpuBaked(activeSurface != null ? DisplayLink.bakedColor(this) : null);
                 color.target(activeSurface != null ? activeView : null);
                 if (activeSurface != null) syncCursorLayer();
             }
@@ -1657,9 +1657,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         layoutScreen(w, h);
     }
 
-    /** Syncs SurfaceFlinger colour transform suppression with GPU display colour ownership. */
+    /** Syncs SurfaceFlinger colour transform with the GPU layer's baked display colour matrix. */
     void syncColorTransform() {
-        color.setSuppressed(DisplayLink.colorApplied(this));
+        color.setGpuBaked(DisplayLink.bakedColor(this));
     }
 
     /** Clears the CPU fallback bitmap and its staging buffer once the GPU layer has completed on screen. */

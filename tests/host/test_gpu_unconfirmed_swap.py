@@ -142,7 +142,6 @@ HOST_SETUP = r"""
 #include <atomic>
 #include <cassert>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 constexpr int32_t kIOReturnUnsupported=-1,kIOReturnSuccess=0;
@@ -168,10 +167,8 @@ struct Host{
  Out out;
  Out* display_out_=&out;
  std::mutex present_lock_;
- std::condition_variable copy_changed_;
  std::atomic<uint64_t> hide_epoch_{0};
  uint32_t shown_surface_=7,refused_surface_=0;
- bool shown_held_=false,kept_in_flight_=false,color_pending_keep_=false;
  void present_none(const char*,uint64_t,FrameTrace*){shown_surface_=0;}
  uint64_t post_present(uint32_t surface){shown_surface_=surface;++posts;return posts;}
 """

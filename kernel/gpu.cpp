@@ -860,8 +860,10 @@ CallStats g_calls;
 std::mutex g_color_lock;
 bool g_color_unsupported = false;
 bool g_color_sent = false;
-uint64_t g_color_seq = 0;
+bool g_color_in_flight = false;
+bool g_color_pending = false;
 float g_color_last[9] = {};
+float g_color_next[9] = {};
 
 void note_call(uint32_t selector, int32_t result, uint64_t now_us, uint64_t us) {
   CallStats report;
@@ -2084,7 +2086,8 @@ void reset_after_fork() {
   new (&g_color_lock) std::mutex();
   g_color_unsupported = false;
   g_color_sent = false;
-  g_color_seq = 0;
+  g_color_in_flight = false;
+  g_color_pending = false;
   if (g_host.empty()) {
     // Exec retains the PID and must release its record slot. A fork child
     // only forgets its local reference (give_back checks the holder PID).
@@ -2608,35 +2611,57 @@ bool frame_thread(bool compositor, bool launch) {
 
 bool color_matrix(const float m[9]) {
   if (g_host.empty()) return false;
-  uint64_t seq = 0;
+  float cur[9];
   {
     std::lock_guard<std::mutex> hold(g_color_lock);
     if (g_color_unsupported) return false;
-    if (g_color_sent && memcmp(g_color_last, m, sizeof g_color_last) == 0) return true;
-    seq = ++g_color_seq;
-  }
-  uint64_t args[9];
-  for (int i = 0; i < 9; ++i) {
-    uint32_t bits = 0;
-    memcpy(&bits, &m[i], sizeof bits);
-    args[i] = bits;
-  }
-  const int32_t r = any_call(
-      gpulink::kDisplayColor,
-      {args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8]});
-  std::lock_guard<std::mutex> hold(g_color_lock);
-  if (r == kIOReturnUnsupported) {
-    g_color_unsupported = true;
-    return false;
-  }
-  if (r == 0) {
-    if (seq == g_color_seq) {
-      memcpy(g_color_last, m, sizeof g_color_last);
-      g_color_sent = true;
+    if (g_color_in_flight) {
+      // Another thread is delivering a matrix on the GPU link; hand it the latest matrix so
+      // gpu-host receives updates in order without racing concurrent pooled connections.
+      memcpy(g_color_next, m, sizeof g_color_next);
+      g_color_pending = true;
+      return true;
     }
-    return true;
+    if (g_color_sent && memcmp(g_color_last, m, sizeof g_color_last) == 0) return true;
+    g_color_in_flight = true;
+    memcpy(cur, m, sizeof cur);
   }
-  return false;
+  for (;;) {
+    uint64_t args[9];
+    for (int i = 0; i < 9; ++i) {
+      uint32_t bits = 0;
+      memcpy(&bits, &cur[i], sizeof bits);
+      args[i] = bits;
+    }
+    const int32_t r = any_call(
+        gpulink::kDisplayColor,
+        {args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8]});
+    std::lock_guard<std::mutex> hold(g_color_lock);
+    if (r == kIOReturnUnsupported) {
+      g_color_unsupported = true;
+      g_color_sent = false;
+      g_color_pending = false;
+      g_color_in_flight = false;
+      return false;
+    }
+    const bool ok = (r == 0);
+    if (ok) {
+      memcpy(g_color_last, cur, sizeof g_color_last);
+      g_color_sent = true;
+    } else {
+      g_color_sent = false;
+    }
+    if (!g_color_pending) {
+      g_color_in_flight = false;
+      return ok;
+    }
+    g_color_pending = false;
+    if (g_color_sent && memcmp(g_color_last, g_color_next, sizeof g_color_last) == 0) {
+      g_color_in_flight = false;
+      return true;
+    }
+    memcpy(cur, g_color_next, sizeof cur);
+  }
 }
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns, uint32_t swap,

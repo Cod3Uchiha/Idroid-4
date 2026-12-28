@@ -3,6 +3,8 @@
 package dev.idroid.panel;
 
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.SurfaceControl;
 import android.view.SurfaceView;
@@ -14,58 +16,75 @@ import org.lsposed.hiddenapibypass.HiddenApiBypass;
 /**
  * The display's colour matrix from iOS (Night Shift, True Tone: kernel/hostlink.h color_matrix),
  * set as SurfaceFlinger's colour transform on the layer of the view that shows the panel. That
- * layer holds both the canvas the panel draws and the GPU's layer (app/jni/display.c); when the
- * GPU host applies the matrix in its own display pass ({@link DisplayLink#colorApplied}), this
- * transform is suppressed to identity with zero corner radius so SurfaceFlinger keeps the GPU
- * layer on HWC hardware overlay instead of falling back to GPU composition.
+ * layer holds both the canvas the panel draws and the GPU's layer (app/jni/display.c). When the
+ * GPU host applies the matrix in its display pass and reports the baked matrix
+ * ({@link DisplayLink#bakedColor}), this layer stays neutral with zero corner radius so
+ * SurfaceFlinger keeps the GPU layer on HWC hardware overlay; if iOS updates the matrix while
+ * the screen is static, a relative SurfaceFlinger correction (M_target · M_baked^-1) is applied
+ * after a short idle debounce until the next GPU frame catches up.
  * Only this app's layer changes; the transform goes when the layer does.
  */
 final class ColorTransform {
     private static final String TAG = "iDroidColor";
     private static final float[] NO_TRANSLATION = {0, 0, 0};
-    private static final float[] IDENTITY = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 
-    private float[] matrix;  // row-major, out = m · in; null until this guest gives one
+    private final ColorTransformState state = new ColorTransformState();
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private SurfaceView target;
     private SurfaceControl appliedControl;
     private float[] appliedColumns;
-    private boolean suppressed;
+    private Runnable idleTask;
+    private long scheduledToken;
     private boolean failed;
 
     synchronized void set(float[] m) {
-        matrix = m;
-        apply();
+        execute(state.setTarget(m));
     }
 
-    /** Suppresses SurfaceFlinger colour transform while the GPU display pass handles it. */
-    synchronized void setSuppressed(boolean value) {
-        if (suppressed == value) return;
-        suppressed = value;
-        apply();
+    /** Updates the matrix baked into the GPU layer's current frame, or null on CPU fallback. */
+    synchronized void setGpuBaked(float[] baked) {
+        execute(state.setGpuBaked(baked));
     }
 
     /** The view that shows the panel now (the phone's, or an external display's). */
     synchronized void target(SurfaceView view) {
-        if (target != view) {
+        boolean changed = target != view;
+        if (changed) {
             appliedControl = null;
             appliedColumns = null;
         }
         target = view;
-        apply();
+        execute(state.onTargetViewChanged(view != null, changed));
     }
 
-    private void apply() {
-        if (Build.VERSION.SDK_INT < 29 || failed || target == null) return;
+    private synchronized void onIdleTimeout(long token) {
+        if (idleTask != null && token == scheduledToken) idleTask = null;
+        execute(state.onIdleTimeout(token));
+    }
+
+    private void execute(ColorTransformState.Action action) {
+        if (action.cancelPending && idleTask != null) {
+            handler.removeCallbacks(idleTask);
+            idleTask = null;
+        }
+        if (action.scheduleDelayMs >= 0 && target != null && Build.VERSION.SDK_INT >= 29 && !failed) {
+            final long token = action.token;
+            scheduledToken = token;
+            idleTask = () -> onIdleTimeout(token);
+            handler.postDelayed(idleTask, action.scheduleDelayMs);
+        }
+        if (action.applyNow) {
+            if (applyToSurface(action.columns, action.neutral)) {
+                state.confirmApplied(!action.neutral);
+            }
+        }
+    }
+
+    private boolean applyToSurface(float[] columns, boolean neutral) {
+        if (Build.VERSION.SDK_INT < 29 || failed || target == null) return false;
         SurfaceControl sc = target.getSurfaceControl();
-        if (sc == null || !sc.isValid()) return;
-        // The panel's own calibration (about 0.998 on the diagonal, Night Shift off) is no change.
-        float[] m = (!suppressed && matrix != null) ? matrix : IDENTITY;
-        boolean neutral = true;
-        for (int i = 0; i < 9; i++) neutral &= Math.abs(m[i] - IDENTITY[i]) < 0.01f;
-        if (neutral) m = IDENTITY;
-        // SurfaceFlinger reads the nine floats column by column.
-        float[] columns = {m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]};
-        if (sc == appliedControl && Arrays.equals(columns, appliedColumns)) return;
+        if (sc == null || !sc.isValid()) return false;
+        if (sc == appliedControl && Arrays.equals(columns, appliedColumns)) return true;
         try {
             SurfaceControl.Transaction t = new SurfaceControl.Transaction();
             HiddenApiBypass.invoke(SurfaceControl.Transaction.class, t, "setColorTransform", sc, columns,
@@ -73,16 +92,18 @@ final class ColorTransform {
             // A hardware composer may take a layer's colour transform and not apply it (Qualcomm's
             // on SM8850: the screen stayed neutral while screenshots, composed by SurfaceFlinger,
             // were tinted). A rounded corner, which the GPU's layer inherits and no composer
-            // draws, has SurfaceFlinger compose the panel itself while the colour is changed on
-            // the CPU fallback path.
+            // draws, has SurfaceFlinger compose the panel itself while a non-neutral transform is
+            // active here.
             HiddenApiBypass.invoke(SurfaceControl.Transaction.class, t, "setCornerRadius", sc,
                     neutral ? 0f : 1f);
             t.apply();
             appliedControl = sc;
             appliedColumns = columns;
+            return true;
         } catch (Throwable e) {
             failed = true;
             Log.w(TAG, "the layer's colour transform cannot be set", e);
+            return false;
         }
     }
 }

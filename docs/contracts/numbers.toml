@@ -283,6 +283,11 @@ link = "display"
 dir = "out"
 what = "the time a frame is for"
 [[magic]]
+tag = "IDFC"
+link = "display"
+dir = "out"
+what = "the colour matrix baked into the frames that follow"
+[[magic]]
 tag = "IDRL"
 link = "display"
 dir = "in"

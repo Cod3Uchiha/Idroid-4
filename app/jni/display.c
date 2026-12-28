@@ -20,6 +20,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <sched.h>
 #include <jni.h>
 #include <linux/sync_file.h>
@@ -97,8 +98,11 @@ static int g_on_screen;                       // a frame of this client's is the
 static int g_layer_shown;                     // the layer's buffer has completed its first transaction
                                               // (since the host last hid it)
 static int g_hidden;                          // the host hid the layer until its next frame
+static const float kIdentityColor[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 static int g_color_applied;                   // current frame carries kDisplayColorApplied
+static float g_baked_color[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 static int g_told_color_applied;              // last effective colour-applied state told to Java
+static float g_told_baked_color[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 static uint32_t g_on_screen_seq;
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
@@ -130,9 +134,16 @@ static int effective_color_applied_locked(void) {  // g_lock held
 
 static int take_color_applied_change_locked(void) {  // g_lock held
   const int now = effective_color_applied_locked();
-  if (now == g_told_color_applied) return 0;
-  g_told_color_applied = now;
-  return 1;
+  if (now != g_told_color_applied) {
+    g_told_color_applied = now;
+    if (now) memcpy(g_told_baked_color, g_baked_color, sizeof g_told_baked_color);
+    return 1;
+  }
+  if (now && memcmp(g_baked_color, g_told_baked_color, sizeof g_told_baked_color) != 0) {
+    memcpy(g_told_baked_color, g_baked_color, sizeof g_told_baked_color);
+    return 1;
+  }
+  return 0;
 }
 
 static int32_t transform_for_quarter_turns(int q) {
@@ -982,7 +993,7 @@ static void set_look(ASurfaceTransaction* t) {
 // Places the layer and shows or hides it (g_lock held). With a buffer, a frame of it, which
 // the screen is not to show before its refresh at `not_before_ns` (0: as soon as it can).
 static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int fence, uint32_t seq,
-                  uint32_t flags, int64_t not_before_ns) {
+                  uint32_t flags, int64_t not_before_ns, const float* baked_color) {
   if (!g_layer) return;
   ASurfaceTransaction* t = ASurfaceTransaction_create();
   if (buffer) {
@@ -1045,6 +1056,11 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     g_on_screen = 1;
     g_hidden = 0;
     g_color_applied = (flags & kDisplayColorApplied) != 0;
+    if (g_color_applied && baked_color) {
+      memcpy(g_baked_color, baked_color, sizeof g_baked_color);
+    } else {
+      memcpy(g_baked_color, kIdentityColor, sizeof g_baked_color);
+    }
     g_on_screen_seq = seq;
     if (width != g_frame_width || height != g_frame_height) g_size_changed = 1;
     g_frame_width = width, g_frame_height = height;
@@ -1086,6 +1102,7 @@ static void serve(int fd) {
   g_layer_shown = 0;
   g_hidden = 0;
   g_color_applied = 0;
+  memcpy(g_baked_color, kIdentityColor, sizeof g_baked_color);
   const int color_changed_start = take_color_applied_change_locked();
   send_showing();
   send_display_refresh();
@@ -1095,10 +1112,17 @@ static void serve(int fd) {
   // The time sent ahead of a frame ('IDTM'), and the sequence of the frame it is of.
   uint32_t timed_seq = 0;
   int64_t timed_ns = 0;
+  // The row-major 3x3 colour matrix baked into subsequent GPU frames ('IDFC').
+  float pending_color[9];
+  memcpy(pending_color, kIdentityColor, sizeof pending_color);
+  int have_pending_color = 0;
   for (;;) {
-    struct DisplayPacket p;
+    union {
+      struct DisplayPacket p;
+      struct DisplayColorPacket color;
+    } pkt;
     _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int) * 4)];
-    struct iovec iov = {&p, sizeof p};
+    struct iovec iov = {&pkt, sizeof pkt};
     struct msghdr msg = {0};
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
@@ -1119,10 +1143,26 @@ static void serve(int fd) {
         if (fence < 0) fence = got; else close(got);
       }
     }
-    if (n != (ssize_t)sizeof p || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+    if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
       if (fence >= 0) close(fence);
       break;
     }
+    if (n == (ssize_t)sizeof pkt.color && pkt.color.magic == kDisplayFrameColor) {
+      if (fence >= 0) close(fence);
+      if (descriptors != 0) break;
+      int valid = 1;
+      for (int i = 0; i < 9; ++i)
+        if (!isfinite(pkt.color.m[i])) valid = 0;
+      if (!valid) break;
+      memcpy(pending_color, pkt.color.m, sizeof pending_color);
+      have_pending_color = 1;
+      continue;
+    }
+    if (n != (ssize_t)sizeof pkt.p) {
+      if (fence >= 0) close(fence);
+      break;
+    }
+    const struct DisplayPacket p = pkt.p;
     uint64_t id = (uint64_t)p.b << 32 | p.a;
     if (p.magic == kDisplayBuffer) {
       if (fence >= 0) close(fence);
@@ -1165,8 +1205,9 @@ static void serve(int fd) {
         g_hidden = 1;
         g_layer_shown = 0;
         g_color_applied = 0;
+        memcpy(g_baked_color, kIdentityColor, sizeof g_baked_color);
         const int color_changed = take_color_applied_change_locked();
-        apply(NULL, 0, 0, -1, 0, 0, 0);
+        apply(NULL, 0, 0, -1, 0, 0, 0, NULL);
         pthread_mutex_unlock(&g_lock);
         if (color_changed) tell_java(g_on_color_applied);
         continue;
@@ -1188,7 +1229,8 @@ static void serve(int fd) {
       const int had_frame = b && g_layer;
       if (had_frame) ++g_frames;
       if (had_frame && !skip) {
-        apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns);
+        apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns,
+              have_pending_color ? pending_color : NULL);
         resized = g_size_changed;
         g_size_changed = 0;
         color_changed = take_color_applied_change_locked();
@@ -1255,13 +1297,14 @@ static void serve(int fd) {
   g_layer_shown = 0;
   g_hidden = 0;
   g_color_applied = 0;
+  memcpy(g_baked_color, kIdentityColor, sizeof g_baked_color);
   const int color_changed_end = take_color_applied_change_locked();
   // The size stays: it is the guest's panel, which a new host draws the same, and a panel laid
   // out while no frame is coming (the app coming back to the front) reads it. The next frame is
   // news either way.
   g_size_changed = 1;
   forget_buffers();
-  apply(NULL, 0, 0, -1, 0, 0, 0);  // the layer hides: what is under it shows
+  apply(NULL, 0, 0, -1, 0, 0, 0, NULL);  // the layer hides: what is under it shows
   pthread_mutex_unlock(&g_lock);
   if (color_changed_end) tell_java(g_on_color_applied);
   close(fd);
@@ -1466,6 +1509,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     g_hidden = 0;
     g_color_applied = 0;
     g_told_color_applied = 0;
+    memcpy(g_baked_color, kIdentityColor, sizeof g_baked_color);
+    memcpy(g_told_baked_color, kIdentityColor, sizeof g_told_baked_color);
     if (new_parent) {
       ASurfaceControl* control = ASurfaceControl_create(new_parent, "iDroid panel");
       if (control) {
@@ -1613,14 +1658,20 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_onScreenNative(JNIE
   return shown;
 }
 
-// Whether the GPU layer currently shows frames whose display colour matrix was applied on the GPU.
-JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_colorAppliedNative(JNIEnv* env, jclass cls) {
-  (void)env;
+// The row-major 3x3 linear-RGB display colour matrix baked into the GPU layer's current frame,
+// or NULL when the GPU layer is not currently applying display colour.
+JNIEXPORT jfloatArray JNICALL Java_dev_idroid_panel_DisplayLink_bakedColorNative(JNIEnv* env, jclass cls) {
   (void)cls;
+  float m[9];
   pthread_mutex_lock(&g_lock);
-  jboolean applied = effective_color_applied_locked() ? JNI_TRUE : JNI_FALSE;
+  const int applied = effective_color_applied_locked();
+  if (applied) memcpy(m, g_baked_color, sizeof m);
   pthread_mutex_unlock(&g_lock);
-  return applied;
+  if (!applied) return NULL;
+  jfloatArray out = (*env)->NewFloatArray(env, 9);
+  if (!out) return NULL;
+  (*env)->SetFloatArrayRegion(env, out, 0, 9, m);
+  return out;
 }
 
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorImage(

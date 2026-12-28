@@ -100,9 +100,9 @@ final class DisplayLink {
         return LOADED && view == owner && onScreenNative();
     }
 
-    /** Whether the GPU display layer currently shows frames with display colour applied on the GPU. */
-    static synchronized boolean colorApplied(PanelView view) {
-        return LOADED && view == owner && colorAppliedNative();
+    /** The row-major 3x3 display colour matrix baked into the GPU layer's current frame, or null. */
+    static synchronized float[] bakedColor(PanelView view) {
+        return LOADED && view == owner ? bakedColorNative() : null;
     }
 
     /** The physical display's live presented refresh rate (bounded by its active mode), for ADPF targets. */
@@ -175,7 +175,7 @@ final class DisplayLink {
 
     private static native boolean onScreenNative();
 
-    private static native boolean colorAppliedNative();
+    private static native float[] bakedColorNative();
 
     private static native boolean listeningNative(String path);
 

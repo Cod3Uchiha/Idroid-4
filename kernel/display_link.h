@@ -27,6 +27,12 @@
 //              the panel link's pictures under it show, until the next frame. The frame on the
 //              layer stays there and is released as before. (An app before this finds no
 //              buffer 0 and answers a release of sequence 0, which no frame has.)
+//   its colour:'IDFC', nine little-endian IEEE 754 floats (row-major 3x3 linear-RGB matrix,
+//              40 bytes total). Sent ahead of frames carrying kDisplayColorApplied whenever
+//              the matrix baked into subsequent GPU frames changes (and before the first such
+//              frame on a connection or surface), only to an app that advertised
+//              kDisplayDefersColor in 'IDSH'. Lets the app apply a relative SurfaceFlinger
+//              colour transform if iOS updates the display matrix while the screen is static.
 //   its time:  'IDTM', sequence, time low, time high, 0. Ahead of the frame of that sequence,
 //              to an app that says it keeps frames to their times: the screen is not to show
 //              the frame before its refresh at that time (CLOCK_MONOTONIC nanoseconds), which
@@ -85,6 +91,7 @@ enum {
   kDisplaySlack = 0x4c534449,       // 'IDSL'
   kDisplayOnGlass = 0x54504449,   // 'IDPT'
   kDisplayFrameTime = 0x4d544449,  // 'IDTM'
+  kDisplayFrameColor = 0x43464449,  // 'IDFC'
 };
 
 enum {
@@ -116,6 +123,11 @@ enum {
 struct DisplayPacket {
   uint32_t magic;
   uint32_t a, b, c, d;  // as the message's kind says, in its order
+};
+
+struct DisplayColorPacket {
+  uint32_t magic;  // kDisplayFrameColor
+  float m[9];      // row-major 3x3 linear-RGB matrix baked into subsequent GPU frames
 };
 
 // Converts a display refresh rate in Hz (30..480) to its period in nanoseconds, or 0 if invalid.

@@ -107,8 +107,18 @@ class DisplayOut {
   // kDisplayColorApplied.
   bool defers_color() const { return defers_color_.load(std::memory_order_acquire); }
 
-  // Records whether the GPU host is handling display colour matrices for the current frames.
-  void set_color_applied(bool applied) { color_applied_.store(applied, std::memory_order_release); }
+  // Records whether the GPU host is handling display colour matrices for subsequent frames and
+  // the row-major 3x3 linear-RGB matrix baked into those frames.
+  void set_color_state(bool applied, const float m[9]) {
+    std::lock_guard<std::mutex> hold(lock_);
+    color_applied_ = applied;
+    if (applied && m) {
+      memcpy(color_matrix_, m, sizeof color_matrix_);
+    } else {
+      static constexpr float kIdentity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+      memcpy(color_matrix_, kIdentity, sizeof color_matrix_);
+    }
+  }
 
   // Registers an optional callback invoked whenever `showing_` or `defers_color_` changes.
   using ShowingFn = void (*)(void* ctx, bool showing, bool defers_color);
@@ -159,24 +169,6 @@ class DisplayOut {
     if (swap) presents_.drawn(swap, mono_ns());
   }
 
-  // Internal (colour-only) redraw tracking: registered in SwapImages so a kept redraw cannot be
-  // misattributed to a subsequent guest swap.
-  void note_kept_presented(uint64_t token) {
-    std::lock_guard<std::mutex> hold(lock_);
-    ++presented_;
-    presents_.posted_internal(token, mono_ns());
-  }
-
-  void forget_kept_presented(uint64_t token) {
-    std::lock_guard<std::mutex> hold(lock_);
-    presents_.refused_internal(token);
-  }
-
-  void note_kept_drawn(uint64_t token) {
-    std::lock_guard<std::mutex> hold(lock_);
-    presents_.drawn_internal(token, mono_ns());
-  }
-
   // A swap whose frame the screen has shown: when the panel lit it (CLOCK_MONOTONIC nanoseconds;
   // 0 where the app that shows it does not tell) and how long before that the screen's
   // compositor took it (0: not known).
@@ -203,6 +195,7 @@ class DisplayOut {
     std::lock_guard<std::mutex> hold(lock_);
     if (hidden_) return;
     hidden_ = true;
+    sent_color_valid_ = false;
     sync_gate_locked();
     if (link_ < 0 || !showing_) return;
     DisplayPacket p = {kDisplayFrame, 0, 0, 0, 0};
@@ -456,30 +449,45 @@ class DisplayOut {
       ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
     }
     if (ok) {
-      const bool color_applied =
-          defers_color_.load(std::memory_order_acquire) && color_applied_.load(std::memory_order_acquire);
-      DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
-                         (fence >= 0 ? kDisplayAcquireFence : 0u) |
-                             (release_fences_ ? kDisplayReleaseFences : 0u) | (awaited ? kDisplayGlassTime : 0u) |
-                             (awaited && sure && (feedback_ & idroid::gpulink::kTimeline) ? kDisplayTimeline : 0u) |
-                             (awaited && sure && (feedback_ & idroid::gpulink::kTransit) ? kDisplayMeasure : 0u) |
-                             (color_applied ? kDisplayColorApplied : 0u)};
-      iovec iov = {&p, sizeof p};
-      msghdr msg = {};
-      msg.msg_iov = &iov;
-      msg.msg_iovlen = 1;
-      alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
-      if (fence >= 0) {
-        msg.msg_control = control;
-        msg.msg_controllen = sizeof control;
-        cmsghdr* cm = CMSG_FIRSTHDR(&msg);
-        cm->cmsg_level = SOL_SOCKET;
-        cm->cmsg_type = SCM_RIGHTS;
-        cm->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(cm), &fence, sizeof(int));
+      const bool color_applied = defers_color_.load(std::memory_order_acquire) && color_applied_;
+      if (color_applied) {
+        if (!sent_color_valid_ || memcmp(sent_color_, color_matrix_, sizeof color_matrix_) != 0) {
+          DisplayColorPacket cp = {};
+          cp.magic = kDisplayFrameColor;
+          memcpy(cp.m, color_matrix_, sizeof cp.m);
+          ok = send(link_, &cp, sizeof cp, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof cp);
+          if (ok) {
+            memcpy(sent_color_, color_matrix_, sizeof sent_color_);
+            sent_color_valid_ = true;
+          }
+        }
+      } else {
+        sent_color_valid_ = false;
       }
-      if (awaited && sure && (feedback_ & idroid::gpulink::kTransit)) sent_ns = mono_ns();
-      ok = sendmsg(link_, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
+      if (ok) {
+        DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
+                           (fence >= 0 ? kDisplayAcquireFence : 0u) |
+                               (release_fences_ ? kDisplayReleaseFences : 0u) | (awaited ? kDisplayGlassTime : 0u) |
+                               (awaited && sure && (feedback_ & idroid::gpulink::kTimeline) ? kDisplayTimeline : 0u) |
+                               (awaited && sure && (feedback_ & idroid::gpulink::kTransit) ? kDisplayMeasure : 0u) |
+                               (color_applied ? kDisplayColorApplied : 0u)};
+        iovec iov = {&p, sizeof p};
+        msghdr msg = {};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+        if (fence >= 0) {
+          msg.msg_control = control;
+          msg.msg_controllen = sizeof control;
+          cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+          cm->cmsg_level = SOL_SOCKET;
+          cm->cmsg_type = SCM_RIGHTS;
+          cm->cmsg_len = CMSG_LEN(sizeof(int));
+          memcpy(CMSG_DATA(cm), &fence, sizeof(int));
+        }
+        if (awaited && sure && (feedback_ & idroid::gpulink::kTransit)) sent_ns = mono_ns();
+        ok = sendmsg(link_, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
+      }
     }
     if (!ok) {
       // An IDBF header may have arrived without its handle. Restart the packet stream.
@@ -787,6 +795,7 @@ class DisplayOut {
             defers_color_.store(defers_color, std::memory_order_release);
             // 重新取得显示层后从首帧开始计时，同一层的重复通知保留当前统计。
             if (showing && !showing_) reset_counts_locked(0);
+            if (!showing || changed || !defers_color) sent_color_valid_ = false;
             showing_ = showing;
             hidden_by_app_ = DisplayGate::is_hidden_showing(compatible, showing, p.d, kDisplayShowingHidden);
             sync_gate_locked();
@@ -837,6 +846,7 @@ class DisplayOut {
         budget_ = ready_age_ = 0;
         tells_glass_times_ = false;
         paces_frames_ = false;
+        sent_color_valid_ = false;
         frame_swaps_.clear();  // of this app's frames, which no one tells of now
         sent_.clear();
         drop = take_fallback_buffers_locked(nullptr);
@@ -874,9 +884,12 @@ class DisplayOut {
   DisplayPace pace_;
   std::atomic<int64_t> display_period_ns_{0};  // live physical panel period from kDisplayRefresh (0: unset)
   std::atomic<bool> defers_color_{false};      // app advertised kDisplayDefersColor in 'IDSH'
-  std::atomic<bool> color_applied_{false};     // GPU host applies guest display colour matrix
 
   std::mutex lock_;  // all below
+  bool color_applied_ = false;                 // GPU host applies guest display colour matrix
+  float color_matrix_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  bool sent_color_valid_ = false;              // IDFC has been sent on the current connection/surface
+  float sent_color_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   AImageReader* reader_ = nullptr;
   AImageReader* next_reader_ = nullptr;
   std::condition_variable image_released_;
