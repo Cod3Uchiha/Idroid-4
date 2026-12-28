@@ -96,7 +96,11 @@ final class VideoEncoderLink {
         // here in silence, and it now says why.
         List<MediaCodecCandidate> candidates = new ArrayList<>(infos.length);
         for (MediaCodecInfo entry : infos)
-            candidates.add(new MediaCodecCandidate(entry, mime, w, h, rate, screen, carplay));
+            // An encoder for this mime: a decoder or another mime is not one the choice could
+            // take, and counting one would answer "no hardware encoder" where the platform
+            // listed no encoder at all.
+            if (entry.isEncoder() && Arrays.asList(entry.getSupportedTypes()).contains(mime))
+                candidates.add(new MediaCodecCandidate(entry, mime, w, h, rate, screen, carplay));
         EncoderSelection.Plan plan = EncoderSelection.select(candidates, bits);
         if (plan.choices.isEmpty()) {
             Log.w(TAG, "No " + mime + " encoder for " + w + "x" + h + " @" + rate + "fps "
@@ -255,6 +259,8 @@ final class VideoEncoderLink {
             try {
                 return caps.isFormatSupported(format(bits));
             } catch (RuntimeException e) {
+                // The codec that refused the question is what the log has to name.
+                Log.w(TAG, "Cannot ask " + name + " whether it takes " + (bits / 1000) + "kbps", e);
                 return false;
             }
         }
