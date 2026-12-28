@@ -218,6 +218,50 @@ void test_ranges() {
         "forgetting a partial instruction splits its range at word boundaries");
 }
 
+void test_flags_dead() {
+  constexpr uint32_t kCselEq = 0x9a820020u;   // csel x0, x1, x2, eq (reads NZCV)
+  constexpr uint32_t kStrX11 = 0xf900002bu;   // str x11, [x1]
+  constexpr uint32_t kSubsDead = 0xeb01001fu; // subs xzr, x0, x1 (writes NZCV)
+  const auto cbz = [](uint32_t base, uint32_t reg, int32_t disp) {
+    return base | ((static_cast<uint32_t>(disp >> 2) & 0x7ffffu) << 5) | reg;
+  };
+  const auto tbz = [](uint32_t base, uint32_t reg, int32_t disp) {
+    return base | ((static_cast<uint32_t>(disp >> 2) & 0x3fffu) << 5) | reg;
+  };
+  const auto run = [](const uint32_t* code, size_t n, uint64_t start_off, bool& unaligned) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(code);
+    const uint64_t lo = 0x10000, hi = lo + n * 4;
+    int budget = 64;
+    return flags_dead(
+        [&](uint64_t addr) {
+          if ((addr & 3u) != 0) unaligned = true;
+          uint32_t w = 0;
+          memcpy(&w, bytes + (addr - lo), sizeof w);
+          return w;
+        },
+        lo + start_off, lo, hi, &budget);
+  };
+  bool ok = true, unaligned = false;
+  for (uint32_t reg : {8u, 16u, 24u}) {
+    const uint32_t fwd[] = {cbz(0xb4000000u, reg, 8), cbz(0xb5000000u, reg, 8),
+                            tbz(0x36000000u, reg, 8), tbz(0x37000000u, reg, 8)};
+    const uint32_t back[] = {cbz(0xb4000000u, reg, -4), cbz(0xb5000000u, reg, -4),
+                             tbz(0x36000000u, reg, -4), tbz(0x37000000u, reg, -4)};
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t live_fwd[] = {fwd[i], kSubsDead, kCselEq, kStrX11};
+      const uint32_t dead_fwd[] = {fwd[i], kSubsDead, kSubsDead, kStrX11};
+      const uint32_t live_back[] = {kCselEq, back[i], kSubsDead};
+      const uint32_t dead_back[] = {kSubsDead, back[i], kSubsDead};
+      if (run(live_fwd, 4, 0, unaligned)) ok = false;
+      if (!run(dead_fwd, 4, 0, unaligned)) ok = false;
+      if (run(live_back, 3, 4, unaligned)) ok = false;
+      if (!run(dead_back, 3, 4, unaligned)) ok = false;
+    }
+  }
+  printf("flag liveness:\n");
+  check(ok && !unaligned, "CBZ/CBNZ/TBZ/TBNZ with x8/x16/x24 exclude register bits from targets");
+}
+
 #if defined(__aarch64__)
 // What a CSSC instruction gives, from the Arm ARM's pseudocode.
 uint64_t cssc_ref(uint32_t w, const uint64_t* x) {
@@ -315,6 +359,7 @@ int main() {
   test_sections();
   test_corecrypto_kept();
   test_ranges();
+  test_flags_dead();
 #if defined(__aarch64__)
   test_islands();
 #endif

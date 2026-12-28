@@ -2152,15 +2152,37 @@ func TestIslandCSSCPersistBeforePatchAndRetry(t *testing.T) {
 		}
 		islandApplyFile = applyIslandFile
 
-		// Replace both cache files in place with a different x1 build (different UUIDs and code).
+		// Replace both cache files in place with a different x1 build (different UUIDs, code,
+		// and a non-idempotent slide-v5 pointer in the data mapping).
 		const (
 			otherMainUUID = "2122232425262728292a2b2c2d2e2f30"
 			otherSubUUID  = "b1b2b3b4b5b6b7b8b9babbbcbdbebfc0"
 			otherInsn0    = 0xAA0003E0 // mov x0, x0
 			otherInsn1    = 0xAA0103E1 // mov x1, x1
+			slideDataOff  = uint64(0x6000)
+			slidePtrOff   = slideDataOff + 0x88
+			slideRawPtr   = uint64(0x123)
+			slideValueAdd = uint64(0x180000000)
 		)
 		otherMain, otherMainOff := syntheticX1Cache(mainBase, gapEnd, otherMainUUID, []uint32{otherInsn0, insnRet})
+		// Attach a slide-v5 mapping covering otherMain's data mapping (foff 0x6000, size 0x1000).
+		le.PutUint32(otherMain[0x138:], 0x300) // mappingWithSlideOffset
+		le.PutUint32(otherMain[0x13c:], 1)     // mappingWithSlideCount
+		le.PutUint64(otherMain[0x300:], gapEnd)
+		le.PutUint64(otherMain[0x300+8:], 0x1000)
+		le.PutUint64(otherMain[0x300+16:], slideDataOff)
+		le.PutUint64(otherMain[0x300+24:], 0x400) // slideInfoFileOffset
+		le.PutUint64(otherMain[0x300+32:], 26)    // slideInfoFileSize
+		le.PutUint32(otherMain[0x300+52:], 3)     // initProt rw-
+		le.PutUint32(otherMain[0x400:], 5)        // slide v5
+		le.PutUint32(otherMain[0x404:], 0x1000)   // pageSize
+		le.PutUint32(otherMain[0x408:], 1)        // pageStartsCount
+		le.PutUint64(otherMain[0x410:], slideValueAdd)
+		le.PutUint16(otherMain[0x418:], 0x88) // first pointer offset on page 0
+		le.PutUint64(otherMain[slidePtrOff:], slideRawPtr)
 		otherSub, otherSubOff := syntheticX1Cache(subBase, 0, otherSubUUID, []uint32{otherInsn1, otherInsn0, insnRet})
+		wantMain := slices.Clone(otherMain)
+		wantSub := slices.Clone(otherSub)
 		if err := os.WriteFile(mainPath, otherMain, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -2171,21 +2193,35 @@ func TestIslandCSSCPersistBeforePatchAndRetry(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "UUID") {
 			t.Fatalf("prepareCache with stale pending journal = %v, want UUID mismatch error", err)
 		}
+		gotMain, err := os.ReadFile(mainPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotSub, err := os.ReadFile(subPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotMain, wantMain) {
+			t.Fatalf("replaced main cache was modified before stale journal rejection (slide ptr = %#x, want %#x)",
+				le.Uint64(gotMain[slidePtrOff:]), slideRawPtr)
+		}
+		if !bytes.Equal(gotSub, wantSub) {
+			t.Fatalf("replaced subcache was modified before stale journal rejection (insn = %#08x, want %#08x)",
+				le.Uint32(gotSub[otherSubOff:]), otherInsn1)
+		}
 		if got := wordAt(t, mainPath, otherMainOff); got != otherInsn0 {
 			t.Fatalf("replaced main cache was overwritten by stale replay: %#08x, want %#08x", got, otherInsn0)
 		}
-		if got := wordAt(t, subPath, otherSubOff); got != otherInsn1 {
-			t.Fatalf("replaced subcache was overwritten by stale replay: %#08x, want %#08x", got, otherInsn1)
-		}
 
-		// Also reject when main UUID matches but an affected subcache UUID changed.
+		// Also reject when main UUID matches but an affected subcache UUID changed,
+		// before prepareCache rebases or patches either file.
 		origMain, _ := syntheticX1Cache(mainBase, gapEnd, mainUUID, []uint32{csscUmax, insnRet})
 		if err := os.WriteFile(mainPath, origMain, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		err = patchCache(dir)
+		err = prepareCache(dir, Options{}, nil)
 		if err == nil || !strings.Contains(err.Error(), "dyld_shared_cache_arm64e_x1.01") || !strings.Contains(err.Error(), "UUID") {
-			t.Fatalf("patchCache with mismatched subcache UUID = %v, want subcache UUID mismatch error", err)
+			t.Fatalf("prepareCache with mismatched subcache UUID = %v, want subcache UUID mismatch error", err)
 		}
 		if got := wordAt(t, mainPath, mainOff); got != csscUmax {
 			t.Fatalf("main cache was modified despite subcache UUID mismatch: %#08x", got)
@@ -2209,7 +2245,90 @@ func TestIslandCSSCPersistBeforePatchAndRetry(t *testing.T) {
 		if got := wordAt(t, subPath, subOff); got != otherInsn1 {
 			t.Fatalf("subcache was modified despite stale site instruction: %#08x", got)
 		}
+
+		// After removing the stale island files, retrying prepareCache on the untouched
+		// replacement cache rebases the slide-v5 pointer cleanly once.
+		if err := os.WriteFile(mainPath, wantMain, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(subPath, wantSub, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(dir, islandFile)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(dir, islandPendingFile)); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepareCache(dir, Options{}, nil); err != nil {
+			t.Fatalf("prepareCache after clearing stale recovery state: %v", err)
+		}
+		gotMain, err = os.ReadFile(mainPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := le.Uint64(gotMain[slidePtrOff:]); got != slideValueAdd+slideRawPtr {
+			t.Fatalf("slide-v5 pointer after clean prepareCache = %#x, want %#x", got, slideValueAdd+slideRawPtr)
+		}
 	})
+}
+
+func TestFlagsDeadConditionalBranchTargets(t *testing.T) {
+	const (
+		cselEq   = 0x9A820020 // csel x0, x1, x2, eq (reads NZCV)
+		strX11   = 0xF900002B // str x11, [x1] (at +1 byte after cselEq reads as 0x2B9A8200)
+		subsDead = 0xEB01001F // subs xzr, x0, x1 (writes NZCV)
+	)
+	encode := func(insns ...uint32) []byte {
+		b := make([]byte, len(insns)*4)
+		for i, w := range insns {
+			le.PutUint32(b[i*4:], w)
+		}
+		return b
+	}
+	cbz := func(base, reg uint32, dispBytes int32) uint32 {
+		return base | (uint32(dispBytes>>2)&0x7FFFF)<<5 | reg
+	}
+	tbz := func(base, reg uint32, dispBytes int32) uint32 {
+		return base | (uint32(dispBytes>>2)&0x3FFF)<<5 | reg
+	}
+	for _, reg := range []uint32{8, 16, 24} {
+		for _, tc := range []struct {
+			name string
+			fwd  uint32
+			back uint32
+		}{
+			{"cbz", cbz(0xB4000000, reg, 8), cbz(0xB4000000, reg, -4)},
+			{"cbnz", cbz(0xB5000000, reg, 8), cbz(0xB5000000, reg, -4)},
+			{"tbz", tbz(0x36000000, reg, 8), tbz(0x36000000, reg, -4)},
+			{"tbnz", tbz(0x37000000, reg, 8), tbz(0x37000000, reg, -4)},
+		} {
+			// Taken forward path reads flags via csel; fallthrough overwrites flags.
+			liveFwd := encode(tc.fwd, subsDead, cselEq, strX11)
+			budget := 64
+			if flagsDead(liveFwd, 0, 0, uint64(len(liveFwd)), &budget) {
+				t.Errorf("%s x%d +8 -> csel: flagsDead = true, want false", tc.name, reg)
+			}
+			// Both forward paths overwrite flags.
+			deadFwd := encode(tc.fwd, subsDead, subsDead, strX11)
+			budget = 64
+			if !flagsDead(deadFwd, 0, 0, uint64(len(deadFwd)), &budget) {
+				t.Errorf("%s x%d +8 -> subs: flagsDead = false, want true", tc.name, reg)
+			}
+			// Taken backward path reads flags via csel; fallthrough overwrites flags.
+			liveBack := encode(cselEq, tc.back, subsDead)
+			budget = 64
+			if flagsDead(liveBack, 4, 0, uint64(len(liveBack)), &budget) {
+				t.Errorf("%s x%d -4 -> csel: flagsDead = true, want false", tc.name, reg)
+			}
+			// Taken backward path overwrites flags; fallthrough overwrites flags.
+			deadBack := encode(subsDead, tc.back, subsDead)
+			budget = 64
+			if !flagsDead(deadBack, 4, 0, uint64(len(deadBack)), &budget) {
+				t.Errorf("%s x%d -4 -> subs: flagsDead = false, want true", tc.name, reg)
+			}
+		}
+	}
 }
 
 func TestCloneCacheReplacesFamily(t *testing.T) {

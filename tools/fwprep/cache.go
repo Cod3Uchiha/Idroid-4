@@ -1517,6 +1517,9 @@ func discardCacheFile(name string) bool {
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
 // use for (the symbols, the atlas).
 func prepareCache(dir string, o Options, progress func(done, total int)) error {
+	if err := checkIslandPendingUUIDs(dir); err != nil {
+		return err
+	}
 	selectCodePatches(dir)
 	mainBase := filepath.Base(mainCacheFile(dir))
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
@@ -1692,6 +1695,9 @@ func mapFileReadOnly(path string, fn func(b []byte) error) error {
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
 func patchCache(dir string) error {
+	if err := checkIslandPendingUUIDs(dir); err != nil {
+		return err
+	}
 	selectCodePatches(dir)
 	mainBase := filepath.Base(mainCacheFile(dir))
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))

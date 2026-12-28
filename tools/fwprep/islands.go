@@ -138,7 +138,7 @@ func flagRole(w uint32) byte {
 // NZCV are set again, or a call or return comes, before anything may read them.
 func flagsDead(b []byte, off, start, end uint64, budget *int) bool {
 	for {
-		if *budget <= 0 || off < start || off+4 > end {
+		if *budget <= 0 || off < start || off >= end || end-off < 4 {
 			return false
 		}
 		*budget--
@@ -149,14 +149,14 @@ func flagsDead(b []byte, off, start, end uint64, budget *int) bool {
 		case 'w', 'c':
 			return true
 		case 'b':
-			off = uint64(int64(off) + int64(int32(w<<6)>>4)) // imm26
+			off = uint64(int64(off) + int64(int32(w<<6)>>6)*4) // imm26
 			continue
 		case 'z':
 			var to uint64
 			if w&0x7E000000 == 0x34000000 {
-				to = uint64(int64(off) + int64(int32(w<<8)>>11)) // imm19
+				to = uint64(int64(off) + int64(int32(w<<8)>>13)*4) // imm19
 			} else {
-				to = uint64(int64(off) + int64(int32(w<<13)>>16)) // imm14
+				to = uint64(int64(off) + int64(int32(w<<13)>>18)*4) // imm14
 			}
 			if !flagsDead(b, to, start, end, budget) {
 				return false
@@ -389,9 +389,9 @@ func readIslandPending(path string) (islandPending, error) {
 	return pending, nil
 }
 
-// validateIslandPending checks that the main cache UUID, every affected cache file's UUID,
-// and every recorded patch site match the pending journal before any replay write occurs.
-func validateIslandPending(dir, mainPath string, pending islandPending) error {
+// validateIslandPendingUUIDs checks that the main cache UUID and every affected file's
+// UUID match the pending journal without modifying any cache file.
+func validateIslandPendingUUIDs(dir, mainPath string, pending islandPending) error {
 	gotMain, err := readCacheUUID(mainPath)
 	if err != nil {
 		return fmt.Errorf("stale %s: cannot verify %s: %w", islandPendingFile, filepath.Base(mainPath), err)
@@ -399,6 +399,45 @@ func validateIslandPending(dir, mainPath string, pending islandPending) error {
 	if gotMain != pending.mainUUID {
 		return fmt.Errorf("stale %s: %s UUID %x does not match pending journal %x",
 			islandPendingFile, filepath.Base(mainPath), gotMain, pending.mainUUID)
+	}
+	for _, f := range pending.files {
+		gotFile, err := readCacheUUID(filepath.Join(dir, f.name))
+		if err != nil {
+			return fmt.Errorf("stale %s: cannot verify %s: %w", islandPendingFile, f.name, err)
+		}
+		if gotFile != f.uuid {
+			return fmt.Errorf("stale %s: %s UUID %x does not match pending journal %x",
+				islandPendingFile, f.name, gotFile, f.uuid)
+		}
+	}
+	return nil
+}
+
+// checkIslandPendingUUIDs rejects stale or corrupt island recovery state before
+// prepareCache or patchCache mutates any cache file (in particular, before non-idempotent
+// slide-v5 rebasing runs on replacement files).
+func checkIslandPendingUUIDs(dir string) error {
+	main := mainCacheFile(dir)
+	if !strings.HasSuffix(main, "_x1") {
+		return nil
+	}
+	islandPath := filepath.Join(dir, islandFile)
+	pendingPath := filepath.Join(dir, islandPendingFile)
+	if !fileExists(islandPath) || !fileExists(pendingPath) {
+		return nil
+	}
+	pending, err := readIslandPending(pendingPath)
+	if err != nil {
+		return fmt.Errorf("%s: %w", islandPendingFile, err)
+	}
+	return validateIslandPendingUUIDs(dir, main, pending)
+}
+
+// validateIslandPending checks that the main cache UUID, every affected cache file's UUID,
+// and every recorded patch site match the pending journal before any replay write occurs.
+func validateIslandPending(dir, mainPath string, pending islandPending) error {
+	if err := validateIslandPendingUUIDs(dir, mainPath, pending); err != nil {
+		return err
 	}
 	for _, f := range pending.files {
 		p := filepath.Join(dir, f.name)

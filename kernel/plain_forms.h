@@ -257,16 +257,18 @@ inline char flag_role(uint32_t w) {
 template <class Word>
 bool flags_dead(Word word, uint64_t pc, uint64_t lo, uint64_t hi, int* budget) {
   for (;;) {
-    if (*budget <= 0 || pc < lo || pc + 4 > hi) return false;
+    if (*budget <= 0 || pc < lo || pc >= hi || hi - pc < 4) return false;
     --*budget;
     const uint32_t w = word(pc);
     switch (flag_role(w)) {
       case 'r': case 'u': return false;
       case 'w': case 'c': return true;
-      case 'b': pc += static_cast<int64_t>(static_cast<int32_t>(w << 6) >> 4); continue;
+      case 'b': pc += static_cast<int64_t>(static_cast<int32_t>(w << 6) >> 6) * 4; continue;
       case 'z': {
-        const int64_t off = (w & 0x7e000000u) == 0x34000000u ? static_cast<int32_t>(w << 8) >> 11
-                                                              : static_cast<int32_t>(w << 13) >> 16;
+        const int64_t off = ((w & 0x7e000000u) == 0x34000000u
+                                 ? static_cast<int64_t>(static_cast<int32_t>(w << 8) >> 13)
+                                 : static_cast<int64_t>(static_cast<int32_t>(w << 13) >> 18)) *
+                            4;
         if (!flags_dead(word, pc + off, lo, hi, budget)) return false;
         break;
       }
