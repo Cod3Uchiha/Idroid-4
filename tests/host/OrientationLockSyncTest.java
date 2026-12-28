@@ -595,6 +595,38 @@ public final class OrientationLockSyncTest {
         live.onGuestReport(true, 10050L);
         OrientationLockSyncState.Decision lc = live.onGuestReport(false, 10500L);
         check(!lc.shouldPush && !live.effectiveLocked(), "a change after a live push is iOS's own");
+
+        // The app was away when SpringBoard put its lock back, and comes back within the window.
+        OrientationLockSyncState away = new OrientationLockSyncState(false, false);
+        away.onHomeReady(true, 1000L);
+        away.onPushSent(1000L);
+        away.onGuestReport(false, 1050L);
+        OrientationLockSyncState.Decision resumed = away.onResumeRunning(false, 1, true, 1700L);
+        check(pushes(resumed, false, 0L, false) && resumed.activityMode == FOLLOW,
+                "SpringBoard's kept lock first seen on resume gets the push again");
+        away.onPushSent(1710L);
+        away.onGuestReport(false, 1760L);
+        check(!away.hasPendingPush() && !away.effectiveLocked(), "and its echo settles it");
+
+        // A reattach whose Android setting changed meanwhile: SpringBoard has been up for long.
+        OrientationLockSyncState re = new OrientationLockSyncState(false, false);
+        re.onReattach(false, 1, 1);
+        re.onHomeReady(true, 1000L);
+        re.onPushSent(1000L);
+        re.onGuestReport(false, 1050L);
+        OrientationLockSyncState.Decision ccRe = re.onGuestReport(true, 1300L);
+        check(!ccRe.shouldPush && re.effectiveLocked(),
+                "after a reattach's push, an immediate Control Center lock is iOS's own");
+
+        // A respring's Home Screen with Android's setting changed meanwhile: no window either.
+        OrientationLockSyncState spring = synced(false, false, 100L);
+        spring.onAndroidChanged(true, true, 5000L);
+        spring.onPushFailed();
+        spring.onHomeReady(true, 6000L);
+        spring.onPushSent(6000L);
+        spring.onGuestReport(true, 6050L);
+        check(!spring.onGuestReport(false, 6300L).shouldPush && !spring.effectiveLocked(),
+                "after a respring's push, a change is iOS's own");
     }
 
     public static void main(String[] args) {

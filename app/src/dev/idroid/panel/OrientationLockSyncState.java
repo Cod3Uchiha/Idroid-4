@@ -109,6 +109,9 @@ final class OrientationLockSyncState {
     // change is SpringBoard putting its kept lock back (BOOT_RESTORE_WINDOW_MS). 0: none.
     private boolean homePush;
     private long bootRestoreUntilMs;
+    // The boot's Home Screen is still to come, for a system this process may have seen start:
+    // only its push can meet SpringBoard's kept lock (not one after a reattach or a respring).
+    private boolean bootHomeAhead;
 
     OrientationLockSyncState(boolean isPad, boolean initialAndroidLocked) {
         this.isPad = isPad;
@@ -166,6 +169,7 @@ final class OrientationLockSyncState {
         guestReady = false;
         androidLocked = currentAndroidLocked;
         setPending(currentAndroidLocked);
+        bootHomeAhead = true;
         return noPush();
     }
 
@@ -174,11 +178,19 @@ final class OrientationLockSyncState {
      * recorded (syncedAndroid(), -1 for none), `guestReport` iOS's lock as it says.
      */
     Decision onReattach(boolean currentAndroidLocked, int syncedAndroid, int guestReport) {
-        if (syncedAndroid == -1 || guestReport == -1 || (syncedAndroid == 1) != currentAndroidLocked) {
-            // Never synced for this boot, iOS has said nothing, or Android's setting changed
-            // while no app process watched it: Android's setting goes to iOS.
+        if (syncedAndroid == -1 || guestReport == -1) {
+            // Never synced for this boot, or iOS has said nothing: Android's setting goes to
+            // iOS, as on a boot (which may still be under way).
             return onFreshBoot(currentAndroidLocked);
         }
+        if ((syncedAndroid == 1) != currentAndroidLocked) {
+            // Android's setting changed while no app process watched it: it goes to iOS, whose
+            // SpringBoard has long been up (no kept lock of its own still to come).
+            onFreshBoot(currentAndroidLocked);
+            bootHomeAhead = false;
+            return noPush();
+        }
+        bootHomeAhead = false;
         guestReady = false;
         androidLocked = currentAndroidLocked;
         clearPending();
@@ -207,7 +219,9 @@ final class OrientationLockSyncState {
             }
             return guestReady ? push(nowMs, orientationSettled) : noPush();
         }
-        if (currentGuestReport != -1) effectiveLocked = currentGuestReport == 1;
+        // A change while no one watched is taken as one seen now: SpringBoard's kept lock may
+        // have come back while the app was away.
+        if (currentGuestReport != -1) return onGuestReport(currentGuestReport == 1, nowMs);
         return noPush();
     }
 
@@ -223,6 +237,8 @@ final class OrientationLockSyncState {
     Decision onHomeReady(boolean orientationSettled, long nowMs) {
         guestReady = true;
         bootRestoreUntilMs = 0L;
+        boolean bootHome = bootHomeAhead;
+        bootHomeAhead = false;
         if (!hasPendingPush) {
             // SpringBoard has started again (a respring) upright, and the panel is about to
             // turn it (#1360): iPadOS's lock would hold it upright. It is put back once
@@ -230,7 +246,7 @@ final class OrientationLockSyncState {
             if (!isPad || !effectiveLocked || orientationSettled) return noPush();
             setRestore();
         }
-        homePush = true;
+        homePush = bootHome;
         return push(nowMs, orientationSettled);
     }
 
