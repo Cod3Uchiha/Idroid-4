@@ -200,7 +200,7 @@ public final class SettingsActivity extends Activity {
         }
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
-        if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
+        if (resumedOnce && page == Page.CONTROLS && Device.current(this).ipad()
                 && padZoomShown != null
                 && padZoomShown != getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PanelView.PAD_ZOOM, true))
             render();
@@ -914,7 +914,7 @@ public final class SettingsActivity extends Activity {
             summaryRes = R.string.settings_mac_capture_keys_on;
         else if (titleRes == R.string.folder_title) summaryRes = R.string.folder_detail;
         else if (titleRes == R.string.share_install)
-            summaryRes = Device.current(this) == Device.PAD
+            summaryRes = Device.current(this).ipad()
                     ? R.string.share_detail_pad : R.string.share_detail;
         else if (titleRes == R.string.ipa_history) summaryRes = R.string.ipa_history_detail;
         else if (titleRes == R.string.nav_title) summaryRes = R.string.nav_detail;
@@ -1262,7 +1262,7 @@ public final class SettingsActivity extends Activity {
                         "recent tasks swipe close 最近任务 划掉 关闭", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
             }
-            if (current == Device.PAD) {
+            if (current.ipad()) {
                 indexSetting(R.string.settings_pad_zoom,
                         "pad zoom magnify 平板 缩放", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
@@ -2358,7 +2358,7 @@ public final class SettingsActivity extends Activity {
                     prefs.getBoolean(BackgroundService.STOP_ON_REMOVE, false),
                     (button, checked) -> prefs.edit().putBoolean(BackgroundService.STOP_ON_REMOVE, checked).apply());
         }
-        if (current == Device.PAD) {
+        if (current.ipad()) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(PanelView.PAD_ZOOM, true);
             padZoomShown = on;
@@ -2416,7 +2416,7 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
                 v -> { Installer.recover(this); InstallHistory.show(this); });
         if (current.ios()) {
-            row(g, getString(R.string.share_install), getString(current == Device.PAD ? R.string.share_detail_pad : R.string.share_detail),
+            row(g, getString(R.string.share_install), getString(current.ipad() ? R.string.share_detail_pad : R.string.share_detail),
                     v -> Installer.manageHelper(this, current));
             if (current == Device.PHONE)
                 row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));

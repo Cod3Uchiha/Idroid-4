@@ -245,7 +245,7 @@ final class Gpu {
                 // host's options (-v, --trace: a line for each command buffer), after
                 // the driver's, so that they can change them. Production boots omit -v.
                 List<String> cmd = a.command(libs, host, policy.turnip);
-                if ((device.tvos() || device == Device.PHONE) && supportsHdr(c)) {
+                if ((device.tvos() || device.oledHdr()) && supportsHdr(c)) {
                     Collections.addAll(cmd, "--env", "IDROID_HDR_DISPLAY=1");
                 }
                 cmd.addAll(hostFlags(home));
@@ -277,7 +277,7 @@ final class Gpu {
                         beforeOptions.run();
                         prepDone = true;
                     }
-                    if (device == Device.PHONE || device == Device.PAD) {
+                    if (device.ios()) {
                         try {
                             File root = new File(home, "root");
                             if (device == Device.PHONE && (probe == Probe.SERVICES || probe == Probe.APPS))
@@ -355,7 +355,7 @@ final class Gpu {
                 case REFUSED: return cpuAllowed ? R.string.gpu_refused : R.string.gpu_unsupported;
                 case SERVICES:
                     if (!cpuAllowed) return R.string.gpu_unsupported;
-                    return device == Device.PAD ? R.string.gpu_pad_services : R.string.gpu_services;
+                    return device.ipad() ? R.string.gpu_pad_services : R.string.gpu_services;
                 default: throw new AssertionError(this);
             }
         }
@@ -503,7 +503,7 @@ final class Gpu {
                 && drivers.indexOf(Driver.PANVK) < drivers.indexOf(Driver.SYSTEM);
         if (device != Device.WATCH) {
             for (Driver driver : drivers) {
-                if (driver == Driver.SYSTEM && (device == Device.PHONE || device == Device.PAD))
+                if (driver == Driver.SYSTEM && device.ios())
                     order.add(new Attempt(Driver.SYSTEM, true, false, appsOnly ? Probe.APPS : Probe.YES));
                 else if (driver == Driver.PANVK && panvkBeforeSystem)
                     order.add(new Attempt(driver, true, false, appsOnly ? Probe.APPS : Probe.EXPERIMENTAL));
@@ -831,12 +831,12 @@ final class Gpu {
         // iDroid has no Apple DCP hardware display-pipeline compensation LUT, so always disable
         // HDR display-pipeline pre-compensation on iOS/iPadOS. For SDR boots (including LCD iPads
         // lacking DeviceTree EDR keys), pin EDR headroom to 1.0 so HDR media does not dim SDR UI.
-        // For OLED HDR phone boots, composite into an FP16 RGhA framebuffer (matching tvOS) for
-        // sub-millinit shadow precision without 8-bit quantization banding, and disable Apple's
-        // OLED ambient reflection black-level lift while keeping native highlight roll-off.
+        // For OLED HDR phone and iPad Pro boots, composite into an FP16 RGhA framebuffer (matching
+        // tvOS) for sub-millinit shadow precision without 8-bit quantization banding, and disable
+        // Apple's OLED ambient reflection black-level lift while keeping native highlight roll-off.
         if (device.ios()) {
             Collections.addAll(o, "--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1");
-            if (hdrDisplay && device == Device.PHONE) {
+            if (hdrDisplay && device.oledHdr()) {
                 Collections.addAll(o, "--system-env", "CA_FORCE_FP16_FRAMEBUFFER=1",
                         "--system-env", "CA_DISABLE_REFLECTION_COMPENSATION=1");
             } else {
@@ -853,9 +853,9 @@ final class Gpu {
 
     private static List<String> options(Context c, File home, String socket, Device device, Attempt a, boolean enableCamera) {
         List<String> o = serviceOptions(home, socket, false, enableCamera);
-        boolean phoneHdr = device == Device.PHONE && supportsHdr(c);
-        addRenderingEnvironment(o, device, a, phoneHdr);
-        if (phoneHdr) o.add("--hdr-display");
+        boolean oledHdr = device.oledHdr() && supportsHdr(c);
+        addRenderingEnvironment(o, device, a, oledHdr);
+        if (oledHdr) o.add("--hdr-display");
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
         // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.

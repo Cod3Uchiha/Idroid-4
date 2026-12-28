@@ -33,6 +33,7 @@ final class Kernel {
      */
     static final String DYNAMIC_ISLAND = "dynamic_island_mode";
     private static final String DEFAULT_PAD_SERIAL = "F2LXJ0NN0J31";
+    private static final String DEFAULT_PAD_PRO_SERIAL = "F2LXJ0NN0J71";
     private static final String DEFAULT_MAC_SERIAL = "C02MAC00IDRD";
     private static final String DEVICE_IDENTITY_PATH = "private/var/db/idroid/device-identity";
     static final int MAX_SERIAL_LENGTH = 32;
@@ -1357,6 +1358,7 @@ final class Kernel {
         if (d == Device.HOMEVIEW) return "H0MEV1EWJ490";
         if (d == Device.TV) return "F2LXJ0NNJ255";
         if (d == Device.PAD) return DEFAULT_PAD_SERIAL;
+        if (d == Device.PAD_PRO) return DEFAULT_PAD_PRO_SERIAL;
         if (d == Device.MAC) return DEFAULT_MAC_SERIAL;
         return DEFAULT_SERIAL;
     }
