@@ -56,14 +56,38 @@ the app in front to test two hardware sessions of each codec, keyframes and chro
 without opening either lens, and the bit rate of the HEVC one. The first session pauses for longer than the
 socket handshake timeout before sending the final frame.
 
-## Video zoom
+## Capture stream zoom
+
+The ISP in cameracaptured applies device zoom for all AVFoundation clients.
+Apps that enlarge their view after receiving frames send no device zoom
+request, so that operation cannot select a different physical lens.
+
+On D27 (24B156), Magnifier sends a 1×–16× `CMIOVideoZoomFactor` even
+when there is only one camera. CameraUI also uses `ZoomFactor` for ramps.
+The provider handles both in cameracaptured. A graph configuration write
+of `ZoomFactor = 1` leaves Magnifier's restored slider position intact.
+
+On rear streams with `iDroidOpticalZoomMax`, the host selects a lens over
+the [capture stream](../../docs/contracts/links.md#camera-stream-zoom).
+The provider uses the lens reported for each frame to crop only the
+remaining amount. A request for 6.4× uses a 2× crop on a 3.2× lens, or
+a 6.4× crop if close focus keeps the 1× lens active. The front stream
+uses digital zoom alone. Preview, video data and stills use the same
+centred crop, and metering follows the visible region.
+
+To check on a phone, open Magnifier over a page of text. Drag from
+minimum to maximum and back, then stop between lens changes and freeze
+the image. Check that the live and frozen views agree. Repeat at a
+distance where the telephoto lens can focus.
 
 On D27, CameraUI assumes a combined rear camera and reapplies a 2×
-conversion when rebuilding the capture graph. CameraZoom.m loads only
-in the system Camera app and uses a 1× conversion for the separate wide
-stream published by fwprep.
+conversion when rebuilding the capture graph. CameraZoom.m uses a 1×
+conversion for the separate wide stream in Camera. In Magnifier it limits
+the size of live video data buffers to 1920 × 1440 while preserving their
+aspect and orientation. Other apps need no injected library.
 
-CameraZoom.m also forwards rear `AVCaptureFigVideoDevice` zoom changes over
+For older profiles without stream zoom, CameraZoom.m also forwards rear
+`AVCaptureFigVideoDevice` zoom changes over
 `/dev/idroid-camera-zoom` (`camera.sock` mode 10) to Android Camera2's
 `CONTROL_ZOOM_RATIO` (scaled relative to the active lens baseline, such as 0.6× for
 ultra-wide). Mode 10 opens with a 4-byte max-zoom handshake so unsupported devices keep

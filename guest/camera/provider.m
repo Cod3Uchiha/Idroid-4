@@ -39,8 +39,10 @@ extern bool cameraEncoderStarting(void);
 #define CAMERA_CMD_STILL_FLASH_AUTO 4u
 #define CAMERA_CMD_ENABLE_SCENE_META 5u
 #define CAMERA_CMD_TARGET_FPS 6u
+#define CAMERA_CMD_OPTICAL_ZOOM 7u
 
 #define CAMERA_FRAME_TAG_SCENE_META 2u
+#define CAMERA_FRAME_TAG_OPTICAL_ZOOM 3u
 #define SCENE_META_AE_STABLE (1u << 0)
 #define SCENE_META_AE_LIMITS_REACHED (1u << 1)
 #define SCENE_META_DARK_SCENE (1u << 2)
@@ -80,6 +82,8 @@ struct StreamState {
   int maxFrameRate;
   int requestedMinFps;
   int requestedMaxFps;
+  float maxOpticalZoom, requestedZoom, sentOpticalZoom, deliveredZoom;
+  bool zoomRamp;
   bool front;
   /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),
      the Fig port type and the profile's uniqueName (fwprep's iDroidStream, iDroidPortType). */
@@ -368,6 +372,17 @@ static uint8_t flash_command_for_value(id value) {
   return CAMERA_CMD_STILL_FLASH_OFF;
 }
 
+// D27 Magnifier's slider requests 1x..16x even on a single lens. Camera2's
+// native stops only limit the optical part. The front stream has no lens
+// control channel and can do the entire crop locally.
+static bool supports_zoom(const struct StreamState *state) {
+  return state->front || state->maxOpticalZoom >= 1;
+}
+
+static float max_zoom(const struct StreamState *state) {
+  return fmaxf(16, state->maxOpticalZoom);
+}
+
 static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
                        CFTypeRef *out) {
   (void)a;
@@ -376,6 +391,19 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
   const int minFrameRate = 15;
   const int defaultMaxFrameRate = 30;
   const int supportedMaxFrameRate = state->maxFrameRate >= 60 ? 60 : 30;
+  if (supports_zoom(state)) {
+    if (CFEqual(k, CFSTR("MaxZoomFactor"))) {
+      *out = CFRetain((CFTypeRef)@(max_zoom(state)));
+      return 0;
+    }
+    if (CFEqual(k, CFSTR("CMIOVideoZoomFactor")) || CFEqual(k, CFSTR("ZoomFactor"))) {
+      pthread_mutex_lock(&state->lock);
+      float zoom = state->deliveredZoom;
+      pthread_mutex_unlock(&state->lock);
+      *out = CFRetain((CFTypeRef)@(fmaxf(1, zoom)));
+      return 0;
+    }
+  }
   NSDictionary *empty = [NSDictionary dictionary];
   NSDictionary *configuration =
       @{@"Width" : @(state->width),
@@ -435,6 +463,11 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
       props[@"FlashMode"] = [NSDictionary dictionary];
     }
     props[@"StillImageCaptureNow"] = [NSDictionary dictionary];
+    if (supports_zoom(state)) {
+      props[@"CMIOVideoZoomFactor"] = empty;
+      props[@"ZoomFactor"] = empty;
+      props[@"MaxZoomFactor"] = empty;
+    }
     for (NSString *name in @[@"AEWindowParams", @"AFWindowParams", @"AutoFocusNow"])
       props[name] = empty;
     props[@"SupportedFormatsArray"] = [NSDictionary dictionary];
@@ -530,9 +563,30 @@ static void send_target_fps_locked(struct StreamState *state) {
   if (sent > 0 && sent < sizeof(cmd)) shutdown(fd, SHUT_WR);
 }
 
+// One command per change, on the same socket as the frames. A full send
+// buffer is retried at the next preview. Never append to a partial packet.
+static void send_zoom_locked(struct StreamState *state) {
+  if (!state->control || state->maxOpticalZoom < 1) return;
+  float optical = fminf(state->maxOpticalZoom, state->requestedZoom);
+  if (state->sentOpticalZoom == optical) return;
+  uint8_t cmd[5] = {CAMERA_CMD_OPTICAL_ZOOM};
+  memcpy(cmd + 1, &optical, sizeof(optical));
+  int fd = state->control - 1;
+  ssize_t n;
+  do {
+    n = send(fd, cmd, sizeof(cmd), MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  if (n == sizeof(cmd)) state->sentOpticalZoom = optical;
+  else if (n > 0) shutdown(fd, SHUT_WR);
+}
+
 static void start_controls(struct StreamState *state, int fd) {
   state->control = fd + 1;
   state->cropWidth = state->cropHeight = 0;
+  state->sentOpticalZoom = 0;
+  state->deliveredZoom = 1;
+  if (state->requestedZoom < 1) state->requestedZoom = 1;
+  send_zoom_locked(state);
   send_command(state, state->bias);
 }
 
@@ -599,6 +653,24 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   if (CFEqual(k, CFSTR("FormatIndex")))
     return [(NSNumber *)v intValue] == 0 ? 0 : -12784;
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
+  if (supports_zoom(state) &&
+      (CFEqual(k, CFSTR("CMIOVideoZoomFactor")) || CFEqual(k, CFSTR("ZoomFactor")))) {
+    if (v && CFGetTypeID(v) != CFNumberGetTypeID()) return -12784;
+    double zoom = v ? [(NSNumber *)v doubleValue] : 1;
+    if (!isfinite(zoom) || zoom <= 0) return -12784;
+    pthread_mutex_lock(&state->lock);
+    // On 24B156 direct settings (including Magnifier) use CMIOVideoZoomFactor.
+    // CameraUI ramps use ZoomFactor. The graph also writes ZoomFactor=1
+    // when configuring a stream after a direct setting, before the first frame.
+    bool ramp = CFEqual(k, CFSTR("ZoomFactor"));
+    if (!ramp || zoom > 1 || state->zoomRamp) {
+      state->zoomRamp = ramp && zoom > 1;
+      state->requestedZoom = fmin(max_zoom(state), fmax(1, zoom));
+      send_zoom_locked(state);
+    }
+    pthread_mutex_unlock(&state->lock);
+    return 0;
+  }
   if (CFEqual(k, CFSTR("TorchLevel")))
     return torch_set_level(state, v);
   if (CFEqual(k, CFSTR("FlashMode")) && !torch_host_has_flash(state))
@@ -664,6 +736,8 @@ static int stop_stream_internal(CFTypeRef stream, bool releaseTorch) {
   if (!state->lockInit) return 0;
   pthread_mutex_lock(&state->lock);
   state->session++;
+  state->requestedZoom = state->deliveredZoom = 1;
+  state->zoomRamp = false;
   // Always advance torchGen so any in-flight torch_set_level() open/wait started before
   // stop_stream() cannot finish and light the standalone LED after the stream stops.
   state->torchGen++;
@@ -704,17 +778,23 @@ static int invalidate_stream(CFTypeRef stream) {
   return stop_stream_internal(stream, true);
 }
 static bool scale_nv12(vImage_Buffer planes[2], uint8_t *bytes, size_t width, size_t height,
-                       uint16_t *cropW, uint16_t *cropH) {
+                       float zoom, uint16_t *cropW, uint16_t *cropH) {
   const size_t dstWidth = planes[0].width, dstHeight = planes[0].height;
   size_t cropWidth = width, cropHeight = height;
   if (width * dstHeight > height * dstWidth)
     cropWidth = (height * dstWidth / dstHeight) & ~(size_t)1;
   else if (width * dstHeight < height * dstWidth)
     cropHeight = (width * dstHeight / dstWidth) & ~(size_t)1;
+  if (!cropWidth || !cropHeight) return false;
+  // Combine aspect fill and the remaining zoom in the same vImage pass.
+  // Round to a whole chroma sample, including at the smallest input size.
+  if (zoom > 1) {
+    cropWidth = 2 * MAX(1L, lround(cropWidth / (2.0 * zoom)));
+    cropHeight = 2 * MAX(1L, lround(cropHeight / (2.0 * zoom)));
+  }
   // NV12 shares one CbCr pair among four luma samples. Use the same even origin for both planes.
   const size_t left = ((width - cropWidth) / 2) & ~(size_t)1;
   const size_t top = ((height - cropHeight) / 2) & ~(size_t)1;
-  if (!cropWidth || !cropHeight) return false;
   *cropW = cropWidth;
   *cropH = cropHeight;
   vImage_Error err = kvImageNoError;
@@ -736,7 +816,7 @@ static bool scale_nv12(vImage_Buffer planes[2], uint8_t *bytes, size_t width, si
 }
 
 static bool fill_nv12(CVPixelBufferRef pixel, uint8_t *bytes, size_t width, size_t height,
-                      uint16_t *cropW, uint16_t *cropH) {
+                      float zoom, uint16_t *cropW, uint16_t *cropH) {
   if (CVPixelBufferGetPlaneCount(pixel) != 2 || CVPixelBufferLockBaseAddress(pixel, 0))
     return false;
   vImage_Buffer planes[2];
@@ -745,7 +825,7 @@ static bool fill_nv12(CVPixelBufferRef pixel, uint8_t *bytes, size_t width, size
                                  CVPixelBufferGetHeightOfPlane(pixel, p),
                                  CVPixelBufferGetWidthOfPlane(pixel, p),
                                  CVPixelBufferGetBytesPerRowOfPlane(pixel, p)};
-  bool ok = scale_nv12(planes, bytes, width, height, cropW, cropH);
+  bool ok = scale_nv12(planes, bytes, width, height, zoom, cropW, cropH);
   CVPixelBufferUnlockBaseAddress(pixel, 0);
   return ok;
 }
@@ -775,11 +855,11 @@ static bool supported_size(struct FrameSize size) {
 struct NV12Scratch { uint8_t *bytes; size_t capacity; };
 
 static bool fill_bgra(CVPixelBufferRef pixel, uint8_t *bytes, size_t width, size_t height,
-                      struct NV12Scratch *scratch, uint16_t *cropW, uint16_t *cropH) {
+                      struct NV12Scratch *scratch, float zoom, uint16_t *cropW, uint16_t *cropH) {
   size_t w = CVPixelBufferGetWidth(pixel), h = CVPixelBufferGetHeight(pixel);
   vImage_Buffer planes[2] = {{bytes, height, width, width},
                              {bytes + width * height, height / 2, width / 2, width}};
-  if (w != width || h != height) {
+  if (w != width || h != height || zoom > 1) {
     if (w > UINT32_MAX || h > UINT32_MAX || !supported_size((struct FrameSize){w, h}))
       return false;
     size_t length = w * h * 3 / 2;
@@ -792,7 +872,7 @@ static bool fill_bgra(CVPixelBufferRef pixel, uint8_t *bytes, size_t width, size
     uint8_t *data = scratch->bytes;
     planes[0] = (vImage_Buffer){data, h, w, w};
     planes[1] = (vImage_Buffer){data + w * h, h / 2, w / 2, w};
-    if (!scale_nv12(planes, bytes, width, height, cropW, cropH)) return false;
+    if (!scale_nv12(planes, bytes, width, height, zoom, cropW, cropH)) return false;
   }
   if (CVPixelBufferLockBaseAddress(pixel, 0)) return false;
   bool ok = nv12_to_bgra(planes, pixel, kvImage_YpCbCrToARGBMatrix_ITU_R_601_4, false);
@@ -845,9 +925,6 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   state->pumpThread = pthread_self();
   state->hasPumpThread = true;
   active = (state->session == session && state->control != 0);
-  pthread_mutex_unlock(&state->lock);
-
-  struct FrameSize sizes[2];
   if (active) {
     const uint8_t enableMeta = CAMERA_CMD_ENABLE_SCENE_META;
     ssize_t en;
@@ -855,6 +932,8 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
       en = send(fd, &enableMeta, 1, MSG_DONTWAIT);
     } while (en < 0 && errno == EINTR);
   }
+  pthread_mutex_unlock(&state->lock);
+  struct FrameSize sizes[2];
   if (active && read_all(fd, sizes, sizeof(sizes)) &&
       supported_size(sizes[0]) && supported_size(sizes[1])) {
     pthread_mutex_lock(&state->lock);
@@ -873,9 +952,15 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     NSDictionary *startupLimits30 = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};
     NSDictionary *startupLimits60 = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @32};
     int drainFrames = 0;
+    float opticalZoom = 1;
     while (buf && active) {
       uint8_t tag = 0;
       if (!read_all(fd, &tag, 1)) break;
+      if (tag == CAMERA_FRAME_TAG_OPTICAL_ZOOM && state->maxOpticalZoom >= 1) {
+        if (!read_all(fd, &opticalZoom, sizeof(opticalZoom)) || !isfinite(opticalZoom) ||
+            opticalZoom < 1 || opticalZoom > 128) break;
+        continue;
+      }
       if (tag == CAMERA_FRAME_TAG_SCENE_META) {
         struct SceneMeta nextMeta;
         if (!read_all(fd, &nextMeta, sizeof(nextMeta))) break;
@@ -895,6 +980,11 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         bool highFps = false;
         pthread_mutex_lock(&state->lock);
         active = (state->session == session && state->control != 0);
+        if (active) send_zoom_locked(state);
+        // A lens switch can take effect several frames after the request.
+        // Only crop the part this frame's physical lens hasn't supplied.
+        float zoom = fmaxf(opticalZoom, state->requestedZoom);
+        float digitalZoom = zoom / opticalZoom;
         highFps = (state->maxFrameRate >= 60 && state->requestedMaxFps == 60);
         if (active && (!outputs || state->outputsChanged)) {
           previous = outputs;
@@ -936,16 +1026,21 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           uint16_t cropW = frameWidth, cropH = frameHeight;
           bool nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                       format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-          bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight, &cropW, &cropH)
+          bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight, digitalZoom, &cropW, &cropH)
                              : !still && format == kCVPixelFormatType_32BGRA &&
-                                   fill_bgra(pixel, buf + 8, frameWidth, frameHeight, &scratch, &cropW, &cropH);
+                                   fill_bgra(pixel, buf + 8, frameWidth, frameHeight, &scratch,
+                                             digitalZoom, &cropW, &cropH);
           if (!filled) {
             CVPixelBufferRelease(pixel);
             continue;
           }
-          if ([output[@"Preview"] boolValue]) {
+          bool preview = [output[@"Preview"] boolValue];
+          if (preview || supports_zoom(state)) {
             pthread_mutex_lock(&state->lock);
-            if (state->session == session) preview_crop(state, cropW, cropH);
+            if (state->session == session) {
+              state->deliveredZoom = zoom;
+              if (preview) preview_crop(state, cropW, cropH);
+            }
             pthread_mutex_unlock(&state->lock);
           }
           if (nv12)
@@ -969,6 +1064,10 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
             @"AEAverage" : @(darkScene ? 40 : 128),
             @"AETarget" : @128
           }];
+          if (supports_zoom(state)) {
+            metadata[@"ZoomFactor"] = @(zoom);
+            metadata[@"DigitalZoomRatio"] = @(digitalZoom);
+          }
           if (ptsDict) {
             metadata[@"OriginalPresentationTimeStamp"] = (id)ptsDict;
             CFRelease(ptsDict);
@@ -1187,6 +1286,11 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     int maxFps = [format[@"MaxFrameRate"] intValue];
     state->maxFrameRate = maxFps >= 60 ? 60 : 30;
     state->front = front;
+    NSNumber *maximum = device[@"iDroidOpticalZoomMax"];
+    if (!front && [maximum isKindOfClass:[NSNumber class]] &&
+        maximum.doubleValue >= 1 && maximum.doubleValue <= 128) {
+      state->maxOpticalZoom = maximum.floatValue;
+    }
     state->device = path;
     state->port = CFRetain((CFStringRef)port);
     state->unique = CFRetain((CFStringRef)name);
