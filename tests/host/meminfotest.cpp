@@ -29,12 +29,13 @@ static Counts parse(const char* text) {
 }
 
 int main() {
-  // A phone that is mostly cache: 1 GB of it, 120 MB free. Darwin would call that over a gigabyte
-  // available, and Linux's MemFree alone would say 120 MB.
+  // A phone that is mostly cache: 2 GB of it, 120 MB free. Darwin would call that over two
+  // gigabytes available, and Linux's MemFree alone would say 120 MB. Cached covers the file
+  // pages below it, as Linux's does: the cache is where those pages are counted.
   const char* cached = "MemTotal:        8000000 kB\n"
                        "MemFree:          120000 kB\n"
                        "Buffers:           20000 kB\n"
-                       "Cached:           900000 kB\n"
+                       "Cached:          2000000 kB\n"
                        "SReclaimable:      80000 kB\n"
                        "Active:          3000000 kB\n"
                        "Inactive:        2000000 kB\n"
@@ -49,9 +50,12 @@ int main() {
   const Counts c = parse(cached);
   check(c.total_kb == 8000000, "MemTotal is read");
   check(c.free_kb == 120000, "MemFree is read");
-  check(c.reclaimable_kb == 1000000, "the reclaimable cache is MemFree's 120 MB plus 1 GB");
-  check(idroid::meminfo::free_pages(c) == (120000 + 1000000) / 16,
+  check(c.reclaimable_kb == 2000000 + 20000 + 80000,
+        "the reclaimable cache is Cached plus Buffers and SReclaimable");
+  check(idroid::meminfo::free_pages(c) == (120000 + 2100000) / 16,
         "free_count is the free memory plus the reclaimable cache, in 16 KiB pages");
+  check(c.reclaimable_kb - c.shmem_kb >= c.file_active_kb + c.file_inactive_kb,
+        "the fixture's cache covers the file pages it reports, as Linux's does");
   check(c.active_kb == 3000000 && c.inactive_kb == 2000000, "the active and inactive totals are read");
   check(c.wired_kb == 4000 + 30000 + 8000 + 12000, "the wired count sums its four lines");
   check(c.file_active_kb == 1000000 && c.file_inactive_kb == 900000,
