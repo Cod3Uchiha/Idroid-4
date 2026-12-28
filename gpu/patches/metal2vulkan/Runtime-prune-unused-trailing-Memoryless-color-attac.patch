@@ -1209,7 +1209,7 @@ index 8205a7d5ea74bdcd762788b6d1c436fda0562461..cfee3ebc5e3ec98f6e40539f34467810
          });
      }
 diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
-index 18e3947eea7face80390ec8efa618b8cddfafae7..32e0833a82afbec0dceca565ab02afe09cc6e83e 100644
+index d9245115786d427b1adda7bb547909e87fc2140e..0ea4fc1b80df8f6c73a6d57f643b0701b5faa8b0 100644
 --- a/crates/metal2vulkan/tests/api_signatures.tsv
 +++ b/crates/metal2vulkan/tests/api_signatures.tsv
 @@ -2068,6 +2068,7 @@ field	metal2vulkan-runtime::RenderPassDescriptor.render_target_height	pub render
@@ -1220,7 +1220,7 @@ index 18e3947eea7face80390ec8efa618b8cddfafae7..32e0833a82afbec0dceca565ab02afe0
  field	metal2vulkan-runtime::RenderPassDescriptor.visibility_result_buffer	pub visibility_result_buffer: Option<Buffer>
  field	metal2vulkan-runtime::RenderPassDescriptor.visibility_result_type	pub visibility_result_type: VisibilityResultType
  field	metal2vulkan-runtime::RenderPassStencilAttachmentDescriptor.clear_stencil	pub clear_stencil: u32
-@@ -6661,6 +6662,7 @@ method	metal2vulkan-runtime::RenderPipelineState::support_indirect_command_buffe
+@@ -6666,6 +6667,7 @@ method	metal2vulkan-runtime::RenderPipelineState::support_indirect_command_buffe
  method	metal2vulkan-runtime::RenderPipelineState::tag	pub fn tag(&self) -> u64
  method	metal2vulkan-runtime::RenderPipelineState::texture_accesses	pub fn texture_accesses(&self, stage: Stage) -> Vec<(u32, BindingAccess)>
  method	metal2vulkan-runtime::RenderPipelineState::used_buffer_masks	pub fn used_buffer_masks(&self) -> (u32, u32)
