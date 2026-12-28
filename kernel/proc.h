@@ -656,6 +656,13 @@ uint32_t self_persona();
 int32_t asid();
 void set_asid(int32_t id);
 int32_t asid_of_pid(int32_t pid);
+// Process responsibility tracking (libquarantine responsibility_{get,set}_*).
+// Returns 0 when `pid` does not exist; falls back to `pid` when unset or exited.
+int32_t responsible_pid_of(int32_t pid);
+// Sets `target_pid`'s responsible pid (0 or target_pid resets to self).
+bool set_responsible_pid(int32_t target_pid, int32_t responsible_pid);
+// Responsible pid inherited by a newly spawned/forked child of the current process.
+int32_t inherited_responsible_pid();
 // A process member or a live session port (including a right in transit).
 bool audit_session_in_use(int32_t asid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).

@@ -224,6 +224,7 @@ struct Proc {
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
   int32_t asid;                   // audit session id (default 100000, inherited)
+  int32_t responsible_pid;        // libquarantine responsible pid (0 = self, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   bool sandbox_bypass;            // running executable has container-bypass entitlement (set at exec)
@@ -937,7 +938,7 @@ void init_first(int32_t pid) {
   g->next_pid = pid + 1;
   g->pressure.store({80, false});  // until the first pressure sample
   shared_slot("personas", 32 * 1024);
-  shared_slot("audit", 16 * 1024);
+  shared_slot("audit", 32 * 1024);
   shared_slot("loopback", sizeof(shm::Lock));
   shared_slot("ptys", sizeof(uint32_t) * kMaxPtys);
   shared_slot("necp-offers", 72 * 1024);
@@ -3503,6 +3504,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 
   uint64_t spawn_coal[2] = {};
   bool spawn_sandbox = false;
+  bool spawn_disclaim = false;
   char spawn_container[512] = {};
   if (a[2]) {
     if (desc[8] >= 48 && desc[9]) {
@@ -3512,7 +3514,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&spawn_coal[0], ci, 8);
       memcpy(&spawn_coal[1], ci + 24, 8);
     }
-    if (desc[6] >= 8 && desc[7] && !identity::mac()) {
+    if (desc[6] >= 8 && desc[7]) {
       // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
       // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
       // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
@@ -3526,7 +3528,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         uint8_t ent[144];
         if (!trap::copy_in(ent, desc[7] + 8 + static_cast<uint64_t>(i) * 144ull, sizeof ent))
           return trap::Sys::fail(d::EFAULT_);
-        if (!strncmp(reinterpret_cast<const char*>(ent), "Sandbox", 128)) {
+        if (!identity::mac() && !strncmp(reinterpret_cast<const char*>(ent), "Sandbox", 128)) {
           spawn_sandbox = true;
           uint64_t sdata = 0, slen = 0;
           memcpy(&sdata, ent + 128, 8);
@@ -3559,6 +3561,18 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
                 spawn_container[got] = 0;
               }
             }
+          }
+        } else if (!strncmp(reinterpret_cast<const char*>(ent), "Quarantine", 128)) {
+          // responsibility_spawnattrs_setdisclaim (libquarantine): 0x18-byte struct,
+          // bit 0 of uint32_t flags at +0x08 is the disclaim flag.
+          uint64_t qdata = 0, qlen = 0;
+          memcpy(&qdata, ent + 128, 8);
+          memcpy(&qlen, ent + 136, 8);
+          if (qdata && qlen >= 12) {
+            uint32_t qflags = 0;
+            if (!trap::copy_in(&qflags, qdata + 8, sizeof qflags))
+              return trap::Sys::fail(d::EFAULT_);
+            if (qflags & 1u) spawn_disclaim = true;
           }
         }
       }
@@ -3676,6 +3690,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     slot = self().task;
     pslot = g_self;
     if (spawn_sandbox) self().sandboxed = true;
+    if (spawn_disclaim) {
+      shm::Hold h(g->lock);
+      self().responsible_pid = 0;
+    }
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
       shm::Hold ch(self().container_lock);
@@ -3717,6 +3735,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.responsible_pid = spawn_disclaim ? 0 : inherited_responsible_pid();
     p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
     p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
     p.start_abstime = commpage::absolute_time();
@@ -4050,6 +4069,7 @@ trap::Sys fork() {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.responsible_pid = inherited_responsible_pid();
     p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
     p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
     p.start_abstime = commpage::absolute_time();
@@ -4451,6 +4471,38 @@ int32_t asid_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return (p && p->asid) ? p->asid : 100000;
+}
+
+int32_t inherited_responsible_pid() {
+  if (self().pid == 1) return 0;
+  return self().responsible_pid ? self().responsible_pid : self().pid;
+}
+
+int32_t responsible_pid_of(int32_t pid) {
+  if (pid <= 0) return 0;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return 0;
+  int32_t rpid = p->responsible_pid;
+  if (rpid <= 0 || rpid == pid) return pid;
+  Proc* rp = by_pid(rpid);
+  if (!rp || rp->exited) return pid;
+  return rpid;
+}
+
+bool set_responsible_pid(int32_t target_pid, int32_t responsible_pid) {
+  if (target_pid <= 0) return false;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(target_pid);
+  if (!p || p->exited) return false;
+  if (responsible_pid <= 0 || responsible_pid == target_pid) {
+    p->responsible_pid = 0;
+    return true;
+  }
+  Proc* rp = by_pid(responsible_pid);
+  if (!rp || rp->exited) return false;
+  p->responsible_pid = responsible_pid;
+  return true;
 }
 
 bool audit_session_in_use(int32_t asid) {
