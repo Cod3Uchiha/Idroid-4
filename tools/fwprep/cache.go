@@ -848,6 +848,9 @@ var patchesByCache = map[string][]codePatch{
 	"ea61f97a47773ae1b13f1679d66c1aba": nil, // AppleTV14,1 24K312
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
 	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
+	// iPhone 15 (iPhone15,4), iOS 27.3.1 (24C101): its layout differs from the iPhone 14's, so
+	// the generic patches do not apply to it (they were made for other bytes).
+	"91140e730acf3f8fbcb06840dd7677a0": nil,
 }
 
 // Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is

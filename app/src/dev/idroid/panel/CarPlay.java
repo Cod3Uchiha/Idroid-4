@@ -79,7 +79,7 @@ final class CarPlay {
     }
 
     static boolean enabled(Context context) {
-        return current != null && Device.current(context) == Device.PHONE;
+        return current != null && Device.current(context).iPhone();
     }
 
     static synchronized void stop() {

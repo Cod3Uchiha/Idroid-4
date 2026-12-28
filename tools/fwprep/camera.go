@@ -25,6 +25,10 @@ const cameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/D27/
 // The iPad's (iPad14,1, board J310), which CMCapture itself reads there.
 const padCameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/J310/AVCaptureSession.plist"
 
+// The iPhone 15's (board D37, A16), which CMCapture itself reads there. Its lenses are the same
+// names as the D27's: Back Camera, Back Ultra Wide Camera, Front Camera.
+const d37CameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/D37/AVCaptureSession.plist"
+
 // The lens names the app's inventory uses, and what the guest provider makes of each: the stream
 // byte its open of the kernel's device sends the app (iDroidStream) and the Fig port type its
 // stream answers (iDroidPortType). "Back Ultra Wide Camera" is the back camera at its widest zoom
@@ -78,10 +82,14 @@ func cameraCmd(args []string) error {
 		}
 	}
 	root := args[0]
-	// An iPad root has its own board's profile (and, after this, our D27 copy of it).
+	// An iPad root has its own board's profile, an iPhone 15 root the D37 one; either is copied
+	// to our D27 path (and after this, the D27 copy of it). A D27 root has neither.
 	path := filepath.Join(root, padCameraProfile)
 	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = filepath.Join(root, cameraProfile)
+		path = filepath.Join(root, d37CameraProfile)
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			path = filepath.Join(root, cameraProfile)
+		}
 	}
 	original := path + ".idroid-original"
 	source, err := os.ReadFile(original)

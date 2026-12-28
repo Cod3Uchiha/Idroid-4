@@ -95,7 +95,7 @@ final class Kernel {
 
     static synchronized State safeBoot(Context c) throws IOException {
         if (shuttingDown) return State.FAILED;
-        if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
+        if (!Device.current(c).iPhone() || !hasFirmware(c) || Setup.needed(c))
             throw new IOException(c.getString(R.string.safe_setup));
         if (DownloadService.running())
             throw new IOException(c.getString(R.string.settings_device_busy));
@@ -128,7 +128,7 @@ final class Kernel {
         if (process == null && panelAnswers(c)) {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
-            if ((current == Device.PHONE || current == Device.MAC) && video == null)
+            if ((current.iPhone() || current == Device.MAC) && video == null)
                 video = VideoDecoderLink.reattach(home(c), current == Device.MAC);
             if (current.wifiBridge()) {
                 final int reattachBoot;
@@ -152,7 +152,7 @@ final class Kernel {
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
         boolean carPlay = BootStats.takeCarPlay(extra);
         boolean wirelessIap = BootStats.takeCarPlayBluetooth(extra);
-        if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
+        if (!device.iPhone()) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
@@ -162,7 +162,7 @@ final class Kernel {
         new InstallJobs(home).discardPreviews();
         String panelSocket = PanelLink.socketPath(c).getPath();
         java.util.List<String> program = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.run"));
-        if (device == Device.PHONE && program.isEmpty() && panelEnabled(extra, panelSocket))
+        if (device.iPhone() && program.isEmpty() && panelEnabled(extra, panelSocket))
             boot.watchPhone(Setup.firstBoot(c));
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
@@ -183,7 +183,7 @@ final class Kernel {
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
         // Let iOS own its Bluetooth switch even before Android grants radio access.
-        boolean bluetooth = device == Device.PHONE && !safe && BluetoothLink.supported(c);
+        boolean bluetooth = device.iPhone() && !safe && BluetoothLink.supported(c);
         boolean regularPhone = bluetooth && android.os.Build.VERSION.SDK_INT >= 36 && program.isEmpty();
         CarPlay.configure(c, regularPhone && carPlay);
         if (bluetooth) {
@@ -200,12 +200,12 @@ final class Kernel {
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
-        boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
-        boolean sileoSetting = !safe && device == Device.PHONE
+        boolean camera = !device.iPhone() || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
+        boolean sileoSetting = !safe && device.iPhone()
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
         PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
-        if (device == Device.PHONE) {
+        if (device.iPhone()) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
             int points = prefs.getInt(PhoneDisplay.WIDTH, 390);
@@ -225,8 +225,8 @@ final class Kernel {
             macPanelSpec = effectiveMacPanelSpec(c, extra);
             saveMacPanelSpec(c, macPanelSpec);
         }
-        String islandOverride = device == Device.PHONE ? BootStats.dynamicIslandOverride(extra) : null;
-        String islandMode = device == Device.PHONE
+        String islandOverride = device.iPhone() ? BootStats.dynamicIslandOverride(extra) : null;
+        String islandMode = device.iPhone()
                 ? BootStats.resolveDynamicIslandMode(panelPrefs.getString(DYNAMIC_ISLAND, "off"), extra)
                 : "off";
         boolean islandFill = "always".equals(islandMode);
@@ -277,7 +277,7 @@ final class Kernel {
             return State.FAILED;
         }
         cmd.addAll(gpu);
-        if (device == Device.PHONE) {
+        if (device.iPhone()) {
             // The picture drawn on the CPU is the lighter one (Gpu.start gave a host for the
             // wallpapers the same). Use the resolved scale, including Battery Saver and
             // command-line overrides. A pre-upgrade installation may have an untracked cache
@@ -346,7 +346,7 @@ final class Kernel {
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
-        if (device == Device.PHONE || device == Device.MAC) {
+        if (device.iPhone() || device == Device.MAC) {
             video = VideoDecoderLink.forBoot(home, decoders, device == Device.MAC);
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }
@@ -537,7 +537,7 @@ final class Kernel {
     }
 
     static synchronized void offline(Context c) throws IOException {
-        switchTo(c, Device.PHONE);
+        switchTo(c, Device.phoneDevice(c));
         if (panelAnswers(c)) throw new IOException("iOS is still running");
         for (int i = 0; i < 30; ++i) {
             File[] all = new File("/proc").listFiles();
@@ -618,15 +618,15 @@ final class Kernel {
 
     /** Finish a requested restart even if its activity goes away while the guest stops. */
     static synchronized void restartPhone(Context c) {
-        if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
-        switchTo(c, Device.PHONE);
+        if (!Device.current(c).iPhone() || !hasFirmware(c)) return;
+        switchTo(c, Device.phoneDevice(c));
         boot(c);
     }
 
     /** Accept a delayed package reboot only while its original guest boot still owns it. */
     static synchronized boolean restartPhoneIfCurrent(Context c, int expectedGeneration) {
         synchronized (bootLock) {
-            if (generation != expectedGeneration || Device.current(c) != Device.PHONE
+            if (generation != expectedGeneration || !Device.current(c).iPhone()
                     || !hasFirmware(c)) return false;
             ++generation;  // claim the request before an end watcher can advance this boot
         }
@@ -637,7 +637,7 @@ final class Kernel {
     /** Recheck the confirmed boot under the switch lock. The Home signal can beat its observer. */
     static synchronized boolean restartWaitingPhone(Context c, BootStats expected) {
         if (expected == null || expected != stats || process == null || process != expected.child
-                || Device.current(c) != Device.PHONE || !hasFirmware(c)) return false;
+                || !Device.current(c).iPhone() || !hasFirmware(c)) return false;
         String report = BootDiagnostics.summary(c, expected);
         if (expected.waiting(android.os.SystemClock.elapsedRealtime()) == null || HomeReady.isSince(c, 0))
             return false;

@@ -31,6 +31,28 @@ enum Device {
             new long[] {51588L, 8965061L, 2415919104L, 8388608000L},
             new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
+    /**
+     * iPhone 15 (iPhone15,4, board D37AP, class d37ap), A16 Bionic. iOS 27.3.1 (24C101), a signed
+     * build. The other devices run 27.2.1. As iOS, laid out as the phone's. A second iPhone, so it
+     * keeps its root under files/p15/, not files/ itself.
+     */
+    PHONE15("iPhone15,4", "iPhone 15", "iPhone", "iOS", "27.3.1", "24C101", "p15",
+            "https://updates.cdn-apple.com/2026FallFCS/fe2c4543-b686-4556-981d-a597257c1d31/"
+                    + "iPhone15,4_27.3.1_24C101_Restore.ipsw",
+            11712160099L,
+            new String[] {
+                    "Firmware/all_flash/DeviceTree.d37ap.im4p",
+                    "141-82350-115.dmg",
+                    "141-80855-113.dmg.aea",
+                    "141-81718-106.dmg.aea"
+            },
+            // Packed (ZIP) sizes, as the download reads them. The App cryptex (141-82350-115.dmg)
+            // inflates to 16777216 bytes; the device tree is DEFLATE'd in this IPSW (inflates to
+            // 54225, see tools/fwprep/install.go).
+            new long[] {54245L, 9162870L, 2483027968L, 8589934592L},
+            // Progress-bar weights reused from the phone until a real install measures the A16's.
+            new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
+            50_000_000_000L, 1179f / 2556f, 1179),
     /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
     WATCH("Watch7,1", "Apple Watch Series 9", "Apple Watch", "watchOS", "27.2", "24S118", "watch",
             "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
@@ -151,8 +173,19 @@ enum Device {
      * Whether the device's system is iOS, a phone's or an iPad's: with SpringBoard, the apps
      * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
      */
+    /** The iPhone whose data this app works on: the selected device if it is an iPhone, else the iPhone 14. */
+    static Device phoneDevice(android.content.Context c) {
+        Device d = current(c);
+        return d.iPhone() ? d : PHONE;
+    }
+
+    /** Whether the device is an iPhone: the iPhone 14 (PHONE) or the iPhone 15 (PHONE15). */
+    boolean iPhone() {
+        return this == PHONE || this == PHONE15;
+    }
+
     boolean ios() {
-        return this == PHONE || this == PAD;
+        return this == PHONE || this == PHONE15 || this == PAD;
     }
 
     /** Whether the device runs tvOS, as an Apple TV and a HomeView do. */
@@ -195,7 +228,7 @@ enum Device {
      * from the nearest to it to the furthest.
      */
     static Device[] listed() {
-        return new Device[] {PHONE, PAD, MAC, WATCH, TV, HOMEVIEW};
+        return new Device[] {PHONE, PHONE15, PAD, MAC, WATCH, TV, HOMEVIEW};
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */

@@ -97,17 +97,17 @@ final class MicLink {
     }
 
     static boolean available(Context c) {
-        if (Device.current(c) != Device.PHONE) return false;
+        if (!Device.current(c).iPhone()) return false;
         if (!enabled(c)) {
-            removePipes(c.getFilesDir());
+            removePipes(Device.phoneDevice(c).home(c));
             return false;
         }
-        return prepared(c.getFilesDir());
+        return prepared(Device.phoneDevice(c).home(c));
     }
 
     void focus(boolean focused) {
         synchronized (gate) {
-            if (!focused || !enabled(panel) || Device.current(panel) != Device.PHONE) {
+            if (!focused || !enabled(panel) || !Device.current(panel).iPhone()) {
                 Thread old = worker;
                 worker = null;
                 if (old != null) old.interrupt();
@@ -127,7 +127,7 @@ final class MicLink {
 
     private FileDescriptor pipe(String name) throws Exception {
         // 宿主侧不进入客体文件系统。保持读写端以便在音频服务重启时继续等待。
-        File file = new File(panel.getFilesDir(), name);
+        File file = new File(Device.phoneDevice(panel).home(panel), name);
         FileDescriptor fd = Os.open(file.getPath(), OsConstants.O_RDWR | OsConstants.O_CLOEXEC |
                 OsConstants.O_NOFOLLOW | OsConstants.O_NONBLOCK, 0);
         try {

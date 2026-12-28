@@ -173,7 +173,7 @@ public final class SettingsActivity extends Activity {
         }
         if (rebuildIcons != null && rebuildIcons.isChecked() != panelPrefs.getBoolean(
                 IconCache.REBUILD + Device.current(this).model, false)) render();
-        if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
+        if (resumedOnce && page == Page.HARDWARE && Device.current(this).iPhone()
                 && micEnabled != MicLink.enabled(this)) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
@@ -888,7 +888,7 @@ public final class SettingsActivity extends Activity {
         searchIndex.clear();
         Device current = Device.current(this);
         boolean ios = current.ios();
-        boolean phone = current == Device.PHONE;
+        boolean phone = current.iPhone();
         int grey = ui.textSecondary, red = ui.error;
         int indigo = grey, purple = grey, green = grey,
                 blue = grey, cyan = grey, orange = grey;
@@ -1394,8 +1394,8 @@ public final class SettingsActivity extends Activity {
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
-        if ((current == Device.PHONE && current.installed(this)) || current == Device.WATCH) g = group(null);
-        if (current == Device.PHONE && current.installed(this))
+        if ((current.iPhone() && current.installed(this)) || current == Device.WATCH) g = group(null);
+        if (current.iPhone() && current.installed(this))
             row(g, getString(R.string.safe_start), getString(R.string.safe_detail), v -> safeStart());
         if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
@@ -1417,7 +1417,7 @@ public final class SettingsActivity extends Activity {
                 FirmwareConnectionChooser.label(this, FirmwareConnectionChooser.get(this)),
                 R.string.settings_download_connections_help,
                 v -> FirmwareConnectionChooser.show(this, ui, this::render));
-        if (Device.current(this) == Device.PHONE) {
+        if (Device.current(this).iPhone()) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             String key = SileoBootstrap.ENABLED + Device.current(this).model;
             java.io.File home = Kernel.home(this);
@@ -1542,7 +1542,7 @@ public final class SettingsActivity extends Activity {
         TextView phoneZoomDetail = null;
         PhoneDisplay phoneDisplay = null;
         LinearLayout g;
-        if (Device.current(this) == Device.PHONE) {
+        if (Device.current(this).iPhone()) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
             PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
@@ -1589,7 +1589,7 @@ public final class SettingsActivity extends Activity {
         bar.bottomMargin = dp(12);
         brightnessBlock.addView(brightness, bar);
         ui.addGroupItem(g, brightnessBlock);
-        if (current == Device.PHONE) {
+        if (current.iPhone()) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             ui.switchRow(g, getString(R.string.panel_guest), getString(R.string.panel_guest_detail),
                     prefs.getBoolean(WindowBrightness.GUEST, false),
@@ -1637,7 +1637,7 @@ public final class SettingsActivity extends Activity {
                     });
             // What it takes on an iPhone: 2x (Kernel.boot) and Reduce Transparency
             // (Locales.reduceTransparency); the quality row above stays the GPU's.
-            ui.footer(cpu, Device.current(this) == Device.PHONE ? getString(R.string.settings_cpu_rendering_lighter)
+            ui.footer(cpu, Device.current(this).iPhone() ? getString(R.string.settings_cpu_rendering_lighter)
                     : Device.current(this).words(getString(R.string.display_next_boot)));
         }
         g = group(null);
@@ -1665,7 +1665,7 @@ public final class SettingsActivity extends Activity {
         title.setText(R.string.settings_cat_controls);
         Device current = Device.current(this);
         LinearLayout g = current == Device.MAC ? null : group(null);
-        if (current == Device.PHONE) {
+        if (current.iPhone()) {
             row(g, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {
                 startActivity(new android.content.Intent(this, MainActivity.class)
                         .setAction(GuestQuickActions.ACTION)
@@ -1678,7 +1678,7 @@ public final class SettingsActivity extends Activity {
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
         }
-        if (current == Device.PHONE && MainActivity.hasPip(this)) {
+        if (current.iPhone() && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(MainActivity.PIP, false);
             ui.switchRow(g, getString(R.string.settings_pip),
@@ -1688,7 +1688,7 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);  // (not inside the switch's own callback)
                     });
         }
-        if (current == Device.PHONE && android.os.Build.VERSION.SDK_INT >= 30) {
+        if (current.iPhone() && android.os.Build.VERSION.SDK_INT >= 30) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(MainActivity.NAV_BAR, false);
             ui.switchRow(g, getString(R.string.settings_nav_bar),
@@ -1714,7 +1714,7 @@ public final class SettingsActivity extends Activity {
                         });
             }
         }
-        if (current == Device.PHONE) {
+        if (current.iPhone()) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean rightHome = prefs.getBoolean(MainActivity.RIGHT_EDGE_HOME, true);
             ui.switchRow(g, getString(R.string.settings_right_edge_home),
@@ -1731,7 +1731,7 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
-        if (current == Device.PHONE) {
+        if (current.iPhone()) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             ui.switchRow(g, getString(R.string.stop_on_remove), getString(R.string.stop_on_remove_detail),
                     prefs.getBoolean(BackgroundService.STOP_ON_REMOVE, false),
@@ -1783,7 +1783,7 @@ public final class SettingsActivity extends Activity {
                 v -> { Installer.recover(this); InstallHistory.show(this); });
         row(g, getString(R.string.share_install), getString(current == Device.PAD ? R.string.share_detail_pad : R.string.share_detail),
                 v -> Installer.manageHelper(this, current));
-        if (current == Device.PHONE)
+        if (current.iPhone())
             row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
                 v -> AndroidFolder.choose(this, current));
@@ -1793,7 +1793,7 @@ public final class SettingsActivity extends Activity {
         title.setText(R.string.settings_cat_hardware);
         Device current = Device.current(this);
         LinearLayout g;
-        if (current == Device.PHONE) {
+        if (current.iPhone()) {
             g = group(null);
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             ui.switchRow(g, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),

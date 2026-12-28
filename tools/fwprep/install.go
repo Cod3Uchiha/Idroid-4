@@ -63,7 +63,9 @@ const (
 // The firmwares install knows, by device. Device.java lists the same IPSW members.
 var firmwares = map[string]firmwareSet{
 	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, appCryptexImage, appCryptexSize, deviceTree, deviceTreeSize, "", 0},
-	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39613, "", 0},
+	// iPhone 15 (iPhone15,4, D37AP, A16): iOS 27.3.1 (24C101), laid out as the phone's, with its own app cryptex.
+	"iPhone15,4": {11712160099, "141-81718-106.dmg.aea", 8589934592, "141-80855-113.dmg.aea", 2483027968, "141-82350-115.dmg", 9162870, "DeviceTree.d37ap.im4p", 54225, "", 0},
+	"Watch7,1":   {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39613, "", 0},
 	// MacBook Air (M1): macOS 27.2.1 (26B131).
 	macDevice: {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "141-12233-179.dmg", 54525952, "DeviceTree.j313ap.im4p", 43208, "", 0},
 	// iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
