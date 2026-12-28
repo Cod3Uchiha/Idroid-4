@@ -82,6 +82,25 @@ void test_parse_smaps() {
     check(vmas[2].lo == 0x7c10eb3000ULL && vmas[2].swap_kb == 512 && !vmas[2].shared && vmas[2].file_backed,
           "private file-backed shared library VMA included as file_backed");
   }
+
+  const char* extra_smaps =
+      "7e00000000-7e00020000 rw-p 00000000 00:01 100 /memfd:private-sparse (deleted)\n"
+      "Size:              128 kB\n"
+      "Rss:                64 kB\n"
+      "Swap:               64 kB\n"
+      "7f00010000-7f00011000 r-xp 00000000 00:00 0 [uprobes]\n"
+      "Size:                4 kB\n"
+      "Rss:                 4 kB\n"
+      "Swap:               64 kB\n";
+  const auto extra = idroid::swap_warm::parse_smaps(extra_smaps, 64);
+  check(extra.size() == 1, "parse_smaps excludes exact [uprobes] and keeps private /memfd: for pagemap");
+  if (extra.size() == 1) {
+    check(extra[0].memfd && !extra[0].shared && !extra[0].file_backed,
+          "private /memfd: VMA is tagged memfd=true");
+    idroid::swap_warm::Config cfg{};
+    check(!idroid::swap_warm::fallback_eligible(extra[0], cfg),
+          "private /memfd: VMA is rejected by fallback_eligible");
+  }
 }
 
 void test_collect_swap_runs() {
@@ -489,6 +508,7 @@ void test_cache_warm_and_visibility() {
     std::condition_variable cv;
     MemWarm::Clock::time_point now = MemWarm::Clock::now();
     bool block_swap_until_cancel = false;
+    bool pause_swap = false;
     bool in_swap = false;
     int swap_calls = 0;
     int surface_calls = 0;
@@ -519,12 +539,13 @@ void test_cache_warm_and_visibility() {
     idroid::swap_warm::Stats s{};
     bool should_block = false;
     {
-      std::lock_guard<std::mutex> hold(h->mu);
+      std::unique_lock<std::mutex> hold(h->mu);
       ++h->swap_calls;
       should_block = h->block_swap_until_cancel;
       h->in_swap = true;
+      h->cv.notify_all();
+      h->cv.wait_for(hold, std::chrono::seconds(2), [&] { return !h->pause_swap; });
     }
-    h->cv.notify_all();
     if (should_block) {
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
       while (!c->load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < deadline) {
@@ -635,7 +656,29 @@ void test_cache_warm_and_visibility() {
     check(harness.wait_done(4), "post-cooldown resume pass completed");
     check(harness.swap_calls == 3 && harness.surface_calls == 2 && harness.cache_calls == 3,
           "post-cooldown resume ran full swap + surface + cache pass");
+
+    // Hide and show again while the first pass is still inside a swap operation.
+    {
+      std::lock_guard<std::mutex> hold(harness.mu);
+      harness.pause_swap = true;
+      harness.now = t0 + std::chrono::seconds(40);
+    }
+    warm.on_visibility(false, t0 + std::chrono::seconds(36));
+    check(warm.on_visibility(true, t0 + std::chrono::seconds(40)), "schedule slow resume");
+    check(harness.wait_in_swap(), "slow resume entered swap");
+    warm.on_visibility(false, t0 + std::chrono::seconds(41));
+    check(warm.on_visibility(true, t0 + std::chrono::seconds(45)), "queue replacement resume");
+    {
+      std::lock_guard<std::mutex> hold(harness.mu);
+      harness.now = t0 + std::chrono::seconds(45);
+      harness.pause_swap = false;
+    }
+    harness.cv.notify_all();
+    check(harness.wait_done(6), "both passes finished");
     warm.stop();
+    check(harness.swap_calls == 5 && harness.surface_calls == 3 && harness.cache_calls == 4 &&
+              !harness.last_cancelled,
+          "only the replacement pass warms surfaces and cache");
   }
 
   // Live self smoke test against real /proc/self/smaps & /proc/self/pagemap.
