@@ -25,6 +25,22 @@ namespace idroid::trap {
 
 namespace d = idroid::darwin;
 
+// The guest's name for the call that failed. The F_OFD_ commands are their own commands, not the
+// POSIX ones under another name, and a timed wait is a command of its own too.
+const char* lock_call_name(int cmd) {
+  switch (cmd) {
+    case 7: return "F_GETLK";
+    case 8: return "F_SETLK";
+    case 9: return "F_SETLKW";
+    case 10: return "F_SETLKWTIMEOUT";
+    case 90: return "F_OFD_SETLK";
+    case 91: return "F_OFD_SETLKW";
+    case 92: return "F_OFD_GETLK";
+    case 93: return "F_OFD_SETLKWTIMEOUT";
+    default: return "fcntl";
+  }
+}
+
 const char* errno_name(int error) {
   switch (error) {
     case d::EAGAIN_: return "EAGAIN";
@@ -87,16 +103,23 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
     for (;;) {
       if (fcntl(fd, lcmd, &lf) == 0) return Sys::ok();
       if (errno != EAGAIN && errno != EACCES) {
-        const int error = errno;
-        log_lock_failure(fd, cmd == 10 ? "F_SETLKWTIMEOUT" : "F_OFD_SETLKWTIMEOUT", lf.l_type, error);
-        return Sys::fail(d::err(error));
+        // The name and the guest's error are one value: the Darwin errno, which is what
+        // errno_name() reads. A raw Linux EAGAIN is 11, and Darwin calls 11 EDEADLK.
+        const int error = d::err(errno);
+        log_lock_failure(fd, lock_call_name(cmd), lf.l_type, error);
+        return Sys::fail(error);
       }
       timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
       const int64_t ns = now.tv_sec * 1000000000LL + now.tv_nsec;
       if (start_ns < 0) start_ns = ns;
       const auto left = timeout_ns - (ns - start_ns);
-      if (left <= 0) return Sys::fail(d::ETIMEDOUT_);
+      if (left <= 0) {
+        // A timeout is the guest's ETIMEDOUT, and the line says so: the guest's own assertion
+        // carries no value to read.
+        log_lock_failure(fd, lock_call_name(cmd), lf.l_type, d::ETIMEDOUT_);
+        return Sys::fail(d::ETIMEDOUT_);
+      }
       constexpr long kPollNs = 5000000;
       const timespec delay{0, left < kPollNs ? static_cast<long>(left) : kPollNs};
       int nr;
@@ -122,10 +145,9 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
                       SYS_fcntl, fd, lcmd, reinterpret_cast<long>(&lf)))
                 : fcntl(fd, lcmd, &lf);
     if (r != 0) {
-      const int error = errno;
-      log_lock_failure(fd, lcmd == F_GETLK64 ? "F_GETLK" : blocking ? "F_SETLKW" : "F_SETLK", lf.l_type,
-                       error);
-      return Sys::fail(d::err(error));
+      const int error = d::err(errno);
+      log_lock_failure(fd, lock_call_name(cmd), lf.l_type, error);
+      return Sys::fail(error);
     }
   }
   if (cmd == 7 || cmd == 92) {
