@@ -25,6 +25,7 @@
 #include <ctime>
 #include <vector>
 
+#include "../../kernel/calendar.h"
 #include "../../kernel/commpage.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/memobj.h"
@@ -2717,6 +2718,17 @@ static void calendar_notifications() {
   check(id_of(a) == 951, "calendar: heard among dead ports");
   ipc::port_destroy(ipc::current_task(), a);
   ipc::port_destroy(ipc::current_task(), b);
+  // Clocks 1 us a read, and a pause of 300 ms before the read `late`, of a clock nobody set.
+  auto boot_time = [](int late) {
+    int64_t up = 0;
+    int reads = 0;
+    return calendar::boot_time([&](clockid_t clock) {
+      up += reads++ == late ? 300'000'000 : 1000;
+      return clock == CLOCK_BOOTTIME ? up : 1'000'000'000'000 + up;
+    });
+  };
+  check(boot_time(-1) == 1'000'000'000'000 && boot_time(1) == boot_time(-1) && boot_time(2) == boot_time(-1),
+        "calendar: a pause between the reads is no step");
 }
 
 int main(int argc, char** argv) {

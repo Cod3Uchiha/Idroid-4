@@ -401,13 +401,13 @@ int main(int argc, char** argv) {
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
-  calendar::watch();
   proc::init_first(first_pid);
   sysv_sem::init();
   sysv_shm::init();
   proc::load_tweak_daemons();
   fileport::init();
   fsevents::init();
+  calendar::watch();  // after fileport::init, whose descriptors have fixed places
   if (darwin::g_macos_ssv) tcp_endpoints::init();
   memobj::init();
   kcdata::init();
