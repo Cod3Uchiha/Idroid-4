@@ -420,6 +420,11 @@ public class MainActivity extends Activity {
             finish();
             return;
         }
+        // A desktop monitor's window of another shape than the device's: opened again shaped.
+        openedSize = savedInstanceState != null ? savedInstanceState.getParcelable("desktop_opened_size")
+                : DesktopWindow.openedSize(this);
+        // Not the watch's window: a task of its own in :watch, opened again as nothing else.
+        if (!(this instanceof WatchActivity) && DesktopWindow.reshape(this, Device.current(this), savedInstanceState)) return;
         displayManager = getSystemService(DisplayManager.class);
         powerManager = getSystemService(android.os.PowerManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
@@ -466,6 +471,9 @@ public class MainActivity extends Activity {
         maxVolume = Math.max(1, audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
         sentVolume = getSharedPreferences("volume", MODE_PRIVATE).getFloat("sent", -1);
         Device device = Device.current(this);
+        // The system this window is (DesktopWindow.left): never the watch's window, which
+        // DesktopWindow neither shapes nor opens again.
+        windowDevice = this instanceof WatchActivity ? null : device;
         tv = device == Device.TV;
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
@@ -1305,6 +1313,13 @@ public class MainActivity extends Activity {
                 || (macControls != null && (macControls.isBarOpen() || macControls.isBlackedOut()));
         performance.sync(hidden);
     }
+
+    @Override
+    public void onMultiWindowModeChanged(boolean multi, Configuration config) {
+        super.onMultiWindowModeChanged(multi, config);
+        if (panel != null) panel.windowModeChanged();
+    }
+
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
@@ -1344,6 +1359,7 @@ public class MainActivity extends Activity {
         if (link != null) link.refreshDisplayRotation();
         if (motionLink != null) motionLink.refreshDisplay(this);
         syncGuestDisplay();
+        if (panel != null) panel.windowModeChanged();
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
             if (panel != null) panel.onDensityChanged();
@@ -1457,6 +1473,7 @@ public class MainActivity extends Activity {
         super.onSaveInstanceState(out);
         out.putBoolean("pin_attempted", pinAttemptedThisVisit);
         out.putBoolean("pending_quick_actions", pendingQuickActions || recreatePendingQuickActions);
+        if (openedSize != null) out.putParcelable("desktop_opened_size", openedSize);
     }
 
     @Override
@@ -1879,12 +1896,24 @@ public class MainActivity extends Activity {
         panel.setLink(link);
     }
 
+    /**
+     * The system this activity shows, as chosen when it was created: a switch chooses the next
+     * before this window stops, whose size is still this one's.
+     */
+    private Device windowDevice;
+    /**
+     * The size this window opened at, as the system gave it (DesktopWindow.left compares); its
+     * own, not shared.
+     */
+    private android.graphics.Point openedSize;
+
     @Override
     protected void onStop() {
         Kernel.DisplayFailure failure = displayedFailure;
         if (failure != null && Kernel.onEnd == end)
             failure.leave(isChangingConfigurations() || recreatingAfterRestart);
         if (timerWake != null) { timerWake.stop(); timerWake = null; }
+        if (windowDevice != null) DesktopWindow.left(this, windowDevice, openedSize);
         started = false;
         lockEntryPending = true;  // coming back from here is an entry
         if (panel != null) {
