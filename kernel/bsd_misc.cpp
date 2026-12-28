@@ -25,6 +25,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "persona.h"
 #include "mig.h"
 #include "proc.h"
 #include "shm.h"
@@ -187,7 +188,7 @@ PersonaTable* personas() {
       // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
       persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501,
                    "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
-      persona_fill(g_personas->info[1], 1001, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
+      persona_fill(g_personas->info[1], kPresetProxyPersona, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->n = 2;
       g_personas->next_id = 2;
       // A watch's launchd spawns nothing into a persona, and its daemons still ask for the
@@ -230,12 +231,14 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
 Sys fileport_makefd(uint32_t name) {
   uint64_t key;
   if (ipc::kobject_of(name, &key) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
-  int fd = fileport::copy(key);
+  bool duplicated = false;
+  int fd = fileport::copy(key, &duplicated);
   if (fd < 0) {
     int error = errno;
     ILOG(kMissing, "fileport_makefd: %s", strerror(error));
     return Sys::fail(d::err(error));
   }
+  if (!duplicated) net_fd_received(fd);
   fsevents::fd_received(fd);
   return Sys::ok(static_cast<uint64_t>(fd));
 }
@@ -386,6 +389,15 @@ Sys persona_call(Ctx& c, const uint64_t* a) {
 
 }  // namespace
 
+uint32_t received_persona(uint32_t sent) {
+  const uint32_t own = proc::self_persona();
+  if (own == sent) return sent;
+  PersonaTable* t = personas();
+  if (!t) return sent;
+  shm::Hold h(t->lock);
+  return persona_for_receiver(t->info, t->n, own, sent);
+}
+
 int32_t audit_auid_of(int32_t asid) {
   auto* t = audit_table();
   shm::Hold h(t->lock);
@@ -441,18 +453,9 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_memorystatus_control: {
       // (command, pid, flags, buffer, buffersize)
-      uint32_t cmd = static_cast<uint32_t>(a[0]);
-      switch (cmd) {
-        case 1:   // GET_PRIORITY_LIST: no entries
-        case 3:   // GET_SNAPSHOT
-          *out = Sys::ok(0);
-          return true;
-        case 2:   // SET_PRIORITY_PROPERTIES
-        default:
-          ILOG(kTrap, "  memorystatus_control cmd %u pid %d", cmd, static_cast<int>(a[1]));
-          *out = Sys::ok(0);
-          return true;
-      }
+      *out = proc::memorystatus_control(static_cast<uint32_t>(a[0]), static_cast<int32_t>(a[1]),
+                                        static_cast<uint32_t>(a[2]), a[3], a[4]);
+      return true;
     }
     case B_memorystatus_get_level:
       if (a[0]) {
