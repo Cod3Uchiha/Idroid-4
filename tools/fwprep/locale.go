@@ -101,12 +101,27 @@ func applyLocale(root string, want localeSettings) error {
 	}
 	next := last // Omitted settings keep their stamps and any choices made in iOS.
 	v := filepath.Join(root, "private/var")
+	prefs := filepath.Join(v, "mobile/Library/Preferences")
+	globalPath := filepath.Join(prefs, ".GlobalPreferences.plist")
 	global := map[string]any{}
 	localeMigrated := false
 	if want.Locale != "" && want.Locale != last.Locale {
 		if canonicalLocale(want.Locale) != canonicalLocale(last.Locale) {
 			global["AppleLocale"] = want.Locale
 		} else {
+			if want.Locale == canonicalLocale(want.Locale) {
+				if raw, err := os.ReadFile(globalPath); err == nil {
+					doc := map[string]any{}
+					if _, err := plist.Unmarshal(raw, &doc); err != nil {
+						return err
+					}
+					if cur, ok := doc["AppleLocale"].(string); ok && cur == last.Locale {
+						global["AppleLocale"] = want.Locale
+					}
+				} else if !os.IsNotExist(err) {
+					return err
+				}
+			}
 			localeMigrated = true
 		}
 		next.Locale = want.Locale
@@ -124,8 +139,6 @@ func applyLocale(root string, want localeSettings) error {
 		global["AppleICUForce12HourTime"] = want.Hour24 == "no"
 		next.Hour24 = want.Hour24
 	}
-	prefs := filepath.Join(v, "mobile/Library/Preferences")
-	globalPath := filepath.Join(prefs, ".GlobalPreferences.plist")
 	keyboardsChanged := len(want.Keyboards) > 0 && strings.Join(want.Keyboards, ",") != strings.Join(last.Keyboards, ",")
 	if keyboardsChanged {
 		next.Keyboards = want.Keyboards
