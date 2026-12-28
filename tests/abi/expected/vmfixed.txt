@@ -1,0 +1,5 @@
+low fixed: kr=1 unchanged=1
+low hint: mapped=1 at or above 4 GiB=1
+occupied fixed: kr=3
+free fixed: kr=0 exact=1
+end: reached

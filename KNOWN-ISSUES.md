@@ -3,6 +3,18 @@
 Read this before reporting. Please don't open a new issue for what is listed here; if you have
 something new about one, add it with your logs to the issue named.
 
+## Wine cannot map its shared page on macOS
+
+Wine can stop before server startup with status `0xc0000017` when it needs a
+fixed mapping at `0x7ffe0000` ([#5390](https://github.com/tiann/iDroid/issues/5390)).
+iDroid reserves guest addresses starting at 4 GiB. Reducing the executable's
+`__PAGEZERO` does not change that limit. A non-fixed hint may succeed at
+another address, which does not satisfy Wine's fixed request.
+
+The [mapping test](tests/abi/vmfixed.c) also gets `KERN_INVALID_ADDRESS` for
+this request on native Apple silicon macOS with the standard executable layout.
+There is no iDroid setting to enable that address.
+
 ## Bluetooth stays off in macOS
 
 iDroid does not start its Bluetooth bridge for macOS. Granting Nearby devices access on
