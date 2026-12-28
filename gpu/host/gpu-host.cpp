@@ -937,7 +937,7 @@ class Host {
                 }
                 ++surface_deferred_;
               } else {
-                pre_reg_write_locks_.erase(static_cast<uint32_t>(rq.in[i]));
+                cpu_written_surfaces_.erase(static_cast<uint32_t>(rq.in[i]));
                 rp.out[0] |= uint64_t{1} << i;
               }
             }
@@ -3721,6 +3721,14 @@ class Host {
     }
   }
 
+  // Records that a CPU writer has targeted `surface`, preventing any delayed or replacement
+  // surface_block() registration (with a stale kSurfaceBlockDefer bit) from deferring its pages
+  // until kSurfacePoll / surface_gone retires the IOSurface. Caller holds surface_lock_.
+  void note_cpu_written_locked(uint32_t surface) {
+    if (cpu_written_surfaces_.size() < 8192) cpu_written_surfaces_.insert(surface);
+    else cpu_written_overflow_ = true;
+  }
+
   // True when [ram_offset, ram_offset + length) in the surface RAM memfd has no allocated pages
   // (100% sparse zero hole, guaranteed never written by any CPU process).
   bool surface_range_is_hole(uint64_t ram_offset, uint64_t length) const {
@@ -3839,10 +3847,11 @@ class Host {
     store32(region_ + offset + kSurfaceClientsAt, 1);
     RgfxPageRun run = {kSurfaceRamBase + ram_offset, length};
     memcpy(const_cast<uint8_t*>(region_) + offset + kSurfaceRunsFrom, &run, sizeof run);
-    // Keep surface in pre_reg_write_locks_ until kSurfacePoll/surface_gone retires it so a
-    // second in-flight registration after an aborted first one still sees the pre-reg write.
-    const bool had_pre_write = pre_reg_write_locks_.count(surface) > 0 || pre_reg_write_overflow_;
-    const bool allow_defer = (in[5] & gpulink::kSurfaceBlockDefer) != 0 && !had_pre_write;
+    // Keep surface in cpu_written_surfaces_ until kSurfacePoll/surface_gone retires it so a
+    // delayed or replacement registration (after eviction or an aborted registration) still sees
+    // any earlier CPU write lock.
+    const bool had_cpu_write = cpu_written_surfaces_.count(surface) > 0 || cpu_written_overflow_;
+    const bool allow_defer = (in[5] & gpulink::kSurfaceBlockDefer) != 0 && !had_cpu_write;
     const bool try_defer =
         surfaces_deferred_ && allow_defer && surface_range_is_hole(ram_offset, length);
     hold.unlock();
@@ -4410,6 +4419,7 @@ class Host {
     uint32_t context = 0;
     {
       std::lock_guard<std::mutex> hold(surface_lock_);
+      note_cpu_written_locked(surface);
       auto it = surfaces_.find(surface);
       if (it == surfaces_.end()) return kIOReturnSuccess;
       SurfaceBlock& b = it->second;
@@ -4454,19 +4464,15 @@ class Host {
   // surface's CPU generation, which has the device read the pages again at their next use.
   int32_t surface_lock(int fd, uint32_t surface, bool read_only) {
     std::unique_lock<std::mutex> hold(surface_lock_);
+    // Record every CPU write lock before checking whether a block exists (or waiting on one):
+    // a write lock on an existing clean block can outlive block eviction, and a delayed
+    // replacement registration with a stale kSurfaceBlockDefer bit must not defer its pages.
+    if (!read_only) note_cpu_written_locked(surface);
     constexpr auto kSurfacePeerCheck = std::chrono::milliseconds(200);
     auto next_check = std::chrono::steady_clock::now() + kSurfacePeerCheck;
     for (;;) {
       auto it = surfaces_.find(surface);
-      if (it == surfaces_.end()) {
-        // A write lock racing between ikernel setting kStOnGpu and surface_block inserting the
-        // SurfaceBlock must prevent the upcoming registration from deferring its pages.
-        if (!read_only) {
-          if (pre_reg_write_locks_.size() < 4096) pre_reg_write_locks_.insert(surface);
-          else pre_reg_write_overflow_ = true;
-        }
-        return kIOReturnSuccess;  // no block: the pages are the surface
-      }
+      if (it == surfaces_.end()) return kIOReturnSuccess;  // no block: the pages are the surface
       SurfaceBlock& b = it->second;
       if (!b.making && !b.releasing && !b.syncing) break;  // (one lock at a time makes the pages current)
       surface_changed_.wait_until(hold, next_check);
@@ -4612,7 +4618,7 @@ class Host {
         if (is_gone) return kIOReturnAborted;
       }
     }
-    pre_reg_write_locks_.erase(surface);
+    cpu_written_surfaces_.erase(surface);
     return kIOReturnSuccess;
   }
 
@@ -5441,10 +5447,12 @@ class Host {
   // Selector 8 only knows the offset. Map nodes stay put from successful creation
   // through any refused releases, until the device accepts the release.
   std::unordered_map<uint64_t, SurfaceBlock*> surfaces_by_offset_;
-  // Surface IDs that saw a CPU write lock while absent from surfaces_ (racing between ikernel
-  // setting kStOnGpu and surface_block inserting the block). Cleared on register/poll/gone.
-  std::unordered_set<uint32_t> pre_reg_write_locks_;
-  bool pre_reg_write_overflow_ = false;
+  // Surface IDs that have received any CPU write lock / publish notification (whether before
+  // registration, while making, or on an earlier block that may later be evicted). Retained until
+  // kSurfacePoll / surface_gone confirms the IOSurface is retired so delayed/replacement blocks
+  // never defer pages for a surface a CPU writer has targeted.
+  std::unordered_set<uint32_t> cpu_written_surfaces_;
+  bool cpu_written_overflow_ = false;
   SurfaceWrites surface_writes_;
   static constexpr size_t kMaxIdlePresentedBlocks = 6;
   static constexpr uint64_t kMaxIdlePresentedBytes = 80ull << 20;

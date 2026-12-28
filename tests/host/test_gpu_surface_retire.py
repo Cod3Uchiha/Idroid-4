@@ -95,8 +95,8 @@ struct Host {
   std::mutex surface_lock_, lock_;
   std::condition_variable surface_changed_;
   std::map<uint32_t, SurfaceBlock> surfaces_;
-  std::unordered_set<uint32_t> pre_reg_write_locks_;
-  bool pre_reg_write_overflow_ = false;
+  std::unordered_set<uint32_t> cpu_written_surfaces_;
+  bool cpu_written_overflow_ = false;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
   QueueWaiters queue_waiters_;
   SurfaceWrites surface_writes_;
@@ -234,10 +234,11 @@ int main() {
 
   // --- Deferred surface lock / attach coherence regressions ---
   // 1. Pre-registration CPU write lock records surface id; read-only lock does not.
-  assert(h.surface_lock(-1, 88, true) == kIOReturnSuccess && !h.pre_reg_write_locks_.count(88));
-  assert(h.surface_lock(-1, 88, false) == kIOReturnSuccess && h.pre_reg_write_locks_.count(88) == 1);
+  assert(h.surface_lock(-1, 88, true) == kIOReturnSuccess && !h.cpu_written_surfaces_.count(88));
+  assert(h.surface_lock(-1, 88, false) == kIOReturnSuccess && h.cpu_written_surfaces_.count(88) == 1);
 
-  // 2. Unwritten deferred surface: read-only lock skips ATTACH; write lock attaches and bumps gen.
+  // 2. Unwritten deferred surface: read-only lock skips ATTACH and does not mark CPU-written;
+  //    write lock records CPU-written on the existing block, attaches, and bumps gen.
   {
     SurfaceBlock& d = h.surfaces_[90];
     d.serial = 90;
@@ -246,9 +247,9 @@ int main() {
     d.written = false;
     h.posted_types_.clear();
     assert(h.surface_lock(-1, 90, true) == kIOReturnSuccess);
-    assert(d.deferred && h.posted_types_.empty());
+    assert(d.deferred && h.posted_types_.empty() && !h.cpu_written_surfaces_.count(90));
     assert(h.surface_lock(-1, 90, false) == kIOReturnSuccess);
-    assert(!d.deferred && d.cpu_gen == 1 && load64(h.region_) == 1);
+    assert(!d.deferred && d.cpu_gen == 1 && load64(h.region_) == 1 && h.cpu_written_surfaces_.count(90) == 1);
     assert(h.posted_types_.size() == 1 && h.posted_types_[0] == RGFX_CMD_SURFACE_PAGES);
   }
 
@@ -310,6 +311,7 @@ class SurfaceRetire(unittest.TestCase):
         helpers = ''.join(block(s) for s in ('  bool still_runs(', '  bool finished_alone(',
                                             '  uint64_t completed_through(', '  const Queue* queue_of(',
                                             '  static bool finished(', '  uint64_t note_completed(',
+                                            '  void note_cpu_written_locked(',
                                             '  std::pair<int32_t, uint32_t> attach_surface_pages('))
         code = (PREAMBLE + '  static constexpr size_t kAheadMost = 1024;\n' + helpers
                 + block('  int32_t surface_lock(int fd,')
