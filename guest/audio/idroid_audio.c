@@ -32,6 +32,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <os/log.h>
 #include <poll.h>
 #include <pthread.h>
@@ -179,6 +180,21 @@ static bool headphones_object(AudioObjectID object) {
 #define kHeadphonesMinDB (-64.0f)
 static _Atomic float gHeadphonesDB = kHeadphonesMinDB;
 static atomic_bool gHeadphonesRunning;  // iOS plays to them
+// iOS lowers a device to here, and what is below that in the samples. The driver takes the
+// second part back with a gain, so that all of the volume is the Android device's. Android gets
+// a higher level only when nothing with more gain than that allows is left to play.
+#define kHeadphonesFloorDB (-30.0f)
+#define kHeadphonesDrainSeconds 0.5  // the app's buffer and that of Bluetooth
+static _Atomic float gHeadphonesGain = 1;
+static _Atomic UInt64 gHeadphonesLowered;  // when the gain last fell
+
+static bool time_passed(UInt64 since, double seconds) {
+  return !since || mach_absolute_time() - since > (UInt64)(seconds * kSampleRate * gHostTicksPerFrame);
+}
+
+static void headphones_set_gain(float gain) {
+  if (atomic_exchange(&gHeadphonesGain, gain) > gain) atomic_store(&gHeadphonesLowered, mach_absolute_time());
+}
 static float headphones_scalar(float db) { return 1 - db / kHeadphonesMinDB; }
 static float headphones_db(float scalar) { return (1 - scalar) * kHeadphonesMinDB; }
 
@@ -353,26 +369,29 @@ static void haptic_retry(void) {
 // comes from the app, and goes to it as iOS sets the level.
 #define kHeadphonesMagic 0x50484449  // 'IDHP'
 
-static void headphones_report(void) {
+static _Atomic float gHeadphonesTold;  // the level the app has
+
+static void headphones_report(float db) {
+  atomic_store(&gHeadphonesTold, db);
   if (gVolumeDev < 0) return;
   uint8_t r[8];
   uint32_t magic = kHeadphonesMagic;
-  float db = atomic_load(&gHeadphonesDB);
   memcpy(r, &magic, sizeof magic);
   memcpy(r + 4, &db, sizeof db);
   write(gVolumeDev, r, sizeof r);
 }
 
-// The volume at which iOS plays `db` through headphones. Measured: iOS lowers the device to
-// -30 dB, and what is below that the samples themselves, down to -76 dB.
-static float headphones_volume(float db) {
-  static const float kLevels[][2] = {{0, -76}, {0.5f, -30.4f}, {1, 0}};
-  if (db <= kLevels[0][1]) return 0;
+// iOS's volume for headphones and the decibels it plays them at. Measured. Headphones.java has
+// the same.
+static const float kLevels[3][2] = {{0, -76}, {0.5f, -30.4f}, {1, 0}};
+static float headphones_curve(float x, int from) {
+  const int to = !from;
+  if (x <= kLevels[0][from]) return kLevels[0][to];
   for (int i = 1; i < 3; ++i)
-    if (db < kLevels[i][1])
-      return kLevels[i - 1][0] + (kLevels[i][0] - kLevels[i - 1][0]) * (db - kLevels[i - 1][1]) /
-                                     (kLevels[i][1] - kLevels[i - 1][1]);
-  return 1;
+    if (x < kLevels[i][from])
+      return kLevels[i - 1][to] + (kLevels[i][to] - kLevels[i - 1][to]) * (x - kLevels[i - 1][from]) /
+                                      (kLevels[i][from] - kLevels[i - 1][from]);
+  return kLevels[2][to];
 }
 
 // The volume goes to the output iOS has at the moment, so not before that is the headphones.
@@ -396,29 +415,51 @@ static void headphones_set(bool on) {
 // volume_reader's own: the level the app gave, until iOS has it.
 static float gHeadphonesLevel;
 static int gHeadphonesWait;  // tries left, 0 for no level to give
-static bool gHeadphonesAnswer;
+static UInt64 gHeadphonesGiven;  // when iOS got it, 0 for not yet
 
 static void headphones_message(float db) {
   if (db > 0) {
     gHeadphonesWait = 0;
-    gHeadphonesAnswer = false;
+    gHeadphonesGiven = 0;
+    headphones_set_gain(1);
     headphones_set(false);
     return;
   }
+  // Android is louder already, iOS only soon: too quiet until then, not too loud.
+  if (db > atomic_load(&gHeadphonesTold)) headphones_set_gain(1);
   gHeadphonesLevel = db;
+  atomic_store(&gHeadphonesTold, db);
   gHeadphonesWait = 10;
   headphones_set(true);
 }
 
 static void headphones_level(void) {
-  // iOS says nothing if only the samples get quieter. The app has the device's own level then
-  // from here. Without a sound from iOS the level is Android's alone.
-  if (gHeadphonesAnswer && atomic_load(&gHeadphonesRunning)) headphones_report();
-  gHeadphonesAnswer = false;
   if (!gHeadphonesWait || !--gHeadphonesWait || !headphones_active()) return;
   gHeadphonesWait = 0;
-  gHeadphonesAnswer = true;
-  system_volume_set(headphones_volume(gHeadphonesLevel));
+  gHeadphonesGiven = mach_absolute_time();
+  system_volume_set(headphones_curve(gHeadphonesLevel, 1));
+}
+
+// iOS says nothing if only the samples get quieter, so that is looked for here. The gain is what
+// iOS took off as of the last look. True if the next one is to be soon.
+static bool headphones_follow(void) {
+  if (!gHeadphonesGiven || gHeadphonesWait || !time_passed(gHeadphonesGiven, 0.5)) return false;
+  float volume = -1;
+  if (!headphones_active() ||
+      !((BOOL(*)(id, SEL, float*, id))objc_msgSend)(gAVController, sel_registerName("getVolume:forCategory:"),
+                                                    &volume, (id)CFSTR("Audio/Video")) ||
+      !(volume >= 0)) {
+    headphones_set_gain(1);
+    return false;
+  }
+  const float device = atomic_load(&gHeadphonesDB), all = headphones_curve(volume, 0);
+  const bool low = all < kHeadphonesFloorDB;
+  if (low && device > kHeadphonesFloorDB) return false;  // the volume of a call or a ringtone
+  headphones_set_gain(low ? powf(10, (kHeadphonesFloorDB - all) / 20) : 1);
+  const float db = low ? all : device, change = db - atomic_load(&gHeadphonesTold);
+  if (fabsf(change) < 0.3f) return low && atomic_load(&gHeadphonesRunning);
+  if (change < 0 || time_passed(atomic_load(&gHeadphonesLowered), kHeadphonesDrainSeconds)) headphones_report(db);
+  return true;
 }
 
 // Half a second's pace: the HUD and the players change it, no notification comes to a HAL
@@ -428,9 +469,10 @@ static void* volume_reader(void* arg) {
   while (true) {
     haptic_retry();
     headphones_level();
+    const bool follow = headphones_follow();
     if (gVolumeDev >= 0) {
       struct pollfd p = {gVolumeDev, POLLIN, 0};
-      int ready = poll(&p, 1, 500);  // half a second's pace for the preference too
+      int ready = poll(&p, 1, follow ? 100 : 500);  // half a second's pace for the preference too
       if (ready < 0) {
         if (errno == EINTR) continue;
         break;
@@ -1002,7 +1044,12 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       if (!(db > kHeadphonesMinDB)) db = kHeadphonesMinDB;
       if (db > 0) db = 0;
       atomic_store(&gHeadphonesDB, db);
-      headphones_report();
+      if (db > kHeadphonesFloorDB) {  // or headphones_follow has the rest of it
+        headphones_set_gain(1);
+        if (db < atomic_load(&gHeadphonesTold) ||
+            time_passed(atomic_load(&gHeadphonesLowered), kHeadphonesDrainSeconds))
+          headphones_report(db);
+      }
       static const AudioObjectPropertyAddress changed[2] = {
           {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
           {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
@@ -1223,6 +1270,34 @@ static int16_t clamp_s16(int32_t v) {
 }
 #endif
 
+#if !IDROID_AUDIO_MAC
+// To the gain at once if it falls, and 6 dB in 0.1 s if it rises: Android is to be down first.
+static void headphones_gain(void* buffer, UInt32 frames) {
+  static float gain = 1;  // the IO thread's
+  const float target = atomic_load(&gHeadphonesGain);
+  if (gain == 1 && target == 1) return;
+  if (target < gain) gain = target;
+  const float rise = 1 + 0.693f * 10 * frames / kSampleRate;
+  const float end = fminf(target, gain * rise);
+  const float step = (end - gain) / frames;
+  const bool floats = headphones_format()->mBitsPerChannel == 32;
+  for (UInt32 i = 0; i < frames; ++i) {
+    gain += step;
+    for (UInt32 c = 0; c < kChannels; ++c) {
+      const UInt32 k = i * kChannels + c;
+      if (floats) {
+        float* x = (float*)buffer + k;
+        *x = fmaxf(-1, fminf(1, *x * gain));
+      } else {
+        int16_t* x = (int16_t*)buffer + k;
+        *x = clamp_s16((int32_t)(*x * gain));
+      }
+    }
+  }
+  gain = end;
+}
+#endif
+
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, AudioObjectID stream,
                               UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo* cycle,
                               void* mainBuffer, void* secondaryBuffer) {
@@ -1251,8 +1326,10 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
 #endif
 #if !IDROID_AUDIO_MAC
   if (stream == kObjHeadphonesStream) {
-    if (gSpeaker >= 0 && mainBuffer && frames)
+    if (gSpeaker >= 0 && mainBuffer && frames) {
+      headphones_gain(mainBuffer, frames);
       write(gSpeaker, mainBuffer, (size_t)frames * headphones_format()->mBytesPerFrame);
+    }
     return kAudioHardwareNoError;
   }
 #endif

@@ -80,7 +80,14 @@ final class Headphones {
             audio.setStreamVolume(AudioManager.STREAM_MUSIC, low, 0);
     }
 
+    // Bluetooth headphones get Android's volume as it is and have a loudness of their own for
+    // it, as they do with an iPhone. The volume is the same number on both sides then: the
+    // decibels are those of iOS (idroid_audio.c), not Android's.
     private static float decibels(AudioManager audio, int step) {
+        if (bluetooth(device.getType())) {
+            float volume = step / (float) Math.max(1, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+            return volume < 0.5f ? -76 + 91.2f * volume : -30.4f + 60.8f * (volume - 0.5f);
+        }
         if (Build.VERSION.SDK_INT >= 28) {
             float db = audio.getStreamVolumeDb(AudioManager.STREAM_MUSIC, step, device.getType());
             return db < -200 ? -200 : Math.min(db, 0);  // no sound at all is minus infinity
@@ -114,6 +121,11 @@ final class Headphones {
 
     private static AudioDeviceInfo[] outputs(Context context) {
         return context.getSystemService(AudioManager.class).getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+    }
+
+    private static boolean bluetooth(int type) {
+        return type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                || type == AudioDeviceInfo.TYPE_HEARING_AID;
     }
 
     static boolean headphones(int type) {

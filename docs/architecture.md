@@ -428,7 +428,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   output device. iOS takes a USB device with a headphone terminal as headphones, plays there
   without the tuning for its speaker, keeps a volume for them and pauses when they go. Their
   level goes both ways in decibels, and Android applies it. iOS sets a device no lower than
-  -30 dB and lowers the samples below that. A headset that iOS has a Bluetooth link to
+  -30 dB and lowers the samples below that, which the driver takes back. Bluetooth headphones
+  have a loudness of their own for each volume, so both sides show the same one. A headset that iOS has a Bluetooth link to
   itself is not among them. Its speaker's sound then goes to the Android device's speaker.
 - **Haptics (`HapticLink.java`).** iOS synthesizes its haptics as a waveform and plays it on an
   audio device with the UID `Actuator`, which the speaker's driver has too (`guest/audio`). The

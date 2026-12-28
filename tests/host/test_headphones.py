@@ -114,6 +114,20 @@ SOURCES = {
                 Headphones.update(app, link);
                 sent("Bluetooth", 0f);
                 check(Headphones.output(app) == null, "Android plays to them");
+                // The same share of the volume on both sides, whatever Android takes a step for.
+                float[] share = {-76, -76 + 91.2f * 3 / 15, -30.4f + 60.8f * (9 / 15f - 0.5f), 0};
+                int[] steps = {0, 3, 9, 15};
+                for (int i = 0; i < 4; ++i) {
+                    Headphones.level(app, share[i]);
+                    check(app.audio.step == steps[i], "iOS's volume over Bluetooth: " + app.audio.step);
+                }
+                app.audio.step = 3;
+                Headphones.update(app, link);
+                check(link.sent.size() == 1 && Math.abs(link.sent.get(0) - share[1]) < 0.01f, "Android's: " + link.sent);
+                link.sent.clear();
+                app.audio.step = 15;
+                Headphones.update(app, link);
+                link.sent.clear();
                 BluetoothOutput.linked = "aa:bb";
                 BluetoothOutput.own = true;
                 check(!Headphones.update(app, link), "iOS's own headset");
