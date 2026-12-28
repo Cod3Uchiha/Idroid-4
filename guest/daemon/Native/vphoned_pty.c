@@ -59,6 +59,15 @@ static void vp_keep_from_children(int descriptor) {
     if (flags >= 0) fcntl(descriptor, F_SETFD, flags | FD_CLOEXEC);
 }
 
+static int vp_set_nonblocking(int descriptor) {
+    if (descriptor < 0) return 0;
+    int flags = fcntl(descriptor, F_GETFL);
+    if (flags < 0) return errno;
+    if ((flags & O_NONBLOCK) == 0 && fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) < 0)
+        return errno;
+    return 0;
+}
+
 // MARK: - Buffers
 
 struct vp_buffer {
@@ -154,6 +163,10 @@ static int vp_pump_lines(int input_fd, const char *input, int output_fd, struct 
         close(input_fd);
         input_fd = -1;
     }
+    if ((result = vp_set_nonblocking(input_fd)) != 0 ||
+        (result = vp_set_nonblocking(output_fd)) != 0 ||
+        (result = vp_set_nonblocking(errors_fd)) != 0)
+        goto done;
     double deadline = timeout > 0 ? vp_now() + timeout : 0;
 
     while (input_fd >= 0 || output_fd >= 0 || errors_fd >= 0) {
