@@ -1232,8 +1232,8 @@ static void test_fsopt_return_realdev_and_data_flags(const std::string& top) {
                                             reinterpret_cast<uint64_t>(cbuf), 64, 0);
   uint32_t fmt_caps = 0;
   memcpy(&fmt_caps, cbuf + 4, 4);
-  check(!r_caps.err && (fmt_caps & 0x01000000u) != 0,
-        "macOS Data volume advertises VOL_CAP_FMT_VOL_GROUPS");
+  check(!r_caps.err && (!(fmt_caps & 0x01000000u) || (fmt_caps & 0x4000u)),
+        "macOS Data volume has VOL_CAP_FMT_VOL_GROUPS only with VOL_CAP_FMT_PATH_FROM_ID");
 
   // Volume UUID resolver hook overrides synthetic fallback for fixed APFS mounts.
   trap::set_volume_uuid_resolver([](const char* bsd, uint8_t out[16]) -> bool {
