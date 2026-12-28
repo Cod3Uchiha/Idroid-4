@@ -80,11 +80,15 @@ bool g_dynamic_island = false;
 
 namespace {
 std::atomic<bool>* g_panel_on;
+std::atomic<uint32_t>* g_tv_color_mode;
+std::atomic<uint32_t>* g_tv_timing_mode;
 }
 
 void init_panel_power() {
   // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
   g_panel_on = new (shm::alloc(sizeof(*g_panel_on))) std::atomic<bool>(true);
+  g_tv_color_mode = new (shm::alloc(sizeof(*g_tv_color_mode))) std::atomic<uint32_t>(2);
+  g_tv_timing_mode = new (shm::alloc(sizeof(*g_tv_timing_mode))) std::atomic<uint32_t>(1);
 }
 
 namespace {
@@ -949,6 +953,116 @@ void add_virtual_services() {
     service("AppleConvergedIPCOLYBTControl", "AppleConvergedIPCControl");
   }
 
+  if (identity::tv()) {
+    auto flag = [](bool b) {
+      Value v;
+      v.t = Value::kBool;
+      v.b = b;
+      return v;
+    };
+    auto has_class = [](const char* cls) {
+      for (const auto& existing : g_nodes)
+        if (conforms(existing, cls)) return true;
+      return false;
+    };
+    auto av_service = [&](const char* cls, const char* ui_key) -> Node* {
+      if (has_class(cls)) return nullptr;
+      Node n;
+      n.name = n.cls = cls;
+      n.chain = {cls, "IOService", "IORegistryEntry", "OSObject"};
+      n.props.dict = {{"IOClass", str(cls)},
+                      {"Location", str("External")},
+                      {"Transport", str("HDMI")},
+                      {ui_key, flag(true)}};
+      publish(std::move(n));
+      return &g_nodes.back();
+    };
+    auto u32_val = [](uint32_t x) {
+      Value v;
+      v.t = Value::kNumber;
+      v.num = x;
+      v.bits = 32;
+      return v;
+    };
+    // Apple TV's ATVSystemState (SSDisplay) waits for IOAVController to wake the HDMI
+    // link, and PineBoard queries IOAVService/IOAVVideoInterface for EDID, display
+    // attributes, and A/V latency before completing its display-mode reload.
+    av_service("IOAVController", "IOAVControllerUserInterfaceSupported");
+    if (Node* svc = av_service("IOAVService", "IOAVServiceUserInterfaceSupported")) {
+      Value phys;
+      phys.t = Value::kData;
+      const uint8_t addr[2] = {0x10, 0x00};  // HDMI CEC physical address 1.0.0.0
+      phys.s.assign(reinterpret_cast<const char*>(addr), sizeof addr);
+      svc->props.dict.emplace_back("Physical Address", std::move(phys));
+    }
+    if (Node* vid = av_service("IOAVVideoInterface", "IOAVVideoInterfaceUserInterfaceSupported")) {
+      vid->props.dict.emplace_back("AudioLatencyProgressiveMS", u32_val(0));
+      vid->props.dict.emplace_back("AudioLatencyInterlacedMS", u32_val(0));
+      vid->props.dict.emplace_back("VideoLatencyProgressiveMS", u32_val(0));
+      vid->props.dict.emplace_back("VideoLatencyInterlacedMS", u32_val(0));
+    }
+    // QuartzCore's IOMFBDisplay on Apple TV checks AppleM2ScalerCSCDriver's
+    // IOSurfaceAcceleratorCapabilitiesDict["IOSurfaceAcceleratorCapabilitiesHDR"] to decide
+    // whether HDR output modes can composite directly into RGhA (RGBA16Float); without it,
+    // backboardd falls back to legacy YUV passthrough ('===1'), which A15 rejects and cancels
+    // every swap.
+    Node* scaler = nullptr;
+    for (auto& existing : g_nodes) {
+      if (conforms(existing, "AppleM2ScalerCSCDriver")) {
+        scaler = &existing;
+        break;
+      }
+    }
+    if (!scaler) {
+      Node n;
+      n.name = "iDroidPreviewScaler";
+      n.cls = "AppleM2ScalerCSCDriver";
+      n.chain = {"AppleM2ScalerCSCDriver", "IOService", "IORegistryEntry", "OSObject"};
+      n.props.dict = {{"IOClass", str("AppleM2ScalerCSCDriver")}};
+      publish(std::move(n));
+      scaler = &g_nodes.back();
+    }
+    Value* caps = nullptr;
+    for (auto& kv : scaler->props.dict) {
+      if (kv.first == "IOSurfaceAcceleratorCapabilitiesDict") {
+        caps = &kv.second;
+        break;
+      }
+    }
+    if (!caps) {
+      Value d;
+      d.t = Value::kDict;
+      scaler->props.dict.emplace_back("IOSurfaceAcceleratorCapabilitiesDict", std::move(d));
+      caps = &scaler->props.dict.back().second;
+    }
+    bool has_hdr = false;
+    for (auto& kv : caps->dict) {
+      if (kv.first == "IOSurfaceAcceleratorCapabilitiesHDR") {
+        kv.second = flag(true);
+        has_hdr = true;
+        break;
+      }
+    }
+    if (!has_hdr) caps->dict.emplace_back("IOSurfaceAcceleratorCapabilitiesHDR", flag(true));
+  } else {
+    // Strip IOSurfaceAcceleratorCapabilitiesHDR from non-Apple-TV registries (e.g. an iPad/iPhone
+    // registry built with the preview camera scaler): iDroidPreviewScaler has no hardware HDR
+    // tone-mapper, and advertising this flag steers QuartzCore's HDRSurfaceTransform away from
+    // Metal HDRProcessing.framework onto the refused MSR path and compressed '&xv0' surfaces.
+    for (auto& existing : g_nodes) {
+      if (!conforms(existing, "AppleM2ScalerCSCDriver")) continue;
+      for (auto& kv : existing.props.dict) {
+        if (kv.first != "IOSurfaceAcceleratorCapabilitiesDict") continue;
+        auto& d = kv.second.dict;
+        d.erase(std::remove_if(d.begin(), d.end(),
+                               [](const auto& entry) {
+                                 return entry.first == "IOSurfaceAcceleratorCapabilitiesHDR";
+                               }),
+                d.end());
+      }
+    }
+  }
+
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
   if (!gpu::present()) return;
   auto flag = [](bool b) {
@@ -1343,6 +1457,132 @@ void sync_display_timing() {
         set_prop(*va, "SyncRate", make_num(rate16, 32));
         set_prop(*va, "PreciseSyncRate", make_num(rate16, 32));
       }
+    }
+    if (identity::tv()) {
+      auto make_bool = [](bool b) {
+        Value v;
+        v.t = Value::kBool;
+        v.b = b;
+        return v;
+      };
+      auto make_str = [](const char* s) {
+        Value v;
+        v.t = Value::kString;
+        v.s = s;
+        return v;
+      };
+      set_prop(n.props, "AppleTV", make_bool(true));
+      set_prop(n.props, "IOMFBDisplayExternal", make_bool(true));
+      Value transport;
+      transport.t = Value::kDict;
+      set_prop(transport, "Downstream", make_str("HDMI"));
+      set_prop(transport, "Upstream", make_str("HDMI"));
+      set_prop(n.props, "Transport", std::move(transport));
+
+      // DisplayAttributes: report 16:9 4K native format and HDR10 static metadata capabilities.
+      if (Value* da = find_mut(n.props, "DisplayAttributes")) {
+        set_prop(*da, "DefaultColorSpaceIsSRGB", make_bool(false));
+        set_prop(*da, "NativeFormatHorizontalPixels", make_num(w, 32));
+        set_prop(*da, "NativeFormatVerticalPixels", make_num(h, 32));
+        set_prop(*da, "SupportsPQEOTF", make_bool(true));
+        set_prop(*da, "SupportsBT2020YCC", make_bool(true));
+        set_prop(*da, "SupportsHDRStaticMetadataType1", make_bool(true));
+        set_prop(*da, "SupportsDiscreteMediaRefreshRate", make_bool(false));
+        Value lum;
+        lum.t = Value::kDict;
+        set_prop(lum, "Min", make_num(66, 32));               // ~0.001 nits (16.16)
+        set_prop(lum, "Max", make_num(1000u << 16, 32));      // 1000 nits (16.16)
+        set_prop(lum, "MaxFrameAverage", make_num(600u << 16, 32));
+        set_prop(*da, "Luminance", std::move(lum));
+        if (Value* pa = find_mut(*da, "ProductAttributes")) {
+          set_prop(*pa, "MaxHorizontalImageSize", make_num(160, 32));
+          set_prop(*pa, "MaxVerticalImageSize", make_num(90, 32));
+        }
+      }
+
+      // ColorElements: SDR (RGB Full, YCbCr 4:4:4, 4:2:2) and HDR10 PQ BT.2020 (RGB Full, YCbCr 4:4:4/4:2:2/4:2:0).
+      // DynamicRange in IOMFB ColorElements is HDMI quantization range: 0 = Full, 1 = Limited.
+      auto make_color = [](uint32_t id, uint32_t enc, uint32_t depth, uint32_t colorimetry,
+                           uint32_t eotf, uint32_t dr, uint32_t score) {
+        Value d;
+        d.t = Value::kDict;
+        set_prop(d, "ID", make_num(id, 32));
+        set_prop(d, "PixelEncoding", make_num(enc, 32));
+        set_prop(d, "Depth", make_num(depth, 32));
+        set_prop(d, "Colorimetry", make_num(colorimetry, 32));
+        set_prop(d, "EOTF", make_num(eotf, 32));
+        set_prop(d, "DynamicRange", make_num(dr, 32));
+        set_prop(d, "Score", make_num(score, 32));
+        return d;
+      };
+      Value colors;
+      colors.t = Value::kArray;
+      colors.arr.push_back(make_color(1, 0, 8, 1, 0, 0, 100));   // RGB High 8-bit BT.709 SDR
+      colors.arr.push_back(make_color(2, 3, 8, 1, 0, 1, 90));    // YCbCr 4:4:4 8-bit BT.709 SDR
+      colors.arr.push_back(make_color(3, 2, 8, 1, 0, 1, 80));    // YCbCr 4:2:2 8-bit BT.709 SDR
+      colors.arr.push_back(make_color(4, 0, 10, 7, 2, 0, 100));  // RGB High 10-bit BT.2020 PQ HDR10
+      colors.arr.push_back(make_color(5, 3, 10, 7, 2, 1, 90));   // YCbCr 4:4:4 10-bit BT.2020 PQ HDR10
+      colors.arr.push_back(make_color(6, 2, 10, 7, 2, 1, 80));   // YCbCr 4:2:2 10-bit BT.2020 PQ HDR10
+      colors.arr.push_back(make_color(7, 1, 10, 7, 2, 1, 70));   // YCbCr 4:2:0 10-bit BT.2020 PQ HDR10
+      set_prop(n.props, "ColorElements", colors);
+
+      // TimingElements: on Apple TV (TVOut), QuartzCore requires each TimingElement to carry
+      // a non-empty ColorModes array of ColorElement dictionaries (whose IDs match ColorElements).
+      auto make_timing = [&](uint32_t id, uint32_t tw, uint32_t th, uint32_t sync16, uint32_t precise16,
+                             bool preferred, uint32_t score) {
+        Value d;
+        d.t = Value::kDict;
+        set_prop(d, "ID", make_num(id, 32));
+        set_prop(d, "IsPreferred", make_bool(preferred));
+        set_prop(d, "IsVirtual", make_bool(false));
+        set_prop(d, "IsOverscanned", make_bool(false));
+        set_prop(d, "Score", make_num(score, 32));
+        Value ha;
+        ha.t = Value::kDict;
+        set_prop(ha, "Active", make_num(tw, 32));
+        set_prop(ha, "Total", make_num(tw + 80, 32));
+        set_prop(ha, "SyncRate", make_num(sync16, 32));
+        set_prop(ha, "PreciseSyncRate", make_num(precise16, 32));
+        set_prop(d, "HorizontalAttributes", std::move(ha));
+        Value va;
+        va.t = Value::kDict;
+        set_prop(va, "Active", make_num(th, 32));
+        set_prop(va, "Total", make_num(th + 60, 32));
+        set_prop(va, "SyncRate", make_num(sync16, 32));
+        set_prop(va, "PreciseSyncRate", make_num(precise16, 32));
+        set_prop(d, "VerticalAttributes", std::move(va));
+        set_prop(d, "ColorModes", colors);
+        Value dmrr;
+        dmrr.t = Value::kArray;
+        set_prop(d, "DiscreteMediaRefreshRates", std::move(dmrr));
+        return d;
+      };
+      struct TvTimingSpec { uint32_t id, tw, th, sync16, precise16, score; bool pref; };
+      const TvTimingSpec specs[] = {
+          {1,  w,    h,    60u << 16, 60u << 16, 100, true},
+          {2,  w,    h,    60u << 16, 3928232u,   99, false},  // 59.94 Hz
+          {3,  w,    h,    50u << 16, 50u << 16,  90, false},
+          {4,  w,    h,    30u << 16, 30u << 16,  80, false},
+          {5,  w,    h,    30u << 16, 1964116u,   79, false},  // 29.97 Hz
+          {6,  w,    h,    25u << 16, 25u << 16,  75, false},
+          {7,  w,    h,    24u << 16, 24u << 16,  70, false},
+          {8,  w,    h,    24u << 16, 1571293u,   69, false},  // 23.976 Hz
+          {9,  1920, 1080, 60u << 16, 60u << 16,  60, false},
+          {10, 1920, 1080, 60u << 16, 3928232u,   59, false},
+          {11, 1920, 1080, 50u << 16, 50u << 16,  50, false},
+          {12, 1920, 1080, 24u << 16, 24u << 16,  40, false},
+          {13, 1920, 1080, 24u << 16, 1571293u,   39, false},
+      };
+      Value tlist;
+      tlist.t = Value::kArray;
+      for (const auto& s : specs) {
+        tlist.arr.push_back(make_timing(s.id, s.tw, s.th, s.sync16, s.precise16, s.pref, s.score));
+      }
+      Value pref;
+      pref.t = Value::kArray;
+      pref.arr.push_back(tlist.arr[0]);
+      set_prop(n.props, "TimingElements", std::move(tlist));
+      set_prop(n.props, "PreferredTimingElements", std::move(pref));
     }
     if (identity::mac()) {
       Value layers;
@@ -7169,6 +7409,90 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint64_t> scalars(std::min(rd.u32(), 16u));  // io_scalar_inband64_t: 16 at most
       rd.scalars(scalars);
       const Node& n = g_nodes[conn->node];
+      if (identity::tv() && n.cls == "IOAVVideoInterface" && selector == 13) {
+        // IOAVVideoInterfaceCopyDisplayAttributes: return the DisplayAttributes dictionary
+        // published on the virtual IOMobileFramebufferShim.
+        const Value* attrs = nullptr;
+        for (const auto& fn : g_nodes) {
+          if (fn.cls == "IOMobileFramebufferShim") {
+            attrs = fn.props.get("DisplayAttributes");
+            if (attrs) break;
+          }
+        }
+        if (!attrs) { out.ret = kIOReturnNotFound; return true; }
+        std::string x;
+        xml(x, *attrs);
+        std::vector<uint8_t> bytes(x.begin(), x.end());
+        bytes.push_back(0);
+        ool_reply(out, bytes);
+        out.inband(nullptr, 0);
+        out.u32(0);
+        out.u32(static_cast<uint32_t>(g_ool.size()));
+        return true;
+      }
+      if (identity::tv() && n.cls == "IOAVService" && selector == 26) {
+        // IOAVServiceCopyEDID: synthetic 256-byte VESA E-EDID 1.4 + CTA-861-G block for
+        // a 4K60 HDR10 HDMI display so PineBoard can derive a stable display identifier.
+        uint8_t edid[256]{};
+        static const uint8_t kHdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+        memcpy(edid, kHdr, 8);
+        edid[8] = 0x06; edid[9] = 0x10;    // Manufacturer "APP"
+        edid[10] = 0x50; edid[11] = 0xA0;  // Product ID 0xA050
+        edid[12] = 0x01;                   // Serial 1
+        edid[16] = 1; edid[17] = 36;       // Week 1, 2026
+        edid[18] = 1; edid[19] = 4;        // EDID 1.4
+        edid[20] = 0xB2;                   // Digital, 10bpc, HDMIa
+        edid[21] = 160; edid[22] = 90;     // 160cm x 90cm (16:9)
+        edid[23] = 120;                    // Gamma 2.20
+        edid[24] = 0x0A;                   // RGB + YCbCr 4:4:4, preferred DTD 1
+        static const uint8_t kChroma[10] = {0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54};
+        memcpy(edid + 25, kChroma, 10);
+        memset(edid + 38, 0x01, 16);
+        static const uint8_t kDtd4k60[18] = {
+            0x08, 0xE8, 0x00, 0x30, 0xF2, 0x70, 0x5A, 0x80, 0xB0,
+            0x58, 0x8A, 0x00, 0x40, 0x84, 0x63, 0x00, 0x00, 0x1E};
+        memcpy(edid + 54, kDtd4k60, 18);
+        static const uint8_t kName[18] = {
+            0x00, 0x00, 0x00, 0xFC, 0x00, 'V', 'i', 'r', 't', 'u', 'a', 'l', ' ', 'T', 'V', '\n', ' ', ' '};
+        memcpy(edid + 72, kName, 18);
+        edid[93] = 0x10;
+        edid[111] = 0x10;
+        edid[126] = 1;  // 1 CTA-861 extension block
+        uint8_t sum0 = 0;
+        for (int i = 0; i < 127; ++i) sum0 += edid[i];
+        edid[127] = static_cast<uint8_t>(0 - sum0);
+
+        uint8_t* cta = edid + 128;
+        cta[0] = 0x02;  // CTA-861 tag
+        cta[1] = 0x03;  // Revision 3
+        cta[3] = 0xF0;  // Underscan, basic audio, YCbCr 4:4:4 & 4:2:2
+        static const uint8_t kBlocks[] = {
+            0x48, 0xE1, 96, 95, 94, 93, 16, 31, 32,              // Video: 4K60(native)/50/30/25/24, 1080p60/50/24
+            0x23, 0x09, 0x07, 0x07,                              // Audio: LPCM 2ch 32/44.1/48kHz 16/20/24-bit
+            0x65, 0x03, 0x0C, 0x00, 0x10, 0x00,                  // HDMI 1.4 VSDB (CEC 1.0.0.0)
+            0x67, 0xD8, 0x5D, 0xC4, 0x01, 0x78, 0x80, 0x00,      // HDMI 2.0 Forum VSDB (600 MHz TMDS)
+            0xE3, 0x05, 0xC0, 0x00,                              // Colorimetry: BT.2020 YCC & RGB
+            0xE6, 0x06, 0x0E, 0x01, 0x78, 0x60, 0x00,            // HDR Static Metadata: SDR/PQ/HLG, Type 1
+        };
+        memcpy(cta + 4, kBlocks, sizeof kBlocks);
+        cta[2] = static_cast<uint8_t>(4 + sizeof kBlocks);
+        uint8_t sum1 = 0;
+        for (int i = 0; i < 127; ++i) sum1 += cta[i];
+        cta[127] = static_cast<uint8_t>(0 - sum1);
+
+        Value data;
+        data.t = Value::kData;
+        data.s.assign(reinterpret_cast<const char*>(edid), sizeof edid);
+        std::string x;
+        xml(x, data);
+        std::vector<uint8_t> bytes(x.begin(), x.end());
+        bytes.push_back(0);
+        ool_reply(out, bytes);
+        out.inband(nullptr, 0);
+        out.u32(0);
+        out.u32(static_cast<uint32_t>(g_ool.size()));
+        return true;
+      }
       // APFSExtendedSpaceInfo: AppleAPFSContainer's selector 8 answers a dictionary of the
       // container (by its disk's BSD name) and of each volume, as APFS.framework reads it on a
       // Mac. One host file system holds every volume: its use is all the Data volume's.
@@ -7647,8 +7971,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
           // The virtual framebuffer drives the sole built-in panel.
           oscal[0] = 1;
-        } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
-          oscal[0] = g_panel_on->load(std::memory_order_acquire);
+        } else if (identity::tv() && selector == 57 && scalar_out >= 1) {  // GetColorRemapMode
+          oscal[0] = 4;  // full color remap (SDR + HDR10 + wide color)
+        } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState / GetDigitalOutState
+          // On Apple TV, selector 25 is IOMobileFramebufferGetDigitalOutState (HDMI link state:
+          // 1 = connected), which stays connected even when RequestPowerChange(0) blanks the panel.
+          oscal[0] = identity::tv() ? 1u : g_panel_on->load(std::memory_order_acquire);
+        } else if (identity::tv() && selector == 23 && scalars.size() >= 2) {  // SetDigitalOutMode(color, timing)
+          if (scalars[0]) g_tv_color_mode->store(static_cast<uint32_t>(scalars[0]), std::memory_order_release);
+          if (scalars[1]) g_tv_timing_mode->store(static_cast<uint32_t>(scalars[1]), std::memory_order_release);
+        } else if (identity::tv() && selector == 79 && scalars.size() >= 2 && scalars[0] == 0x41 && inband_out >= 12) {
+          // IOMobileFramebufferGetBlock(0x41) -> IOMobileFramebufferGetDigitalOutMode:
+          // offset +4 = colorModeID (u32), offset +8 = timingModeID (u32).
+          uint32_t cm = g_tv_color_mode->load(std::memory_order_acquire);
+          uint32_t tm = g_tv_timing_mode->load(std::memory_order_acquire);
+          memcpy(obytes.data() + 4, &cm, 4);
+          memcpy(obytes.data() + 8, &tm, 4);
         } else if (selector == 74 && !scalars.empty() && scalar_out >= 2) {  // frame info: a name
           // None where nothing tells when a swap was on the glass: the compositor's timer
           // then runs free, as it does on a display that reports no timing.
@@ -7896,6 +8234,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
           obytes.assign(resp.begin(), resp.end());
           inband_out = static_cast<uint32_t>(resp.size());
+        }
+      } else if (cls == "IOAVController") {
+        // IOAVControllerUserClient: selector 6 = SetPower(bool), 9 = WakeDisplay(),
+        // 10 = SleepDisplay(). ATVSystemState (SSDisplay) wakes the virtual HDMI link
+        // through selector 9 before PineBoard closes its wake-complete latch.
+        if (selector == 6 || selector == 9 || selector == 10) {
+          if (selector == 9) g_panel_on->store(true, std::memory_order_release);
+          else if (selector == 6 && !scalars.empty())
+            g_panel_on->store(scalars[0] != 0, std::memory_order_release);
+        } else {
+          out.ret = kIOReturnUnsupported;
+          return true;
         }
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
