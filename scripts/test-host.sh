@@ -11,7 +11,9 @@ cd "$(dirname "$0")/.."
 sh tests/host/triagelogtest.sh
 
 # Keep these lists one test per line so concurrent PRs adding host tests do not
-# collide on a single line. PREBUILT_TESTS is sorted; HOST_TESTS preserves the
+# collide on a single line. displaystalltest is in HOST_TESTS only: a set of binaries from
+# another machine built before it existed must not stop the run before the local build.
+# PREBUILT_TESTS is sorted; HOST_TESTS preserves the
 # original execution order, and locktest stays last at run time because callers
 # check its final "done" line.
 PREBUILT_TESTS="
@@ -27,7 +29,6 @@ PREBUILT_TESTS="
   displaygeometrytest
   displayreleasetest
   displayrelaytest
-  displaystalltest
   gpuperftest
   iokittest
   isacompattest

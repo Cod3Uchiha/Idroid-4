@@ -684,17 +684,23 @@ class DisplayOut {
       for (;;) {
         if (image_released_.wait_for(hold, check, [&] {
               return held_.size() < limit || retired_ || source != reader_;
-            }))
+            })) {
+          // The pool drained: whatever comes next is a new stall, and it is said too. The count
+          // limits how many lines one stall writes, not how many stalls are ever reported.
+          stall_reports_ = 0;
           break;
+        }
         if (source != reader_ || retired_) break;
         const int64_t now = mono_ns();
         if (stall_reported_ || !idroid::display_stall::stalled(full_since_ns_, now, window_ns)) continue;
         stall_reported_ = true;
         if (++stall_reports_ <= 5)
+          // frames_ counts the frames actually sent to the app; presented_ counts presentation
+          // requests, which a refused or still-pending present inflates.
           say_("the display: the pool has been full for %lld ms with no frame released: %zu held, %u frames "
                "sent, %u released, %u waits",
                static_cast<long long>((now - full_since_ns_) / 1000000), held_.size() + held_ahb_.size(),
-               presented_, released_, waited_);
+               frames_, released_, waited_);
       }
       full_since_ns_ = 0;
       stall_reported_ = false;
