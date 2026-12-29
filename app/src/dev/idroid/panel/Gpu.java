@@ -942,11 +942,12 @@ final class Gpu {
 
     /**
      * The refresh rate Settings gives iOS from the next boot: as fast as the screen allows, or
-     * lowered to 60 or 30 Hz (steadier motion and less battery; the least work for a slow
+     * limited to 120, 60 or 30 Hz (less work per second for a slower
      * processor). The one source of the guest's --refresh, with allowedRate.
      */
     enum RefreshMode {
         AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        HZ120(R.string.settings_refresh_120, R.string.settings_refresh_120_detail, 120),
         HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
         HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 
@@ -981,7 +982,8 @@ final class Gpu {
      * selected ceiling bounded by the screen, including equality; Auto remains 0.
      */
     static int limitedRate(Context c) {
-        int limit = RefreshMode.current(c).hz;
+        // A GPU ceiling must not raise the CPU renderer above its 60 Hz default.
+        int limit = Math.min(60, RefreshMode.current(c).hz);
         if (limit <= 0) return 0;
         float rate = Math.min(limit, allowedRate(c, false));
         return rate >= 10 ? Math.round(rate) : 0;
