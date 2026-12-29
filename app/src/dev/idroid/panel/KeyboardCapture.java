@@ -182,7 +182,9 @@ final class KeyboardCapture {
         Backend selected = enabled(context) ? backend(context) : Backend.NONE;
         if (helper != null && helper.backend != selected) closeHelper();
         if (helper != null) {
-            if (!helper.session(active)) closeHelper();
+            // A broken pipe during session setup may mean su exited before answering (refusal);
+            // close the helper without marking it as a user-initiated teardown.
+            if (!helper.session(active)) closeHelper(false);
         } else if (wanted && selected != Backend.NONE && !launching) start(selected);
     }
 
@@ -197,7 +199,12 @@ final class KeyboardCapture {
     }
 
     private void closeHelper() {
+        closeHelper(true);
+    }
+
+    private void closeHelper(boolean userInitiated) {
         if (helper != null) {
+            if (userInitiated) helper.markUserClosed();
             helper.close();
             helper = null;
         }
@@ -220,6 +227,7 @@ final class KeyboardCapture {
                 if (mine == launch) launching = false;
                 if (started == null) return;
                 if (stopped || mine != launch || helper != null) {
+                    started.markUserClosed();
                     started.close();
                     return;
                 }
@@ -252,7 +260,7 @@ final class KeyboardCapture {
                 Log.w(TAG, "Keyboard capture ended", e);
             }
         } finally {
-            if (h.backend == Backend.ROOT && !h.answered && !h.isClosed()) rootAnswer(context, false);
+            if (h.backend == Backend.ROOT && !h.answered && !h.userClosed) rootAnswer(context, false);
             // Close stdin and terminate the helper on every reader exit so a broken or
             // malformed stdout stream never leaves keygrab holding EVIOCGRAB.
             h.close();
@@ -278,6 +286,7 @@ final class KeyboardCapture {
         final OutputStream out;
         final Runnable kill;
         volatile boolean answered;
+        volatile boolean userClosed;
         private final AtomicBoolean closed = new AtomicBoolean();
         private int sent;  // main thread: the session last asked of it, 0 for released
 
@@ -317,8 +326,8 @@ final class KeyboardCapture {
             }
         }
 
-        boolean isClosed() {
-            return closed.get();
+        void markUserClosed() {
+            userClosed = true;
         }
 
         void close() {
