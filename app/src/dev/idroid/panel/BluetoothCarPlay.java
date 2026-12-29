@@ -169,7 +169,9 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                     // new inquiry and goes on to guest selection. Nothing was refused.
                     Log.i(TAG, "retired the spent handoff session and offered the new connection for selection");
                 } else if (refusedReattach) {
-                    Log.i(TAG, "released an inbound connection: the head unit asked to reattach and was refused");
+                    // The reattachment was refused, but the socket is not dropped: it becomes the
+                    // candidate for guest selection below, exactly like a first connection.
+                    Log.i(TAG, "kept an inbound connection for selection: the head unit asked to reattach and was refused");
                 } else {
                     // No live session, or a live session with another peer: this connection becomes
                     // the candidate for guest selection, and nothing was refused.
@@ -178,7 +180,13 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                 release(incoming.replace(socket));
                 return;
             }
-        } catch (RuntimeException unavailable) { }
+        } catch (RuntimeException unavailable) {
+            // The conditions after the throw were never read: the exception is the reason, not a
+            // condition that came back false.
+            Log.i(TAG, "released an inbound connection: reading the admission conditions failed", unavailable);
+            release(socket);
+            return;
+        }
         whyReleased(read);
         release(socket);
     }
@@ -195,6 +203,10 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                 Log.i(TAG, "released an inbound connection: the app does not have the foreground focus");
             } else if (!read[2]) {
                 Log.i(TAG, "released an inbound connection: Bluetooth is not permitted");
+            } else if (read[3] == null) {
+                // Defensive: the exception path above returns before this, so a null here would
+                // mean a condition that neither answered nor threw.
+                Log.i(TAG, "released an inbound connection: the peer's bond state was not read");
             } else if (!read[3]) {
                 Log.i(TAG, "released an inbound connection: the peer is not a bonded Classic device");
             } else {
