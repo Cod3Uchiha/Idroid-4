@@ -62,14 +62,18 @@ STUBS = {
             ACTION_STATE_CHANGED="state";
         public static int connected;
         public static long started, cancelled;
-        public static boolean bonded;
+        public static boolean bonded, discovering, reject;
         public boolean isEnabled() { return true; }
         public int getProfileConnectionState(int profile) { return profile == connected ? 2 : 0; }
         public java.util.Set<BluetoothDevice> getBondedDevices() {
             return bonded ? java.util.Collections.singleton(new BluetoothDevice()) : java.util.Collections.emptySet();
         }
-        public boolean isDiscovering() { return false; }
-        public boolean startDiscovery() { started = android.os.SystemClock.now; return true; }
+        public boolean isDiscovering() { return discovering; }
+        public boolean startDiscovery() {
+            if (reject) return false;
+            started = android.os.SystemClock.now;
+            return true;
+        }
         public void cancelDiscovery() { cancelled = android.os.SystemClock.now; }
     """,
     "android.bluetooth.BluetoothDevice": """
@@ -140,7 +144,7 @@ STUBS = {
             return shortWrite ? size-1 : size;
         }
     """,
-    "dev.idroid.panel.Kernel": "static boolean carPlayBluetooth() { return true; }",
+    "dev.idroid.panel.Kernel": "static boolean carPlay = true; static boolean carPlayBluetooth() { return carPlay; }",
     "dev.idroid.panel.BluetoothLink": """
         static android.bluetooth.BluetoothAdapter adapter(android.content.Context c) {
             return new android.bluetooth.BluetoothAdapter();
@@ -178,9 +182,11 @@ public class InquiryReplay {
     private static void results(BluetoothDevice device, Integer expectedRssi, Intent... events) throws Exception {
         SystemClock.now = 350;
         BluetoothAdapter.connected = 0;
+        BluetoothAdapter.discovering = BluetoothAdapter.reject = false;
         android.media.AudioManager.mode = android.media.AudioManager.MODE_NORMAL;
         Os.shortWrite = Os.ended = Os.acl = false;
         Os.packets.clear();
+        Os.broadcasts.clear();
         java.util.Collections.addAll(Os.broadcasts, events);
         BluetoothPairing pairing = new BluetoothPairing();
         BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()}, new BluetoothDiscovery(), pairing, 0);
@@ -242,9 +248,12 @@ public class InquiryReplay {
         SystemClock.now = 350; // BluetoothLink's debounce
         BluetoothAdapter.connected = profile;
         BluetoothAdapter.started = BluetoothAdapter.cancelled = Os.written = -1;
+        BluetoothAdapter.discovering = BluetoothAdapter.reject = false;
         Os.shortWrite = shortWrite;
         Os.ended = false;
         Os.acl = car && profile == 0;
+        Os.packets.clear();
+        Os.broadcasts.clear();
         android.media.AudioManager.mode = audioMode;
         android.util.Log.last = null;
         BluetoothPairing pairing = new BluetoothPairing();
@@ -273,6 +282,117 @@ public class InquiryReplay {
             check(Os.written == -1 && BluetoothAdapter.cancelled >= 5120);
         }
     }
+    private static void routedSighting(boolean named) throws Exception {
+        android.os.Build.VERSION.SDK_INT = 37;
+        SystemClock.now = 350;
+        BluetoothAdapter.connected = BluetoothProfile.A2DP;
+        BluetoothAdapter.started = BluetoothAdapter.cancelled = Os.written = -1;
+        BluetoothAdapter.discovering = BluetoothAdapter.reject = false;
+        Kernel.carPlay = true;
+        Os.shortWrite = Os.ended = Os.acl = false;
+        Os.packets.clear();
+        Os.broadcasts.clear();
+        android.media.AudioManager.mode = android.media.AudioManager.MODE_NORMAL;
+        BluetoothDevice device = new BluetoothDevice();
+        if (!named) device.name = null;
+        Intent found = new Intent(ACTION_FOUND).putExtra(EXTRA_DEVICE, device)
+                .putExtra(EXTRA_CLASS, new BluetoothClass());
+        Os.broadcasts.add(found);
+        BluetoothPairing pairing = new BluetoothPairing();
+        BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()}, new BluetoothDiscovery(), pairing, 0);
+        // One record, whether the radio sighting arrived first or not.
+        check(Os.packets.size() == 1);
+        check(BluetoothAdapter.started == 350 && BluetoothAdapter.cancelled >= 5120);
+        byte[] request = {'C',1,2,3,4,5,6};
+        pairing.audio.input(SystemClock.now + 1);
+        check(pairing.audio.routed(request, SystemClock.now + 2));
+        check(pairing.audio.take(request, SystemClock.now + 2) == null);
+    }
+    private static void routedExternalDiscovery(boolean carPlay) throws Exception {
+        android.os.Build.VERSION.SDK_INT = 37;
+        SystemClock.now = 350;
+        BluetoothAdapter.connected = BluetoothProfile.A2DP;
+        BluetoothAdapter.started = BluetoothAdapter.cancelled = Os.written = -1;
+        BluetoothAdapter.discovering = true;
+        BluetoothAdapter.reject = false;
+        Kernel.carPlay = carPlay;
+        Os.shortWrite = Os.ended = Os.acl = false;
+        Os.packets.clear();
+        Os.broadcasts.clear();
+        android.media.AudioManager.mode = android.media.AudioManager.MODE_NORMAL;
+        Os.broadcasts.add(new Intent(BluetoothAdapter.ACTION_DISCOVERY_FINISHED));
+        BluetoothPairing pairing = new BluetoothPairing();
+        BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()}, new BluetoothDiscovery(), pairing, 0);
+        // The other discovery's end must not suppress the active-output report
+        // or shut the guest socket down before it is sent.
+        check(BluetoothAdapter.started == -1);
+        check(!Os.ended);
+        check(Os.packets.size() == 1);
+        check("Classic discovery skipped: already discovering".equals(android.util.Log.last));
+        byte[] request = {'C',1,2,3,4,5,6};
+        pairing.audio.input(SystemClock.now + 1);
+        check(pairing.audio.routed(request, SystemClock.now + 2));
+        check(pairing.audio.take(request, SystemClock.now + 2) == null);
+        BluetoothAdapter.discovering = false;
+        Kernel.carPlay = true;
+    }
+    private static void routedDuringStop(boolean finished) throws Exception {
+        android.os.Build.VERSION.SDK_INT = 37;
+        SystemClock.now = 350;
+        BluetoothAdapter.connected = BluetoothProfile.A2DP;
+        BluetoothAdapter.started = BluetoothAdapter.cancelled = Os.written = -1;
+        BluetoothAdapter.discovering = BluetoothAdapter.reject = false;
+        Kernel.carPlay = false;
+        Os.shortWrite = Os.ended = Os.acl = false;
+        Os.packets.clear();
+        Os.broadcasts.clear();
+        android.media.AudioManager.mode = android.media.AudioManager.MODE_NORMAL;
+        Os.broadcasts.add(new Intent(finished ? BluetoothAdapter.ACTION_DISCOVERY_FINISHED
+                : BluetoothDevice.ACTION_ACL_CONNECTED));
+        BluetoothPairing pairing = new BluetoothPairing();
+        BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()}, new BluetoothDiscovery(), pairing, 0);
+        // A stop event during the delay still lets the active-output report out.
+        check(BluetoothAdapter.started == 350);
+        check(Os.packets.size() == 1);
+        check(Os.written == 350 + 1280);
+        check(Os.ended);
+        byte[] request = {'C',1,2,3,4,5,6};
+        pairing.audio.input(SystemClock.now + 1);
+        check(pairing.audio.routed(request, SystemClock.now + 2));
+        check(pairing.audio.take(request, SystemClock.now + 2) == null);
+        Kernel.carPlay = true;
+    }
+    private static void refusals() throws Exception {
+        BluetoothAdapter.connected = 0;
+        BluetoothAdapter.discovering = BluetoothAdapter.reject = false;
+        Kernel.carPlay = true;
+        Os.shortWrite = Os.ended = Os.acl = false;
+        Os.broadcasts.clear();
+        android.media.AudioManager.mode = android.media.AudioManager.MODE_NORMAL;
+        BluetoothDiscovery shared = new BluetoothDiscovery();
+        for (int i = 0; i < 4; i++) {
+            SystemClock.now = 350;
+            BluetoothAdapter.started = BluetoothAdapter.cancelled = -1;
+            Os.packets.clear();
+            BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()}, shared,
+                    new BluetoothPairing(), 0);
+            if (i < 3) {
+                check(BluetoothAdapter.started == 350);
+            } else {
+                check(BluetoothAdapter.started == -1);
+                check("Classic discovery skipped: rate limited".equals(android.util.Log.last));
+            }
+        }
+        SystemClock.now = 350;
+        BluetoothAdapter.started = BluetoothAdapter.cancelled = -1;
+        BluetoothAdapter.reject = true;
+        Os.packets.clear();
+        BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()}, new BluetoothDiscovery(),
+                new BluetoothPairing(), 0);
+        check(BluetoothAdapter.started == -1);
+        check("Classic discovery skipped: startDiscovery refused".equals(android.util.Log.last));
+        BluetoothAdapter.reject = false;
+    }
     public static void main(String[] args) throws Exception {
         scan(0, false, false);
         scan(BluetoothProfile.A2DP, false, false);
@@ -294,6 +414,13 @@ public class InquiryReplay {
         scan(0, true, false);
         scan(BluetoothProfile.HEADSET, true, false);
         scan(BluetoothProfile.HEADSET, true, true);
+        routedSighting(true);
+        routedSighting(false);
+        routedExternalDiscovery(false);
+        routedExternalDiscovery(true);
+        routedDuringStop(false);
+        routedDuringStop(true);
+        refusals();
     }
 }
 """

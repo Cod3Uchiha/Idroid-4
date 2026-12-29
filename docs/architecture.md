@@ -528,13 +528,22 @@ Android Classic discovery is system-wide. The panel skips it during another
 discovery or an active voice call (`AudioManager.MODE_IN_CALL` or
 `MODE_IN_COMMUNICATION`); connected A2DP, headset, GATT and bonded LE links
 share the radio with the inquiry and do not block it. A skipped request is
-logged as `Classic discovery skipped: <reason>`. It stops its own request
-when Android reports a new BR/EDR connection. With one active A2DP output on
-Android 17 or later, the panel also reports that encrypted output to the
-guest, with a local RSSI placeholder of zero, after one inquiry interval so
-Settings can subscribe on its first visit; the inquiry still runs for other
-devices and does not report the routed output twice. Closing the socket
-cancels the wait.
+logged as `Classic discovery skipped: <reason>`, including `rate limited` and
+`startDiscovery refused`. Its receiver stops when Android reports an ACL
+connection or an adapter connection-state change (the receiver does not check
+the connection's transport) and on an adapter state change. A pending
+active-output report survives ACL and connection-state events until it is
+sent, after which the socket closes; an adapter state change or a closed
+guest socket still cancels it. CarPlay otherwise keeps the socket open for
+its accessory wait. The finish of the discovery this receiver started ends
+the request, while another discovery's finish is ignored and does not lose
+the report. With one active A2DP output on Android 17 or later, the panel
+also reports that encrypted output to the guest, with a local RSSI
+placeholder of zero, after one inquiry interval so Settings can subscribe on
+its first visit; the inquiry still runs for other devices and does not
+report the routed output twice. If an inquiry sighting of the same headset
+arrived first, it is registered as the routed selection and no second record
+is sent. Closing the socket cancels the wait.
 To test radio discovery, put an accessory in discoverable mode before
 opening **Settings → Bluetooth** with no voice call active. Look for its name under
 Devices. Leave and reopen the page for another scan. After each radio search,
@@ -552,7 +561,8 @@ ends the offer, except when `bluetoothd` suspends Inquiry to handle an
 incoming pairing request. A search alone or an idle repeat cannot request
 visibility.
 
-After recent foreground input, with Classic support and an idle adapter,
+After recent foreground input, with Classic support and an enabled adapter
+that is not discovering and has no active voice call,
 the panel requests Nearby devices advertising access if needed and asks
 Android to make the phone discoverable for 45 seconds. Once the user grants
 permission, the panel waits for focus and rechecks the page and adapter.
@@ -624,7 +634,8 @@ inquiry. The controller sends `C` and the selected address on a fresh
 socket. A new Android bond requires a named audio/video device reported
 by the panel's own Classic search within 45 seconds and fresh input after
 the sighting. The panel uses the observed Android device, checks the
-adapter is idle and starts one BR/EDR bond. On success it sends `B` once.
+adapter is not discovering and no voice call is active, and starts one
+BR/EDR bond. On success it sends `B` once.
 This replaces the 45-second paging deadline on both sides with a 12-second
 wait for Android to connect the selected A2DP output. Cancelling ends the
 guest request. Android can still finish the physical pairing.
