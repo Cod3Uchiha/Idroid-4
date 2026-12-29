@@ -1174,6 +1174,9 @@ Sys do_open_impl(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode
   char gpth[path::kMax];
   if (int e = copy_in_str(p, gpth, sizeof gpth)) return Sys::fail(e);
   char host_path[path::kMax];
+  // O_NOFOLLOW_ANY: no component of the path may be a link, the last one included, where
+  // XNU's namei answers ELOOP at the first link it would have to follow.
+  const bool no_links_anywhere = (dflags & d::O_NOFOLLOW_ANY_) != 0;
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   OpenById by_id;
   if (int e = by_id.find(gpth, sizeof gpth)) return Sys::fail(e);
@@ -1183,7 +1186,7 @@ Sys do_open_impl(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode
   if (by_id.name_len) {
     if (int e = by_id.hold(gpth, follow, object, below, host_object, stale)) return Sys::fail(e);
   }
-  if (int e = at_path_str(dirfd, gpth, follow, host_path)) {
+  if (int e = at_path_str(dirfd, gpth, follow, host_path, nullptr, nullptr, no_links_anywhere)) {
     if (by_id.name_len) by_id.named(gpth, host_object, stale);
     return Sys::fail(e);
   }
@@ -6079,7 +6082,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         char name[path::kMax], host[path::kMax];
         strcpy(name, guest);
         // What the process's own root does not hold is not found.
-        if (int e = path::to_process_name(name) ? path::resolve(name, !(lflags & O_NOFOLLOW), host) : d::ENOENT_) {
+        if (int e = path::to_process_name(name)
+                        ? path::resolve(name, !(lflags & O_NOFOLLOW), host, nullptr, nullptr,
+                                        (dflags & d::O_NOFOLLOW_ANY_) != 0)
+                        : d::ENOENT_) {
           *err_out = e;
           *stale_out = (e == d::ENOENT_ || e == d::ENOTDIR_);
           return -1;
