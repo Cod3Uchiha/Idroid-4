@@ -7,6 +7,7 @@
 #include "../../kernel/fileport.h"
 #include "../../kernel/trap.h"
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -59,6 +60,30 @@ static bool wait_for_socket_drained(int fd) {
   return false;
 }
 
+static bool thread_is_sleeping(int tid) {
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return false;
+  char buf[512];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+  const char* rparen = strrchr(buf, ')');
+  return rparen && rparen[1] == ' ' && rparen[2] == 'S';
+}
+
+static bool wait_thread_sleeping(int tid) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (thread_is_sleeping(tid)) return true;
+    struct timespec ts{0, 200 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+  return false;
+}
+
 static void transfer(End end) {
   const bool intr = end == End::AckInterrupted || end == End::AckSplitInterrupted ||
                     end == End::AckTimeoutInterrupted;
@@ -79,6 +104,7 @@ static void transfer(End end) {
   assert(ram >= 0 && !ftruncate(ram, 16));
   std::atomic<bool> reused{false};
   std::atomic<pthread_t> guest_tid{};
+  std::atomic<int> guest_linux_tid{0};
   std::atomic<bool> tid_ready{false};
   std::atomic<int64_t> elapsed_ms{0};
   if (end == End::Timeout || end == End::AckPartialTimeout || end == End::AckTimeoutInterrupted) {
@@ -87,6 +113,7 @@ static void transfer(End end) {
   }
   std::thread guest([&] {
     guest_tid.store(pthread_self(), std::memory_order_release);
+    guest_linux_tid.store(static_cast<int>(syscall(SYS_gettid)), std::memory_order_release);
     tid_ready.store(true, std::memory_order_release);
     auto start = std::chrono::steady_clock::now();
     auto result = write_surface(link[0], ram, 4, 8);
@@ -151,23 +178,26 @@ static void transfer(End end) {
     assert(pwrite(fds[1], "old", 3, 12) == 3);
   }
   if (end == End::AckInterrupted) {
-    // Wait until write_surface has sent the frame and is waiting for the ack, then deliver
-    // multiple SIGUSR1 interrupts spaced over 20ms so at least one interrupts blocking recv().
+    // Wait until the guest has entered blocking recv() before sending a single SIGUSR1 so
+    // signals cannot coalesce and the interrupt is guaranteed to hit the ack receive path.
+    const int tid = guest_linux_tid.load(std::memory_order_acquire);
     assert(wait_for_socket_drained(link[1]));
-    for (int i = 0; i < 4; ++i) {
-      usleep(5000);
-      assert(!reused);
-      assert(!pthread_kill(guest_tid.load(std::memory_order_acquire), SIGUSR1));
-    }
-    assert(wait_for_signals(4) && !reused);
+    assert(tid > 0 && wait_thread_sleeping(tid));
+    assert(!reused);
+    assert(!pthread_kill(guest_tid.load(std::memory_order_acquire), SIGUSR1));
+    assert(wait_for_signals(1) && !reused);
+    assert(wait_thread_sleeping(tid) && !reused);
   } else if (end == End::AckSplitInterrupted) {
+    const int tid = guest_linux_tid.load(std::memory_order_acquire);
     uint32_t ack = __builtin_bswap32(1u);
     const uint8_t* p = reinterpret_cast<const uint8_t*>(&ack);
     assert(write(link[1], p, 2) == 2);
-    // Wait until guest has consumed the first 2 bytes before interrupting the second half.
+    // Wait until guest has consumed the first 2 bytes and re-entered recv() before interrupting.
     assert(wait_for_socket_drained(link[0]));
+    assert(tid > 0 && wait_thread_sleeping(tid));
     assert(!pthread_kill(guest_tid.load(std::memory_order_acquire), SIGUSR1));
     assert(wait_for_signals(1) && !reused);
+    assert(wait_thread_sleeping(tid) && !reused);
     assert(write(link[1], p + 2, 2) == 2);
   } else if (end == End::AckPartialTimeout) {
     // Close fence ends before dripping partial ack bytes so write_surface exits promptly on
