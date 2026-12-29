@@ -332,6 +332,7 @@ std::vector<int> g_idle, g_busy;  // its connections
 // g_ordered_lock -> g_lock.
 // Free and SurfaceBlockRelease calls that this process began, and those that ended.
 std::atomic<uint32_t> g_releases_begun{0}, g_releases_ended{0};
+std::atomic<int64_t> g_alloc_retry_timeout_ms{5000};
 std::mutex g_ordered_lock;
 int g_ordered_fd = -1;
 gpulink::ShmRpc* g_ordered_rpc = nullptr;
@@ -1339,16 +1340,18 @@ struct ReleaseCount {
 };
 
 // Whether a release has ended since `seen` were; waits for one while any is under way.
+// Checks thread_ending() and the absolute deadline before accepting a changed counter so
+// continuous release completions on other threads cannot extend retries indefinitely.
 bool release_ended_since(uint32_t* seen, std::chrono::steady_clock::time_point deadline) {
   while (true) {
+    if (thread_ending() || std::chrono::steady_clock::now() >= deadline) return false;
     const uint32_t begun = g_releases_begun.load();
     const uint32_t ended = g_releases_ended.load();
     if (ended != *seen) {
       *seen = ended;
       return true;
     }
-    if (begun == ended || thread_ending() || std::chrono::steady_clock::now() >= deadline)
-      return false;
+    if (begun == ended) return false;
     usleep(1000);
   }
 }
@@ -1772,7 +1775,9 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     // The host's allocator does not see a block whose release another thread still waits for,
     // and refuses at once an Alloc that needs it. On the ordered channel that Alloc came after
     // the release, so here it goes again after it, to the same client.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(
+                              g_alloc_retry_timeout_ms.load(std::memory_order_relaxed));
     while (answered && op == gpulink::kMethod && selector == kRgfxSelAlloc &&
            rp.result == kIOReturnNoMemory && release_ended_since(&releases, deadline)) {
       give_connection(fd, generation, true);
@@ -2158,6 +2163,10 @@ void after_fork(bool child) {
   if (child) close_plain();
   g_plain_lock.unlock();
   g_lock.unlock();
+}
+
+void set_alloc_retry_timeout_for_test(int64_t ms) {
+  g_alloc_retry_timeout_ms.store(ms, std::memory_order_relaxed);
 }
 
 void reset_after_fork() {

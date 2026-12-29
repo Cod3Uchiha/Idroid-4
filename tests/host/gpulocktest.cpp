@@ -115,6 +115,10 @@ QuiesceGuard::~QuiesceGuard() {}
 
 using namespace idroid;
 
+namespace idroid::gpu {
+void set_alloc_retry_timeout_for_test(int64_t ms);
+}
+
 namespace {
 
 int failures;
@@ -184,6 +188,8 @@ struct MockHost {
   std::atomic<bool> held_selector_entered{false};
   std::atomic<bool> held_doorbell_seen{false};
   std::atomic<bool> region_full{false};  // until the Free that waits for the Doorbell is done
+  std::atomic<bool> keep_region_full{false};
+  std::atomic<bool> free_entered{false};
   std::atomic<int> refused_allocs{0};
   std::mutex log_lock;
   std::vector<std::pair<uint32_t, uint32_t>> seen;  // (op, selector)
@@ -268,19 +274,28 @@ struct MockHost {
                    now_ms() < deadline)
               usleep(1000);
           }
-          if (rq.selector == 0x102) region_full.store(false, std::memory_order_release);
+          if (rq.selector == 0x102 && keep_region_full.load(std::memory_order_acquire)) {
+            free_entered.store(true, std::memory_order_release);
+            usleep(15000);
+          } else if (rq.selector == 0x102) {
+            region_full.store(false, std::memory_order_release);
+          }
           if (rq.selector == 0x100 && rq.scalars_out >= 5) {
             rp.scalars_out = rq.scalars_out;
             rp.out[0] = 7;  // context 7
             rp.out[1] = 7ull << 40;
             rp.out[2] = 1ull << 46;
             rp.out[4] = 4ull << 20;
-          } else if (rq.selector == 0x101 && rq.scalars_in == 2 && rq.scalars_out == 1) {
-            rp.scalars_out = 1;
-            rp.out[0] = 0;
-            if (region_full.load(std::memory_order_acquire)) {
-              rp.result = static_cast<int32_t>(0xE00002BD);  // kIOReturnNoMemory
-              refused_allocs.fetch_add(1);
+          } else if (rq.selector == 0x101) {
+            if (rq.scalars_in != 2 || rq.scalars_out != 1) {
+              rp.result = static_cast<int32_t>(0xE00002C2);  // kIOReturnBadArgument
+            } else {
+              rp.scalars_out = 1;
+              rp.out[0] = 0;
+              if (region_full.load(std::memory_order_acquire)) {
+                rp.result = static_cast<int32_t>(0xE00002BD);  // kIOReturnNoMemory
+                refused_allocs.fetch_add(1);
+              }
             }
           } else if (rq.selector == 0x103 && rq.scalars_out >= 1) {
             rp.scalars_out = rq.scalars_out;
@@ -981,11 +996,63 @@ int main() {
       snprintf(msg, sizeof msg, "Alloc beside a waiting Free, region %s (r=0x%x refused=%d bell=%lldms)",
                full ? "full" : "with room", static_cast<uint32_t>(alloc_r),
                host.refused_allocs.load(), (long long)bell_ms);
-      check(free_r == 0 && alloc_r == 0 && br == 0 && bell_ms < 200 && before_bell == !full &&
+      check(host.held_selector_entered.load(std::memory_order_acquire) &&
+                host.held_doorbell_seen.load(std::memory_order_acquire) &&
+                free_r == 0 && alloc_r == 0 && br == 0 && bell_ms < 200 && before_bell == !full &&
                 host.refused_allocs.load() == (full ? 1 : 0),
             msg);
     }
     host.hold_selector.store(0, std::memory_order_release);
+    // Malformed Alloc (missing alignment) must be rejected with kIOReturnBadArgument.
+    {
+      const uint64_t bad_in[] = {16384};
+      std::vector<uint64_t> aout(1, 0);
+      std::vector<uint8_t> abytes;
+      const int32_t r = gpu::method(gpu::kBundleClient, 0x101, bad_in, "", 0, aout, abytes);
+      check(r == static_cast<int32_t>(0xE00002C2), "malformed Alloc (1 input) returns kIOReturnBadArgument");
+    }
+    // Repeated release completions must not extend Alloc retries past the deadline.
+    {
+      gpu::set_alloc_retry_timeout_for_test(120);
+      host.refused_allocs.store(0);
+      host.free_entered.store(false, std::memory_order_release);
+      host.region_full.store(true, std::memory_order_release);
+      host.keep_region_full.store(true, std::memory_order_release);
+      std::atomic<bool> stop_frees{false};
+      std::vector<std::thread> free_threads;
+      for (int i = 0; i < 2; ++i) {
+        free_threads.emplace_back([&] {
+          const uint64_t win[] = {0x2000};
+          std::vector<uint64_t> fout;
+          std::vector<uint8_t> fbytes;
+          while (!stop_frees.load(std::memory_order_acquire)) {
+            (void)gpu::method(gpu::kBundleClient, 0x102, win, "", 0, fout, fbytes);
+          }
+        });
+      }
+      const auto free_deadline = now_ms() + 1000;
+      while (!host.free_entered.load(std::memory_order_acquire) && now_ms() < free_deadline)
+        usleep(1000);
+      const int64_t t0 = now_ms();
+      const uint64_t win[] = {16384, 16384};
+      std::vector<uint64_t> aout(1, 0);
+      std::vector<uint8_t> abytes;
+      const int32_t alloc_r = gpu::method(gpu::kBundleClient, 0x101, win, "", 0, aout, abytes);
+      const int64_t elapsed = now_ms() - t0;
+      stop_frees.store(true, std::memory_order_release);
+      for (auto& t : free_threads) t.join();
+      host.keep_region_full.store(false, std::memory_order_release);
+      host.region_full.store(false, std::memory_order_release);
+      gpu::set_alloc_retry_timeout_for_test(5000);
+      char msg[160];
+      snprintf(msg, sizeof msg,
+               "Alloc retry stops at deadline despite continuous Frees (r=0x%x refused=%d elapsed=%lldms)",
+               static_cast<uint32_t>(alloc_r), host.refused_allocs.load(), (long long)elapsed);
+      check(host.free_entered.load(std::memory_order_acquire) &&
+                alloc_r == static_cast<int32_t>(0xE00002BD) && host.refused_allocs.load() >= 2 &&
+                elapsed >= 100 && elapsed < 1000,
+            msg);
+    }
   }
   gpu::close(gpu::kBundleClient);
 
