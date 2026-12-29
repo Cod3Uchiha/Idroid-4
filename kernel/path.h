@@ -104,13 +104,17 @@ inline bool has_nofollow_prefix(const char* guest) {
   return guest && strncmp(guest, "/.nofollow/", 11) == 0;
 }
 
-// A path below the mount point of a Mac's Data volume. A link there to the same path outside it
-// (Users -> /Users, as tools/fwprep lays them) stands for a firmlink: no link to the guest but
-// the folder itself, which every lookup passes through, its last component's included.
+// The firmlink of a Mac (/Users, /usr/local) a guest path is or is below, or nullptr.
+const char* firmlink_root(const char* guest);
+// A firmlink by its name on the Data volume (/System/Volumes/Data/Users). tools/fwprep lays a
+// link there to the same path outside it (macFirmlinkRoots): no link to the guest but the
+// folder itself, which every lookup passes through, its last component's included.
 inline constexpr char kMacData[] = "/System/Volumes/Data";
-inline bool on_mac_data(const char* guest) {
+inline bool is_data_firmlink(const char* guest) {
   constexpr size_t n = sizeof kMacData - 1;
-  return darwin::g_macos_ssv && strncmp(guest, kMacData, n) == 0 && guest[n] == '/';
+  if (!darwin::g_macos_ssv || strncmp(guest, kMacData, n) != 0) return false;
+  const char* root = firmlink_root(guest + n);
+  return root && !strcmp(root, guest + n);
 }
 
 void set_root(const char* host_root);

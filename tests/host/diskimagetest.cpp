@@ -1196,7 +1196,7 @@ static void test_fsopt_return_realdev_and_data_flags(const std::string& top) {
   memcpy(&log_len, dbuf, 4);
   memcpy(&log_dev, dbuf + 4, 4);
   memcpy(log_fsid, dbuf + 8, 8);
-  check(!r_log.err && log_len == 16 && log_dev == 0x1000001u && log_fsid[0] == 0x1000001 &&
+  check(!r_log.err && log_len == 16 && log_dev == 0x1000002u && log_fsid[0] == 0x1000002 &&
             log_fsid[1] == 0x1a,
         "getattrlist on firmlink returns the joined volumes' dev/fsid without FSOPT_RETURN_REALDEV");
 
@@ -1232,8 +1232,8 @@ static void test_fsopt_return_realdev_and_data_flags(const std::string& top) {
                                             reinterpret_cast<uint64_t>(cbuf), 64, 0);
   uint32_t fmt_caps = 0;
   memcpy(&fmt_caps, cbuf + 4, 4);
-  check(!r_caps.err && (fmt_caps & 0x01000000u) != 0,
-        "macOS Data volume advertises VOL_CAP_FMT_VOL_GROUPS");
+  check(!r_caps.err && (fmt_caps & 0x01004000u) == 0x01004000u,
+        "macOS Data volume has VOL_CAP_FMT_VOL_GROUPS and VOL_CAP_FMT_PATH_FROM_ID");
 
   // Volume UUID resolver hook overrides synthetic fallback for fixed APFS mounts.
   trap::set_volume_uuid_resolver([](const char* bsd, uint8_t out[16]) -> bool {
@@ -1298,7 +1298,7 @@ static void test_fsopt_return_realdev_and_data_flags(const std::string& top) {
   struct stat vst{};
   char cached_log[path::kMax] = {};
   check(stat(lib.c_str(), &vst) == 0 &&
-            trap::lookup_inode_path(0x1000001, vst.st_ino, cached_log, sizeof cached_log) &&
+            trap::lookup_inode_path(0x1000002, vst.st_ino, cached_log, sizeof cached_log) &&
             strcmp(cached_log, "/Library") == 0,
         "FSOPT_RETURN_REALDEV keeps inode-path cache indexed under the joined device");
 

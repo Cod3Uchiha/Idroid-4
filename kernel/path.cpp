@@ -295,6 +295,35 @@ static bool direct_lookup(const char* path, size_t n, bool follow_last, char* ho
 #endif
 }
 
+const char* firmlink_root(const char* guest) {
+  // The same names as macFirmlinkRoots in tools/fwprep/macos.go. Whole components only.
+  for (const char* root : {
+           "/Users",
+           "/private",
+           "/Applications",
+           "/Library",
+           "/opt",
+           "/AppleInternal",
+           "/cores",
+           "/pkg",
+           "/System/Library/Caches",
+           "/System/Library/Assets",
+           "/System/Library/PreinstalledAssets",
+           "/System/Library/AssetsV2",
+           "/System/Library/PreinstalledAssetsV2",
+           "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library",
+           "/System/Library/Speech",
+           "/usr/local",
+           "/usr/libexec/cups",
+           "/usr/share/snmp",
+       }) {
+    if (guest[0] != '/' || guest[1] != root[1]) continue;
+    const size_t len = strlen(root);
+    if (!strncmp(guest, root, len) && (!guest[len] || guest[len] == '/')) return root;
+  }
+  return nullptr;
+}
+
 static int resolve_impl(const char* guest, bool follow_last, char* host_out, char* guest_out,
                         const char* base, bool no_link_anywhere,
                         struct stat* st_out, bool* have_st) {
@@ -359,8 +388,8 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     size_t saved = olen;
     if (!append(out, &olen, pending + pos, n)) return darwin::ENAMETOOLONG_;
     pos = end;
-    const bool on_data = on_mac_data(out);  // where a link may be a firmlink
-    if (last && !follow_last && !on_data) break;
+    const bool firmlink = is_data_firmlink(out);
+    if (last && !follow_last && !firmlink) break;
     // A lookup that may pass through no link is left to the walk below, which answers it.
     const bool cacheable = !prefixed && !no_link_anywhere && is_cacheable_system_path(out, olen);
     uint64_t ch = 0;
@@ -431,13 +460,13 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     // the middle of the path, the way XNU's namei answers FSOPT_NOFOLLOW_ANY. A path
     // under "/.nofollow/" (that prefix taken off above) passes through none: that is
     // XNU's own rule (vfs_lookup.c), and the one main's resolver keeps as well.
-    if ((prefixed || no_link_anywhere) && !on_data) return darwin::ELOOP_;
+    if ((prefixed || no_link_anywhere) && !firmlink) return darwin::ELOOP_;
     ln = readlink(tmp, link, sizeof link - 1);
     if (ln <= 0) continue;
     link[ln] = 0;
     if (cacheable) sys_cache_insert(out, olen, ch, cgen, 2, link, static_cast<size_t>(ln));
   follow_link:
-    if (!on_data || strcmp(link, out + sizeof kMacData - 1) != 0) {
+    if (!firmlink || strcmp(link, out + sizeof kMacData - 1) != 0) {
       if (last && !follow_last) break;
       if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
     }

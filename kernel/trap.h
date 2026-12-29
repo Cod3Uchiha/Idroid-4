@@ -246,12 +246,14 @@ bool on_attached_volume(const char* host_path);
 // first word of an fsid (statfs, getattrlist) and dyld's file identities all are, one per
 // guest mount. By host path (resolved, as path::resolve leaves it) or descriptor; -1 when
 // the file is outside the guest's root (pipes, sockets, the host's device nodes).
-int32_t volume_dev(const char* host_path, uint64_t* root_id = nullptr);  // root_id: volume_root_id
+// root_id: volume_root_id. real: the volume the file is on, not the one the joined volumes report
+// (fstatat's AT_REALDEV), where the root is 2.
+int32_t volume_dev(const char* host_path, uint64_t* root_id = nullptr, bool real = false);
 // Whether the file at host_path answers to fsid: the device it reports (volume_dev), or, for
-// a file of a Mac's joined System and Data volumes, also the fsid that statfs gives for Data.
+// a file of a Mac's joined System and Data volumes, also the fsid that statfs gives for "/".
 bool identity_matches(int32_t fsid, const char* host_path);
-// The device a Mac's joined System and Data volumes report (that of "/") when fsid is that of
-// Data; fsid itself otherwise.
+// The device a Mac's joined System and Data volumes report (Data's) when fsid is that of "/";
+// fsid itself otherwise.
 int32_t joined_dev(int32_t fsid);
 int32_t volume_dev(int fd);
 Sys quarantine_file(uint32_t call, uint64_t arg);

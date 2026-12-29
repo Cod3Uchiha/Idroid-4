@@ -687,10 +687,10 @@ int main() {
       // second name) leaves this process's own entry reachable by the fsid of Data.
       constexpr uint64_t kLibIno = 860001;
       const char* lib = "/Users/darwin/Library/Containers/a/b/deep-note.txt";
-      trap::record_inode_path(kSystem, kLibIno, lib);
+      trap::record_inode_path(kData, kLibIno, lib);
       pid_t hint = fork();
       if (hint == 0) {
-        trap::note_inode_path(kSystem, kLibIno, "/Users/darwin/Library/gone-second-link");
+        trap::note_inode_path(kData, kLibIno, "/Users/darwin/Library/gone-second-link");
         _exit(0);
       }
       int hint_status = 0;
@@ -698,25 +698,25 @@ int main() {
                 WEXITSTATUS(hint_status) == 0,
             "stale Mac hint child exited cleanly");
       char local[512];
-      check(trap::lookup_local_inode_path(kData, kLibIno, local, sizeof local) && strcmp(local, lib) == 0,
-            "the local fallback answers the fsid of Data beside a stale shared hint");
+      check(trap::lookup_local_inode_path(kSystem, kLibIno, local, sizeof local) && strcmp(local, lib) == 0,
+            "the local fallback answers the fsid of / beside a stale shared hint");
       // Another process moves the file within ~/Library and records the new name: a lookup by
-      // the fsid of Data takes that shared entry over this process's own older one.
+      // the fsid of "/" takes that shared entry over this process's own older one.
       constexpr uint64_t kMovedIno = 860101;
       const char* before = "/Users/darwin/Library/Containers/a/before.txt";
       const char* after = "/Users/darwin/Library/Containers/b/after.txt";
-      trap::record_inode_path(kSystem, kMovedIno, before);
+      trap::record_inode_path(kData, kMovedIno, before);
       pid_t mover = fork();
       if (mover == 0) {
-        trap::record_inode_path(kSystem, kMovedIno, after);
+        trap::record_inode_path(kData, kMovedIno, after);
         _exit(0);
       }
       int mover_status = 0;
       check(mover > 0 && waitpid(mover, &mover_status, 0) == mover && WIFEXITED(mover_status) &&
                 WEXITSTATUS(mover_status) == 0,
             "moving child exited cleanly");
-      check(trap::lookup_inode_path(kData, kMovedIno, local, sizeof local) && strcmp(local, after) == 0,
-            "a lookup by the fsid of Data takes the shared moved name over the local older one");
+      check(trap::lookup_inode_path(kSystem, kMovedIno, local, sizeof local) && strcmp(local, after) == 0,
+            "a lookup by the fsid of / takes the shared moved name over the local older one");
     }
     // macOS joins the System and Data volumes into one tree, which reports one device: "/" is
     // its object 2, the parent of /Users, to which Finder walks up from the home folder, and the
@@ -724,12 +724,18 @@ int main() {
     constexpr uint64_t kDataRoot = 0xfffffff00000002;
     const char* data = "/System/Volumes/Data";
     uint64_t root_id = 0, data_id = 0, home_id = 1;
-    check(trap::volume_dev(root3_s.c_str(), &root_id) == kSystem && root_id == 2 &&
-              trap::volume_dev((root3_s + data).c_str(), &data_id) == kSystem && data_id == kDataRoot &&
-              trap::volume_dev((root3_s + "/Users/darwin").c_str(), &home_id) == kSystem && !home_id &&
-              trap::volume_dev((root3_s + "/System/Library").c_str()) == kSystem &&
+    check(trap::volume_dev(root3_s.c_str(), &root_id) == kData && root_id == 2 &&
+              trap::volume_dev((root3_s + data).c_str(), &data_id) == kData && data_id == kDataRoot &&
+              trap::volume_dev((root3_s + "/Users/darwin").c_str(), &home_id) == kData && !home_id &&
+              trap::volume_dev((root3_s + "/System/Library").c_str()) == kData &&
               trap::volume_dev((root3_s + preboot).c_str(), &root_id) == kPreboot && root_id == 2,
           "/, the home folder and Data share one device, each root under its own number");
+    // fstatat's AT_REALDEV: the volume itself, whose root is 2 (mds compares it with statfs's).
+    check(trap::volume_dev(root3_s.c_str(), &root_id, true) == kSystem && root_id == 2 &&
+              trap::volume_dev((root3_s + data).c_str(), &data_id, true) == kData && data_id == 2 &&
+              trap::volume_dev((root3_s + "/Users/darwin").c_str(), &home_id, true) == kData && !home_id &&
+              trap::volume_dev((root3_s + "/System/Library").c_str(), nullptr, true) == kSystem,
+          "the real device of /, the home folder and Data is each one's own");
     auto root_is = [](int32_t fsid, uint64_t id, const char* want) {
       const char* got = trap::volume_root_path(fsid, id);
       return want ? got && !strcmp(got, want) : !got;

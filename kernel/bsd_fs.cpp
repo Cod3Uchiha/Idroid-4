@@ -277,14 +277,15 @@ const Mount& mount_of(const char* guest) {
 // to "/" from the home folder, and takes the two for one volume only when their devices are
 // the same and their statfs ones are not. statfs, the volume attributes and
 // ATTR_CMNEXT_REALDEVID/REALFSID name each its own volume (mount_of).
-// The device is Data's on a Mac and that of "/" here: Foundation looks a volume up by it, and
-// without VOL_CAP_FMT_VOL_GROUPS (see ATTR_VOL_CAPABILITIES below) takes Data's mount point for
-// the root it walks up to, so that a bookmark's path went round System/Volumes/Data for ever.
+// The device is Data's: mds stops itself when a volume's fsid is not the device of its files.
+// It takes VOL_CAP_FMT_VOL_GROUPS (ATTR_VOL_CAPABILITIES below) with it: without that one
+// Foundation takes Data's mount point for the root it walks up to, and a bookmark's path went
+// round System/Volumes/Data for ever.
 constexpr uint64_t kMacDataRoot = 0xfffffff00000002;
 uint64_t mount_root_id(const Mount& m) { return m.fsid == kMacData.fsid && d::g_macos_ssv ? kMacDataRoot : 2; }
 const Mount& identity_mount(const char* guest) {
   const Mount& m = mount_of(guest);
-  return joined_dev(m.fsid) == m.fsid ? m : kMacMounts[0];
+  return joined_dev(m.fsid) == m.fsid ? m : kMacData;
 }
 
 // Physical allocated bytes (st_blocks * 512) and entry count under a held directory
@@ -1084,7 +1085,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   // Translate the root ID only after taking locks on the real inode.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
   if (vol_root)
-    st.st_ino = mount_root_id(mnt);
+    st.st_ino = (options & kFsoptReturnRealDev) ? 2 : mount_root_id(mnt);  // as volume_dev's real
   else
     record_inode_path(devid, st.st_ino, guest_path, listed);
   // On macOS the two roots of the joined System/Data tree report themselves
@@ -1214,19 +1215,18 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // sensitive and preserving, fast statfs, 2TB, hidden files, 64-bit ids.
           // Omit VOL_CAP_FMT_DECMPFS_COMPRESSION (0x10000): reads do not decompress decmpfs
           // and setxattr/fsetxattr refuse com.apple.decmpfs with ENOTSUP.
-          // Use the real file IDs on the Mac's Preboot volume. Carbon's fallback
-          // FileIDTree can lose track of the App cryptex's nested bundle paths.
-          // Leave the firmlinked Mac system/data tree on path-based bookmarks.
-          const bool path_from_id = !d::g_macos_ssv || !strcmp(mnt.on, kMacPreboot);
+          // Use the real file IDs on the Mac's System, Data and Preboot volumes. Carbon's
+          // fallback FileIDTree can lose track of the App cryptex's nested bundle paths.
+          const bool joined = d::g_macos_ssv && joined_dev(mnt.fsid) == kMacData.fsid;
+          const bool path_from_id = !d::g_macos_ssv || joined || !strcmp(mnt.on, kMacPreboot);
           // VOL_CAP_FMT_CASE_SENSITIVE (Darwin sys/attr.h). Preserve case either way.
           const uint32_t sensitive = folds_names(host_path, fd, st) ? 0u : 0x100u;
-          const uint32_t vol_groups =
-              (d::g_macos_ssv && (mnt.fsid == kMacMounts[0].fsid || mnt.fsid == kMacData.fsid))
-                  ? 0x01000000u /*VOL_CAP_FMT_VOL_GROUPS*/
-                  : 0u;
+          // VOL_CAP_FMT_VOL_GROUPS goes with path_from_id, as on a Mac: with the one and not the
+          // other CarbonCore takes "/"'s parent for another volume's, and FSFindFolder and the
+          // Component Manager (osascript's languages) find nothing.
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | sensitive | 0x200 | 0x400 | 0x800 |
                                     0x2000 | (path_from_id ? 0x4000u : 0u) | 0x20000 |
-                                    vol_groups |
+                                    (joined ? 0x01000000u /*VOL_CAP_FMT_VOL_GROUPS*/ : 0u) |
                                     // VOL_CAP_FMT_CLONE_MAPPING (Darwin <sys/attr.h>)
                                     0x04000000u |
                                     (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);
@@ -2771,36 +2771,10 @@ const char* mount_point(int32_t fsid) {
 }
 
 const char* firmlink_mount(const char* guest) {
-  // tools/fwprep/macos.go represents these firmlinks with links pointing
-  // from Data to the visible names. Match only a complete first component.
   if (!d::g_macos_ssv || !guest || guest[0] != '/') return nullptr;
   if (g_fold_len && !strncmp(guest, g_fold_mount, g_fold_len) &&
       (!guest[g_fold_len] || guest[g_fold_len] == '/')) return nullptr;
-  for (const char* root : {
-           "/Users",
-           "/private",
-           "/Applications",
-           "/Library",
-           "/opt",
-           "/AppleInternal",
-           "/cores",
-           "/pkg",
-           "/System/Library/Caches",
-           "/System/Library/Assets",
-           "/System/Library/PreinstalledAssets",
-           "/System/Library/AssetsV2",
-           "/System/Library/PreinstalledAssetsV2",
-           "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library",
-           "/System/Library/Speech",
-           "/usr/local",
-           "/usr/libexec/cups",
-           "/usr/share/snmp",
-       }) {
-    if (guest[1] != root[1]) continue;
-    size_t len = strlen(root);
-    if (!strncmp(guest, root, len) && (!guest[len] || guest[len] == '/')) return kMacData.on;
-  }
-  return nullptr;
+  return path::firmlink_root(guest) ? kMacData.on : nullptr;
 }
 
 static bool lookup_local_exact(int32_t fsid, uint64_t ino, char* out, size_t cap) {
@@ -2844,7 +2818,7 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
     }
   }
   if (lookup_local_exact(fsid, ino, out, cap)) return true;
-  // The fsid of Data names a file of the joined volumes too: its entry is under the device they
+  // The fsid of "/" names a file of the joined volumes too: its entry is under the device they
   // report (identity_mount). The shared entry there comes before this process's own (the
   // recursion checks it first): another process may have recorded a move since.
   const int32_t dev = joined_dev(fsid);
@@ -2860,25 +2834,28 @@ uint64_t volume_root_id(const char* guest) {
 }
 
 const char* volume_root_path(int32_t fsid, uint64_t id) {
-  if (d::g_macos_ssv && joined_dev(fsid) == kMacMounts[0].fsid && id == kMacDataRoot) return kMacData.on;
+  const bool joined = d::g_macos_ssv && joined_dev(fsid) == kMacData.fsid;
+  if (joined && id == kMacDataRoot) return kMacData.on;
   if (id != 2) return nullptr;
-  return mount_point(joined_dev(fsid));
+  return joined ? "/" : mount_point(fsid);
 }
 
-int32_t volume_dev(const char* host_path, uint64_t* root_id) {
+int32_t volume_dev(const char* host_path, uint64_t* root_id, bool real) {
   if (root_id) *root_id = 0;
   const size_t rl = path::root_len();
   if (strncmp(host_path, path::root(), rl) == 0 && (host_path[rl] == '/' || !host_path[rl])) {
     const char* guest = host_path[rl] ? host_path + rl : "/";
     if (root_id) *root_id = volume_root_id(guest);
-    return identity_mount(guest).fsid;
+    if (!real) return identity_mount(guest).fsid;
+    if (root_id && *root_id) *root_id = 2;  // each volume's own number for its root
+    return mount_of(guest).fsid;
   }
   if (strncmp(host_path, "/dev", 4) == 0 && (host_path[4] == '/' || !host_path[4])) return mount_of("/dev").fsid;
   return -1;
 }
 
 int32_t joined_dev(int32_t fsid) {
-  return d::g_macos_ssv && fsid == kMacData.fsid ? kMacMounts[0].fsid : fsid;
+  return d::g_macos_ssv && fsid == kMacMounts[0].fsid ? kMacData.fsid : fsid;
 }
 
 bool identity_matches(int32_t fsid, const char* host_path) {
@@ -3886,7 +3863,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           // A firmlink of the Data volume is the folder it names (path::resolve).
           const char* entry_guest = cg;
           char vh[path::kMax], vg[path::kMax];
-          if (de->d_type == DT_LNK && path::on_mac_data(cg) && path::resolve(cg, false, vh, vg) == 0) {
+          if (de->d_type == DT_LNK && path::is_data_firmlink(cg) && path::resolve(cg, false, vh, vg) == 0) {
             entry_host = vh;
             entry_guest = vg;
           }

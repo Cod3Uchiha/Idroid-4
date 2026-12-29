@@ -502,6 +502,10 @@ int main() {
       symlink("/usr/local", link);
       at("/System/Volumes/Data/other", other);
       symlink("/usr/local", other);
+      // The same path on both volumes, but no firmlink of a Mac's: unlink takes the link.
+      char plain[path::kMax];
+      at("/System/Volumes/Data/usr/lib", plain);
+      symlink("/usr/lib", plain);
       at("/usr/local", want);
       const bool was = darwin::g_macos_ssv;
       auto same = [&](const char* path, bool follow, bool no_links, const char* host) {
@@ -512,6 +516,7 @@ int main() {
       if (!same(firm, false, false, want) || strcmp(guest, "/usr/local") || !same(firm, true, true, want) ||
           !same("/.nofollow/System/Volumes/Data/usr/local", true, false, want) ||
           !same("/System/Volumes/Data/other", false, false, other) ||
+          !same("/System/Volumes/Data/usr/lib", false, false, plain) ||
           path::resolve("/System/Volumes/Data/other", true, got, nullptr, nullptr, true) != darwin::ELOOP_) {
         fprintf(stderr, "FAIL firmlinks of a Mac's Data volume\n");
         ++failures;
@@ -524,6 +529,7 @@ int main() {
       darwin::g_macos_ssv = was;
       unlink(link);
       unlink(other);
+      unlink(plain);
       rmdir(p);
     }
 

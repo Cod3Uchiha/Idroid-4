@@ -1212,12 +1212,21 @@ int access_guest(const char* host_path, int mode, bool use_effective) {
 }
 
 // Match ATTR_CMN_FILEID on each mount, including a root found by openbyid_np.
-void stat_volume(const char* host, d::stat64_* st) {
+void stat_volume(const char* host, d::stat64_* st, bool real = false) {
   uint64_t root;
-  if (int32_t dev = volume_dev(host, &root); dev >= 0) {
+  if (int32_t dev = volume_dev(host, &root, real); dev >= 0) {
     st->dev = dev;
     if (root && S_ISDIR(st->mode)) st->ino = root;
   }
+}
+
+// fstatat's AT_REALDEV: the answer at `out` with the volume the file is on (macOS joins two).
+Sys stat_real_volume(Sys r, const char* host, uint64_t out) {
+  d::stat64_ st;
+  if (r.err) return r;
+  if (!copy_in(&st, out, sizeof st)) return Sys::fail(d::EFAULT_);
+  stat_volume(host, &st, true);
+  return copy_out(out, &st, sizeof st) ? r : Sys::fail(d::EFAULT_);
 }
 
 Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat* pre_st = nullptr) {
@@ -2327,7 +2336,7 @@ Sys do_getdirentries64(const uint64_t* a) {
         // A firmlink of the Data volume is the folder it names (path::resolve).
         uint8_t& type = stage[record + 20];
         char host[path::kMax];
-        if (type == DT_LNK && path::on_mac_data(g) && !path::resolve(g, false, host) && !lstat(host, &entry) &&
+        if (type == DT_LNK && path::is_data_firmlink(g) && !path::resolve(g, false, host) && !lstat(host, &entry) &&
             S_ISDIR(entry.st_mode)) {
           const uint64_t id = entry.st_ino;
           memcpy(stage + record, &id, sizeof id);
@@ -2455,9 +2464,11 @@ Sys do_getdirentries64(const uint64_t* a) {
         if (base_len + e.namlen < sizeof g) {
           memcpy(g + base_len, e.name, e.namlen);
           g[base_len + e.namlen] = '\0';
-          // Neither a volume's root nor a firmlink is kept under the name it is listed by.
-          if (volume_root_id(g) == e.ino || (path::on_mac_data(g) && firmlink_mount(g + strlen(path::kMacData)))) continue;
-          note_inode_path(fsid, e.ino, g);
+          if (volume_root_id(g) == e.ino) continue;
+          // A firmlink is kept as the folder it names.
+          char host[path::kMax], named[path::kMax];
+          const bool firm = path::is_data_firmlink(g) && !path::resolve(g, false, host, named);
+          note_inode_path(fsid, e.ino, firm ? named : g);
         }
       }
     }
@@ -4393,7 +4404,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (a[3] & 0x400) {
         if (static_cast<int32_t>(a[0]) == -2 /*AT_FDCWD*/) return Sys::fail(d::EBADF_);
         uint64_t args[2] = {a[0], a[2]};
-        return bsd(c, B_fstat64, args);
+        Sys r = bsd(c, B_fstat64, args);
+        if (r.err || !(a[3] & 0x200 /*AT_REALDEV*/)) return r;
+        char proc[64];
+        path::format_proc_self_fd(proc, sizeof proc, static_cast<int>(a[0]));
+        const ssize_t len = readlink(proc, hp, sizeof hp - 1);
+        if (len <= 0) return r;
+        hp[len] = 0;
+        return stat_real_volume(r, hp, a[2]);
       }
       if (int e = copy_in_str(a[1], gpth, sizeof gpth)) return Sys::fail(e);
       // ditto and a bundle's copyfile ask with AT_SYMLINK_NOFOLLOW_ANY: a last link they are
@@ -4409,7 +4427,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       struct stat dst;
       if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) return Sys::fail(d::ENOTDIR_);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
-      return do_stat(hp, follow, a[2], have_st ? &st : nullptr);
+      Sys r = do_stat(hp, follow, a[2], have_st ? &st : nullptr);
+      return a[3] & 0x200 /*AT_REALDEV*/ ? stat_real_volume(r, hp, a[2]) : r;
     }
     case B_access: case B_faccessat: {
       char asked[path::kMax], hp[path::kMax];
