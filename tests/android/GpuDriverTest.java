@@ -506,7 +506,16 @@ public class GpuDriverTest {
         }
     }
 
+    private static void checkPrefersTurnipSoc() {
+        if (!Gpu.prefersTurnipSoc("SM6475")) throw new AssertionError("SM6475 should prefer Turnip");
+        if (!Gpu.prefersTurnipSoc("sm7435")) throw new AssertionError("SM7435 should prefer Turnip");
+        if (!Gpu.prefersTurnipSoc("SM7435")) throw new AssertionError("SM7435 uppercase should prefer Turnip");
+        if (Gpu.prefersTurnipSoc("SM8650")) throw new AssertionError("unrelated SoC should not prefer Turnip");
+        if (Gpu.prefersTurnipSoc(null)) throw new AssertionError("null SoC should not prefer Turnip");
+    }
+
     public static void main(String[] args) throws Exception {
+        checkPrefersTurnipSoc();
         checkDriverPolicy();
         checkProbeMessages();
         checkAttempts();
