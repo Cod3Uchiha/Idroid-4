@@ -263,11 +263,51 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // different rate. Record the panel's rate alongside the frame sample.
         Display display = getDisplay();
         int hz = display == null ? 0 : Math.round(display.getRefreshRate());
+        long frames;
+        boolean local;
         synchronized (lock) {
+            frames = DisplayLink.frames() + linkFrames;
+            local = externalHolder == null;
             if (stats != null && stats == Kernel.stats && !stats.ended())
-                stats.sample(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames() + linkFrames - linkBaseline,
-                        externalHolder == null ? hz : 0);
+                stats.sample(android.os.SystemClock.elapsedRealtime(), frames - linkBaseline, local ? hz : 0);
         }
+        if (mac && Build.VERSION.SDK_INT >= 31 && local && hasWindowFocus())
+            sampleMacRefresh(frames, display);
+    }
+
+    // The existing one-second sample also covers motion without touch (e.g. video).
+    // Allow a blinking caret, but never downshift on a single quiet sample.
+    private long macFrames = -1;
+    private int quietSamples;
+    private boolean idleMac;
+
+    private void sampleMacRefresh(long frames, Display display) {
+        long previous = macFrames;
+        macFrames = frames;
+        if (display == null || requestedHz <= 60 || !panelOn
+                || previous < 0 || frames < previous || frames - previous > 2) {
+            macInteraction();
+            return;
+        }
+        if (idleMac || ++quietSamples < 3) return;
+        quietSamples = 0;
+        // Only downshift when this mode advertises a seamless 60 Hz alternative.
+        Display.Mode mode = display.getMode();
+        if (mode == null || mode.getRefreshRate() <= 61) return;
+        for (float rate : mode.getAlternativeRefreshRates()) {
+            if (Math.abs(rate - 60) < 1) {
+                idleMac = true;
+                applyRateNow();
+                return;
+            }
+        }
+    }
+
+    void macInteraction() {
+        quietSamples = 0;
+        if (!idleMac) return;
+        idleMac = false;
+        applyRateNow();
     }
 
     private boolean connected;
@@ -941,7 +981,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (layoutW > 0 && layoutH > 0) layoutScreen(layoutW, layoutH);
         placeLayer();
-        if (targetChanged) applyRateNow();
+        if (targetChanged) {
+            idleMac = false;
+            quietSamples = 0;
+            applyRateNow();
+        }
         draw();
         keepMoving();
     }
@@ -1981,7 +2025,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // Keep the maximum reported rate until clearFailure resets it.
             if (hz > requestedHz) requestedHz = hz;
         }
-        if (hz > 0) applyRateNow();
+        if (hz > 0) {
+            // The Mac's idle vote belongs to the main thread, alongside input and frame samples.
+            if (mac) post(this::applyRateNow);
+            else applyRateNow();
+        }
         placeLayer();
         draw();
         refreshControls();
@@ -2020,9 +2068,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return pm != null && pm.isPowerSaveMode();
     }
 
-    /** The rate to ask for now: `requestedHz`, capped at the saver rate (60 Hz) under saver. */
+    /** Saver takes precedence over the Mac's idle vote. Neither changes the guest clock. */
     private int effectiveHz(boolean saver) {
-        if (!saver) return requestedHz;
+        if (!saver) return idleMac ? Math.min(60, requestedHz) : requestedHz;
         int hz = Math.round(Gpu.allowedRate(getContext(), true));
         if (hz < 10) hz = 60;
         return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;

@@ -1490,6 +1490,7 @@ public class MainActivity extends Activity {
     @Override
     public void onUserInteraction() {
         super.onUserInteraction();
+        if (mac && panel != null) panel.macInteraction();
         bluetooth.input();
     }
 
@@ -1605,6 +1606,7 @@ public class MainActivity extends Activity {
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         inputFocus(panelHasFocus() && resumed && !isInPictureInPictureMode());
         if (hasFocus) {
+            if (mac && panel != null) panel.macInteraction();
             if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
             applyPanelBrightness();
             if (pendingQuickActions) {
