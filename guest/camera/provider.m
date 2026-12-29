@@ -97,6 +97,7 @@ struct StreamState {
   uint16_t cropWidth, cropHeight;
   int torchFd; /* /dev/idroid-torch fd + 1 while active */
   float torchLevel;
+  float torchRequestedLevel; /* survives unconfirmed OFF readback during a lens handoff */
   bool torchConfirmedOn;
   uint64_t torchOnDeadlineNs;
   bool torchStatusValid;
@@ -139,6 +140,7 @@ static void torch_reconcile_status_locked(struct StreamState *state,
   state->torchStatusValid = true;
   if (!(st->flags & TORCH_FLAG_HAS_FLASH)) {
     state->torchLevel = 0.0f;
+    state->torchRequestedLevel = 0.0f;
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = 0;
     return;
@@ -148,17 +150,22 @@ static void torch_reconcile_status_locked(struct StreamState *state,
         now < state->torchOnDeadlineNs) {
       return;
     }
+    if (state->torchConfirmedOn) state->torchRequestedLevel = 0.0f;
     state->torchLevel = 0.0f;
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = 0;
     return;
   }
   if (st->flags & TORCH_FLAG_ON) {
-    if (state->torchLevel > 0.0f) state->torchConfirmedOn = true;
+    if (state->torchRequestedLevel > 0.0f) {
+      state->torchLevel = state->torchRequestedLevel;
+      state->torchConfirmedOn = true;
+    }
     return;
   }
   if (state->torchLevel > 0.0f &&
       (state->torchConfirmedOn || now >= state->torchOnDeadlineNs)) {
+    if (state->torchConfirmedOn) state->torchRequestedLevel = 0.0f;
     state->torchLevel = 0.0f;
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = 0;
@@ -175,6 +182,7 @@ static void torch_drain_locked(struct StreamState *state, int fd) {
     } while (n < 0 && errno == EINTR);
     if (n == 0) {
       state->torchLevel = 0.0f;
+      state->torchRequestedLevel = 0.0f;
       state->torchConfirmedOn = false;
       state->torchOnDeadlineNs = 0;
       break;
@@ -186,6 +194,8 @@ static void torch_drain_locked(struct StreamState *state, int fd) {
   if (state->torchLevel > 0.0f && !state->torchConfirmedOn &&
       state->torchStatusValid && !(state->torchStatus.flags & TORCH_FLAG_ON) &&
       now >= state->torchOnDeadlineNs) {
+    // Bound optimistic readback, but keep the uncancelled command. Camera2 may
+    // confirm it after reopening the flash-capable lens; only then restore its level.
     state->torchLevel = 0.0f;
     state->torchOnDeadlineNs = 0;
   }
@@ -253,6 +263,7 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
       state->torchFd = 0;
     }
     state->torchLevel = 0.0f;
+    state->torchRequestedLevel = 0.0f;
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = 0;
     state->torchStatusValid = false;
@@ -329,6 +340,7 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
     int err = torch_status_supports_flash(&state->torchStatus) ? -12780 : -12784;
     state->torchFd = 0;
     state->torchLevel = 0.0f;
+    state->torchRequestedLevel = 0.0f;
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = 0;
     state->torchStatusValid = false;
@@ -341,6 +353,7 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
   if (!ok) {
     state->torchFd = 0;
     state->torchLevel = 0.0f;
+    state->torchRequestedLevel = 0.0f;
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = 0;
     state->torchStatusValid = false;
@@ -350,6 +363,7 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
     return -12780;
   }
   state->torchLevel = level;
+  state->torchRequestedLevel = level;
   state->torchConfirmedOn =
       state->torchStatusValid && (state->torchStatus.flags & TORCH_FLAG_ON) != 0;
   state->torchOnDeadlineNs = torch_now_ns() + 500000000ULL;
@@ -781,6 +795,7 @@ static int stop_stream_internal(CFTypeRef stream, bool releaseTorch) {
     tfd = state->torchFd ? state->torchFd - 1 : -1;
     state->torchFd = 0;
     state->torchLevel = 0.0f;
+    state->torchRequestedLevel = 0.0f;
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = 0;
     state->torchStatusValid = false;
@@ -1214,8 +1229,8 @@ static int start_stream(CFTypeRef stream) {
   start_controls(state, control);
   state->pumping = true;
   state->hasPumpThread = false;
-  if (state->torchFd && state->torchLevel > 0.0f) {
-    (void)torch_send_request(state->torchFd - 1, TORCH_REQUEST_ON, state->torchLevel);
+  if (state->torchFd && state->torchRequestedLevel > 0.0f) {
+    (void)torch_send_request(state->torchFd - 1, TORCH_REQUEST_ON, state->torchRequestedLevel);
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = torch_now_ns() + 500000000ULL;
   }

@@ -118,6 +118,9 @@ final class CameraLink implements Closeable {
         // One set of native stops per stream. Only the legacy peer also reads requestedOptical.
         List<Lens> lenses, highFpsLenses;
         Lens selected;
+        // A handoff is not validated until this client receives both a result and an image,
+        // even if camera loss or an open failure forces the session to be recreated.
+        boolean pendingLensValidation;
         float focusedDiopters;
         boolean baselineHasFlash, baselineHasAutoFlash;
         volatile float requestedOptical;
@@ -525,6 +528,7 @@ final class CameraLink implements Closeable {
 
     private void open(Client client, boolean torchHandoff) {
         if (closed || paused || current != client || !granted()) return;
+        if (torchHandoff || client.selected != null) client.pendingLensValidation = true;
         releaseCamera(torchHandoff);
         lost = false;
         handler.removeCallbacks(retry);
@@ -550,7 +554,7 @@ final class CameraLink implements Closeable {
                         CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
                 if (!client.front && client.lenses == null) client.lenses = opticalLenses(manager, original);
                 Lens lens = client.selected;
-                waitingForLens = lens != null || torchHandoff;
+                waitingForLens = client.pendingLensValidation;
                 if (waitingForLens) handler.postDelayed(lensTimeout, 4000);
                 Source source = lens == null ? original : physicalSource(manager, original, lens, client);
                 if (source == null) {
@@ -1873,6 +1877,7 @@ final class CameraLink implements Closeable {
                             return;
                         }
                         waitingForLens = false;
+                        client.pendingLensValidation = false;
                         handler.removeCallbacks(lensTimeout);
                         if (!client.pendingStillShots.isEmpty())
                             handler.post(() -> drainDeferredStillShots(client));

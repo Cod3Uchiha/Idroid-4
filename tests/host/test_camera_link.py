@@ -723,7 +723,7 @@ public class CameraLinkLifecycleTest {
     static class Cameras extends CameraManager {
         CameraLink link;
         boolean jpeg, teleFlash, autoFlash, failSubmission, failPrecapture;
-        boolean bound, boundOutput, missingPhysical, mismatchedRotation;
+        boolean bound, boundOutput, missingPhysical, mismatchedRotation, failNextBaselineOpen;
         Integer afState = CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED;
         long physicalExposure = 1000000L;
         int aeState = CaptureResult.CONTROL_AE_STATE_CONVERGED;
@@ -791,7 +791,12 @@ public class CameraLinkLifecycleTest {
                 }
             };
         }
-        public void openCamera(String id, CameraDevice.StateCallback cb, Handler handler) {
+        public void openCamera(String id, CameraDevice.StateCallback cb, Handler handler)
+                throws CameraAccessException {
+            if (id.equals("1") && failNextBaselineOpen) {
+                failNextBaselineOpen = false;
+                throw new CameraAccessException();
+            }
             opened = id;
             cb.onOpened(new CameraDevice() {
                 public String getId() { return id; }
@@ -1082,6 +1087,32 @@ public class CameraLinkLifecycleTest {
                         }
                         check(mainFocus.shots.equals(java.util.Collections.singletonList("1/0")),
                                 "focused or timed-out main shutter is released");
+                    });
+        }
+        for (boolean timeout : new boolean[]{false, true}) {
+            Cameras interrupted = new Cameras();
+            zoomStream(interrupted, (Runnable)Handler::tick, (Runnable)interrupted::validateTele,
+                    (Runnable)() -> interrupted.failNextBaselineOpen = true,
+                    7, 0, 0, 128, 63, CameraFlash.CMD_STILL_FLASH_OFF, (Runnable)Handler::tick,
+                    (Runnable)() -> {
+                        check(interrupted.shots.isEmpty(), "failed zoom-out must retain the shutter");
+                        interrupted.link.resume();
+                        check("1".equals(interrupted.opened), "recovery reopens the main camera");
+                        check(interrupted.shots.isEmpty(), "recovered main shutter still waits for validation");
+                        ImageReader.preview.emit();
+                        check(interrupted.shots.isEmpty(), "an image without a result cannot validate recovery");
+                        interrupted.afState = CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN;
+                        interrupted.result(1, 1);
+                        check(interrupted.shots.isEmpty(), "a result alone cannot validate recovery");
+                        ImageReader.preview.emit();
+                        check(interrupted.shots.isEmpty(), "validated recovered lens must finish autofocus");
+                        if (timeout) Handler.tickAf();
+                        else {
+                            interrupted.afState = CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED;
+                            interrupted.result(1, 1);
+                        }
+                        check(interrupted.shots.equals(java.util.Collections.singletonList("1/0")),
+                                "recovered main shutter waits for focus completion or its timeout");
                     });
         }
         Cameras rotated = new Cameras();
