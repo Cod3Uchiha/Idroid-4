@@ -42,6 +42,12 @@
     <!-- The phone's signal, carrier and network type, for iOS's status bar (CellularLink): asked
          when the user turns it on. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- Optional read-only Android media mount in iOS Photos (HostPhotos): asked when enabled. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <queries>

@@ -117,8 +117,83 @@ void invalidate_sys_cache();
 // Invalidates the system path cache when a host-side guest mutation touches a cached iOS prefix.
 void maybe_invalidate_sys_cache_host(const char* host_path);
 
+// Optional read-only Android media folders mapped to DCIM/101APPLE..108APPLE (--host-dcim).
+struct HostDcimMount {
+  const char* guest;
+  size_t guest_len;
+  const char* host;
+  size_t host_len;
+};
+
+inline constexpr char kHostDcimGuest[] = "/private/var/mobile/Media/DCIM/101APPLE";
+inline constexpr size_t kHostDcimGuestLen = sizeof(kHostDcimGuest) - 1;
+inline constexpr char kHostDcimHost[] = "/storage/emulated/0/DCIM/Camera";
+inline constexpr size_t kHostDcimHostLen = sizeof(kHostDcimHost) - 1;
+
+#define IDROID_DCIM_ENTRY(g, h) {g, sizeof(g) - 1, h, sizeof(h) - 1}
+inline constexpr HostDcimMount kHostDcimMounts[] = {
+    IDROID_DCIM_ENTRY("/private/var/mobile/Media/DCIM/101APPLE", "/storage/emulated/0/DCIM/Camera"),
+    IDROID_DCIM_ENTRY("/private/var/mobile/Media/DCIM/102APPLE", "/storage/emulated/0/DCIM/Screenshots"),
+    IDROID_DCIM_ENTRY("/private/var/mobile/Media/DCIM/103APPLE", "/storage/emulated/0/DCIM/ScreenRecorder"),
+    IDROID_DCIM_ENTRY("/private/var/mobile/Media/DCIM/104APPLE", "/storage/emulated/0/DCIM/Snapchat"),
+    IDROID_DCIM_ENTRY("/private/var/mobile/Media/DCIM/105APPLE",
+                      "/storage/emulated/0/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images"),
+    IDROID_DCIM_ENTRY("/private/var/mobile/Media/DCIM/106APPLE",
+                      "/storage/emulated/0/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video"),
+    IDROID_DCIM_ENTRY("/private/var/mobile/Media/DCIM/107APPLE", "/storage/emulated/0/Pictures"),
+    IDROID_DCIM_ENTRY("/private/var/mobile/Media/DCIM/108APPLE", "/storage/emulated/0/Movies"),
+};
+#undef IDROID_DCIM_ENTRY
+inline constexpr int kHostDcimMountCount =
+    static_cast<int>(sizeof(kHostDcimMounts) / sizeof(kHostDcimMounts[0]));
+
+inline int find_host_dcim_guest(const char* guest) {
+  if (!guest || strncmp(guest, "/private/var/mobile/Media/DCIM/10", 33) != 0) return -1;
+  const char d = guest[33];
+  if (d < '1' || d > '8') return -1;
+  if (strncmp(guest + 34, "APPLE", 5) != 0) return -1;
+  if (guest[39] != '\0' && guest[39] != '/') return -1;
+  return d - '1';
+}
+
+inline int find_host_dcim_host(const char* host) {
+  if (!host || strncmp(host, "/storage/emulated/0/", 20) != 0) return -1;
+  for (int i = 0; i < kHostDcimMountCount; ++i) {
+    const auto& m = kHostDcimMounts[i];
+    if (strncmp(host, m.host, m.host_len) == 0 &&
+        (host[m.host_len] == '\0' || host[m.host_len] == '/')) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void enable_host_dcim(bool on);
+bool host_dcim_enabled();
+bool host_dcim_mount_active(int idx);
+bool host_dcim_active();
+
+inline bool is_host_dcim_guest(const char* guest) {
+  const int idx = find_host_dcim_guest(guest);
+  return idx >= 0 && host_dcim_mount_active(idx);
+}
+inline bool is_host_dcim_host(const char* host) {
+  const int idx = find_host_dcim_host(host);
+  return idx >= 0 && host_dcim_mount_active(idx);
+}
+
 // Strips root() from host_path when host_path is root() itself or a descendant under root()/.
 inline bool strip_root(const char* host_path, char* guest_out) {
+  const int dcim = find_host_dcim_host(host_path);
+  if (dcim >= 0 && host_dcim_mount_active(dcim)) {
+    const auto& m = kHostDcimMounts[dcim];
+    const char* tail = host_path + m.host_len;
+    const size_t tlen = strlen(tail);
+    if (m.guest_len + tlen + 1 > kMax) return false;
+    memcpy(guest_out, m.guest, m.guest_len);
+    memcpy(guest_out + m.guest_len, tail, tlen + 1);
+    return true;
+  }
   const size_t rl = root_len();
   if (!rl || !host_path || strncmp(host_path, root(), rl) != 0) return false;
   if (rl == 1 && root()[0] == '/') {

@@ -40,7 +40,8 @@ bool listed_is_dot(const Listed& e) {
   return (e.namlen == 1 && e.name[0] == '.') || (e.namlen == 2 && e.name[0] == '.' && e.name[1] == '.');
 }
 
-int64_t getdirentries64(int fd, uint8_t* out, size_t cap, int64_t* base, int* err) {
+int64_t getdirentries64(int fd, uint8_t* out, size_t cap, int64_t* base, int* err,
+                        bool skip_hidden) {
   // Where the block starts: XNU's getdirentries_common returns loff, the offset before
   // the read, in basep (getdirentries(2): "the position of the block read").
   off_t start = lseek(fd, 0, SEEK_CUR);
@@ -75,6 +76,12 @@ int64_t getdirentries64(int fd, uint8_t* out, size_t cap, int64_t* base, int* er
       if (namlen >= name_cap) {
         *err = d::EIO_;
         return -1;
+      }
+      if (skip_hidden && namlen > 0 && e->d_name[0] == '.' &&
+          !(namlen == 1 || (namlen == 2 && e->d_name[1] == '.'))) {
+        pos = e->d_off;
+        i += e->d_reclen;
+        continue;
       }
       // Darwin's record: d_ino, d_seekoff, d_reclen, d_namlen, d_type, d_name, 8-aligned.
       size_t rec = (8 + 8 + 2 + 2 + 1 + namlen + 1 + 7) & ~size_t{7};

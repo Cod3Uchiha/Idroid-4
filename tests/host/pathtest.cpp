@@ -1166,6 +1166,34 @@ int main() {
     }
   }
 
+  // Optional --host-dcim mapping helpers: disabled by default, strict path boundaries, and
+  // strip_root round-tripping only when enabled and backed by readable host directories.
+  {
+    bool ok_dcim = !path::host_dcim_enabled() && !path::host_dcim_active();
+    ok_dcim = ok_dcim && path::find_host_dcim_guest("/private/var/mobile/Media/DCIM/101APPLE") == 0;
+    ok_dcim = ok_dcim && path::find_host_dcim_guest("/private/var/mobile/Media/DCIM/108APPLE/clip.mov") == 7;
+    ok_dcim = ok_dcim && path::find_host_dcim_guest("/private/var/mobile/Media/DCIM/100APPLE") == -1;
+    ok_dcim = ok_dcim && path::find_host_dcim_guest("/private/var/mobile/Media/DCIM/109APPLE") == -1;
+    ok_dcim = ok_dcim && path::find_host_dcim_guest("/private/var/mobile/Media/DCIM/101APPLEx") == -1;
+    ok_dcim = ok_dcim && path::find_host_dcim_host("/storage/emulated/0/DCIM/Camera") == 0;
+    ok_dcim = ok_dcim && path::find_host_dcim_host("/storage/emulated/0/DCIM/Camera/IMG_0001.JPG") == 0;
+    ok_dcim = ok_dcim && path::find_host_dcim_host("/storage/emulated/0/DCIM/CameraRoll") == -1;
+    ok_dcim = ok_dcim && path::find_host_dcim_host("/storage/emulated/0/Pictures/a.png") == 6;
+    ok_dcim = ok_dcim && path::find_host_dcim_host("/storage/emulated/0/Pictures2/a.png") == -1;
+    char stripped[path::kMax] = {};
+    ok_dcim = ok_dcim && !path::strip_root("/storage/emulated/0/DCIM/Camera/a.jpg", stripped);
+    path::enable_host_dcim(true);
+    ok_dcim = ok_dcim && path::host_dcim_enabled();
+    path::enable_host_dcim(false);
+    ok_dcim = ok_dcim && !path::host_dcim_enabled() && !path::host_dcim_active();
+    if (!ok_dcim) {
+      fprintf(stderr, "FAIL host-dcim path helpers check\n");
+      ++failures;
+    } else {
+      printf("ok host-dcim path helpers check\n");
+    }
+  }
+
   // Clean up.
   at("/dir/file", p); unlink(p);
   at("/dir/sub", p); rmdir(p);

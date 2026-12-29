@@ -281,6 +281,7 @@ final class Kernel {
                 GuestFiles.install(c, root, camera, packages, islandFill, lockScreen);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
+            if (device.ios()) HostPhotos.prepareStubs(c, root);
         };
         Gpu.Launch graphics;
         if (device == Device.VISION && !GuestFiles.prepareVision(c, root)) {
@@ -306,6 +307,8 @@ final class Kernel {
         // The worker can disable the display if the APK lacks the encoder.
         boolean displayReady = CarPlay.enabled(c);
         boolean enableIap = regularPhone && (carPlay == BootStats.CarPlayMode.BLUETOOTH || displayReady);
+        if (device.ios() && HostPhotos.active(c) && !extra.contains("--host-dcim"))
+            cmd.add("--host-dcim");
         if (enableIap) cmd.add(displayReady ? "--carplay" : "--carplay-bluetooth");
         // Preserve the old per-phone package opt-in independently of the tweak switch.
         if (packages && device == Device.PHONE

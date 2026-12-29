@@ -187,6 +187,10 @@ bool profile_vault_denied(const char* host_path, int fd) {
 
 bool host_path_denied(const char* host_path, bool need_write) {
   const char* guest = guest_path_from_host(host_path);
+  char guest_buf[path::kMax];
+  if (!guest && path::is_host_dcim_host(host_path) && path::strip_root(host_path, guest_buf)) {
+    guest = guest_buf;
+  }
   if (!guest) return false;
   if (should_deny_macos_sip_write(d::g_macos_ssv, guest, need_write)) return true;
   if (!g_shared || !g_shared->ready) return false;

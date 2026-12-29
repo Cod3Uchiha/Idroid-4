@@ -2419,7 +2419,8 @@ Sys do_getdirentries64(const uint64_t* a) {
   } else {
     const off_t saved_off = lseek(fd, 0, SEEK_CUR);
     int e = 0;
-    n = bsd_fd::getdirentries64(fd, stage, cap, a[3] ? &base : nullptr, &e);
+    const bool skip_hidden = have_guest_path && path::is_host_dcim_guest(dev_dir);
+    n = bsd_fd::getdirentries64(fd, stage, cap, a[3] ? &base : nullptr, &e, skip_hidden);
     if (n < 0) return Sys::fail(e);
     if (!write_reply(n, base)) {
       if (saved_off >= 0) lseek(fd, saved_off, SEEK_SET);

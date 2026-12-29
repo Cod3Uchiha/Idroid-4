@@ -73,7 +73,7 @@ public final class SettingsActivity extends Activity {
     private String hint;       // a choice just made, said under the card it belongs to
     private boolean showDesktopSetup;
     private boolean resumedOnce;
-    private boolean micEnabled, cellularGranted, shownBattery;
+    private boolean micEnabled, cellularGranted, hostPhotosGranted, shownBattery;
     private boolean restartingMac;
     private String bootstrapLiveModel;
     private boolean bootstrapLiveChecked;
@@ -192,6 +192,10 @@ public final class SettingsActivity extends Activity {
                 bootstrapLiveChecked = false;
                 render();
             }
+        }
+        if (resumedOnce && page == Page.APPS && Device.current(this).ios()
+                && hostPhotosGranted != HostPhotos.granted(this)) {
+            render();
         }
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
                 && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) {
@@ -585,6 +589,10 @@ public final class SettingsActivity extends Activity {
             if (CellularLink.granted(this)) CellularLink.toggle(this, true);
             else permissionDenied(permissions, R.string.cellular_status, R.string.cellular_status_denied);
             render();
+        } else if (request == HostPhotos.REQUEST) {
+            if (HostPhotos.granted(this)) HostPhotos.toggle(this, true);
+            else permissionDenied(permissions, R.string.host_photos, R.string.host_photos_denied);
+            render();
         }
     }
 
@@ -913,6 +921,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.settings_mac_capture_keys)
             summaryRes = R.string.settings_mac_capture_keys_on;
         else if (titleRes == R.string.folder_title) summaryRes = R.string.folder_detail;
+        else if (titleRes == R.string.host_photos) summaryRes = R.string.host_photos_detail;
         else if (titleRes == R.string.share_install)
             summaryRes = Device.current(this) == Device.PAD
                     ? R.string.share_detail_pad : R.string.share_detail;
@@ -1312,6 +1321,9 @@ public final class SettingsActivity extends Activity {
                 }
                 indexSetting(R.string.folder_title,
                         "android folder files shared directory 文件 目录 共享", Page.APPS,
+                        R.drawable.ic_ui_home_apps, green);
+                indexSetting(R.string.host_photos,
+                        "android photos dcim camera gallery mount read-only 照片 相册 相机 图库 只读", Page.APPS,
                         R.drawable.ic_ui_home_apps, green);
             }
         }
@@ -2423,6 +2435,15 @@ public final class SettingsActivity extends Activity {
                 row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
             row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
                     v -> AndroidFolder.choose(this, current));
+            hostPhotosGranted = HostPhotos.granted(this);
+            boolean hostPhotosOn = HostPhotos.optedIn(this);
+            ui.switchRow(g, getString(R.string.host_photos),
+                    getString(hostPhotosOn && !hostPhotosGranted ? R.string.host_photos_revoked
+                            : R.string.host_photos_detail), hostPhotosOn,
+                    (button, checked) -> {
+                        HostPhotos.toggle(this, checked);
+                        button.post(this::render);
+                    });
         }
     }
 

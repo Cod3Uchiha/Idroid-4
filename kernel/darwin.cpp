@@ -308,6 +308,7 @@ constexpr const char* kCrtimeAttr = "user.idroid.crtime";
 // Where no creation time is kept: on a macOS guest the sealed System volume only (its
 // /Applications, Data and Hardware are writable), on iOS the immutable trees.
 static bool crtime_never_kept(const char* host_path) {
+  if (path::is_host_dcim_host(host_path)) return true;
   return g_macos_ssv ? is_macos_sealed_host_path(host_path) : is_immutable_system_path(host_path);
 }
 
@@ -514,29 +515,30 @@ void (*g_forget_symlink_mode)(uint64_t dev, uint64_t ino) = nullptr;
 
 bool is_read_only_host_path(const char* host_path) {
   return host_path && (is_macos_sealed_host_path(host_path) ||
+                       path::is_host_dcim_host(host_path) ||
                        (g_on_attached_volume && g_on_attached_volume(host_path)));
 }
 
 namespace {
-// Whether fd's file is on an attached volume. Out of line: its path buffer would otherwise
-// be in the frame of every caller of is_read_only_fd (set_guest_mode, under clonefile's deep
-// recursion on the signal stack, among them).
-[[gnu::noinline]] bool fd_on_attached_volume(int fd) {
+// Whether fd's file is on a read-only mount (host DCIM or an attached volume). Out of line:
+// its path buffer would otherwise be in the frame of every caller of is_read_only_fd.
+[[gnu::noinline]] bool fd_is_read_only_mount(int fd, bool check_vol) {
   char proc[32], buf[4096];
   snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
   ssize_t n = readlink(proc, buf, sizeof buf - 1);
   if (n <= 0) return false;
   buf[n] = 0;
-  return g_on_attached_volume(buf);
+  return path::is_host_dcim_host(buf) || (check_vol && g_on_attached_volume && g_on_attached_volume(buf));
 }
 }  // namespace
 
 bool is_read_only_fd(int fd) {
   if (fd < 0) return false;
   if (is_macos_sealed_fd(fd)) return true;
-  // Only while a volume is attached or an attach's or eject's hidden folder may be there.
-  if (!g_read_only_folders || !g_on_attached_volume || !g_read_only_folders()) return false;
-  return fd_on_attached_volume(fd);
+  const bool check_vol = g_read_only_folders && g_on_attached_volume && g_read_only_folders();
+  const bool check_dcim = path::host_dcim_active();
+  if (!check_vol && !check_dcim) return false;
+  return fd_is_read_only_mount(fd, check_vol);
 }
 
 int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
@@ -561,6 +563,7 @@ int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags
     return 0;
   }
   if (p && is_immutable_system_path(p)) return 0;
+  if (p && path::is_host_dcim_host(p)) return 0;
   auto read = [&](const char* key, void* data, size_t size) -> ssize_t {
     if (fd < 0) return follow ? getxattr(host_path, key, data, size) : lgetxattr(host_path, key, data, size);
     ssize_t n = fgetxattr(fd, key, data, size);
@@ -784,6 +787,17 @@ namespace idroid::darwin {
 
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
                       bool need_owner, bool need_mode) {
+  if (host_path && path::is_host_dcim_host(host_path)) {
+    st.st_ctim = st.st_mtim;
+    if (need_owner) {
+      st.st_uid = 501;
+      st.st_gid = 501;
+    }
+    if (need_mode && !S_ISLNK(st.st_mode)) {
+      st.st_mode = (st.st_mode & S_IFMT) | (S_ISDIR(st.st_mode) ? 0755u : 0644u);
+    }
+    return;
+  }
   const bool immutable = host_path && is_immutable_system_path(host_path);
   // WebKit counts a body once while its Blobs entry has at least one record link.
   if (!immutable && host_path && st.st_nlink && S_ISREG(st.st_mode)) {

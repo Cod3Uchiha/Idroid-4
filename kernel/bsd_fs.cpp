@@ -2889,6 +2889,7 @@ int32_t volume_dev(const char* host_path, bool* at_root) {
     return m.fsid;
   }
   if (strncmp(host_path, "/dev", 4) == 0 && (host_path[4] == '/' || !host_path[4])) return mount_of("/dev").fsid;
+  if (path::is_host_dcim_host(host_path)) return identity_mount(path::kHostDcimGuest).fsid;
   return -1;
 }
 
@@ -3905,6 +3906,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         cg[glen] = '/';
       }
       const size_t hbase = hlen + 1, gbase = glen + 1;
+      const bool is_host_dcim = path::is_host_dcim_guest(dir_guest);
       uint64_t used = 0, count = 0;
       uint8_t dbuf[4096];
       while (true) {
@@ -3916,6 +3918,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
+          if (is_host_dcim && de->d_name[0] == '.') { pos = de->d_off; continue; }
           const size_t bytes = strlen(de->d_name) + 1;
           if (hbase + bytes > sizeof ch || gbase + bytes > sizeof cg) {
             pos = de->d_off;  // Never use a truncated name to look up another entry.
