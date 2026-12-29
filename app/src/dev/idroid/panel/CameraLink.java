@@ -222,15 +222,12 @@ final class CameraLink implements Closeable {
                 observeLens(activeClient, result);
                 if (s != session) return;
             }
-            Integer af = result.get(CaptureResult.CONTROL_AF_STATE);
-            if (af != null) {
-                lastAfState = af;
-            }
-            Integer ae = result.get(CaptureResult.CONTROL_AE_STATE);
-            if (ae != null) {
-                lastAeState = ae;
-            }
-            maybeSendSceneMeta(result);
+            CaptureResult frame = activeCaptureResult(result);
+            Integer af = frame == null ? null : frame.get(CaptureResult.CONTROL_AF_STATE);
+            lastAfState = af == null ? CaptureResult.CONTROL_AF_STATE_INACTIVE : af;
+            Integer ae = frame == null ? null : frame.get(CaptureResult.CONTROL_AE_STATE);
+            lastAeState = ae == null ? CaptureResult.CONTROL_AE_STATE_INACTIVE : ae;
+            maybeSendSceneMeta(frame);
             if (waitingForAePrecapture) {
                 if (precaptureTriggerFrame >= 0 && result.getFrameNumber() >= precaptureTriggerFrame
                         && ae != null && CameraFlash.isAePrecaptureDone(ae)) {
@@ -1156,6 +1153,8 @@ final class CameraLink implements Closeable {
                     Log.i("iDroidCamera", "Keeping baseline for close focus (" + c.focusedDiopters
                             + " D, lens " + farther.id + " limit " + farther.closestDiopters + " D)");
             }
+            if (head != null && !needsBaseline(c, head) && !waitingForLens)
+                preparePendingStill(c);
             return;
         }
         if (activeFlash != null || c.previewShots.isBusyForNextFlash() ||
@@ -1220,14 +1219,19 @@ final class CameraLink implements Closeable {
                 + " expNs=" + frame.get(CaptureResult.SENSOR_EXPOSURE_TIME));
     }
 
-    private void observeLens(Client client, TotalCaptureResult result) {
-        CaptureResult actual = result;
-        Lens lens = client.selected;
+    private CaptureResult activeCaptureResult(TotalCaptureResult result) {
+        Client client = activeClient;
+        Lens lens = client == null ? null : client.selected;
         if (lens != null && !lens.standalone && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            CaptureResult physical = result.getPhysicalCameraResults().get(lens.id);
-            if (physical == null) return;
-            actual = physical;
+            return result.getPhysicalCameraResults().get(lens.id);
         }
+        return result;
+    }
+
+    private void observeLens(Client client, TotalCaptureResult result) {
+        CaptureResult actual = activeCaptureResult(result);
+        if (actual == null) return;
+        Lens lens = client.selected;
         // Logical results can describe another sensor. Compare a bound
         // physical output only against its own metadata.
         if (firstResult && lens != null) {
@@ -1944,15 +1948,21 @@ final class CameraLink implements Closeable {
         if (current != client || closed) return;
         StillShot shot = new StillShot(flashMode, client.requestedOptical);
         client.pendingStillShots.addLast(shot);
+        preparePendingStill(client);
+    }
+
+    private void preparePendingStill(Client client) {
+        StillShot head = client.pendingStillShots.peekFirst();
+        if (head == null || current != client || closed) return;
         if (activeClient != client || session == null) return;
-        if (needsBaseline(client, client.pendingStillShots.peekFirst())) {
+        if (needsBaseline(client, head)) {
             scheduleLensChange();
             return;
         }
         if (waitingForLens || activeFlash != null || afTimeoutScheduled) return;
         if (client.inFlightJpegStills > 0) return;
         if (stillReader == null && client.previewShots.isBusyForNextFlash()) return;
-        boolean flashNeeded = flashMode != CameraFlash.CMD_STILL_FLASH_OFF && !torchOn && cameraHasFlash;
+        boolean flashNeeded = head.flashMode != CameraFlash.CMD_STILL_FLASH_OFF && !torchOn && cameraHasFlash;
         boolean afScanning = cameraHasAutoFocus && (lastAfState == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
                 || lastAfState == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN);
         if (afScanning && (stillReader != null || flashNeeded)) {
@@ -2029,7 +2039,8 @@ final class CameraLink implements Closeable {
                                                          TotalCaptureResult result) {
                     if (s != session || s != activeSession || !waitingForAePrecapture) return;
                     precaptureTriggerFrame = result.getFrameNumber();
-                    Integer ae = result.get(CaptureResult.CONTROL_AE_STATE);
+                    CaptureResult frame = activeCaptureResult(result);
+                    Integer ae = frame == null ? null : frame.get(CaptureResult.CONTROL_AE_STATE);
                     if (ae != null) {
                         lastAeState = ae;
                         if (CameraFlash.isAePrecaptureDone(ae)) finishAePrecapture();
@@ -2185,8 +2196,12 @@ final class CameraLink implements Closeable {
         if (!client.pendingStillShots.isEmpty()) drainDeferredStillShots(client);
     }
 
-    private void maybeSendSceneMeta(TotalCaptureResult result) {
+    private void maybeSendSceneMeta(CaptureResult result) {
         Client client = activeClient;
+        if (result == null) {
+            lastSceneMeta = null;
+            return;
+        }
         if (client == null || current != client || closed || !client.sceneMetaEnabled
                 || client.sentPreview == null || activeFlash != null || torchOn) return;
         boolean aeSettled = lastAeState == CaptureResult.CONTROL_AE_STATE_CONVERGED

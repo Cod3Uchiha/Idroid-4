@@ -214,11 +214,20 @@ STUBS = {
         public Handler(Looper looper) {}
         public boolean post(Runnable r) { r.run(); return true; }
         private static Runnable pending;
+        private static Runnable afPending;
         public boolean postDelayed(Runnable r, long delay) {
             if (delay == 100) pending = r;
+            if (delay == 350) afPending = r;
             return true;
         }
-        public void removeCallbacks(Runnable r) { if (pending == r) pending = null; }
+        public void removeCallbacks(Runnable r) {
+            if (pending == r) pending = null;
+            if (afPending == r) afPending = null;
+        }
+        public static void tickAf() {
+            Runnable next = afPending; afPending = null;
+            if (next != null) next.run();
+        }
         public static void tick() {
             Runnable next = pending;
             pending = null;
@@ -703,6 +712,9 @@ public class CameraLinkLifecycleTest {
     static class Cameras extends CameraManager {
         CameraLink link;
         boolean jpeg, teleFlash, autoFlash, failSubmission, failPrecapture;
+        boolean bound, boundOutput, missingPhysical;
+        Integer afState = CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED;
+        long physicalExposure = 1000000L;
         int aeState = CaptureResult.CONTROL_AE_STATE_CONVERGED;
         long exposure = 1000000L;
         int previewFlash;
@@ -711,9 +723,11 @@ public class CameraLinkLifecycleTest {
             final CameraCaptureSession session;
             final CaptureRequest request;
             final CameraCaptureSession.CaptureCallback callback;
+            final boolean bound;
             Shot(CameraCaptureSession session, CaptureRequest request,
-                    CameraCaptureSession.CaptureCallback callback) {
+                    CameraCaptureSession.CaptureCallback callback, boolean bound) {
                 this.session = session; this.request = request; this.callback = callback;
+                this.bound = bound;
             }
             void lose(android.view.Surface surface) {
                 callback.onCaptureBufferLost(session, request, surface, 1);
@@ -727,7 +741,7 @@ public class CameraLinkLifecycleTest {
         CameraCaptureSession.CaptureCallback preview;
         Runnable configure;
         final java.util.List<String> shots = new java.util.ArrayList<>();
-        public String[] getCameraIdList() { return new String[]{"1", "2", "5"}; }
+        public String[] getCameraIdList() { return bound ? new String[]{"1"} : new String[]{"1", "2", "5"}; }
         public CameraCharacteristics getCameraCharacteristics(String id) {
             return new CameraCharacteristics() {
                 public java.util.Set<String> getPhysicalCameraIds() {
@@ -739,6 +753,7 @@ public class CameraLinkLifecycleTest {
                     if (key == CONTROL_AE_AVAILABLE_MODES && autoFlash && id.equals("1"))
                         return (T)new int[]{CaptureRequest.CONTROL_AE_MODE_ON,
                                 CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH};
+                    if (key == CONTROL_AF_AVAILABLE_MODES) return (T)new int[]{CaptureRequest.CONTROL_AF_MODE_AUTO};
                     if (key == LENS_INFO_FOCUS_DISTANCE_CALIBRATION) return (T)Integer.valueOf(1);
                     if (key == LENS_INFO_MINIMUM_FOCUS_DISTANCE) return (T)Float.valueOf(id.equals("5") ? 2 : 8);
                     if (key == LENS_INFO_AVAILABLE_FOCAL_LENGTHS) return (T)new float[]{Float.parseFloat(id)};
@@ -768,6 +783,7 @@ public class CameraLinkLifecycleTest {
                 }
                 public void createCaptureSession(java.util.List<android.view.Surface> outputs,
                         CameraCaptureSession.StateCallback callback, Handler h) {
+                    boundOutput = false;
                     session = new CameraCaptureSession() {
                         public int setRepeatingRequest(CaptureRequest r, CaptureCallback callback, Handler h) {
                             preview = callback;
@@ -785,13 +801,19 @@ public class CameraLinkLifecycleTest {
                                 return 0;
                             }
                             shots.add(id + "/" + r.flash);
-                            captures.add(new Shot(this, r, callback));
+                            captures.add(new Shot(this, r, callback, boundOutput));
                             if (failSubmission) throw new IllegalStateException("still rejected");
                             return 0;
                         }
                     };
                     configure = () -> callback.onConfigured(session);
                     if (!id.equals("5")) configure.run();
+                }
+                public void createCaptureSessionByOutputConfigurations(
+                        java.util.List<android.hardware.camera2.params.OutputConfiguration> outputs,
+                        CameraCaptureSession.StateCallback callback, Handler h) {
+                    createCaptureSession(java.util.Collections.emptyList(), callback, h);
+                    boundOutput = true;
                 }
             });
         }
@@ -802,9 +824,24 @@ public class CameraLinkLifecycleTest {
                     if (key == CONTROL_AE_STATE) return (T)Integer.valueOf(aeState);
                     if (key == SENSOR_EXPOSURE_TIME) return (T)Long.valueOf(exposure);
                     if (key == SENSOR_SENSITIVITY) return (T)Integer.valueOf(100);
-                    if (key == CONTROL_AF_STATE) return (T)Integer.valueOf(CONTROL_AF_STATE_PASSIVE_FOCUSED);
+                    if (key == CONTROL_AF_STATE) return (T)afState;
                     if (key == LENS_FOCUS_DISTANCE) return (T)Float.valueOf(distance);
                     return null;
+                }
+                public java.util.Map<String, CaptureResult> getPhysicalCameraResults() {
+                    if (!bound || missingPhysical) return java.util.Collections.emptyMap();
+                    CaptureResult frame = new CaptureResult() {
+                        @SuppressWarnings("unchecked") public <T> T get(Key<T> key) {
+                            if (key == CONTROL_ZOOM_RATIO) return (T)Float.valueOf(ratio);
+                            if (key == CONTROL_AE_STATE) return (T)Integer.valueOf(aeState);
+                            if (key == SENSOR_EXPOSURE_TIME) return (T)Long.valueOf(physicalExposure);
+                            if (key == SENSOR_SENSITIVITY) return (T)Integer.valueOf(100);
+                            if (key == CONTROL_AF_STATE) return (T)afState;
+                            if (key == LENS_FOCUS_DISTANCE) return (T)Float.valueOf(distance);
+                            return null;
+                        }
+                    };
+                    return java.util.Collections.singletonMap("5", frame);
                 }
             });
         }
@@ -1097,6 +1134,43 @@ public class CameraLinkLifecycleTest {
                                 "auto flash must keep only a confirmed bright telephoto");
                         check(shot.request.aeMode == (bright ? 0 : CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH),
                                 "dark/unsettled fallback must meter with auto flash: " + shot.request.aeMode);
+                    });
+        }
+        // The logical camera can remain bright while its bound telephoto is dark,
+        // or the reverse. A missing physical result invalidates a prior bright one.
+        for (int scene : new int[]{0, 1, 2}) {
+            Cameras cameras = new Cameras();
+            cameras.bound = cameras.autoFlash = true;
+            cameras.exposure = scene == 1 ? 1000000000L : 1000000L;
+            cameras.physicalExposure = scene == 0 ? 1000000000L : 1000000L;
+            final int selectedScene = scene;
+            zoomStream(cameras, CameraFlash.CMD_ENABLE_SCENE_META, tick,
+                    (Runnable)cameras::validate, (Runnable)() -> {
+                        if (selectedScene == 2) {
+                            cameras.missingPhysical = true;
+                            cameras.result(1, 1);
+                        }
+                    }, CameraFlash.CMD_STILL_FLASH_AUTO, tick, (Runnable)() -> {
+                        check(cameras.captures.size() == 1, "bound-output auto shutter did not finish");
+                        check(cameras.captures.get(0).bound == (selectedScene == 1),
+                                "auto flash used another sensor's exposure or retained stale metadata");
+                    });
+        }
+        for (Integer af : new Integer[]{CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN, null}) {
+            Cameras cameras = new Cameras();
+            cameras.autoFlash = true;
+            cameras.aeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
+            cameras.afState = af;
+            zoomStream(cameras, CameraFlash.CMD_ENABLE_SCENE_META, tick,
+                    (Runnable)cameras::validateTele, CameraFlash.CMD_STILL_FLASH_AUTO,
+                    (Runnable)() -> {
+                        cameras.aeState = CaptureResult.CONTROL_AE_STATE_CONVERGED;
+                        cameras.result(1, 1);
+                    }, tick, (Runnable)() -> {
+                        if (af != null) check(cameras.captures.isEmpty(), "AF wait was bypassed");
+                        Handler.tickAf();
+                        check(cameras.captures.size() == 1 && "5".equals(cameras.opened),
+                                "newly bright lens must resume the deferred shutter with bounded AF");
                     });
         }
     }
