@@ -754,6 +754,16 @@ static constexpr uint16_t kSupportedFreqs[] = {
 };
 constexpr size_t kNumSupportedFreqs = sizeof(kSupportedFreqs) / sizeof(kSupportedFreqs[0]);
 
+// How many of the entries Android last reported would be offered to the guest: the count
+// snapshot_scans_locked() would give active_scans, worked out without committing to it.
+uint32_t reported_scan_count_locked() {
+  uint32_t offered = 0;
+  for (uint32_t i = 0; i < g_shared->latest_scan_count; ++i) {
+    if (band_reported_to_guest(channel_of(g_shared->latest_scans[i].frequency).band)) ++offered;
+  }
+  return offered;
+}
+
 void snapshot_scans_locked(const uint32_t* channels = nullptr, uint32_t count = 0) {
   // The guest is offered the bands kSupportedFreqs says the adapter has. An entry on another
   // band stays in latest_scans, where the network the phone is associated to is looked up and
@@ -766,12 +776,6 @@ void snapshot_scans_locked(const uint32_t* channels = nullptr, uint32_t count = 
     g_shared->active_scans[g_shared->active_scan_count++] = e;
   }
   g_shared->has_active_scans = g_shared->active_scan_count > 0;
-  g_shared->scan_index = 0;
-  // Only the snapshot taken for SCAN_REQ is restricted to its channels.
-  g_shared->scan_channel_count = count;
-  if (count) std::copy_n(channels, count, g_shared->scan_channels);
-  g_shared->deferred_scan_pending = false;
-}
   g_shared->scan_index = 0;
   // Only the snapshot taken for SCAN_REQ is restricted to its channels.
   // Android announces subsequent tables separately, even when deferred until EIO.
@@ -981,9 +985,15 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
         }
         // A newer Android scan batch may have arrived while the guest was draining
         // the associated-network fallback or an earlier scan table. End the active
-        // enumeration with EIO before offering the newer table separately.
+        // enumeration with EIO before offering the newer table separately -- but only when that
+        // newer table offers the guest a network. A batch that filters down to nothing would
+        // otherwise rewind the cursor and put another SCAN_DONE in front of a guest that
+        // answered the last one by asking again, and the associated-network fallback would be
+        // offered again from the rewound cursor: the completion repeats for as long as the guest
+        // keeps asking. With nothing to offer the enumeration simply ends here.
         if (!have_entry && g_shared->scan_enumerating &&
-            (!use_scan_table || g_shared->deferred_scan_pending) &&
+            scan_batch_ends_enumeration(use_scan_table, g_shared->deferred_scan_pending,
+                                        reported_scan_count_locked()) &&
             g_shared->has_latest_scans && !g_shared->guest_off) {
           snapshot_scans_locked();
           push_80211_event_locked(kEvtScanDone);

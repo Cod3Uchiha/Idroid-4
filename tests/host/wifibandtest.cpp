@@ -50,6 +50,17 @@ int main() {
   check(!band_reported_to_guest(Band::k6GHz), "the guest is not told about 6 GHz");
   check(!band_reported_to_guest(Band::kNone), "an unknown band is not offered");
 
+  check(scan_batch_ends_enumeration(true, true, 2),
+        "a deferred batch with networks ends the enumeration");
+  check(!scan_batch_ends_enumeration(true, true, 0),
+        "a deferred batch filtered down to nothing does not end it: that would repeat SCAN_DONE");
+  check(!scan_batch_ends_enumeration(true, false, 2),
+        "a batch that arrived with no enumeration waiting does not end it");
+  check(scan_batch_ends_enumeration(false, false, 1),
+        "the associated-network fallback ends on a batch that has networks");
+  check(!scan_batch_ends_enumeration(false, false, 0),
+        "the associated-network fallback is not rewound by a batch with nothing to offer");
+
   if (failures) {
     std::fprintf(stderr, "%d wifi band checks failed\n", failures);
     return 1;

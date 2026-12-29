@@ -34,4 +34,13 @@ inline bool band_reported_to_guest(Band band) {
   return band == Band::k2GHz || band == Band::k5GHz;
 }
 
+// Whether an enumeration the guest started ends on the newer Android scan batch it was told
+// about. It ends only when that batch offers the guest at least one network: a batch whose every
+// entry sits on a band the guest was not told about would rewind the cursor, offer the
+// associated-network fallback again, and send a second SCAN_DONE to a guest that answered the
+// first one by asking again -- a completion that repeats for as long as the guest keeps asking.
+inline bool scan_batch_ends_enumeration(bool using_table, bool deferred_pending, uint32_t offered) {
+  return (!using_table || deferred_pending) && offered > 0;
+}
+
 }  // namespace idroid::wifi
