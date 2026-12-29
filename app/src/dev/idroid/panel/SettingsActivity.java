@@ -3151,11 +3151,10 @@ public final class SettingsActivity extends Activity {
                 ? R.string.phone_points_native : R.string.phone_points, requested);
     }
 
-    /** A backing scale and its pixels; at 2× iOS has no status-bar layout, so the clock is not shown. */
+    /** A backing scale and its pixels; Auto shows the resolved scale without the stale 2× clock note. */
     private String qualityLabel(PhoneDisplay mode) {
         if (mode.quality == PhoneDisplay.AUTO) {
-            return getString(mode.scale == 2 ? R.string.phone_quality_auto_2x : R.string.phone_quality_auto_3x,
-                    mode.mode());
+            return getString(R.string.phone_quality_auto_resolved, mode.scale, mode.mode());
         }
         String label = mode.scale + "× · " + mode.mode();
         return mode.scale == 2 ? label + " · " + getString(R.string.phone_quality_no_clock) : label;

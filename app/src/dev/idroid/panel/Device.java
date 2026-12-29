@@ -256,9 +256,10 @@ enum Device {
         int navigation = mode == null ? 0 : navigationRoom(c, d, longSide);
         boolean immersive = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PhoneDisplay.IMMERSIVE, false);
-        boolean prefer2x = (power != null && power.isPowerSaveMode())
-                || DeviceTier.preferLightDisplay(Setup.totalMemory(c), shortSide,
-                        Gpu.rememberedSmallFloor(c), DeviceTier.isMidLowCpu());
+        boolean prefer2x = quality == PhoneDisplay.AUTO
+                && ((power != null && power.isPowerSaveMode())
+                        || DeviceTier.preferLightDisplay(Setup.totalMemory(c), shortSide,
+                                Gpu.rememberedSmallFloor(c), DeviceTier.isMidLowCpu()));
         return new PhoneDisplay(points, quality, prefer2x,
                 shortSide, longSide, navigation, immersive);
     }

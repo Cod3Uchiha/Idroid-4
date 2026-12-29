@@ -19,8 +19,7 @@
     <string name="phone_points_auto_cpu">Auto · if using the CPU, %1$d pt (%2$s at 2×)</string>
     <string name="phone_next_boot">Saved. Force stop iDroid in Android app settings and reopen it to apply. Default is Auto.</string>
     <string name="phone_quality_auto">Auto · 2× on mid/low-tier devices or with Android Battery Saver at boot, otherwise 3×</string>
-    <string name="phone_quality_auto_2x">Auto · 2× · %1$s · no clock in the status bar</string>
-    <string name="phone_quality_auto_3x">Auto · 3× · %1$s</string>
+    <string name="phone_quality_auto_resolved">Auto · %1$d× · %2$s</string>
     <string name="settings_dynamic_island">Dynamic Island</string>
     <string name="settings_dynamic_island_off">Off</string>
     <string name="settings_dynamic_island_activities">With Live Activities</string>

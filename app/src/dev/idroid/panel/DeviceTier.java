@@ -98,7 +98,7 @@ final class DeviceTier {
             }
         }
         if (parsedCores == 0 || hasUnknownCore) return false;
-        if (armv9BigCores >= 4 && peakFreqKhz >= ARMV9_HIGH_CLOCK_KHZ) return false;
+        if (armv9BigCores >= 4 && (peakFreqKhz <= 0 || peakFreqKhz >= ARMV9_HIGH_CLOCK_KHZ)) return false;
         return true;
     }
 

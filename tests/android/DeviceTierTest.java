@@ -44,6 +44,8 @@ public final class DeviceTierTest {
                 cpuinfo("4:0x41:0xd05", "2:0x41:0xd0b", "2:0x53:0x004"), 2_730_000L, true);
         checkCpu("Dimensity 7200 (6xA510 + 2xA715 @ 2.8 GHz)",
                 cpuinfo("6:0x41:0xd46", "2:0x41:0xd4d"), 2_800_000L, true);
+        checkCpu("Dimensity 7200 with unreadable clock still mid/low (< 4 big cores)",
+                cpuinfo("6:0x41:0xd46", "2:0x41:0xd4d"), 0L, true);
         checkCpu("Snapdragon 7 Gen 3 (4xA510 + 4xA715 @ 2.63 GHz)",
                 cpuinfo("4:0x41:0xd46", "4:0x41:0xd4d"), 2_630_000L, true);
         checkCpu("Snapdragon 7s Gen 3 (4xA520 + 4xA720 @ 2.5 GHz)",
@@ -68,8 +70,12 @@ public final class DeviceTierTest {
                 cpuinfo("6:0x51:0x002", "2:0x51:0x002"), 4_320_000L, false);
         checkCpu("Dimensity 8300 (4xA510 + 4xA715 @ 3.35 GHz)",
                 cpuinfo("4:0x41:0xd46", "4:0x41:0xd4d"), 3_350_000L, false);
+        checkCpu("Dimensity 8300 with unreadable clock stays conservative high-tier",
+                cpuinfo("4:0x41:0xd46", "4:0x41:0xd4d"), 0L, false);
         checkCpu("Dimensity 8400 (8xA725 @ 3.25 GHz)",
                 cpuinfo("8:0x41:0xd87"), 3_250_000L, false);
+        checkCpu("Dimensity 8400 with unreadable clock stays conservative high-tier",
+                cpuinfo("8:0x41:0xd87"), 0L, false);
 
         // Conservative fallbacks: unreadable / empty / unknown future core must not downgrade.
         checkCpu("empty cpuinfo", "", 0L, false);
