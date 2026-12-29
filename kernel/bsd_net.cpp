@@ -68,6 +68,7 @@ namespace idroid::trap {
 __attribute__((weak)) void route_socket_opened(int fd);
 __attribute__((weak)) void net_route_changed(const NetworkRoute& route);
 __attribute__((weak)) bool route_sockets_open();
+__attribute__((weak)) bool net_route_is_private_fd(int fd);
 bool net_route_fd(int fd);
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
@@ -5721,7 +5722,13 @@ Sys net_dgram_write(int fd, iovec* iov, int count) {
 
 bool net_tcp_unconnected(int fd) { return check_tcp_unconnected(fd); }
 
-bool necp_has_route_watch() { return g_has_necp.load(std::memory_order_acquire); }
+bool necp_has_route_watch() {
+  // A guest holding a PF_ROUTE socket waits for the periodic check, so it counts as a
+  // watcher even when no NECP client is open: without this the timer that calls
+  // necp_route_tick() is never run and the check never happens.
+  return g_has_necp.load(std::memory_order_acquire) ||
+         (route_sockets_open && route_sockets_open());
+}
 
 // A network-v4 file can outlive its publisher, e.g. a standalone guest
 // running against the app root. Check even when inotify is available.
@@ -5773,6 +5780,9 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
 
 bool net_is_internal_fd(int fd) {
   if (fd < 0) return false;
+  // The duplicate of the guest's routing socket is ours: it must not read as an
+  // ordinary guest descriptor, or the guest can close or reuse it.
+  if (net_route_is_private_fd && net_route_is_private_fd(fd)) return true;
   {
     std::lock_guard<std::mutex> lock(g_necp_lock);
     if (fd == g_route_source) return true;
@@ -5908,7 +5918,11 @@ void necp_reset(NecpReset how) {
       g_has_nstat.store(false, std::memory_order_release);
     }
   }
-  if (!g_has_necp && !(route_sockets_open && route_sockets_open())) return;
+  // A child that inherits the watch cannot use it: the epoll that drives it belongs to the
+  // parent. Its numbers are dropped here whatever else is open, so the child does not go on
+  // reading a watch nothing feeds.
+  const bool inherited_watch = (how == NecpReset::Fork || how == NecpReset::Exec) && g_route_source >= 0;
+  if (!inherited_watch && !g_has_necp && !(route_sockets_open && route_sockets_open())) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (g_route_source >= 0) close(g_route_source);
   g_route_source = -1;

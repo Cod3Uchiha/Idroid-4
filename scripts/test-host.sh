@@ -33,7 +33,6 @@ PREBUILT_TESTS="
   keventdeletetest
   keventservicetest
   keygrabtest
-  netnotifytest
   locktest
   logtest
   memwarmtest

@@ -64,6 +64,7 @@ void net_route_after_fork();
 bool net_route_fd(int) { return true; }  // the test socket is the one registered
 void net_route_changed(const NetworkRoute& route);
 bool route_sockets_open();
+bool net_route_is_private_fd(int fd);
 }  // namespace idroid::trap
 
 namespace {
@@ -112,6 +113,21 @@ int main() {
     fprintf(stderr, "opening a route socket did not subscribe\n");
     return 2;
   }
+
+  // The kernel's duplicate is not the guest's descriptor: exactly one number in the table is
+  // private, and it is not the one the guest opened.
+  int private_fds = 0, private_fd = -1;
+  for (int i = 0; i < 1024; ++i) {
+    if (i != fd && net_route_is_private_fd(i)) {
+      ++private_fds;
+      private_fd = i;
+    }
+  }
+  if (private_fds != 1 || net_route_is_private_fd(fd)) {
+    fprintf(stderr, "the subscription's duplicate is not kept private (%d found)\n", private_fds);
+    return 17;
+  }
+  (void)private_fd;
 
   unsigned char message[512];
   if (receive(fd, message, sizeof message) >= 0) {

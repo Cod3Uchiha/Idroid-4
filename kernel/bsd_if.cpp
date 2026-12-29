@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -341,6 +342,9 @@ std::atomic<int> g_route_guest_fd{-1};  // the guest's number, to notice it goin
 std::atomic<int> g_route_dup{-1};       // our duplicate of it: the subscription itself
 std::atomic<uint64_t> g_route_notified{0};
 std::atomic<bool> g_route_notified_set{false};
+// A send and the close that follows it must not overlap: the close would end a number the send is
+// still writing to. Held only around the send itself, never across a call that could wait.
+std::mutex g_route_send_lock;
 
 // The interface's flags as a notification reports them: a route the grace period still holds up
 // means the link carries traffic, whatever the interface's own address says this instant.
@@ -354,9 +358,12 @@ int32_t route_flags(const NetworkRoute& route, const NetIfInfo& info) {
 // field rather than combined, where two different routes could cancel out.
 uint64_t route_state(const NetworkRoute& route, const NetIfInfo& info, int32_t flags) {
   uint64_t state = 1469598103934665603ull;
+  // Every field the message describes, including the gateway and whether the route is the
+  // published one: a fallback gateway that changes, or a route that stops being published, is a
+  // change the guest must hear about even when the address and the prefix stay the same.
   for (uint64_t field : {static_cast<uint64_t>(route.addr), static_cast<uint64_t>(route.mask),
                          static_cast<uint64_t>(route.gateway), static_cast<uint64_t>(route.flags),
-                         static_cast<uint64_t>(flags)}) {
+                         static_cast<uint64_t>(flags), static_cast<uint64_t>(route.published)}) {
     state = (state ^ field) * 1099511628211ull;
   }
   return state;
@@ -366,6 +373,10 @@ __attribute__((weak)) void net_route_socket_registered();  // bsd_net.cpp
 
 bool route_sockets_open() { return g_route_dup.load() >= 0; }
 
+// The duplicate is ours, not the guest's: bsd_net.cpp asks this so a guest that closes or reuses
+// the number cannot take the subscription's descriptor.
+bool net_route_is_private_fd(int fd) { return fd >= 0 && fd == g_route_dup.load(); }
+
 void route_socket_opened(int fd) {
   // The guest may be the only subscriber: nothing else would start the monitor.
   if (net_route_socket_registered) net_route_socket_registered();
@@ -373,7 +384,11 @@ void route_socket_opened(int fd) {
   if (mine < 0) return;
   fcntl(mine, F_SETFD, FD_CLOEXEC);
   g_route_guest_fd = fd;
-  const int previous = g_route_dup.exchange(mine);
+  int previous = -1;
+  {
+    std::lock_guard<std::mutex> lock(g_route_send_lock);
+    previous = g_route_dup.exchange(mine);
+  }
   if (previous >= 0 && previous != mine) close(previous);
   // The first subscriber takes the state it finds as the one it already knows: a notification
   // reports a change, not the state the guest just read.
@@ -388,6 +403,7 @@ void route_socket_opened(int fd) {
 // The guest closed or replaced the descriptor it opened the socket with: the subscription ends
 // with it, and the next subscriber takes the state it finds as the one it already knows.
 void net_route_fd_closed(int fd) {
+  std::lock_guard<std::mutex> lock(g_route_send_lock);
   if (g_route_guest_fd.load() != fd) return;
   g_route_guest_fd = -1;
   const int mine = g_route_dup.exchange(-1);
@@ -446,19 +462,23 @@ size_t ifinfo_message(uint8_t* out, size_t cap, const NetIfInfo& info, int32_t f
 // Called when the default route or the interface state changes. The subscriber gets one message;
 // a state that did not change sends none.
 void net_route_changed(const NetworkRoute& route) {
-  const int fd = g_route_dup.load();
-  if (fd < 0) return;  // nobody to tell, and no probe to run
+  if (g_route_dup.load() < 0) return;  // nobody to tell, and no probe to run
   // One sample of the interface, so the key and the message describe the same state.
   const NetIfInfo info = net_if_info();
   const int32_t flags = route_flags(route, info);
   const uint64_t state = route_state(route, info, flags);
   if (g_route_notified_set.load() && g_route_notified.load() == state) return;
-  g_route_notified = state;
-  g_route_notified_set = true;
   uint8_t message[112 + 24];
   const size_t len = ifinfo_message(message, sizeof message, info, flags);
   if (!len) return;
-  send(fd, message, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+  std::lock_guard<std::mutex> lock(g_route_send_lock);
+  const int fd = g_route_dup.load();
+  if (fd < 0) return;  // the guest closed it while this was being built
+  if (send(fd, message, len, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) return;  // a full socket retries
+  // Only a message that went out is the state the guest now knows: a send that failed is tried
+  // again on the next change, not remembered as delivered.
+  g_route_notified = state;
+  g_route_notified_set = true;
 }
 
 namespace {
