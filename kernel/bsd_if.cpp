@@ -361,9 +361,14 @@ uint64_t route_state(const NetworkRoute& route, const NetIfInfo& info, int32_t f
   // Every field the message describes, including the gateway and whether the route is the
   // published one: a fallback gateway that changes, or a route that stops being published, is a
   // change the guest must hear about even when the address and the prefix stay the same.
+  // The interface's own answer counts as much as the published entry: with no matching
+  // network-v4 record the route carries the source address alone, and a gateway or prefix
+  // the interface resolved would otherwise change the routing result without changing this.
   for (uint64_t field : {static_cast<uint64_t>(route.addr), static_cast<uint64_t>(route.mask),
                          static_cast<uint64_t>(route.gateway), static_cast<uint64_t>(route.flags),
-                         static_cast<uint64_t>(flags), static_cast<uint64_t>(route.published)}) {
+                         static_cast<uint64_t>(flags), static_cast<uint64_t>(route.published),
+                         static_cast<uint64_t>(info.mask), static_cast<uint64_t>(info.gateway),
+                         static_cast<uint64_t>(info.has_default ? 1 : 0)}) {
     state = (state ^ field) * 1099511628211ull;
   }
   return state;
@@ -378,18 +383,22 @@ bool route_sockets_open() { return g_route_dup.load() >= 0; }
 bool net_route_is_private_fd(int fd) { return fd >= 0 && fd == g_route_dup.load(); }
 
 void route_socket_opened(int fd) {
-  // The guest may be the only subscriber: nothing else would start the monitor.
-  if (net_route_socket_registered) net_route_socket_registered();
   const int mine = dup(fd);
   if (mine < 0) return;
   fcntl(mine, F_SETFD, FD_CLOEXEC);
-  g_route_guest_fd = fd;
   int previous = -1;
   {
     std::lock_guard<std::mutex> lock(g_route_send_lock);
+    // The guest's number and the duplicate are published as one update: taken in two steps
+    // two registrations can name one descriptor and deliver to the other.
+    g_route_guest_fd = fd;
     previous = g_route_dup.exchange(mine);
   }
   if (previous >= 0 && previous != mine) close(previous);
+  // The guest may be the only subscriber, so nothing else starts the monitor -- but only once
+  // there is a subscription to see, or the timer can wake, find none, and sleep past the first
+  // check it was started for.
+  if (net_route_socket_registered) net_route_socket_registered();
   // The first subscriber takes the state it finds as the one it already knows: a notification
   // reports a change, not the state the guest just read.
   if (!g_route_notified_set.load()) {
@@ -404,10 +413,15 @@ void route_socket_opened(int fd) {
 // with it, and the next subscriber takes the state it finds as the one it already knows.
 void net_route_fd_closed(int fd) {
   std::lock_guard<std::mutex> lock(g_route_send_lock);
-  if (g_route_guest_fd.load() != fd) return;
+  // The duplicate's own number is the subscription too: a guest close or a dup2 onto it ends
+  // the subscription, and leaving the number recorded would let the next notification write
+  // into whatever takes the slot.
+  const int dup = g_route_dup.load();
+  if (g_route_guest_fd.load() != fd && dup != fd) return;
   g_route_guest_fd = -1;
   const int mine = g_route_dup.exchange(-1);
-  if (mine >= 0) close(mine);
+  // A number the guest already closed is not ours to close again: it may name another file by now.
+  if (mine >= 0 && mine != fd) close(mine);
   g_route_notified_set = false;
 }
 

@@ -704,6 +704,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/audiolinktest ]; then
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/netnotifytest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/netnotifytest.cpp kernel/bsd_if.cpp kernel/device_id.cpp kernel/darwin.cpp -o build/host/netnotifytest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/wifitest ]; then
