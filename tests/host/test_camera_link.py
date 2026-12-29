@@ -624,7 +624,11 @@ STUBS = {
         static TorchLinkState state;
         static CameraTorch owner;
         static float guestLevel;
-        static void publish() { if (!lit()) guestLevel = 0; }
+        static boolean guestConfirmed;
+        static void publish() {
+            if (lit() && guestLevel > 0) guestConfirmed = true;
+            else if (!lit() && guestConfirmed) { guestLevel = 0; guestConfirmed = false; }
+        }
         static void cameraOpening(String id, boolean hasFlash, CameraTorch t) {
             if (!hasFlash && !id.equals("1")) return;
             owner = t;
@@ -645,6 +649,7 @@ STUBS = {
         }
         static void request(boolean on) {
             guestLevel = on ? 1 : 0;
+            guestConfirmed = false;
             state.onCameraTorchRequested(on);
             owner.set(on);
         }
@@ -696,6 +701,7 @@ public class CameraLinkLifecycleTest {
         TorchLink.state.configureHardware(true, 1);
         TorchLink.owner = null;
         TorchLink.guestLevel = 0;
+        TorchLink.guestConfirmed = false;
         LocalSocket.failBind = null;
         LocalSocket.lastCreated = null;
         LocalServerSocket.failConstruct = null;
@@ -744,10 +750,13 @@ public class CameraLinkLifecycleTest {
         String opened;
         CameraCaptureSession session;
         CameraCaptureSession.CaptureCallback preview;
-        Runnable configure;
+        Runnable configure, beforePhysicalOpen;
         final java.util.List<String> shots = new java.util.ArrayList<>();
         public String[] getCameraIdList() { return bound ? new String[]{"1"} : new String[]{"1", "2", "5"}; }
         public CameraCharacteristics getCameraCharacteristics(String id) {
+            if (id.equals("5") && opened != null && beforePhysicalOpen != null) {
+                Runnable action = beforePhysicalOpen; beforePhysicalOpen = null; action.run();
+            }
             return new CameraCharacteristics() {
                 public java.util.Set<String> getPhysicalCameraIds() {
                     return new java.util.HashSet<>(java.util.Arrays.asList("2", "5"));
@@ -943,13 +952,13 @@ public class CameraLinkLifecycleTest {
         int still = CameraFlash.CMD_STILL_FLASH_OFF;
         Cameras wide = new Cameras();
         zoomStream(wide, tick, (Runnable)wide::validateTele,
-                7, 0, 0, 128, 63, still, 7, 0, 0, 160, 64, tick, (Runnable)() -> ImageReader.still.emit());
+                7, 0, 0, 128, 63, still, 7, 0, 0, 160, 64, tick, (Runnable)wide::validate, (Runnable)() -> ImageReader.still.emit());
         check(wide.shots.equals(java.util.Collections.singletonList("1/0"))
                 && wide.delivered.equals(java.util.Collections.singletonList(1f)),
                 "1x shutter between two 5x requests must use the main camera: " + wide.shots);
 
         Cameras opening = new Cameras();
-        zoomStream(opening, tick, 7, 0, 0, 128, 63, still, (Runnable)opening::validateTele, tick);
+        zoomStream(opening, tick, 7, 0, 0, 128, 63, still, (Runnable)opening::validateTele, tick, (Runnable)opening::validate);
         check(opening.shots.equals(java.util.Collections.singletonList("1/0")),
                 "1x shutter on a reopening telephoto: " + opening.shots);
 
@@ -969,7 +978,7 @@ public class CameraLinkLifecycleTest {
                     }, 7, 0, 0, 128, 63, still, tick, (Runnable)() -> {
                         check("2".equals(resumed.opened), "retried 2x shutter must finish first");
                         ImageReader.still.emit();
-                    }, tick, (Runnable)() -> ImageReader.still.emit());
+                    }, tick, (Runnable)resumed::validate, (Runnable)() -> ImageReader.still.emit());
             check(resumed.shots.equals(java.util.Arrays.asList("2/0", "2/0", "2/0", "1/0")),
                     "retry only the unacquired shutter: " + resumed.shots);
             check(resumed.delivered.equals(java.util.Arrays.asList(2f, 2f, 1f)),
@@ -1020,6 +1029,16 @@ public class CameraLinkLifecycleTest {
             check(TorchLink.owner == null, "stale configuration cannot reclaim the torch");
         });
 
+        Cameras pendingTorch = new Cameras();
+        zoomStream(pendingTorch, (Runnable)() -> pendingTorch.beforePhysicalOpen = () -> {
+            TorchLink.request(true);
+            check(!TorchLink.lit(), "pending request is not yet confirmed by hardware");
+        }, tick, (Runnable)() -> check(!TorchLink.lit() && TorchLink.guestLevel == 1,
+                "opening a flashless lens must retain intent without publishing ON"),
+                (Runnable)pendingTorch::validateTele, tick, (Runnable)() ->
+                    check("1".equals(pendingTorch.opened) && TorchLink.lit() && TorchLink.guestLevel == 1,
+                            "fallback confirms the pending torch without losing the guest level"));
+
         Cameras slow = new Cameras();
         zoomStream(slow, tick, (Runnable)slow::validateTele,
                 (Runnable)() -> check(encoderRate(8, 42) == 30, "default encoder rate"),
@@ -1047,6 +1066,24 @@ public class CameraLinkLifecycleTest {
                                 "focus completion or timeout releases the queued shutter");
                     });
         }
+        for (boolean timeout : new boolean[]{false, true}) {
+            Cameras mainFocus = new Cameras();
+            zoomStream(mainFocus, (Runnable)Handler::tick, (Runnable)mainFocus::validateTele,
+                    7, 0, 0, 128, 63, CameraFlash.CMD_STILL_FLASH_OFF, (Runnable)Handler::tick,
+                    (Runnable)() -> {
+                        check(mainFocus.shots.isEmpty(), "main shutter waits for its first preview result");
+                        mainFocus.afState = CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN;
+                        mainFocus.validate();
+                        check(mainFocus.shots.isEmpty(), "new main lens must finish autofocus");
+                        if (timeout) Handler.tickAf();
+                        else {
+                            mainFocus.afState = CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED;
+                            mainFocus.result(1, 1);
+                        }
+                        check(mainFocus.shots.equals(java.util.Collections.singletonList("1/0")),
+                                "focused or timed-out main shutter is released");
+                    });
+        }
         Cameras rotated = new Cameras();
         rotated.mismatchedRotation = true;
         zoomStream(rotated, (Runnable)Handler::tick, (Runnable)Handler::tick,
@@ -1059,7 +1096,7 @@ public class CameraLinkLifecycleTest {
         int still = CameraFlash.CMD_STILL_FLASH_OFF, fpsCommand = CameraFlash.CMD_TARGET_FPS;
         Cameras rejected = new Cameras();
         zoomStream(rejected, tick, still, (Runnable)() -> rejected.configure.run(),
-                still, (Runnable)() -> rejected.result(1.5f, 1),
+                still, (Runnable)() -> rejected.result(1.5f, 1), (Runnable)rejected::validate,
                 (Runnable)() -> ImageReader.still.emit());
         check(rejected.shots.equals(java.util.Arrays.asList("1/0", "1/0")),
                 "both shutters must wait for fallback: " + rejected.shots);
@@ -1089,7 +1126,7 @@ public class CameraLinkLifecycleTest {
         check("2".equals(faster.opened), "60 fps moves off a slow live camera");
 
         Cameras flash = new Cameras();
-        zoomStream(flash, tick, CameraFlash.CMD_STILL_FLASH_ON, (Runnable)() -> flash.configure.run(), tick);
+        zoomStream(flash, tick, CameraFlash.CMD_STILL_FLASH_ON, (Runnable)() -> flash.configure.run(), tick, (Runnable)flash::validate);
         check(flash.shots.equals(java.util.Collections.singletonList("1/1")),
                 "forced flash needs the main camera: " + flash.shots);
     }
@@ -1115,7 +1152,7 @@ public class CameraLinkLifecycleTest {
                         check(lost.shots.size() == 2, "retry the lost shutter exactly once");
                         ImageReader.still.emit();
                         ImageReader.still.emit();
-                    }, tick, (Runnable)() -> ImageReader.still.emit());
+                    }, tick, (Runnable)lost::validate, (Runnable)() -> ImageReader.still.emit());
             check(lost.shots.equals(java.util.Arrays.asList("2/0", "2/0", "2/0", "1/0")),
                     "lost still retry must precede newer shutters: " + lost.shots);
             check(lost.delivered.equals(java.util.Arrays.asList(2f, 2f, 1f)),
@@ -1160,7 +1197,7 @@ public class CameraLinkLifecycleTest {
         Cameras ae = new Cameras();
         ae.autoFlash = ae.failPrecapture = true;
         zoomStream(ae, tick, (Runnable)ae::validateTele,
-                CameraFlash.CMD_STILL_FLASH_AUTO, tick, (Runnable)() -> {
+                CameraFlash.CMD_STILL_FLASH_AUTO, tick, (Runnable)ae::validate, (Runnable)() -> {
                     ae.link.resume();
                     check(ae.peer.inputShutdown && ae.shots.isEmpty(),
                             "rejected AE precapture must also have a bounded shutter budget");
@@ -1176,7 +1213,7 @@ public class CameraLinkLifecycleTest {
             if (scene == 2) cameras.aeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
             zoomStream(cameras, CameraFlash.CMD_ENABLE_SCENE_META, tick,
                     (Runnable)cameras::validateTele, CameraFlash.CMD_STILL_FLASH_AUTO,
-                    tick, (Runnable)() -> {
+                    tick, (Runnable)cameras::validate, (Runnable)() -> {
                         check(cameras.captures.size() == 1, "auto flash must submit one still");
                         Cameras.Shot shot = cameras.captures.get(0);
                         boolean bright = cameras.exposure == 1000000L
@@ -1201,7 +1238,7 @@ public class CameraLinkLifecycleTest {
                             cameras.missingPhysical = true;
                             cameras.result(1, 1);
                         }
-                    }, CameraFlash.CMD_STILL_FLASH_AUTO, tick, (Runnable)() -> {
+                    }, CameraFlash.CMD_STILL_FLASH_AUTO, tick, (Runnable)cameras::validate, (Runnable)() -> {
                         check(cameras.captures.size() == 1, "bound-output auto shutter did not finish");
                         check(cameras.captures.get(0).bound == (selectedScene == 1),
                                 "auto flash used another sensor's exposure or retained stale metadata");

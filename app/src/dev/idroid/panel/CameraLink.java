@@ -201,8 +201,10 @@ final class CameraLink implements Closeable {
     private boolean lensChangeQueued;
     private final Runnable changeLens = this::applyOpticalZoom;
     private final Runnable lensTimeout = () -> {
-        if (activeClient != null && activeClient.selected != null)
-            rejectLens(activeClient, "no preview frame");
+        Client c = activeClient;
+        if (!waitingForLens || c == null) return;
+        if (c.selected != null) rejectLens(c, "no preview frame");
+        else disconnect(c.socket); // Bound a baseline handoff that never produces a frame.
     };
     private StillShot activeFlash;
     private boolean waitingForAePrecapture;
@@ -548,8 +550,8 @@ final class CameraLink implements Closeable {
                         CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
                 if (!client.front && client.lenses == null) client.lenses = opticalLenses(manager, original);
                 Lens lens = client.selected;
-                waitingForLens = lens != null;
-                if (lens != null) handler.postDelayed(lensTimeout, 4000);
+                waitingForLens = lens != null || torchHandoff;
+                if (waitingForLens) handler.postDelayed(lensTimeout, 4000);
                 Source source = lens == null ? original : physicalSource(manager, original, lens, client);
                 if (source == null) {
                     rejectLens(client, "incompatible stream dimensions");
