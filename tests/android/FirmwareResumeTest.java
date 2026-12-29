@@ -124,6 +124,17 @@ public final class FirmwareResumeTest {
             new FirmwareDownload(context).fetch(member);
             check(Arrays.equals(Files.readAllBytes(whole.toPath()), new byte[]{97}));
             check(!part.exists() && !list.exists() && other.exists());
+            // An unreadable log for the only part must still allow explicit cancellation.
+            File only = FirmwareDownload.file(context, Device.current(context).members[0]);
+            File partial = new File(only + ".part");
+            File unreadableLog = new File(partial + ".chunks");
+            check(!FirmwareDownload.hasDownload(context));
+            Files.write(partial.toPath(), valid);
+            check(unreadableLog.mkdir());
+            check(FirmwareDownload.have(context) == 0 && FirmwareDownload.hasDownload(context));
+            FirmwareDownload.delete(context);
+            check(!partial.exists() && !unreadableLog.exists() && !FirmwareDownload.hasDownload(context));
+            check(whole.exists() && other.exists());
             System.out.println("FirmwareResumeTest passed");
         } finally {
             for (File f : new File[]{whole, part, list, output, other, dir, home}) f.delete();

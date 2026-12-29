@@ -171,6 +171,13 @@ final class FirmwareDownload {
         return n;
     }
 
+    /** A failed read can leave files to discard even when no bytes can be counted. */
+    static boolean hasDownload(Context c) {
+        for (String m : Device.current(c).members)
+            if (file(c, m).exists() || part(c, m).exists() || chunks(c, m).exists()) return true;
+        return false;
+    }
+
     static boolean downloaded(Context c) {
         for (String m : Device.current(c).members) if (!file(c, m).exists()) return false;
         return true;
