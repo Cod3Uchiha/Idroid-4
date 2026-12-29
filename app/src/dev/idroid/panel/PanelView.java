@@ -271,7 +271,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (stats != null && stats == Kernel.stats && !stats.ended())
                 stats.sample(android.os.SystemClock.elapsedRealtime(), frames - linkBaseline, local ? hz : 0);
         }
-        if (mac && Build.VERSION.SDK_INT >= 31 && local && hasWindowFocus())
+        if (mac && Build.VERSION.SDK_INT >= 31 && local && (idleMac || hasWindowFocus()))
             sampleMacRefresh(frames, display);
     }
 

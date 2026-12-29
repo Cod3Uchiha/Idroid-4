@@ -337,7 +337,8 @@ public class MainActivity extends Activity {
     }
 
     private MacControls newMacControls() {
-        MacControls controls = new MacControls(this, () -> link, () -> GuestClipboard.macMenu(this));
+        MacControls controls = new MacControls(this, () -> link, () -> GuestClipboard.macMenu(this),
+                panel::macInteraction);
         if (external != null) controls.setOnExternalToggle(external::toggle);
         controls.setOnBarChange(() -> syncPerformanceOverlay(isInPictureInPictureMode()));
         return controls;
@@ -920,6 +921,9 @@ public class MainActivity extends Activity {
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
         if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
+        // Trackpad MOVE can change only the cursor layer, outside the desktop frame count.
+        if (mac && panel != null && e.getActionMasked() == android.view.MotionEvent.ACTION_MOVE)
+            panel.macInteraction();
         boolean wakeAfter = macControls != null && macControls.onPhoneTouchBeforeDispatch(e);
         boolean handled = super.dispatchTouchEvent(e);
         if (wakeAfter) macControls.wakeFromBlackout();

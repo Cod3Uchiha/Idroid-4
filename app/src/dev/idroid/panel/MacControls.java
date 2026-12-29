@@ -69,6 +69,7 @@ final class MacControls extends FrameLayout {
     private static final long AUTO_CLOSE_MS = 180;
 
     private final Supplier<PanelLink> linkSupplier;
+    private final Runnable interaction;
     private final SharedPreferences panelPrefs;
     private final SharedPreferences.OnSharedPreferenceChangeListener panelPrefChanged =
             (prefs, key) -> {
@@ -112,8 +113,9 @@ final class MacControls extends FrameLayout {
     };
     private final Runnable enterBlackout = () -> setBlackout(true);
 
-    MacControls(Context context, Supplier<PanelLink> linkSupplier, Runnable clipboard) {
+    MacControls(Context context, Supplier<PanelLink> linkSupplier, Runnable clipboard, Runnable interaction) {
         super(context);
+        this.interaction = interaction;
         this.linkSupplier = linkSupplier;
         this.panelPrefs = context.getSharedPreferences("panel", Context.MODE_PRIVATE);
         this.showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
@@ -760,7 +762,10 @@ final class MacControls extends FrameLayout {
             keyboardUsage(RAW_KEYBOARD, usage, down);
         } else if (page == PanelLink.PAGE_CONSUMER) {
             PanelLink link = linkSupplier.get();
-            if (link != null) link.hidKey(PanelLink.PAGE_CONSUMER, usage, down);
+            if (link != null) {
+                if (down) interaction.run();
+                link.hidKey(PanelLink.PAGE_CONSUMER, usage, down);
+            }
         }
     }
 
@@ -883,7 +888,9 @@ final class MacControls extends FrameLayout {
 
     private void sendHid(int usage, boolean down) {
         PanelLink link = linkSupplier.get();
-        if (link != null && usage != 0) link.hidKey(PanelLink.PAGE_KEYBOARD, usage, down);
+        if (link == null || usage == 0) return;
+        if (down) interaction.run();
+        link.hidKey(PanelLink.PAGE_KEYBOARD, usage, down);
     }
 
     private void tapHid(int usage, boolean shift) {
@@ -903,7 +910,10 @@ final class MacControls extends FrameLayout {
             }
             if (latched.size() == 0 && !pressedKeys.hasModifier()) {
                 PanelLink link = linkSupplier.get();
-                if (link != null && link.macText(text.toString())) return true;
+                if (link != null && link.macText(text.toString())) {
+                    interaction.run();
+                    return true;
+                }
                 Toast.makeText(getContext(), R.string.mac_unicode_retry, Toast.LENGTH_SHORT).show();
                 return false;
             }
