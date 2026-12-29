@@ -402,6 +402,10 @@
     <string name="settings_priv_status_waiting">%1$s · 輕點以連線或變更模式</string>
     <string name="settings_privilege">特權橋接（Shizuku / Root）</string>
     <string name="settings_privilege_help">選用的後端，可透過 Shizuku 或 Direct Root 進行不受限的 Wi-Fi 掃描與特權 Wi-Fi 狀態查詢。關閉或無法使用時，標準 Android SDK API 仍會生效。</string>
+    <string name="settings_phone_model">回報的 iPhone 機型</string>
+    <string name="settings_phone_model_default">%1$s（韌體預設）</string>
+    <string name="settings_phone_model_detail">輸入機型識別碼（例如 iPhone16,2），留空可還原韌體預設值。下次正常啟動時生效。此設定只變更回報的機型，不改變硬體能力。ikernel.args 中的 --device-model 參數優先。</string>
+    <string name="settings_phone_model_invalid">請使用 iPhone 加兩組 1 至 99 的數字，不要以 0 開頭，例如 iPhone16,2。</string>
     <string name="settings_serial">序號</string>
     <string name="settings_serial_default">%1$s（預設）</string>
     <string name="settings_serial_detail">回報給 %1$s（「設定 › 一般 › 關於本機」）。只能使用英文字母與數字；留空則使用預設值（%2$s）。重新啟動 %1$s 後生效。</string>

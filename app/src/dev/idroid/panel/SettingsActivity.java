@@ -969,6 +969,9 @@ public final class SettingsActivity extends Activity {
                     "safe boot launch crash 安全启动 启动失败 崩溃", Page.DEVICE,
                     R.drawable.ic_ui_home_device, grey);
         }
+        if (phone) indexSetting(R.string.settings_phone_model,
+                "iPhone device model identifier 机型 型号", Page.DEVICE,
+                R.drawable.ic_ui_home_device, grey);
         indexSetting(R.string.settings_serial,
                 "serial number device id 序列号 设备标识", Page.DEVICE,
                 R.drawable.ic_ui_home_device, grey);
@@ -1525,6 +1528,12 @@ public final class SettingsActivity extends Activity {
                     });
         }
         g = group(getString(R.string.settings_advanced));
+        if (current == Device.PHONE) {
+            String model = Kernel.phoneModel(this);
+            row(g, getString(R.string.settings_phone_model),
+                    model == null ? getString(R.string.settings_phone_model_default, current.model) : model,
+                    v -> editPhoneModel());
+        }
         String customSerial = Kernel.serial(this);
         String serialDetail = customSerial != null
                 ? customSerial
@@ -2818,6 +2827,40 @@ public final class SettingsActivity extends Activity {
             modes[which].save(this);
             render();
         });
+    }
+
+    private void editPhoneModel() {
+        android.widget.EditText edit = new android.widget.EditText(this);
+        edit.setSingleLine(true);
+        edit.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        edit.setTextColor(WHITE);
+        edit.setHintTextColor(GREY);
+        edit.setHint(Device.PHONE.model);
+        edit.setText(Kernel.phoneModel(this));
+        edit.setSelectAllOnFocus(true);
+        Dialogs.Modal dialog = Dialogs.builder(this)
+                .setTitle(R.string.settings_phone_model)
+                .setMessage(R.string.settings_phone_model_detail)
+                .setView(edit)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, null)
+                .create();
+        dialog.setOnShowListener(d -> dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    String model = edit.getText().toString().trim();
+                    if (!model.isEmpty() && !Kernel.validPhoneModel(model)) {
+                        edit.setError(getString(R.string.settings_phone_model_invalid));
+                        return;
+                    }
+                    android.content.SharedPreferences.Editor prefs = getSharedPreferences("panel", MODE_PRIVATE).edit();
+                    if (model.isEmpty()) prefs.remove(Kernel.PHONE_MODEL);
+                    else prefs.putString(Kernel.PHONE_MODEL, model);
+                    prefs.apply();
+                    dialog.dismiss();
+                    render();
+                }));
+        dialog.show();
     }
 
     /** Edits the serial number reported to the guest OS (Settings > General > About). */

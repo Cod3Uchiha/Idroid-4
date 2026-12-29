@@ -281,6 +281,10 @@
     <string name="settings_watch_charger">手表放在充电器上</string>
     <string name="settings_watch_charger_on">随手机充电，闲置时进入床头钟模式</string>
     <string name="settings_watch_charger_off">戴在手上，使用电池</string>
+    <string name="settings_phone_model">上报的 iPhone 机型</string>
+    <string name="settings_phone_model_default">%1$s（固件默认）</string>
+    <string name="settings_phone_model_detail">输入机型标识（如 iPhone16,2），留空恢复固件默认值。下次正常启动时生效。此设置仅更改上报的机型，不改变硬件能力。ikernel.args 中的 --device-model 参数优先。</string>
+    <string name="settings_phone_model_invalid">请使用 iPhone 加两组 1 至 99 的数字，不要以 0 开头，例如 iPhone16,2。</string>
     <string name="settings_serial">序列号</string>
     <string name="settings_serial_default">%1$s（默认）</string>
     <string name="settings_serial_detail">向 %1$s（设置 › 通用 › 关于本机）报告的序列号。仅支持英文字母和数字；留空则恢复默认（%2$s）。重启 %1$s 后生效。</string>

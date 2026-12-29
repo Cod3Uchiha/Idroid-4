@@ -386,6 +386,14 @@ final class Kernel {
             cmd.add("--system-env");
             cmd.add("CA_DISABLE_ASYNCHRONOUS=1");
         }
+        // Developer options are appended later and retain the last word.
+        if (!safe && device == Device.PHONE) {
+            String model = phoneModel(c);
+            if (model != null) {
+                cmd.add("--device-model");
+                cmd.add(model);
+            }
+        }
         if (customSerial != null) {
             cmd.add("--serial");
             cmd.add(customSerial);
@@ -1331,6 +1339,18 @@ final class Kernel {
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
         while (panelAnswers(c) && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);
+    }
+
+    static final String PHONE_MODEL = "reported-iphone-model";
+
+    // Match the iPhone subset of identity::configure_device_model, including canonical spelling.
+    static boolean validPhoneModel(String value) {
+        return value != null && value.matches("iPhone[1-9][0-9]?,[1-9][0-9]?");
+    }
+
+    static String phoneModel(Context c) {
+        String value = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PHONE_MODEL, null);
+        return validPhoneModel(value) ? value : null;
     }
 
     /** Whether `value` is a valid non-empty ASCII alphanumeric serial number. */
