@@ -50,6 +50,30 @@ public class BootStatsTest {
         expect(next, 560001, null);
     }
 
+    // A boot that stays quiet keeps the tip, but stops counting at the panel's deadline.
+    private static void quietBoot() {
+        BootStats phone = new BootStats(100, 0);
+        phone.watchPhone(false);
+        phone.launched = 61000;
+        phone.connection(63000);
+        phone.answerBy(120_000);
+        phone.sample(64000, 1, 60);  // a picture arrives, the Home signal never does
+        expect(phone, 63_000 + 119_999, BootStats.Waiting.HOME);
+        expect(phone, 63_000 + 120_000, BootStats.Waiting.UNANSWERED);
+        expect(phone, 63_000 + 3_137_000, BootStats.Waiting.UNANSWERED);
+
+        // A boot that answers inside the deadline never sees the word.
+        BootStats quick = new BootStats(100, 0);
+        quick.watchPhone(false);
+        quick.launched = 61000;
+        quick.connection(63000);
+        quick.answerBy(120_000);
+        quick.sample(64000, 1, 60);
+        quick.home(100_000);
+        expect(quick, 63_000 + 120_000, null);
+        expect(quick, 63_000 + 3_137_000, null);
+    }
+
     private static void checkPanelSpec(String base, java.util.List<String> extra, String expected) {
         String got = BootStats.resolvePanelSpec(base, extra);
         if (!expected.equals(got))
@@ -81,6 +105,7 @@ public class BootStatsTest {
         if (!Boolean.FALSE.equals(BootStats.macPanelPortrait(portraitBoot)))
             throw new AssertionError("effective panel override wins over portrait preference");
         slowBoot();
+        quietBoot();
         carPlay(BootStats.CarPlayMode.DISPLAY, "", "");
         carPlay(BootStats.CarPlayMode.DISPLAY, "--packages --panel 1x1@1", "--packages --panel 1x1@1");
         carPlay(BootStats.CarPlayMode.DISPLAY, "--carplay --packages --carplay", "--packages");

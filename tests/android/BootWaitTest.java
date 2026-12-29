@@ -66,6 +66,22 @@ public class BootWaitTest {
             throw new AssertionError("a fresh boot must wait again");
     }
 
+    // A boot that connects and never says its Home Screen is up keeps the tip, but its count
+    // has to end: past the panel's deadline the tip says what is missing instead.
+    private static void readinessDeadline() {
+        long timeout = 120_000;
+        if (BootWait.unanswered(true, true, 0, timeout)) throw new AssertionError("answered at once");
+        if (BootWait.unanswered(true, true, timeout, timeout)) throw new AssertionError("answered at the deadline");
+        if (BootWait.unanswered(true, false, timeout - 1, timeout))
+            throw new AssertionError("the count must run before the deadline");
+        if (!BootWait.unanswered(true, false, timeout, timeout))
+            throw new AssertionError("the deadline must speak");
+        if (!BootWait.unanswered(true, false, timeout + 3_137_000, timeout))
+            throw new AssertionError("the word must stay after the deadline");
+        if (BootWait.unanswered(false, false, timeout + 1, timeout)) throw new AssertionError("no panel yet");
+        if (BootWait.unanswered(true, false, timeout + 1, 0)) throw new AssertionError("no deadline set");
+    }
+
     public static void main(String[] args) throws InterruptedException, IOException {
         panelLoss();
         BootWait.DisplayRecovery display = new BootWait.DisplayRecovery();
@@ -73,6 +89,7 @@ public class BootWaitTest {
                 || !display.restart(180_000) || display.restart(180_001))
             throw new AssertionError("unbounded GPU host restarts");
         reconnectWithoutMarker();
+        readinessDeadline();
         Child helper = new Child();
         helper.exitAt = 6;
         if (!BootWait.exited(helper, 30) || helper.waits != 6) throw new AssertionError();

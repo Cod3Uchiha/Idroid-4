@@ -19,6 +19,12 @@ final class BootWait {
         return connected && (ready || bootShown || connectedMs >= timeoutMs);
     }
 
+    // A boot that connects and never says its Home Screen is up must not be counted for ever:
+    // past the panel's readiness deadline the tip says what is missing instead of counting on.
+    static boolean unanswered(boolean connected, boolean ready, long connectedMs, long timeoutMs) {
+        return connected && !ready && timeoutMs > 0 && connectedMs >= timeoutMs;
+    }
+
     // Only the watcher that still owns the boot may consume a complete marker.
     static String rebootRequest(File marker) {
         try {

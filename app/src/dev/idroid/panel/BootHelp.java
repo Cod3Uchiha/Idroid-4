@@ -45,6 +45,7 @@ final class BootHelp {
             case PREPARATION: return R.string.boot_preparing;
             case PANEL: return R.string.boot_panel;
             case FRAME: return R.string.boot_frame;
+            case UNANSWERED: return R.string.boot_unanswered;
             default: return R.string.boot_home;
         }
     }
@@ -57,7 +58,10 @@ final class BootHelp {
         if (shown != null && (boot != shown || waiting == null)) hide();
         if (waiting == null) return;
         shown = boot;
-        String title = activity.getString(stage(waiting), (now - boot.start) / 1000);
+        // Past the panel's deadline the tip names what is missing, in the deadline's own
+        // seconds, instead of a count that grows for as long as the phone stays quiet.
+        long waited = waiting == BootStats.Waiting.UNANSWERED ? boot.answerMs : now - boot.start;
+        String title = activity.getString(stage(waiting), Math.max(0, waited) / 1000);
         button.setText(activity.getString(R.string.boot_help, title));
         button.setVisibility(View.VISIBLE);
         if (dialog != null && dialog.isShowing() && !confirming) {

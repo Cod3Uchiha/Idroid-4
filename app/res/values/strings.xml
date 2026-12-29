@@ -389,6 +389,7 @@
     <string name="boot_panel">Waiting for the panel · %1$d s</string>
     <string name="boot_frame">Waiting for a picture · %1$d s</string>
     <string name="boot_home">Waiting for the Home signal · %1$d s</string>
+    <string name="boot_unanswered">iOS has not answered for %1$d s</string>
     <string name="boot_help">%1$s\nView diagnostics</string>
     <string name="boot_wait">Keep waiting</string>
     <string name="boot_hide">Hide tip</string>

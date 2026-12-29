@@ -6,6 +6,8 @@ package dev.idroid.panel;
 final class BootStats {
     final long start;
     long launched = -1, connected = -1, ready = -1, first = -1, last = -1;
+    // How long the panel gives this boot to say its Home Screen is up (PanelView's deadline).
+    long answerMs = -1;
     long sampled = -1, fps = -1;
     int displayHz;
     boolean failed, gpu, serviceGpu;
@@ -13,12 +15,17 @@ final class BootStats {
 
     // A long boot is a reason to offer help, never to decide the guest has hung.
     // First boot builds the LaunchServices database and Home Screen layout.
-    enum Waiting { PREPARATION, PANEL, FRAME, HOME }
+    // UNANSWERED keeps that help, with a word in place of a count that never stops.
+    enum Waiting { PREPARATION, PANEL, FRAME, HOME, UNANSWERED }
     private long offerAt = -1;
     private boolean restarting;
 
     synchronized void watchPhone(boolean firstBoot) {
         offerAt = start + (firstBoot ? 180_000 : 60_000);
+    }
+
+    synchronized void answerBy(long ms) {
+        answerMs = ms;
     }
 
     synchronized void dismissHelp() {
@@ -29,6 +36,9 @@ final class BootStats {
         if (offerAt < 0 || now < offerAt || ready >= 0 || ended()) return null;
         if (launched < 0) return Waiting.PREPARATION;
         if (connected < 0) return Waiting.PANEL;
+        // Past the panel's deadline a boot still waiting for its Home signal says so.
+        if (BootWait.unanswered(connected >= 0, ready >= 0, now - connected, answerMs))
+            return Waiting.UNANSWERED;
         return first < 0 ? Waiting.FRAME : Waiting.HOME;
     }
 

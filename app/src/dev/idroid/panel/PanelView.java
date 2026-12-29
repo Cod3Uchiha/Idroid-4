@@ -229,6 +229,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             if (stats != boot) color.set(null);
             stats = boot;
+            // The tip's count ends where the panel's readiness deadline ends.
+            if (boot != null) boot.answerBy(readyAtLatest);
             linkBaseline = linkFrames;
             if (boot != null && !fresh) {
                 boot.resume(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
