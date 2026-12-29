@@ -1311,23 +1311,6 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
   for (uint8_t i = 0; i < layout.field_count; ++i) {
     const ButtonField& f = layout.fields[i];
     if (f.report_id != rid) continue;
-    if (f.is_relative) {
-      int32_t delta = read_sbits(payload, payload_len, f.bit_offset, f.bit_size);
-      if (delta == 0) continue;
-      if (scroll) {
-        if (f.usage == 0x38u) scroll->y += delta;
-        else scroll->z += delta;
-      } else {
-        int steps = delta < 0 ? -delta : delta;
-        if (steps > 8) steps = 8;
-        uint16_t nav_usage = (delta > 0) ? 0x8eu /* legacy dial right */ : 0x8fu /* legacy dial left */;
-        for (int s = 0; s < steps && out_count + 2u <= 32u; ++s) {
-          out[out_count++] = {0x01u, nav_usage, true};
-          out[out_count++] = {0x01u, nav_usage, false};
-        }
-      }
-      continue;
-    }
     if (f.is_hat) {
       int64_t raw = (f.logical_min < 0)
                         ? static_cast<int64_t>(read_sbits(payload, payload_len, f.bit_offset, f.bit_size))
@@ -1380,6 +1363,39 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
       }
       continue;
     }
+  }
+  size_t dpad_edges_needed = 0;
+  if (saw_hat || saw_axis) {
+    const uint8_t dpad_diff =
+        static_cast<uint8_t>((state.hat_dir_mask | state.axis_dir_mask) ^ (next_hat_mask | next_axis_mask));
+    for (uint8_t d = 0; d < 4u; ++d) {
+      if ((dpad_diff & (1u << d)) != 0u) ++dpad_edges_needed;
+    }
+  }
+  // Reserve room for combined hat/axis D-pad transitions so ordinary buttons
+  // cannot starve a D-pad release and leave hat/axis state stuck across report IDs.
+  const size_t button_cap = 32u - dpad_edges_needed;
+
+  for (uint8_t i = 0; i < layout.field_count; ++i) {
+    const ButtonField& f = layout.fields[i];
+    if (f.report_id != rid || f.is_hat || f.is_axis) continue;
+    if (f.is_relative) {
+      int32_t delta = read_sbits(payload, payload_len, f.bit_offset, f.bit_size);
+      if (delta == 0) continue;
+      if (scroll) {
+        if (f.usage == 0x38u) scroll->y += delta;
+        else scroll->z += delta;
+      } else {
+        int steps = delta < 0 ? -delta : delta;
+        if (steps > 8) steps = 8;
+        uint16_t nav_usage = (delta > 0) ? 0x8eu /* legacy dial right */ : 0x8fu /* legacy dial left */;
+        for (int s = 0; s < steps && out_count + 2u <= button_cap; ++s) {
+          out[out_count++] = {0x01u, nav_usage, true};
+          out[out_count++] = {0x01u, nav_usage, false};
+        }
+      }
+      continue;
+    }
     if (f.is_array && f.array_group < layout.array_group_count) {
       saw_any_array = true;
       uint8_t gidx = f.array_group;
@@ -1404,7 +1420,7 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
     if (down != was_down) {
       if (down) next_mask |= bit;
       else next_mask &= ~bit;
-      if (out_count < 32u) {
+      if (out_count < button_cap) {
         uint16_t emit_page = f.page;
         uint16_t emit_usage = f.usage;
         // Map Generic Button 1 (rotary knob push) to Consumer Menu Pick (Select).
@@ -1419,21 +1435,14 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
   if (saw_hat || saw_axis) {
     const uint8_t old_dpad = state.hat_dir_mask | state.axis_dir_mask;
     const uint8_t new_dpad = next_hat_mask | next_axis_mask;
-    uint8_t commit_hat = state.hat_dir_mask;
-    uint8_t commit_axis = state.axis_dir_mask;
     for (uint8_t d = 0; d < 4u; ++d) {
       const uint8_t bit = static_cast<uint8_t>(1u << d);
       const bool was = (old_dpad & bit) != 0u;
       const bool now = (new_dpad & bit) != 0u;
-      if (now != was) {
-        if (out_count >= 32u) continue;
-        out[out_count++] = {0x01u, kDpadUsages[d], now};
-      }
-      commit_hat = static_cast<uint8_t>((commit_hat & ~bit) | (next_hat_mask & bit));
-      commit_axis = static_cast<uint8_t>((commit_axis & ~bit) | (next_axis_mask & bit));
+      if (now != was) out[out_count++] = {0x01u, kDpadUsages[d], now};
     }
-    state.hat_dir_mask = commit_hat;
-    state.axis_dir_mask = commit_axis;
+    state.hat_dir_mask = next_hat_mask;
+    state.axis_dir_mask = next_axis_mask;
   }
   if (saw_any_array) {
     uint16_t old_union[ButtonLayout::kMaxArrayGroups * ButtonState::kMaxArrayUsages]{};

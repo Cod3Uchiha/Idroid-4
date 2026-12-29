@@ -980,8 +980,8 @@ int main() {
                                  edges, edge_count, &scroll));
   assert(edge_count == 1 && edges[0].usage == 0x92u && !edges[0].down);
 
-  // Full 32-edge buffer must not drop a pending hat release: retain the unemitted direction bit
-  // until a later report has room to emit the release edge.
+  // 32 simultaneous button presses must not starve a hat release: reserve room for
+  // combined D-pad transitions so the release emits and hat_dir_mask clears in the same report.
   static constexpr uint8_t full_buf_hat_ctrl[] = {
       0x05, 0x01, 0x09, 0x08, 0xa1, 0x01,
       0x05, 0x0c, 0x19, 0x30, 0x29, 0x4f, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x20, 0x81, 0x02,
@@ -999,18 +999,58 @@ int main() {
                                  std::string_view("\x00\x00\x00\x00\x00", 5),
                                  edges, edge_count, &scroll));
   assert(edge_count == 1 && edges[0].page == 0x01u && edges[0].usage == 0x90u && edges[0].down);
-  // Press all 32 buttons (filling out[32]) and release hat to neutral (0x08) in the same report.
+  // Press all 32 buttons and release hat to neutral (0x08) in the same report.
   assert(decode_button_report_ex(full_hat_layout, full_hat_state,
                                  std::string_view("\xff\xff\xff\xff\x08", 5),
                                  edges, edge_count, &scroll));
   assert(edge_count == 32);
-  assert((full_hat_state.hat_dir_mask & 1u) != 0u);
-  // Next report keeps buttons pressed and hat neutral: the deferred Up release must now emit.
+  assert(edges[31].page == 0x01u && edges[31].usage == 0x90u && !edges[31].down);
+  assert(full_hat_state.hat_dir_mask == 0u);
+  // Repeating the neutral report emits no stale release.
   assert(decode_button_report_ex(full_hat_layout, full_hat_state,
                                  std::string_view("\xff\xff\xff\xff\x08", 5),
                                  edges, edge_count, &scroll));
+  assert(edge_count == 0);
+
+  // Split report IDs: Report ID 1 has a leading hat + 32 Consumer buttons; Report ID 2 has a Y axis.
+  // A hat release on ID 1 alongside 32 button presses must commit immediately so subsequent ID 2
+  // axis reports never inherit a stuck hat bit.
+  static constexpr uint8_t split_full_hat_ctrl[] = {
+      0x05, 0x01, 0x09, 0x08, 0xa1, 0x01,
+      0x85, 0x01,
+      0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42,
+      0x75, 0x04, 0x95, 0x01, 0x81, 0x03,
+      0x05, 0x0c, 0x19, 0x30, 0x29, 0x4f, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x20, 0x81, 0x02,
+      0x85, 0x02,
+      0x05, 0x01, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0xc0,
+  };
+  ButtonLayout split_full_layout{};
+  assert(parse_button_descriptor(
+      std::string_view(reinterpret_cast<const char*>(split_full_hat_ctrl),
+                       sizeof split_full_hat_ctrl),
+      &split_full_layout));
+  ButtonState split_full_state{};
+  assert(decode_button_report_ex(split_full_layout, split_full_state,
+                                 std::string_view("\x01\x00\x00\x00\x00\x00", 6),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x01u && edges[0].usage == 0x90u && edges[0].down);
+  assert(decode_button_report_ex(split_full_layout, split_full_state,
+                                 std::string_view("\x01\x08\xff\xff\xff\xff", 6),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 32);
+  assert(edges[31].page == 0x01u && edges[31].usage == 0x90u && !edges[31].down);
+  assert(split_full_state.hat_dir_mask == 0u);
+  // Follow with only Report ID 2 axis reports (Up then neutral): both edges must fire cleanly.
+  assert(decode_button_report_ex(split_full_layout, split_full_state,
+                                 std::string_view("\x02\x81", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x01u && edges[0].usage == 0x90u && edges[0].down);
+  assert(decode_button_report_ex(split_full_layout, split_full_state,
+                                 std::string_view("\x02\x00", 2),
+                                 edges, edge_count, &scroll));
   assert(edge_count == 1 && edges[0].page == 0x01u && edges[0].usage == 0x90u && !edges[0].down);
-  assert(full_hat_state.hat_dir_mask == 0u);
+  assert(split_full_state.hat_dir_mask == 0u && split_full_state.axis_dir_mask == 0u);
 
   puts("CarPlay touchscreen + buttons/dial: HID layout, reports and bounds passed");
 }
