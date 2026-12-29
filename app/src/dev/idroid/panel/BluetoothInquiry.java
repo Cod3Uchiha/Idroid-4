@@ -6,6 +6,7 @@ import android.Manifest;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -60,10 +61,10 @@ final class BluetoothInquiry extends BroadcastReceiver {
 
     // A phone keeps headsets, watches and other LE peers connected all day.
     // Inquiry shares the radio with those links (the controller time-slices
-    // BR/EDR inquiry and page/service slots), so only an active voice call
-    // or another discovery keeps it from starting. Never return the
-    // adapter's list of bonds.
-    static String idleReason(Context context, BluetoothAdapter adapter) {
+    // BR/EDR inquiry with page and service slots), so only a disabled adapter,
+    // another discovery or an active voice call keeps it from starting.
+    // Never return the adapter's list of bonds.
+    static String inquiryBlockReason(Context context, BluetoothAdapter adapter) {
         if (!adapter.isEnabled()) return "adapter off";
         if (adapter.isDiscovering()) return "already discovering";
         AudioManager audio = context.getSystemService(AudioManager.class);
@@ -72,8 +73,24 @@ final class BluetoothInquiry extends BroadcastReceiver {
         return null;
     }
 
+    // Visibility offers and outgoing bonds keep the idle-adapter policy:
+    // they wait while another discovery or an established profile link
+    // occupies the adapter.
     static boolean idle(Context context, BluetoothAdapter adapter) {
-        return idleReason(context, adapter) == null;
+        if (!adapter.isEnabled() || adapter.isDiscovering()
+                || adapter.getProfileConnectionState(BluetoothProfile.A2DP) != BluetoothProfile.STATE_DISCONNECTED
+                || adapter.getProfileConnectionState(BluetoothProfile.HEADSET) != BluetoothProfile.STATE_DISCONNECTED)
+            return false;
+        BluetoothManager manager = context.getSystemService(BluetoothManager.class);
+        if (manager == null || !manager.getConnectedDevices(BluetoothProfile.GATT).isEmpty()
+                || !manager.getConnectedDevices(BluetoothProfile.GATT_SERVER).isEmpty()) return false;
+        if (Build.VERSION.SDK_INT >= 37) {
+            for (BluetoothDevice device : adapter.getBondedDevices()) {
+                if (device.isConnected(BluetoothDevice.TRANSPORT_BREDR)
+                        || device.isConnected(BluetoothDevice.TRANSPORT_LE)) return false;
+            }
+        }
+        return true;
     }
 
     static void scan(Context context, StructPollfd[] fds, BluetoothDiscovery inquiry,
@@ -101,7 +118,7 @@ final class BluetoothInquiry extends BroadcastReceiver {
         context.registerReceiver(receiver, filter, Manifest.permission.BLUETOOTH_PRIVILEGED, null,
                 Build.VERSION.SDK_INT >= 33 ? Context.RECEIVER_EXPORTED : 0);
         try {
-            String reason = idleReason(context, adapter);
+            String reason = inquiryBlockReason(context, adapter);
             if (reason == null && !receiver.stopped && Os.poll(fds, 0) == 0) {
                 String refused = inquiry.tryStartReason(SystemClock.elapsedRealtime(), adapter::startDiscovery);
                 receiver.started = refused == null;

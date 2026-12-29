@@ -524,10 +524,12 @@ devices can be ambiguous. The controller constructs the HCI events locally, incl
 the name in Extended Inquiry Result. Inquiry Cancel, Reset, the response
 limit and the guest's deadline all close the inquiry socket.
 
-Android Classic discovery is system-wide. The panel skips it during another
+Android Classic discovery is system-wide. The inquiry skips during another
 discovery or an active voice call (`AudioManager.MODE_IN_CALL` or
 `MODE_IN_COMMUNICATION`); connected A2DP, headset, GATT and bonded LE links
-share the radio with the inquiry and do not block it. A skipped request is
+share the radio with the inquiry and do not block it. Visibility offers and
+outgoing bonds keep the idle-adapter policy and still wait while another
+discovery or an established profile link is active. A skipped request is
 logged as `Classic discovery skipped: <reason>`, including `rate limited` and
 `startDiscovery refused`. Its receiver stops when Android reports an ACL
 connection or an adapter connection-state change (the receiver does not check
@@ -561,8 +563,7 @@ ends the offer, except when `bluetoothd` suspends Inquiry to handle an
 incoming pairing request. A search alone or an idle repeat cannot request
 visibility.
 
-After recent foreground input, with Classic support and an enabled adapter
-that is not discovering and has no active voice call,
+After recent foreground input, with Classic support and an idle adapter,
 the panel requests Nearby devices advertising access if needed and asks
 Android to make the phone discoverable for 45 seconds. Once the user grants
 permission, the panel waits for focus and rechecks the page and adapter.
@@ -634,8 +635,7 @@ inquiry. The controller sends `C` and the selected address on a fresh
 socket. A new Android bond requires a named audio/video device reported
 by the panel's own Classic search within 45 seconds and fresh input after
 the sighting. The panel uses the observed Android device, checks the
-adapter is not discovering and no voice call is active, and starts one
-BR/EDR bond. On success it sends `B` once.
+adapter is idle and starts one BR/EDR bond. On success it sends `B` once.
 This replaces the 45-second paging deadline on both sides with a 12-second
 wait for Android to connect the selected A2DP output. Cancelling ends the
 guest request. Android can still finish the physical pairing.

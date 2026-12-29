@@ -393,7 +393,43 @@ public class InquiryReplay {
         check("Classic discovery skipped: startDiscovery refused".equals(android.util.Log.last));
         BluetoothAdapter.reject = false;
     }
+    private static void eligibility() {
+        android.os.Build.VERSION.SDK_INT = 37;
+        android.media.AudioManager.mode = android.media.AudioManager.MODE_NORMAL;
+        BluetoothAdapter.discovering = BluetoothAdapter.reject = false;
+        BluetoothAdapter.bonded = BluetoothDevice.linked = false;
+        android.bluetooth.BluetoothManager.gatt = false;
+        BluetoothAdapter.connected = 0;
+        check(BluetoothInquiry.inquiryBlockReason(new Context(), new BluetoothAdapter()) == null);
+        check(BluetoothInquiry.idle(new Context(), new BluetoothAdapter()));
+        // Inquiry may run alongside established profile and bonded links;
+        // visibility offers and outgoing bonds keep the idle-adapter policy.
+        for (int profile : new int[]{BluetoothProfile.A2DP, BluetoothProfile.HEADSET}) {
+            BluetoothAdapter.connected = profile;
+            check(BluetoothInquiry.inquiryBlockReason(new Context(), new BluetoothAdapter()) == null);
+            check(!BluetoothInquiry.idle(new Context(), new BluetoothAdapter()));
+        }
+        BluetoothAdapter.connected = 0;
+        android.bluetooth.BluetoothManager.gatt = true;
+        check(BluetoothInquiry.inquiryBlockReason(new Context(), new BluetoothAdapter()) == null);
+        check(!BluetoothInquiry.idle(new Context(), new BluetoothAdapter()));
+        android.bluetooth.BluetoothManager.gatt = false;
+        BluetoothAdapter.bonded = BluetoothDevice.linked = true;
+        check(BluetoothInquiry.inquiryBlockReason(new Context(), new BluetoothAdapter()) == null);
+        check(!BluetoothInquiry.idle(new Context(), new BluetoothAdapter()));
+        BluetoothAdapter.bonded = BluetoothDevice.linked = false;
+        BluetoothAdapter.discovering = true;
+        check("already discovering".equals(
+                BluetoothInquiry.inquiryBlockReason(new Context(), new BluetoothAdapter())));
+        check(!BluetoothInquiry.idle(new Context(), new BluetoothAdapter()));
+        BluetoothAdapter.discovering = false;
+        android.media.AudioManager.mode = android.media.AudioManager.MODE_IN_CALL;
+        check("voice call".equals(
+                BluetoothInquiry.inquiryBlockReason(new Context(), new BluetoothAdapter())));
+        android.media.AudioManager.mode = android.media.AudioManager.MODE_NORMAL;
+    }
     public static void main(String[] args) throws Exception {
+        eligibility();
         scan(0, false, false);
         scan(BluetoothProfile.A2DP, false, false);
         scan(BluetoothProfile.HEADSET, false, false);
