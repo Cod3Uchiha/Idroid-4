@@ -180,6 +180,11 @@ struct MockHost {
   std::atomic<bool> stop{false};
   std::atomic<uint64_t> next_seqno{41};
   std::atomic<int> surface_hold_count{1};
+  std::atomic<uint32_t> hold_selector{0};
+  std::atomic<bool> held_selector_entered{false};
+  std::atomic<bool> held_doorbell_seen{false};
+  std::atomic<bool> region_full{false};  // until the Free that waits for the Doorbell is done
+  std::atomic<int> refused_allocs{0};
   std::mutex log_lock;
   std::vector<std::pair<uint32_t, uint32_t>> seen;  // (op, selector)
   std::thread thread;
@@ -255,15 +260,28 @@ struct MockHost {
                 usleep(1000);
             }
           }
+          if (const uint32_t held = hold_selector.load(std::memory_order_acquire);
+              held != 0 && rq.selector == held) {
+            held_selector_entered.store(true, std::memory_order_release);
+            const auto deadline = now_ms() + 1000;
+            while (!held_doorbell_seen.load(std::memory_order_acquire) && !stop.load() &&
+                   now_ms() < deadline)
+              usleep(1000);
+          }
+          if (rq.selector == 0x102) region_full.store(false, std::memory_order_release);
           if (rq.selector == 0x100 && rq.scalars_out >= 5) {
             rp.scalars_out = rq.scalars_out;
             rp.out[0] = 7;  // context 7
             rp.out[1] = 7ull << 40;
             rp.out[2] = 1ull << 46;
             rp.out[4] = 4ull << 20;
-          } else if (rq.selector == 0x101 && rq.scalars_out >= 1) {
-            rp.scalars_out = rq.scalars_out;
+          } else if (rq.selector == 0x101 && rq.scalars_in == 2 && rq.scalars_out == 1) {
+            rp.scalars_out = 1;
             rp.out[0] = 0;
+            if (region_full.load(std::memory_order_acquire)) {
+              rp.result = static_cast<int32_t>(0xE00002BD);  // kIOReturnNoMemory
+              refused_allocs.fetch_add(1);
+            }
           } else if (rq.selector == 0x103 && rq.scalars_out >= 1) {
             rp.scalars_out = rq.scalars_out;
             rp.out[0] = 0;  // RGFX_STATUS_OK
@@ -408,6 +426,10 @@ struct MockHost {
               if (srq.op == gpulink::kMethodNoReply && srq.selector == 0 &&
                   blocked_call_entered.load(std::memory_order_acquire)) {
                 doorbell_seen_while_blocked.store(true, std::memory_order_release);
+              }
+              if (srq.op == gpulink::kMethodNoReply && srq.selector == 0 &&
+                  held_selector_entered.load(std::memory_order_acquire)) {
+                held_doorbell_seen.store(true, std::memory_order_release);
               }
               if (srq.op == gpulink::kMethod && head.seq != 0) {
                 gpulink::Reply srp{};
@@ -914,6 +936,56 @@ int main() {
             usage == 4u ? "render-target TEXTURE_FROM_IOSURFACE stays on ordered ShmRpc without barrier"
                         : "combined-usage TEXTURE_FROM_IOSURFACE stays on ordered ShmRpc without barrier");
     }
+    // While a Free waits, an Alloc that there is room for is answered at once, and one that only
+    // that Free's block has room for gets it, once the GPU work the Free waits for went on.
+    for (const bool full : {false, true}) {
+      host.held_selector_entered.store(false, std::memory_order_release);
+      host.held_doorbell_seen.store(false, std::memory_order_release);
+      host.refused_allocs.store(0);
+      host.region_full.store(full, std::memory_order_release);
+      host.hold_selector.store(0x102, std::memory_order_release);
+      int32_t free_r = -1, alloc_r = -1;
+      std::atomic<bool> alloc_done{false};
+      std::thread freeing([&] {
+        const uint64_t win[] = {0x2000};
+        std::vector<uint64_t> fout;
+        std::vector<uint8_t> fbytes;
+        free_r = gpu::method(gpu::kBundleClient, 0x102, win, "", 0, fout, fbytes);
+      });
+      const auto enter_deadline = now_ms() + 1000;
+      while (!host.held_selector_entered.load(std::memory_order_acquire) &&
+             now_ms() < enter_deadline)
+        usleep(1000);
+      std::thread allocating([&] {
+        const uint64_t win[] = {16384, 16384};
+        std::vector<uint64_t> aout(1, 0);
+        std::vector<uint8_t> abytes;
+        alloc_r = gpu::method(gpu::kBundleClient, 0x101, win, "", 0, aout, abytes);
+        alloc_done.store(true, std::memory_order_release);
+      });
+      const auto alloc_deadline = now_ms() + 500;
+      while (!alloc_done.load(std::memory_order_acquire) && host.refused_allocs.load() == 0 &&
+             now_ms() < alloc_deadline)
+        usleep(1000);
+      usleep(50000);
+      const bool before_bell = alloc_done.load(std::memory_order_acquire);
+      const uint64_t bell_in[] = {1};
+      std::vector<uint64_t> none;
+      std::vector<uint8_t> bbytes;
+      const int64_t bt0 = now_ms();
+      const int32_t br = gpu::method(gpu::kBundleClient, 0, bell_in, "", 0, none, bbytes);
+      const int64_t bell_ms = now_ms() - bt0;
+      freeing.join();
+      allocating.join();
+      char msg[160];
+      snprintf(msg, sizeof msg, "Alloc beside a waiting Free, region %s (r=0x%x refused=%d bell=%lldms)",
+               full ? "full" : "with room", static_cast<uint32_t>(alloc_r),
+               host.refused_allocs.load(), (long long)bell_ms);
+      check(free_r == 0 && alloc_r == 0 && br == 0 && bell_ms < 200 && before_bell == !full &&
+                host.refused_allocs.load() == (full ? 1 : 0),
+            msg);
+    }
+    host.hold_selector.store(0, std::memory_order_release);
   }
   gpu::close(gpu::kBundleClient);
 
