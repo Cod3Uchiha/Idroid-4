@@ -21,6 +21,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.MessageQueue;
 import android.os.SystemClock;
+import android.util.Log;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -32,6 +33,7 @@ import java.util.function.BooleanSupplier;
 
 /** One foreground Classic inquiry, with an optional secure inbound Wireless iAP connection. */
 final class BluetoothCarPlay extends BroadcastReceiver {
+    private static final String TAG = "iDroidCarPlay";
     // Device role of the Wireless iAP service observed on 24B156. The
     // guest-facing accessory end uses the complementary UUID in BluetoothSink.
     private static final UUID DEVICE = UUID.fromString("00000000-deca-fade-deca-deafdecacafe");
@@ -115,6 +117,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                 if (!main.post(() -> offer(incoming))) release(incoming);
             }
         } catch (IOException | RuntimeException unavailable) {
+            Log.w(TAG, "the Wireless iAP listener ended", unavailable);
             if (active()) main.post(this::close);
         }
     }
@@ -141,11 +144,27 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                         return;
                     }
                 }
+                Log.i(TAG, "released an inbound connection: the head unit asked to reattach and was refused");
                 release(incoming.replace(socket));
                 return;
             }
         } catch (RuntimeException unavailable) { }
+        whyReleased(socket);
         release(socket);
+    }
+
+    // Diagnostics only: names the condition that let an inbound connection go. It decides nothing
+    // and never changes what happens to the socket, so a failure to read a condition is logged
+    // rather than raised.
+    private void whyReleased(BluetoothSocket socket) {
+        try {
+            Log.i(TAG, "released an inbound connection: active=" + active()
+                    + " focus=" + acceptAllowed.getAsBoolean()
+                    + " permitted=" + BluetoothLink.permitted(activity)
+                    + " bonded=" + bonded(socket));
+        } catch (RuntimeException unreadable) {
+            Log.i(TAG, "released an inbound connection: the reason could not be read", unreadable);
+        }
     }
 
     // The scan worker can report just the incoming accessory. It never
