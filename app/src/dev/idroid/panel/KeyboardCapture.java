@@ -81,7 +81,10 @@ final class KeyboardCapture {
     private int launch;          // the launch whose result is still awaited
     private int sessions;        // the last session number handed out
     private volatile int active; // the session whose keys reach the guest; 0 while none
-    private final BitSet pressed = new BitSet();  // keys this session pressed in the guest
+    // The key codes this session pressed in the guest, by the keyboard holding them. The helper
+    // reads every keyboard as one, HELPER; the accessibility service names each.
+    private static final int HELPER = Integer.MIN_VALUE;
+    private final MacKeyMap.HeldKeys pressed = new MacKeyMap.HeldKeys();
 
     private final HostPrivilege.Listener privilege = tier -> main.post(this::reconcile);
 
@@ -163,12 +166,31 @@ final class KeyboardCapture {
         int code = e.getScanCode();
         if (code <= 0) return false;
         for (KeyboardCapture k : live) {
-            if (!k.wanted || k.helper != null || (!down && !k.pressed.get(code))) continue;
-            k.pressed.set(code, down);
-            k.sink.rawKey(code, down);
+            if (!k.wanted || k.helper != null || (!down && !k.pressed.pressedBy(e.getDeviceId(), code))) continue;
+            k.press(e.getDeviceId(), code, down);
             return true;
         }
         return false;
+    }
+
+    // Released in the guest once no keyboard holds the key any more.
+    private void press(int keyboard, int code, boolean down) {
+        if (down) pressed.press(keyboard, code);
+        else if (!pressed.release(keyboard, code)) return;
+        sink.rawKey(code, down);
+    }
+
+    private void release(BitSet codes) {
+        for (int code = codes.nextSetBit(0); code >= 0; code = codes.nextSetBit(code + 1))
+            sink.rawKey(code, false);
+    }
+
+    /** Main thread: a keyboard is gone, and no key-up follows for what it held. */
+    void inputDeviceRemoved(int id) { release(pressed.removeDevice(id)); }
+
+    /** Main thread: KeyAccessService is gone, and no key-up follows for what it passed on. */
+    static void serviceStopped() {
+        for (KeyboardCapture k : live) if (k.helper == null) k.endSession();
     }
 
     static boolean ready(Context c) {
@@ -215,9 +237,7 @@ final class KeyboardCapture {
     // point can reach the guest afterwards, however late it is reported.
     private void endSession() {
         active = wanted ? ++sessions : 0;
-        for (int code = pressed.nextSetBit(0); code >= 0; code = pressed.nextSetBit(code + 1))
-            sink.rawKey(code, false);
-        pressed.clear();
+        release(pressed.clear());
     }
 
     private void closeHelper() {
@@ -253,6 +273,7 @@ final class KeyboardCapture {
                     started.close();
                     return;
                 }
+                endSession();  // the keyboards change hands: what the service pressed is let go
                 helper = started;
                 new Thread(() -> read(started), "idroid-keygrab").start();
                 reconcile();
@@ -296,9 +317,8 @@ final class KeyboardCapture {
 
     private void deliver(Helper h, int n, int code, boolean down) {
         if (helper != h || !wanted || n != active) return;
-        if (!down && !pressed.get(code)) return;
-        pressed.set(code, down);
-        sink.rawKey(code, down);
+        if (!down && !pressed.pressedBy(HELPER, code)) return;
+        press(HELPER, code, down);
     }
 
     /** The running helper: its stdin takes commands, its stdout reports keys. */

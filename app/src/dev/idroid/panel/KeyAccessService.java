@@ -26,6 +26,7 @@ public final class KeyAccessService extends AccessibilityService {
 
     private static void set(boolean on) {
         running = on;
+        if (!on) KeyboardCapture.serviceStopped();
         KeyboardCapture.statusChanged();
     }
 
