@@ -98,54 +98,77 @@ final class VideoEncoderLink {
         // then retry candidates that require clamping into their advertised bitrate range.
         // Keep all existing NV12 choices ahead of the flexible Camera AVC fallback.
         boolean usePlanes = false;
-        for (int pass = 0; pass < (screen || carplay ? 2 : 4); pass++) {
-            boolean allowClamp = (pass & 1) != 0;
-            int color = pass < 2 ? NV12 : FLEXIBLE;
-            if (codec != null) break;
-            for (MediaCodecInfo entry : infos) {
-                try {
-                    if (!isHardware(entry, mime, color)) continue;
-                    MediaCodecInfo.CodecCapabilities caps = entry.getCapabilitiesForType(mime);
-                    MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
-                    MediaCodecInfo.EncoderCapabilities enc = caps.getEncoderCapabilities();
-                    int cMin = 0, cMax = 0;
-                    if (video != null && video.getBitrateRange() != null) {
-                        android.util.Range<Integer> range = video.getBitrateRange();
-                        cMin = range.getLower();
-                        cMax = range.getUpper();
-                    }
-                    int candidateBits = AvcProtocol.clampBitrate(bits, cMin, cMax);
-                    if (!allowClamp && candidateBits != bits) continue;
-                    if (allowClamp && candidateBits == bits) continue;
-                    MediaFormat format = makeFormat(mime, w, h, rate, candidateBits, screen, carplay);
-                    format.setInteger(MediaFormat.KEY_COLOR_FORMAT, color);
-                    if (!caps.isFormatSupported(format)) continue;
-                    // Real-time screen streams (AirPlay HEVC and CarPlay AVC) use CBR when supported
-                    // so rapid map pans or UI animations do not burst past the wireless link budget.
-                    boolean useCbr = (screen || carplay) && enc != null && enc.isBitrateModeSupported(
-                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
-                    if (useCbr)
-                        format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
-                    if (carplay) format.setInteger(MediaFormat.KEY_OPERATING_RATE, rate);
-                    codec = MediaCodec.createByCodecName(entry.getName());
-                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-                    codec.start();
-                    minBits = cMin;
-                    maxBits = cMax;
-                    chosenBits = candidateBits;
-                    chosenCbr = useCbr;
-                    usePlanes = color == FLEXIBLE;
-                    break;
-                } catch (IOException | RuntimeException e) {
-                    Log.w(TAG, "Hardware " + entry.getName() + " unavailable", e);
-                    if (codec != null) {
-                        codec.release();
-                        codec = null;
+        // A camera recording has no second chance: with no encoder the file keeps its audio and
+        // loses its video (#5125). The last pass therefore takes a software encoder rather than
+        // none. The screen and CarPlay streams are real time and stay on hardware.
+        int passes = screen || carplay ? 2 : 4;
+        StringBuilder refused = new StringBuilder();
+        // Hardware first across every pass, then, for a camera recording only, the same passes
+        // again with a software encoder allowed.
+        int phases = screen || carplay ? 1 : 2;
+        for (int phase = 0; phase < phases && codec == null; phase++) {
+            boolean allowSoftware = phase == 1;
+            for (int pass = 0; pass < passes && codec == null; pass++) {
+                boolean allowClamp = (pass & 1) != 0;
+                int color = pass < 2 ? NV12 : FLEXIBLE;
+                for (MediaCodecInfo entry : infos) {
+                    try {
+                        if (!entry.isEncoder() || entry.isAlias()) continue;
+                        if (!Arrays.asList(entry.getSupportedTypes()).contains(mime)) continue;
+                        MediaCodecInfo.CodecCapabilities caps = entry.getCapabilitiesForType(mime);
+                        MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
+                        MediaCodecInfo.EncoderCapabilities enc = caps.getEncoderCapabilities();
+                        int cMin = 0, cMax = 0;
+                        if (video != null && video.getBitrateRange() != null) {
+                            android.util.Range<Integer> range = video.getBitrateRange();
+                            cMin = range.getLower();
+                            cMax = range.getUpper();
+                        }
+                        int candidateBits = AvcProtocol.clampBitrate(bits, cMin, cMax);
+                        MediaFormat format = makeFormat(mime, w, h, rate, candidateBits, screen, carplay);
+                        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, color);
+                        EncoderPick.Candidate candidate = new EncoderPick.Candidate(entry.getName(),
+                                true, false, entry.isHardwareAccelerated(), entry.isSoftwareOnly(), true,
+                                Arrays.stream(caps.colorFormats).anyMatch(c -> c == color),
+                                caps.isFormatSupported(format), cMin, cMax);
+                        String why = EncoderPick.refused(candidate, allowSoftware);
+                        if (why == null && !allowClamp && candidateBits != bits) why = "needs a bitrate clamp";
+                        if (why == null && allowClamp && candidateBits == bits) why = "needs no clamp";
+                        if (why != null) {
+                            if (refused.indexOf(entry.getName() + ":") < 0)
+                                refused.append(entry.getName()).append(": ").append(why).append("; ");
+                            continue;
+                        }
+                        // Real-time screen streams (AirPlay HEVC and CarPlay AVC) use CBR when supported
+                        // so rapid map pans or UI animations do not burst past the wireless link budget.
+                        boolean useCbr = (screen || carplay) && enc != null && enc.isBitrateModeSupported(
+                                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+                        if (useCbr)
+                            format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+                        if (carplay) format.setInteger(MediaFormat.KEY_OPERATING_RATE, rate);
+                        codec = MediaCodec.createByCodecName(entry.getName());
+                        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                        codec.start();
+                        minBits = cMin;
+                        maxBits = cMax;
+                        chosenBits = candidateBits;
+                        chosenCbr = useCbr;
+                        usePlanes = color == FLEXIBLE;
+                        break;
+                    } catch (IOException | RuntimeException e) {
+                        Log.w(TAG, "Hardware " + entry.getName() + " unavailable", e);
+                        if (codec != null) {
+                            codec.release();
+                            codec = null;
+                        }
                     }
                 }
             }
         }
-        if (codec == null) return;
+        if (codec == null) {
+            Log.w(TAG, "No " + mime + " encoder: " + refused);
+            return;
+        }
         try {
             new VideoEncoderLink(codec, w, h, rate, chosenBits, screen, carplay, chosenCbr, minBits, maxBits, usePlanes)
                     .record(socket, in, out);
