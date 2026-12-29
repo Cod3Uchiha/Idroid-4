@@ -100,12 +100,20 @@ class DisplayPace {
       // Wait for any in-flight release callback so caller's immediate signal stays FIFO.
       changed_.wait(hold, [this] { return in_flight_ == 0; });
       if (closing_.count(name) || (admit_fn_ && !admit_fn_(release_ctx_, name))) return false;
+      // Re-validate lifecycle and throttle state after releasing lock_ during wait.
+      if (stop_ || !release_fn_ || !active_ ||
+          !is_throttled(guest_ns, live_period_ns_)) {
+        last_release_ = {};
+        flush_all_locked(hold);
+        return false;
+      }
       if (pending_.empty()) {
+        const auto live_period = std::chrono::nanoseconds(live_period_ns_);
         const auto after = Clock::now();
-        if (last_release_ == Clock::time_point{} || after - last_release_ >= period * 2) {
+        if (last_release_ == Clock::time_point{} || after - last_release_ >= live_period * 2) {
           last_release_ = after;
         } else {
-          last_release_ += period;
+          last_release_ += live_period;
         }
         return false;
       }

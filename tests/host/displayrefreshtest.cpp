@@ -545,6 +545,146 @@ void test_display_pace() {
     check(!race_pace.defer_release(k120Hz, 80, 3),
           "defer_release rejects admission after event is erased and end_unname completes");
   }
+
+  // Verify defer_release rechecks active_/stop_/throttle state after waiting for in_flight_ == 0.
+  {
+    constexpr int64_t kShortCapNs = 40'000'000LL;  // 25 Hz
+    DisplayPace wait_pace;
+    wait_pace.set_release_callback(&Sink::on_release, &sink);
+    wait_pace.set_active(true);
+    wait_pace.set_period(kShortCapNs);
+    sink.clear();
+    sink.block_first = true;
+
+    check(!wait_pace.defer_release(k120Hz, 90, 1), "wait check anchor release");
+    check(wait_pace.defer_release(k120Hz, 90, 2), "wait check queued release");
+    bool entered = false;
+    {
+      std::unique_lock<std::mutex> hold(sink.lock);
+      entered = sink.cv.wait_for(hold, std::chrono::milliseconds(150),
+                                 [&] { return sink.entered_blocked; });
+    }
+    check(entered, "wait check worker entered in-flight callback");
+
+    // Wait past kShortCapNs so defer_release(90, 3) takes the immediate path and waits for in_flight_ == 0.
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    std::atomic<bool> waiter_done{false};
+    bool waiter_deferred = true;
+    std::thread waiter([&] {
+      waiter_deferred = wait_pace.defer_release(k120Hz, 90, 3);
+      waiter_done.store(true, std::memory_order_release);
+    });
+    // Give waiter time to enter changed_.wait(hold, in_flight_ == 0).
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    check(!waiter_done.load(std::memory_order_acquire),
+          "defer_release waits while prior release is in flight");
+
+    // Deactivate while waiter sleeps (clears last_release_); waiter must not re-arm last_release_.
+    wait_pace.set_active(false);
+    {
+      std::lock_guard<std::mutex> hold(sink.lock);
+      sink.allow_unblock = true;
+    }
+    sink.cv.notify_all();
+    waiter.join();
+    check(!waiter_deferred, "deactivated waiter returns immediate without queuing");
+
+    // Re-activating immediately must treat the next frame as the first release (not throttled
+    // by a stale last_release_ written after deactivation).
+    wait_pace.set_active(true);
+    check(!wait_pace.defer_release(k120Hz, 90, 4),
+          "re-activation after deactivated waiter is not spuriously deferred");
+    wait_pace.stop();
+  }
+
+  // Verify live period recovery (unthrottled) while waiting on in_flight_ == 0 clears last_release_.
+  {
+    constexpr int64_t kShortCapNs = 40'000'000LL;  // 25 Hz
+    DisplayPace recover_pace;
+    recover_pace.set_release_callback(&Sink::on_release, &sink);
+    recover_pace.set_active(true);
+    recover_pace.set_period(kShortCapNs);
+    sink.clear();
+    sink.block_first = true;
+
+    check(!recover_pace.defer_release(k120Hz, 95, 1), "recover-wait anchor release");
+    check(recover_pace.defer_release(k120Hz, 95, 2), "recover-wait queued release");
+    bool entered = false;
+    {
+      std::unique_lock<std::mutex> hold(sink.lock);
+      entered = sink.cv.wait_for(hold, std::chrono::milliseconds(150),
+                                 [&] { return sink.entered_blocked; });
+    }
+    check(entered, "recover-wait worker entered in-flight callback");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    std::atomic<bool> waiter_done{false};
+    bool waiter_deferred = true;
+    std::thread waiter([&] {
+      waiter_deferred = recover_pace.defer_release(k120Hz, 95, 3);
+      waiter_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    check(!waiter_done.load(std::memory_order_acquire),
+          "recover-wait defer_release blocks while prior release is in flight");
+
+    // Drop to 0 (clears last_release_) while waiter sleeps.
+    recover_pace.set_period(0);
+    {
+      std::lock_guard<std::mutex> hold(sink.lock);
+      sink.allow_unblock = true;
+    }
+    sink.cv.notify_all();
+    waiter.join();
+    check(!waiter_deferred, "unthrottled waiter returns immediate without queuing");
+
+    recover_pace.set_period(kShortCapNs);
+    check(!recover_pace.defer_release(k120Hz, 95, 4),
+          "re-throttling after cleared-period waiter is not spuriously deferred");
+    recover_pace.stop();
+  }
+
+  // Verify stop() while a waiter sleeps on in_flight_ == 0 never strands a queued release.
+  for (int iter = 0; iter < 20; ++iter) {
+    const int before = failures;
+    constexpr int64_t kShortCapNs = 40'000'000LL;
+    DisplayPace stop_pace;
+    stop_pace.set_release_callback(&Sink::on_release, &sink);
+    stop_pace.set_active(true);
+    stop_pace.set_period(kShortCapNs);
+    sink.clear();
+    sink.block_first = true;
+
+    check(!stop_pace.defer_release(k120Hz, 100, 1), "stop-wait anchor");
+    check(stop_pace.defer_release(k120Hz, 100, 2), "stop-wait first queued");
+    bool entered = false;
+    {
+      std::unique_lock<std::mutex> hold(sink.lock);
+      entered = sink.cv.wait_for(hold, std::chrono::milliseconds(150),
+                                 [&] { return sink.entered_blocked; });
+    }
+    check(entered, "stop-wait worker entered callback");
+    std::this_thread::sleep_for(std::chrono::milliseconds(45));
+    bool waiter_deferred = true;
+    std::thread waiter([&] {
+      waiter_deferred = stop_pace.defer_release(k120Hz, 100, 3);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // Lengthen period and enqueue (100, 4) so pending_ is non-empty when waiter wakes under stop_.
+    stop_pace.set_period(kLongCapNs);
+    check(stop_pace.defer_release(k120Hz, 100, 4), "stop-wait pending item queued");
+    std::thread stopper([&] { stop_pace.stop(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    {
+      std::lock_guard<std::mutex> hold(sink.lock);
+      sink.allow_unblock = true;
+    }
+    sink.cv.notify_all();
+    waiter.join();
+    stopper.join();
+    check(!waiter_deferred, "defer_release waiter does not queue onto stopped DisplayPace");
+    if (failures > before) break;
+  }
 }
 
 }  // namespace
