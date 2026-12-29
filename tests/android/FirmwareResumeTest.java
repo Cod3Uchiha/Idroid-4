@@ -56,9 +56,23 @@ public final class FirmwareResumeTest {
         // Raw DEFLATE stored block, one byte 'a'.
         byte[] valid = {1, 1, 0, -2, -1, 97};
         try {
+            member.compressedSize = valid.length;
+            // An unreadable progress log must not discard the bytes it describes.
+            Files.write(part.toPath(), valid);
+            check(list.mkdir());
+            FirmwareDownload unreadable = new FirmwareDownload(context);
+            unreadable.stop();
+            try {
+                unreadable.fetch(member);
+                throw new AssertionError("resumed without reading the chunk log");
+            } catch (IOException expected) {
+                check(expected.getCause() instanceof IOException);
+                check(list.isDirectory() && Arrays.equals(Files.readAllBytes(part.toPath()), valid));
+                check(list.delete());
+            }
+
             // An interrupted write left a shorter part than the progress log says.
             // Pausing after re-extension must not let stale records come back next time.
-            member.compressedSize = valid.length;
             Files.write(part.toPath(), Arrays.copyOf(valid, 3));
             Files.write(list.toPath(), new byte[]{'0', '\n'});
             for (int attempt = 0; attempt < 2; attempt++) {
