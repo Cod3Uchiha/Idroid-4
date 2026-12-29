@@ -307,7 +307,8 @@ STUBS = {
         public java.io.OutputStream getOutputStream() throws java.io.IOException {
             return new java.io.ByteArrayOutputStream();
         }
-        public void shutdownInput() throws java.io.IOException {}
+        public boolean inputShutdown;
+        public void shutdownInput() throws java.io.IOException { inputShutdown = true; }
         public void shutdownOutput() throws java.io.IOException {}
         public void close() throws java.io.IOException {
             closingThread = Thread.currentThread();
@@ -495,11 +496,17 @@ STUBS = {
         public static final Key<Integer> LENS_OPTICAL_STABILIZATION_MODE = new Key<>();
         public static final Key<Integer> NOISE_REDUCTION_MODE = new Key<>();
         public static final Key<Integer> SCALER_ROTATE_AND_CROP = new Key<>();
-        public int flash;
+        public int flash, aeMode, template;
+        public final java.util.List<android.view.Surface> targets = new java.util.ArrayList<>();
         public static class Builder {
             private final CaptureRequest request = new CaptureRequest();
-            public void addTarget(android.view.Surface s) {}
-            public <T> void set(Key<T> k, T v) { if (k == FLASH_MODE) request.flash = (Integer)v; }
+            public Builder() {}
+            public Builder(int template) { request.template = template; }
+            public void addTarget(android.view.Surface s) { request.targets.add(s); }
+            public <T> void set(Key<T> k, T v) {
+                if (k == FLASH_MODE) request.flash = (Integer)v;
+                if (k == CONTROL_AE_MODE) request.aeMode = (Integer)v;
+            }
             public CaptureRequest build() { return request; }
         }
     """,
@@ -555,6 +562,8 @@ STUBS = {
             public void onCaptureStarted(CameraCaptureSession s, CaptureRequest r, long ts, long frame) {}
             public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult res) {}
             public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) {}
+            public void onCaptureBufferLost(CameraCaptureSession s, CaptureRequest r,
+                    android.view.Surface surface, long frame) {}
         }
         public static abstract class StateCallback {
             public abstract void onConfigured(CameraCaptureSession session);
@@ -693,8 +702,25 @@ public class CameraLinkLifecycleTest {
     // YUV still output limits it to 30 fps. All three use the same wire sizes.
     static class Cameras extends CameraManager {
         CameraLink link;
-        boolean jpeg, teleFlash;
+        boolean jpeg, teleFlash, autoFlash, failSubmission, failPrecapture;
+        int aeState = CaptureResult.CONTROL_AE_STATE_CONVERGED;
+        long exposure = 1000000L;
         int previewFlash;
+        LocalSocket peer;
+        static class Shot {
+            final CameraCaptureSession session;
+            final CaptureRequest request;
+            final CameraCaptureSession.CaptureCallback callback;
+            Shot(CameraCaptureSession session, CaptureRequest request,
+                    CameraCaptureSession.CaptureCallback callback) {
+                this.session = session; this.request = request; this.callback = callback;
+            }
+            void lose(android.view.Surface surface) {
+                callback.onCaptureBufferLost(session, request, surface, 1);
+            }
+            void lose() { lose(request.targets.get(0)); }
+        }
+        final java.util.List<Shot> captures = new java.util.ArrayList<>();
         final java.util.List<Float> delivered = new java.util.ArrayList<>();
         String opened;
         CameraCaptureSession session;
@@ -710,6 +736,9 @@ public class CameraLinkLifecycleTest {
                 @SuppressWarnings("unchecked") public <T> T get(Key<T> key) {
                     if (key == LENS_FACING) return (T)Integer.valueOf(LENS_FACING_BACK);
                     if (key == FLASH_INFO_AVAILABLE) return (T)Boolean.valueOf(id.equals("1") || teleFlash);
+                    if (key == CONTROL_AE_AVAILABLE_MODES && autoFlash && id.equals("1"))
+                        return (T)new int[]{CaptureRequest.CONTROL_AE_MODE_ON,
+                                CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH};
                     if (key == LENS_INFO_FOCUS_DISTANCE_CALIBRATION) return (T)Integer.valueOf(1);
                     if (key == LENS_INFO_MINIMUM_FOCUS_DISTANCE) return (T)Float.valueOf(id.equals("5") ? 2 : 8);
                     if (key == LENS_INFO_AVAILABLE_FOCAL_LENGTHS) return (T)new float[]{Float.parseFloat(id)};
@@ -734,6 +763,9 @@ public class CameraLinkLifecycleTest {
             opened = id;
             cb.onOpened(new CameraDevice() {
                 public String getId() { return id; }
+                public CaptureRequest.Builder createCaptureRequest(int template) {
+                    return new CaptureRequest.Builder(template);
+                }
                 public void createCaptureSession(java.util.List<android.view.Surface> outputs,
                         CameraCaptureSession.StateCallback callback, Handler h) {
                     session = new CameraCaptureSession() {
@@ -743,7 +775,18 @@ public class CameraLinkLifecycleTest {
                             return 0;
                         }
                         public int capture(CaptureRequest r, CaptureCallback callback, Handler h) {
+                            if (r.template == CameraDevice.TEMPLATE_PREVIEW) {
+                                if (failPrecapture) throw new IllegalStateException("AE rejected");
+                                callback.onCaptureCompleted(this, r, new TotalCaptureResult() {
+                                    @SuppressWarnings("unchecked") public <T> T get(Key<T> key) {
+                                        return key == CONTROL_AE_STATE ? (T)Integer.valueOf(CONTROL_AE_STATE_CONVERGED) : null;
+                                    }
+                                });
+                                return 0;
+                            }
                             shots.add(id + "/" + r.flash);
+                            captures.add(new Shot(this, r, callback));
+                            if (failSubmission) throw new IllegalStateException("still rejected");
                             return 0;
                         }
                     };
@@ -756,6 +799,9 @@ public class CameraLinkLifecycleTest {
             preview.onCaptureCompleted(session, null, new TotalCaptureResult() {
                 @SuppressWarnings("unchecked") public <T> T get(Key<T> key) {
                     if (key == CONTROL_ZOOM_RATIO) return (T)Float.valueOf(ratio);
+                    if (key == CONTROL_AE_STATE) return (T)Integer.valueOf(aeState);
+                    if (key == SENSOR_EXPOSURE_TIME) return (T)Long.valueOf(exposure);
+                    if (key == SENSOR_SENSITIVITY) return (T)Integer.valueOf(100);
                     if (key == CONTROL_AF_STATE) return (T)Integer.valueOf(CONTROL_AF_STATE_PASSIVE_FOCUSED);
                     if (key == LENS_FOCUS_DISTANCE) return (T)Float.valueOf(distance);
                     return null;
@@ -815,6 +861,7 @@ public class CameraLinkLifecycleTest {
             }
         };
         LocalServerSocket.queuedPeer = peer;
+        cameras.peer = peer;
         try (CameraLink link = new CameraLink(activity)) {
             cameras.link = link;
             ready.countDown();
@@ -924,7 +971,8 @@ public class CameraLinkLifecycleTest {
         int still = CameraFlash.CMD_STILL_FLASH_OFF, fpsCommand = CameraFlash.CMD_TARGET_FPS;
         Cameras rejected = new Cameras();
         zoomStream(rejected, tick, still, (Runnable)() -> rejected.configure.run(),
-                still, (Runnable)() -> rejected.result(1.5f, 1));
+                still, (Runnable)() -> rejected.result(1.5f, 1),
+                (Runnable)() -> ImageReader.still.emit());
         check(rejected.shots.equals(java.util.Arrays.asList("1/0", "1/0")),
                 "both shutters must wait for fallback: " + rejected.shots);
 
@@ -958,6 +1006,101 @@ public class CameraLinkLifecycleTest {
                 "forced flash needs the main camera: " + flash.shots);
     }
 
+    private static void testLostStillAndRetries() throws Exception {
+        Runnable tick = Handler::tick;
+        int still = CameraFlash.CMD_STILL_FLASH_OFF;
+        for (boolean jpeg : new boolean[]{false, true}) {
+            Cameras lost = new Cameras();
+            lost.jpeg = jpeg;
+            zoomStream(lost, 7, 0, 0, 0, 64, tick, (Runnable)lost::validate,
+                    still, still, 7, 0, 0, 128, 63, still, tick, (Runnable)() -> {
+                        check(lost.shots.size() == 1, "only one still may await acquisition");
+                        Cameras.Shot first = lost.captures.get(0);
+                        first.lose(new android.view.Surface());
+                        first.callback.onCaptureCompleted(first.session, first.request, new TotalCaptureResult());
+                        check("2".equals(lost.opened) && lost.shots.size() == 1,
+                                "metadata and another target's loss must not release the still");
+                        first.lose();
+                        lost.link.resume();
+                        lost.validate();
+                        first.lose(); // Late callbacks cannot retry the replacement reader.
+                        check(lost.shots.size() == 2, "retry the lost shutter exactly once");
+                        ImageReader.still.emit();
+                        ImageReader.still.emit();
+                    }, tick, (Runnable)() -> ImageReader.still.emit());
+            check(lost.shots.equals(java.util.Arrays.asList("2/0", "2/0", "2/0", "1/0")),
+                    "lost still retry must precede newer shutters: " + lost.shots);
+            check(lost.delivered.equals(java.util.Arrays.asList(2f, 2f, 1f)),
+                    "lost still displaced guest framing: " + lost.delivered);
+        }
+
+        Cameras persistent = new Cameras();
+        persistent.failSubmission = true;
+        zoomStream(persistent, 7, 0, 0, 0, 64, tick, (Runnable)persistent::validate,
+                still, still, (Runnable)() -> {
+                    persistent.link.resume();
+                    persistent.validate(); // Preview success cannot replenish this shot's budget.
+                    check(persistent.peer.inputShutdown && persistent.shots.size() == 2,
+                            "permanently rejected still must close the guest FIFO after one retry");
+                });
+
+        Cameras twiceLost = new Cameras();
+        zoomStream(twiceLost, 7, 0, 0, 0, 64, tick, (Runnable)twiceLost::validate,
+                still, (Runnable)() -> {
+                    twiceLost.captures.get(0).lose();
+                    twiceLost.link.resume();
+                    twiceLost.validate();
+                    twiceLost.captures.get(1).lose();
+                    check(twiceLost.peer.inputShutdown && twiceLost.shots.size() == 2,
+                            "repeated buffer loss must use the same retry budget");
+                });
+
+        Cameras independent = new Cameras();
+        zoomStream(independent, 7, 0, 0, 0, 64, tick, (Runnable)independent::validate,
+                still, still, (Runnable)() -> {
+                    independent.captures.get(0).lose();
+                    independent.link.resume(); independent.validate();
+                    ImageReader.still.emit();
+                    independent.captures.get(2).lose();
+                    independent.link.resume(); independent.validate();
+                    ImageReader.still.emit();
+                    check(!independent.peer.inputShutdown, "new shutter needs an independent retry budget");
+                });
+        check(independent.delivered.equals(java.util.Arrays.asList(2f, 2f)),
+                "independent lost shutters must each deliver once");
+
+        Cameras ae = new Cameras();
+        ae.autoFlash = ae.failPrecapture = true;
+        zoomStream(ae, tick, (Runnable)ae::validateTele,
+                CameraFlash.CMD_STILL_FLASH_AUTO, tick, (Runnable)() -> {
+                    ae.link.resume();
+                    check(ae.peer.inputShutdown && ae.shots.isEmpty(),
+                            "rejected AE precapture must also have a bounded shutter budget");
+                });
+    }
+
+    private static void testAutomaticFlash() throws Exception {
+        Runnable tick = Handler::tick;
+        for (int scene : new int[]{0, 1, 2}) {
+            Cameras cameras = new Cameras();
+            cameras.autoFlash = true;
+            if (scene == 0) cameras.exposure = 1000000000L;
+            if (scene == 2) cameras.aeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
+            zoomStream(cameras, CameraFlash.CMD_ENABLE_SCENE_META, tick,
+                    (Runnable)cameras::validateTele, CameraFlash.CMD_STILL_FLASH_AUTO,
+                    tick, (Runnable)() -> {
+                        check(cameras.captures.size() == 1, "auto flash must submit one still");
+                        Cameras.Shot shot = cameras.captures.get(0);
+                        boolean bright = cameras.exposure == 1000000L
+                                && cameras.aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED;
+                        check((bright ? "5" : "1").equals(cameras.opened),
+                                "auto flash must keep only a confirmed bright telephoto");
+                        check(shot.request.aeMode == (bright ? 0 : CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH),
+                                "dark/unsettled fallback must meter with auto flash: " + shot.request.aeMode);
+                    });
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         File home = new File(args[0]);
         Kernel.homeDir = home;
@@ -965,6 +1108,8 @@ public class CameraLinkLifecycleTest {
         testSwitches();
         testShutterOrder();
         testTorchAndEncoder();
+        testLostStillAndRetries();
+        testAutomaticFlash();
 
         // 1. close() wakes blocked accept() via SHUT_RDWR, closes listener/bound only on
         //    camera-link thread, does not unlink camera.sock, and is idempotent.

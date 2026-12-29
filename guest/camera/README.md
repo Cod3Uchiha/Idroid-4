@@ -80,9 +80,15 @@ the JPEG arrives. A shutter after a zoom-out waits for a camera wide enough
 to cover that field of view. If Android interrupts capture but the stream
 stays open, unacquired stills are retried in order ahead of newer shutters.
 An image already acquired by the reader completes delivery once.
+Separate still outputs wait for acquisition before submitting the next photo.
+A lost Camera2 buffer or rejected submission retries the same shutter once on
+a fresh session. A second failure closes the stream to discard unmatched guest
+reservations rather than apply their zoom to later photos.
 
 A forced flash can temporarily return capture to the original flash-capable
-camera. While the torch is on, only flash-capable lenses are eligible. At
+camera. Automatic flash also returns to an auto-flash-capable original camera
+when a flashless lens reports a dark or unsettled scene; confirmed bright
+scenes keep that lens. While the torch is on, only flash-capable lenses are eligible. At
 60 fps, selection checks the preview and paired still sizes. A camera encoder
 opening during a switch from a slower lens can use the original session's
 validated 60 fps capability.

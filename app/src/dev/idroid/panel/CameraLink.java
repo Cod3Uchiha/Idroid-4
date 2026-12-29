@@ -78,6 +78,7 @@ final class CameraLink implements Closeable {
     private static final class StillShot {
         final int flashMode;
         final float optical;
+        int failures;
         StillShot(int flashMode, float optical) {
             this.flashMode = flashMode;
             this.optical = optical;
@@ -117,7 +118,7 @@ final class CameraLink implements Closeable {
         List<Lens> lenses, highFpsLenses;
         Lens selected;
         float focusedDiopters;
-        boolean baselineHasFlash;
+        boolean baselineHasFlash, baselineHasAutoFlash;
         volatile float requestedOptical;
         // Socket sender only. A change precedes the first frame from that reader.
         float sentOptical;
@@ -539,6 +540,9 @@ final class CameraLink implements Closeable {
             if (original != null) {
                 client.baselineHasFlash = Boolean.TRUE.equals(
                         original.info.get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
+                client.baselineHasAutoFlash = client.baselineHasFlash && supportsMode(original.info,
+                        CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES,
+                        CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
                 if (!client.front && client.lenses == null) client.lenses = opticalLenses(manager, original);
                 Lens lens = client.selected;
                 waitingForLens = lens != null;
@@ -1785,7 +1789,7 @@ final class CameraLink implements Closeable {
     private void finishInFlightJpeg(Client client) {
         if (client.inFlightJpegStills > 0) client.inFlightJpegStills--;
         if (client.inFlightJpegStills == 0 && client == activeClient && current == client
-                && session != null && !stillReaderIsJpeg && !client.pendingStillShots.isEmpty()) {
+                && session != null && !client.pendingStillShots.isEmpty()) {
             drainDeferredStillShots(client);
         }
     }
@@ -1897,7 +1901,11 @@ final class CameraLink implements Closeable {
                     catch (IOException e) { disconnect(client.socket); }
                     handler.post(() -> {
                         sending = false;
-                        if (tag == 1) onImageAvailable(source);
+                        if (tag == 1) {
+                            onImageAvailable(source);
+                            if (current == client && source == stillReader)
+                                drainDeferredStillShots(client);
+                        }
                         else if (pending != null) {
                             Image latest = pending;
                             boolean latestShot = pendingIsShot;
@@ -1925,6 +1933,10 @@ final class CameraLink implements Closeable {
         return client.selected != null && (client.selected.factor > shot.optical
                 || (client.baselineHasFlash && !cameraHasFlash
                     && (shot.flashMode == CameraFlash.CMD_STILL_FLASH_ON
+                        || (shot.flashMode == CameraFlash.CMD_STILL_FLASH_AUTO
+                            && client.baselineHasAutoFlash
+                            && (lastAeState != CaptureResult.CONTROL_AE_STATE_CONVERGED
+                                || lastSceneMeta == null || !lastSceneMeta.isConfirmedBright()))
                         || TorchLink.isCurrentCameraRequest(torch, true))));
     }
 
@@ -1938,7 +1950,7 @@ final class CameraLink implements Closeable {
             return;
         }
         if (waitingForLens || activeFlash != null || afTimeoutScheduled) return;
-        if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) return;
+        if (client.inFlightJpegStills > 0) return;
         if (stillReader == null && client.previewShots.isBusyForNextFlash()) return;
         boolean flashNeeded = flashMode != CameraFlash.CMD_STILL_FLASH_OFF && !torchOn && cameraHasFlash;
         boolean afScanning = cameraHasAutoFocus && (lastAfState == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
@@ -1957,10 +1969,13 @@ final class CameraLink implements Closeable {
         Client client = activeClient;
         if (client == null || current != client || session == null || waitingForLens
                 || client.pendingStillShots.isEmpty()) return;
-        if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) return;
+        if (client.inFlightJpegStills > 0) return;
         // A synchronous capture failure can close the session and requeue the same shutter.
         while (session != null && activeClient == client && current == client
                 && !client.pendingStillShots.isEmpty() && activeFlash == null) {
+            // A lost buffer must not let a later image consume this shutter's
+            // guest reservation. Wait for acquisition before submitting another.
+            if (!client.submittedStills.isEmpty() || client.inFlightJpegStills > 0) break;
             if (stillReader == null && client.previewShots.isBusyForNextFlash()) break;
             if (needsBaseline(client, client.pendingStillShots.peekFirst())) {
                 scheduleLensChange();
@@ -2033,8 +2048,7 @@ final class CameraLink implements Closeable {
                 recoverPreviewFlash();
                 return;
             }
-            releaseCamera();  // restore the unsubmitted shutter before retry
-            lose();
+            retryStillCapture(client, shot, "AE precapture failed");
         }
     }
 
@@ -2063,6 +2077,8 @@ final class CameraLink implements Closeable {
         if (previewFlashShot) {
             client.previewFlash = still;
             client.previewShots.expectFlashShot(flashMode);
+        } else {
+            client.submittedStills.addLast(still);
         }
         try {
             if (flashMode != CameraFlash.CMD_STILL_FLASH_OFF)
@@ -2093,8 +2109,17 @@ final class CameraLink implements Closeable {
                     if (finishFlash) finishFlashCapture(client);
                     disconnect(client.socket);
                 }
+                @Override public void onCaptureBufferLost(CameraCaptureSession s, CaptureRequest req,
+                                                          Surface surface, long frameNumber) {
+                    if (s != session || s != activeSession || current != client || paused || lost
+                            || surface != target) return;
+                    if (previewFlashShot) {
+                        if (client.previewShots.awaitingFlash()) recoverPreviewFlash();
+                    } else if (client.submittedStills.peekFirst() == still) {
+                        retryStillCapture(client, still, "still buffer lost");
+                    }
+                }
             }, handler);
-            if (stillReader != null) client.submittedStills.addLast(still);
             if (previewFlashShot) handler.postDelayed(previewFlashTimeout, PREVIEW_FLASH_TIMEOUT_MS);
         } catch (CameraAccessException | IllegalStateException e) {
             activeFlash = null;
@@ -2102,10 +2127,22 @@ final class CameraLink implements Closeable {
                 recoverPreviewFlash();
                 return;
             }
-            client.pendingStillShots.addFirst(still);
-            releaseCamera();
-            lose();
+            retryStillCapture(client, still, "still submission failed");
         }
+    }
+
+    private void retryStillCapture(Client client, StillShot shot, String reason) {
+        // Count on the shutter: a healthy preview or an availability callback
+        // must not give a permanently rejected photo an unlimited retry budget.
+        if (++shot.failures >= 2) {
+            Log.w("iDroidCamera", reason + " after camera restart; closing capture stream");
+            disconnect(client.socket);
+            return;
+        }
+        // releaseCamera restores either the submitted shot or the AE reservation
+        // ahead of all newer shutters. The replacement reader cannot deliver old buffers.
+        releaseCamera();
+        lose();
     }
 
     private void recoverPreviewFlash() {
