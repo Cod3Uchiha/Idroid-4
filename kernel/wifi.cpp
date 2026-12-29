@@ -1470,7 +1470,10 @@ void report_scans(uint32_t scan_seq, const ScanEntry* entries, size_t count) {
       snapshot_scans_locked();
       // The results are kept for when the guest turns Wi-Fi on; while it has it off it asked
       // for no scan, and is told of none.
-      if (n > 0 && !g_shared->guest_off) {
+      // A batch whose entries all sit on a band the guest was not told about leaves nothing to
+      // enumerate, and snapshot_scans_locked() has just said so. Announcing it would report a
+      // scan that yields no results on every Android scan cycle.
+      if (g_shared->has_active_scans && !g_shared->guest_off) {
         push_80211_event_locked(kEvtScanDone);
         wake_evt = true;
       }

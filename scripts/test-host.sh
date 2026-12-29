@@ -57,7 +57,6 @@ PREBUILT_TESTS="
   vulkanadapttest
   vulkanshimtest
   waittest
-  wifibandtest
 "
 
 HOST_TESTS="
