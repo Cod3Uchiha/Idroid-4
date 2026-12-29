@@ -656,6 +656,7 @@ void test_display_pace() {
     sink.block_first = true;
 
     check(!lengthen_pace.defer_release(k120Hz, 96, 1), "lengthen-wait anchor release");
+    const auto anchor = std::chrono::steady_clock::now();
     check(lengthen_pace.defer_release(k120Hz, 96, 2), "lengthen-wait queued release");
     bool entered = false;
     {
@@ -673,13 +674,20 @@ void test_display_pace() {
       waiter_deferred = lengthen_pace.defer_release(k120Hz, 96, 3);
       waiter_done.store(true, std::memory_order_release);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    check(!waiter_done.load(std::memory_order_acquire),
+    const auto admit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool admitted = false;
+    while (std::chrono::steady_clock::now() < admit_deadline) {
+      if (lengthen_pace.has_idle_waiter()) {
+        admitted = true;
+        break;
+      }
+      std::this_thread::yield();
+    }
+    check(admitted && !waiter_done.load(std::memory_order_acquire),
           "lengthen-wait defer_release blocks while prior release is in flight");
 
     // Lengthen period while waiter sleeps; ~75ms elapsed is past kShortCapNs but well before kSlowerCapNs.
     lengthen_pace.set_period(kSlowerCapNs);
-    const auto wake_time = std::chrono::steady_clock::now();
     {
       std::lock_guard<std::mutex> hold(sink.lock);
       sink.allow_unblock = true;
@@ -698,8 +706,10 @@ void test_display_pace() {
               ev[1].name == 96 && ev[1].value == 3,
           "lengthened waiter emits both releases in FIFO order");
     if (ev.size() == 2) {
-      check(ev[1].at - wake_time >= std::chrono::milliseconds(70),
-            "lengthened waiter delays release until new period elapses");
+      // (96, 2) advances last_release_ by kShortCapNs from the anchor, so (96, 3) must wait
+      // until anchor + kShortCapNs + kSlowerCapNs (allow 25ms scheduling tolerance).
+      check(ev[1].at - anchor >= std::chrono::milliseconds((kShortCapNs + kSlowerCapNs) / 1'000'000LL - 25),
+            "lengthened waiter delays release until new period elapses from pacing anchor");
     }
     lengthen_pace.stop();
   }
@@ -729,7 +739,16 @@ void test_display_pace() {
     std::thread waiter([&] {
       waiter_deferred = stop_pace.defer_release(k120Hz, 100, 3);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const auto admit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool admitted = false;
+    while (std::chrono::steady_clock::now() < admit_deadline) {
+      if (stop_pace.has_idle_waiter()) {
+        admitted = true;
+        break;
+      }
+      std::this_thread::yield();
+    }
+    check(admitted, "stop-wait defer_release entered wait on in_flight_ == 0");
     // Lengthen period and enqueue (100, 4) so pending_ is non-empty when waiter wakes under stop_.
     stop_pace.set_period(kLongCapNs);
     check(stop_pace.defer_release(k120Hz, 100, 4), "stop-wait pending item queued");

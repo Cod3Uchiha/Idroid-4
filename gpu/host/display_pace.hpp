@@ -98,7 +98,9 @@ class DisplayPace {
     if (pending_.empty() &&
         (last_release_ == Clock::time_point{} || now - last_release_ >= period)) {
       // Wait for any in-flight release callback so caller's immediate signal stays FIFO.
+      ++idle_waiters_;
       changed_.wait(hold, [this] { return in_flight_ == 0; });
+      --idle_waiters_;
       if (closing_.count(name) || (admit_fn_ && !admit_fn_(release_ctx_, name))) return false;
       // Re-validate lifecycle and throttle state after releasing lock_ during wait.
       if (stop_ || !release_fn_ || !active_ ||
@@ -157,6 +159,12 @@ class DisplayPace {
   bool is_stopped() const {
     std::lock_guard<std::mutex> hold(lock_);
     return stop_;
+  }
+
+  // Returns true while a caller of defer_release() is waiting for in-flight releases to drain.
+  bool has_idle_waiter() const {
+    std::lock_guard<std::mutex> hold(lock_);
+    return idle_waiters_ > 0;
   }
 
   // Synchronously flushes any queued releases and stops the background worker.
@@ -271,6 +279,7 @@ class DisplayPace {
   bool active_ = false;
   bool stop_ = false;
   int in_flight_ = 0;
+  size_t idle_waiters_ = 0;
   std::vector<uint64_t> in_flight_names_;
   std::set<uint64_t> closing_;
   Clock::time_point last_release_{};
