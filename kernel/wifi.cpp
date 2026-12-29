@@ -981,7 +981,13 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
           uint32_t cur_ch = freq_to_channel(r.frequency);
           bool matches = channel_matches_scan_locked(cur_ch);
           uint32_t idx = g_shared->scan_index++;
-          have_entry = assoc && matches && idx == 0;
+          // This branch offers the network the phone is associated to, which is the only entry
+          // when the scan table holds nothing the guest may see. It is not offered on a band the
+          // guest was not told about: that would put the network in front of the guest as a
+          // nearby network on a channel that belongs to another band, which is exactly what the
+          // table above refuses.
+          have_entry = assoc && matches && idx == 0 &&
+                       band_reported_to_guest(channel_of(r.frequency).band);
         }
         // A newer Android scan batch may have arrived while the guest was draining
         // the associated-network fallback or an earlier scan table. End the active
