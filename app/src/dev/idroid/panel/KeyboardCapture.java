@@ -173,10 +173,11 @@ final class KeyboardCapture {
         return false;
     }
 
-    // Released in the guest once no keyboard holds the key any more.
+    // Pressed in the guest by the first keyboard to hold the key, whose repeats follow, and released
+    // once no keyboard holds it any more.
     private void press(int keyboard, int code, boolean down) {
-        if (down) pressed.press(keyboard, code);
-        else if (!pressed.release(keyboard, code)) return;
+        if (down ? !pressed.pressedBy(keyboard, code) && !pressed.press(keyboard, code)
+                : !pressed.release(keyboard, code)) return;
         sink.rawKey(code, down);
     }
 
