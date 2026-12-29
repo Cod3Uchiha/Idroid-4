@@ -75,7 +75,7 @@ that reads none needs no primitive ordering of its own; flagging it can serializ
 mesh unnecessarily. The flag gating is already in the pinned `metal2vulkan` source.
 
 In a mixed pass, a later flagged pipeline must still read the writes of earlier pipelines
-without the flag. On drivers with `RasterOrderWrites`, `RenderCommandEncoder::unflagged`
+without the flag. On drivers with `RasterOrderWrites`, `RenderCommandEncoder::unordered`
 tracks the colour attachments written by such draws since the last ordering barrier.
 The next in-place read of any of those attachments pays a `BY_REGION`
 `COLOR_ATTACHMENT_WRITE → INPUT_ATTACHMENT_READ` barrier even with `raster_order`.
