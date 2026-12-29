@@ -681,6 +681,7 @@ public class MainActivity extends Activity {
 
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
     private void backWithoutGesture() {
+        if (macControls != null && macControls.commandDelete()) return;
         if (visionKeyboard != null && visionKeyboard.close()) return;
         if (macControls != null && macControls.isBarOpen()) {
             macControls.closeBar();

@@ -777,6 +777,16 @@ final class MacControls extends FrameLayout {
         if (!down && !mod) releaseLatchedModifiers();
     }
 
+    /**
+     * Android's input dispatcher turns Meta+Backspace into Back before any window sees it, so a
+     * Back while a keyboard's Command is held is macOS's Command-Delete (Move to Trash).
+     */
+    boolean commandDelete() {
+        if (!pressedKeys.get(HID_LGUI) && !pressedKeys.get(MacKeyMap.HID_RGUI)) return false;
+        tapHid(HID_BACKSPACE, false);
+        return true;
+    }
+
     /** Handles physical USB/Bluetooth keyboard KeyEvents. Returns true if consumed. */
     boolean handleKeyEvent(KeyEvent e) {
         int code = e.getKeyCode();
@@ -797,6 +807,9 @@ final class MacControls extends FrameLayout {
         boolean down = action == KeyEvent.ACTION_DOWN;
         int usage = MacKeyMap.androidKeyCodeToHid(code);
         if (usage == 0) usage = MacKeyMap.scanCodeToHid(e.getScanCode());
+        // Android cancels the modifiers of a chord it takes for itself, though they are still
+        // held: their real release follows, or the focus goes, which releases every key.
+        if (!down && e.isCanceled() && MacKeyMap.isModifier(usage)) return true;
         if (usage != 0) {
             // A soft keyboard's Shift is in each key's meta state; its own Shift key events
             // may come down without ever coming up, which left Shift held in macOS
