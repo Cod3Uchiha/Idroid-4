@@ -84,8 +84,9 @@ int open_flags_to_linux(int d, const char* host_path) {
   if (d & O_DIRECTORY_) l |= O_DIRECTORY;
   if (d & O_DSYNC_) l |= O_DSYNC;
   if (d & O_CLOEXEC_) l |= O_CLOEXEC;
-  // O_EVTONLY only keeps a volume free to unmount: the descriptor reads, lists and maps as any
-  // other, and needs the read permission (measured on a Mac). mds hands such ones to its importers.
+  // O_EVTONLY changes only what an unmount thinks of the descriptor: it is read, listed and
+  // locked as any other. An O_PATH one would refuse (EBADF) the flock that iCloud Drive's bird
+  // takes on the CloudDocs folder it opens so.
   if (d & O_SYMLINK_) {
     // O_SYMLINK opens regular files normally. O_PATH would make fremovexattr
     // fail with EBADF when BrowserEngineKit marks a completed download syncable.
