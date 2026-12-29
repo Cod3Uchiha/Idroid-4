@@ -857,5 +857,128 @@ int main() {
   assert(extreme_group.map_selector(INT32_MAX) == 0);
   assert(extreme_group.map_selector(INT32_MIN) == 0x40u);
 
+  // Signed 8-way HID hat switch (Logical Minimum -1, Logical Maximum 6, 4-bit signed).
+  // Value 0x0f (-1) must decode as Up; out-of-range values 0x07 (+7) and 0x08 (-8) are neutral.
+  static constexpr uint8_t signed_hat8_ctrl[] = {
+      0x05, 0x01, 0x09, 0x08, 0xa1, 0x01,
+      0x09, 0x39, 0x15, 0xff, 0x25, 0x06, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42,
+      0x75, 0x04, 0x95, 0x01, 0x81, 0x03,
+      0xc0,
+  };
+  ButtonLayout signed_hat8_layout{};
+  assert(parse_button_descriptor(
+      std::string_view(reinterpret_cast<const char*>(signed_hat8_ctrl), sizeof signed_hat8_ctrl),
+      &signed_hat8_layout));
+  ButtonState signed_hat8_state{};
+  assert(decode_button_report_ex(signed_hat8_layout, signed_hat8_state, std::string_view("\x0f", 1),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x01u && edges[0].usage == 0x90u && edges[0].down);
+  assert(decode_button_report_ex(signed_hat8_layout, signed_hat8_state, std::string_view("\x00", 1),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x01u && edges[0].usage == 0x92u && edges[0].down);
+  assert(decode_button_report_ex(signed_hat8_layout, signed_hat8_state, std::string_view("\x07", 1),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 2 && !edges[0].down && !edges[1].down);
+  assert(decode_button_report_ex(signed_hat8_layout, signed_hat8_state, std::string_view("\x08", 1),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 0);
+
+  // Signed 4-way HID hat switch (Logical Minimum -2, Logical Maximum 1, 3-bit signed).
+  static constexpr uint8_t signed_hat4_ctrl[] = {
+      0x05, 0x01, 0x09, 0x08, 0xa1, 0x01,
+      0x09, 0x39, 0x15, 0xfe, 0x25, 0x01, 0x75, 0x03, 0x95, 0x01, 0x81, 0x42,
+      0x75, 0x05, 0x95, 0x01, 0x81, 0x03,
+      0xc0,
+  };
+  ButtonLayout signed_hat4_layout{};
+  assert(parse_button_descriptor(
+      std::string_view(reinterpret_cast<const char*>(signed_hat4_ctrl), sizeof signed_hat4_ctrl),
+      &signed_hat4_layout));
+  ButtonState signed_hat4_state{};
+  assert(decode_button_report_ex(signed_hat4_layout, signed_hat4_state, std::string_view("\x06", 1),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].usage == 0x90u && edges[0].down);
+  assert(decode_button_report_ex(signed_hat4_layout, signed_hat4_state, std::string_view("\x01", 1),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 2 && edges[0].usage == 0x90u && !edges[0].down &&
+         edges[1].usage == 0x93u && edges[1].down);
+  assert(decode_button_report_ex(signed_hat4_layout, signed_hat4_state, std::string_view("\x02", 1),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].usage == 0x93u && !edges[0].down);
+
+  // Hat switch and Y axis sharing D-pad usages (0x01/0x90..0x93) across separate Report IDs
+  // must emit a single press/release edge on the union state without duplicate presses or
+  // spurious releases while the other control still holds that direction.
+  static constexpr uint8_t hat_and_axis_split[] = {
+      0x05, 0x01, 0x09, 0x08, 0xa1, 0x01,
+      0x85, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x08, 0x95, 0x01, 0x81, 0x42,
+      0x85, 0x02, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0xc0,
+  };
+  ButtonLayout split_dpad_layout{};
+  assert(parse_button_descriptor(
+      std::string_view(reinterpret_cast<const char*>(hat_and_axis_split), sizeof hat_and_axis_split),
+      &split_dpad_layout));
+  ButtonState split_dpad_state{};
+  assert(decode_button_report_ex(split_dpad_layout, split_dpad_state, std::string_view("\x01\x00", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].usage == 0x90u && edges[0].down);
+  assert(decode_button_report_ex(split_dpad_layout, split_dpad_state, std::string_view("\x02\x81", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 0);
+  assert(decode_button_report_ex(split_dpad_layout, split_dpad_state, std::string_view("\x02\x00", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 0);
+  assert(decode_button_report_ex(split_dpad_layout, split_dpad_state, std::string_view("\x01\x08", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].usage == 0x90u && !edges[0].down);
+
+  // Same-report hat switch and Y axis transitioning together.
+  static constexpr uint8_t hat_and_axis_same[] = {
+      0x05, 0x01, 0x09, 0x08, 0xa1, 0x01,
+      0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x08, 0x95, 0x01, 0x81, 0x42,
+      0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0xc0,
+  };
+  ButtonLayout same_dpad_layout{};
+  assert(parse_button_descriptor(
+      std::string_view(reinterpret_cast<const char*>(hat_and_axis_same), sizeof hat_and_axis_same),
+      &same_dpad_layout));
+  ButtonState same_dpad_state{};
+  assert(decode_button_report_ex(same_dpad_layout, same_dpad_state, std::string_view("\x00\x81", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].usage == 0x90u && edges[0].down);
+  assert(decode_button_report_ex(same_dpad_layout, same_dpad_state, std::string_view("\x08\x81", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 0);
+  assert(decode_button_report_ex(same_dpad_layout, same_dpad_state, std::string_view("\x08\x00", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].usage == 0x90u && !edges[0].down);
+
+  // Two hat switches in one report must combine directions instead of overwriting each other.
+  static constexpr uint8_t dual_hat_ctrl[] = {
+      0x05, 0x01, 0x09, 0x08, 0xa1, 0x01,
+      0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x04, 0x95, 0x02, 0x81, 0x42,
+      0xc0,
+  };
+  ButtonLayout dual_hat_layout{};
+  assert(parse_button_descriptor(
+      std::string_view(reinterpret_cast<const char*>(dual_hat_ctrl), sizeof dual_hat_ctrl),
+      &dual_hat_layout));
+  ButtonState dual_hat_state{};
+  // Low nibble = 0 (Up), high nibble = 2 (Right).
+  assert(decode_button_report_ex(dual_hat_layout, dual_hat_state, std::string_view("\x20", 1),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 2 && edges[0].usage == 0x90u && edges[0].down &&
+         edges[1].usage == 0x92u && edges[1].down);
+  // Low nibble = 8 (neutral), high nibble = 2 (Right).
+  assert(decode_button_report_ex(dual_hat_layout, dual_hat_state, std::string_view("\x28", 1),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].usage == 0x90u && !edges[0].down);
+  // Low nibble = 8 (neutral), high nibble = 8 (neutral).
+  assert(decode_button_report_ex(dual_hat_layout, dual_hat_state, std::string_view("\x88", 1),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].usage == 0x92u && !edges[0].down);
+
   puts("CarPlay touchscreen + buttons/dial: HID layout, reports and bounds passed");
 }

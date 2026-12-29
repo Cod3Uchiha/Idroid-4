@@ -1299,6 +1299,8 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
 
   static constexpr uint16_t kDpadUsages[4] = {0x90u, 0x91u, 0x92u, 0x93u};
   uint64_t next_mask = state.pressed_mask;
+  bool saw_hat = false;
+  uint8_t next_hat_mask = state.hat_dir_mask;
   bool saw_axis = false;
   uint8_t next_axis_mask = state.axis_dir_mask;
   bool saw_any_array = false;
@@ -1327,7 +1329,9 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
       continue;
     }
     if (f.is_hat) {
-      int64_t raw = static_cast<int64_t>(read_ubits(payload, payload_len, f.bit_offset, f.bit_size));
+      int64_t raw = (f.logical_min < 0)
+                        ? static_cast<int64_t>(read_sbits(payload, payload_len, f.bit_offset, f.bit_size))
+                        : static_cast<int64_t>(read_ubits(payload, payload_len, f.bit_offset, f.bit_size));
       uint8_t dir = 0;
       int64_t span = static_cast<int64_t>(f.logical_max) - f.logical_min;
       int64_t v = raw - f.logical_min;
@@ -1342,14 +1346,11 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
         else if (v == 2) dir = 2u;
         else if (v == 3) dir = 8u;
       }
-      for (uint8_t d = 0; d < 4u; ++d) {
-        bool was = (state.hat_dir_mask & (1u << d)) != 0u;
-        bool now = (dir & (1u << d)) != 0u;
-        if (now != was && out_count < 32u) {
-          out[out_count++] = {0x01u, kDpadUsages[d], now};
-        }
+      if (!saw_hat) {
+        next_hat_mask = 0;
+        saw_hat = true;
       }
-      state.hat_dir_mask = dir;
+      next_hat_mask |= dir;
       continue;
     }
     if (f.is_axis) {
@@ -1415,14 +1416,17 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
       }
     }
   }
-  if (saw_axis) {
+  if (saw_hat || saw_axis) {
+    const uint8_t old_dpad = state.hat_dir_mask | state.axis_dir_mask;
+    const uint8_t new_dpad = next_hat_mask | next_axis_mask;
     for (uint8_t d = 0; d < 4u; ++d) {
-      bool was = (state.axis_dir_mask & (1u << d)) != 0u;
-      bool now = (next_axis_mask & (1u << d)) != 0u;
+      bool was = (old_dpad & (1u << d)) != 0u;
+      bool now = (new_dpad & (1u << d)) != 0u;
       if (now != was && out_count < 32u) {
         out[out_count++] = {0x01u, kDpadUsages[d], now};
       }
     }
+    state.hat_dir_mask = next_hat_mask;
     state.axis_dir_mask = next_axis_mask;
   }
   if (saw_any_array) {
