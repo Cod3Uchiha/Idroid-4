@@ -5693,6 +5693,10 @@ int carplay_socket_alias(int closing, dev_t dev, ino_t ino) {
 void net_route_socket_registered() {
   std::lock_guard<std::mutex> lock(g_necp_lock);
   start_route_watch();
+  // A watch that already exists returns early above, and the timer may have gone to sleep when
+  // the last subscriber closed. A registration has to wake it, or a route change that needs a
+  // periodic probe is never looked for.
+  kevent::watch_network(-1);
 }
 
 bool net_route_fd(int fd) {

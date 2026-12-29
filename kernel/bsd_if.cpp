@@ -361,14 +361,9 @@ uint64_t route_state(const NetworkRoute& route, const NetIfInfo& info, int32_t f
   // Every field the message describes, including the gateway and whether the route is the
   // published one: a fallback gateway that changes, or a route that stops being published, is a
   // change the guest must hear about even when the address and the prefix stay the same.
-  // The interface's own answer counts as much as the published entry: with no matching
-  // network-v4 record the route carries the source address alone, and a gateway or prefix
-  // the interface resolved would otherwise change the routing result without changing this.
   for (uint64_t field : {static_cast<uint64_t>(route.addr), static_cast<uint64_t>(route.mask),
                          static_cast<uint64_t>(route.gateway), static_cast<uint64_t>(route.flags),
-                         static_cast<uint64_t>(flags), static_cast<uint64_t>(route.published),
-                         static_cast<uint64_t>(info.mask), static_cast<uint64_t>(info.gateway),
-                         static_cast<uint64_t>(info.has_default ? 1 : 0)}) {
+                         static_cast<uint64_t>(flags), static_cast<uint64_t>(route.published)}) {
     state = (state ^ field) * 1099511628211ull;
   }
   return state;
@@ -386,11 +381,25 @@ void route_socket_opened(int fd) {
   const int mine = dup(fd);
   if (mine < 0) return;
   fcntl(mine, F_SETFD, FD_CLOEXEC);
+  // The baseline is taken before the subscription is published: a refresh that runs in between
+  // would otherwise see no baseline and send a message for a state the guest already has.
+  const bool have_baseline = g_route_notified_set.load();
+  uint64_t baseline = 0;
+  if (!have_baseline) {
+    const NetworkRoute seeded = network_route();
+    const NetIfInfo seeded_info = net_if_info();
+    baseline = route_state(seeded, seeded_info, route_flags(seeded, seeded_info));
+  }
   int previous = -1;
   {
     std::lock_guard<std::mutex> lock(g_route_send_lock);
-    // The guest's number and the duplicate are published as one update: taken in two steps
-    // two registrations can name one descriptor and deliver to the other.
+    // The guest's number, the duplicate and the baseline are published as one update: taken in
+    // separate steps two registrations can name one descriptor and deliver to the other, and a
+    // refresh can find a subscription whose baseline is not there yet.
+    if (!have_baseline) {
+      g_route_notified = baseline;
+      g_route_notified_set = true;
+    }
     g_route_guest_fd = fd;
     previous = g_route_dup.exchange(mine);
   }
@@ -399,29 +408,32 @@ void route_socket_opened(int fd) {
   // there is a subscription to see, or the timer can wake, find none, and sleep past the first
   // check it was started for.
   if (net_route_socket_registered) net_route_socket_registered();
-  // The first subscriber takes the state it finds as the one it already knows: a notification
-  // reports a change, not the state the guest just read.
-  if (!g_route_notified_set.load()) {
-    const NetworkRoute seeded = network_route();
-    const NetIfInfo seeded_info = net_if_info();
-    g_route_notified = route_state(seeded, seeded_info, route_flags(seeded, seeded_info));
-    g_route_notified_set = true;
-  }
 }
 
 // The guest closed or replaced the descriptor it opened the socket with: the subscription ends
 // with it, and the next subscriber takes the state it finds as the one it already knows.
 void net_route_fd_closed(int fd) {
   std::lock_guard<std::mutex> lock(g_route_send_lock);
-  // The duplicate's own number is the subscription too: a guest close or a dup2 onto it ends
-  // the subscription, and leaving the number recorded would let the next notification write
-  // into whatever takes the slot.
-  const int dup = g_route_dup.load();
-  if (g_route_guest_fd.load() != fd && dup != fd) return;
+  // A guest close or dup2 can target the duplicate's own number. The subscription is the socket,
+  // not the number: move the duplicate while the number is still ours and leave the slot to the
+  // guest, the way kernel/kevent.cpp re-arms a private edge watch. Ending the subscription here
+  // would take the notification away from a guest whose routing socket is still open.
+  if (fd == g_route_dup.load()) {
+    const int moved = dup(fd);
+    if (moved >= 0) {
+      fcntl(moved, F_SETFD, FD_CLOEXEC);
+      g_route_dup = moved;
+      return;
+    }
+    g_route_dup = -1;
+    g_route_guest_fd = -1;
+    g_route_notified_set = false;
+    return;
+  }
+  if (g_route_guest_fd.load() != fd) return;
   g_route_guest_fd = -1;
   const int mine = g_route_dup.exchange(-1);
-  // A number the guest already closed is not ours to close again: it may name another file by now.
-  if (mine >= 0 && mine != fd) close(mine);
+  if (mine >= 0) close(mine);
   g_route_notified_set = false;
 }
 
