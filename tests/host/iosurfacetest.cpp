@@ -146,7 +146,9 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
 }
 uint32_t g_legacy_busy = 0;
 std::atomic<unsigned> g_legacy_timeouts{0};
+std::atomic<uint32_t> last_gone{0};
 bool surface_gone(uint32_t id) {
+  last_gone = id;
   if (id != g_legacy_busy) return true;
   ++g_legacy_timeouts;
   return false;
@@ -1238,6 +1240,30 @@ int main() {
         return w;
       };
 
+      {
+        std::string create;
+        push_u32(create, 0xd3u);
+        push_u32(create, 0x81000001u);
+        push_str_tok(create, 8, false, "kMetalRegistryID");
+        push_u32(create, 0x84000040u);
+        push_u32(create, 0x1234u);
+        push_u32(create, 1u);
+        std::vector<uint8_t> data;
+        check(iosurface::method(0, {}, create, &p, out, data) == 0 && data.size() >= 0x1c,
+              "make shared texture token");
+        uint32_t token = 0;
+        if (data.size() >= 0x1c) memcpy(&token, data.data() + 0x18, 4);
+        check(kv_get(token, "CreationProperties", data) == 0 && data.size() == 12 + create.size() &&
+                  memcmp(data.data() + 12, create.data(), create.size()) == 0, "creation dictionary survives lookup");
+        check(kv_get(token, "kMetalRegistryID", data) == 0 && data.size() == 28, "64-bit registry ID survives lookup");
+        const bool retained = iosurface::retain_texture_token(token, true);
+        check(retained, "local texture token retained");
+        iosurface::unhold(token);
+        check(!iosurface::retain_texture_token(token, false), "texture token without a client is refused");
+        check(gpu::last_gone != token, "export holds token while reply is pending");
+        if (retained) iosurface::release_texture_token(token);
+        check(gpu::last_gone == token, "last export hold retires texture name");
+      }
       // Single-key set_value ([value, key]) and bulk attachment coexist cleanly.
       check(set(3, 0x4000) == 0 && at[100] == 3, "bulk attachment still active before KV writes");
       check(st_word(0x20) == 3 && st_word(0x28) == 8,
@@ -1802,7 +1828,9 @@ int main() {
           check(!iosurface::trap(2, writer) && published(0) && !iosurface::trap(3, writer),
                 "no publication before GPU registration");
           uint64_t at, bytes;
-          if (iosurface::pages_for_gpu(ram_id, ram_pixels, ram_alloc, &at, &bytes)) {
+          bool may_defer = true;
+          if (iosurface::pages_for_gpu(ram_id, ram_pixels, ram_alloc, &at, &bytes, &may_defer)) {
+            check(!may_defer, "pre-existing CPU write lock disables deferred GPU registration");
             iosurface::unhold(ram_id);
             check(!iosurface::trap(2, reader) && published(0) && !iosurface::trap(3, reader),
                   "no publication from a read lock");
@@ -1824,6 +1852,40 @@ int main() {
             }
           } else {
             check(false, "register surface for port export");
+          }
+          // Fresh untouched RAM surface (and read-only lock) allows deferred registration;
+          // a held write lock before pages_for_gpu disables it even without unlocking or exporting.
+          {
+            std::vector<uint8_t> clean_made, locked_made;
+            if (iosurface::method(0, {}, "", &p, out, clean_made) == 0 && clean_made.size() >= 0x28 &&
+                iosurface::method(0, {}, "", &p, out, locked_made) == 0 && locked_made.size() >= 0x28) {
+              uint64_t cpx = 0, clen = 0, lpx = 0, llen = 0;
+              uint32_t cid = 0, lid = 0;
+              memcpy(&cpx, clean_made.data() + 0x00, 8);
+              memcpy(&cid, clean_made.data() + 0x18, 4);
+              memcpy(&clen, clean_made.data() + 0x20, 8);
+              memcpy(&lpx, locked_made.data() + 0x00, 8);
+              memcpy(&lid, locked_made.data() + 0x18, 4);
+              memcpy(&llen, locked_made.data() + 0x20, 8);
+              const uint64_t creader[6] = {cid, 1};
+              const uint64_t lwriter[6] = {lid};
+              uint64_t cat = 0, cbytes = 0, lat = 0, lbytes = 0;
+              bool clean_defer = false, locked_defer = true;
+              check(!iosurface::trap(2, creader) && !iosurface::trap(3, creader) &&
+                        iosurface::pages_for_gpu(cid, cpx, clen, &cat, &cbytes, &clean_defer) && clean_defer,
+                    "untouched / read-only-locked RAM surface allows deferred GPU registration");
+              iosurface::registration_done(cid, 0);
+              check(!iosurface::trap(2, lwriter) &&
+                        iosurface::pages_for_gpu(lid, lpx, llen, &lat, &lbytes, &locked_defer) && !locked_defer &&
+                        !iosurface::trap(3, lwriter),
+                    "held CPU write lock spanning registration disables deferred GPU registration");
+              iosurface::registration_done(lid, 0);
+              const uint64_t cdrop[6] = {cid}, ldrop[6] = {lid};
+              iosurface::trap(5, cdrop);
+              iosurface::trap(5, ldrop);
+            } else {
+              check(false, "create clean/locked RAM surfaces for may_defer regression");
+            }
           }
 
           auto verify_unlocked_during = [&](uint32_t sel, const std::string& arg, const char* label) {
