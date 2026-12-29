@@ -7213,7 +7213,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const Node& n = g_nodes[conn->node];
       // APFSExtendedSpaceInfo: AppleAPFSContainer's selector 8 answers a dictionary of the
       // container (by its disk's BSD name) and of each volume, as APFS.framework reads it on a
-      // Mac. One host file system holds every volume: its use is all the Data volume's.
+      // Mac. One host file system holds every volume: its use is all the Data volume's. A disk
+      // of another size (a Mac's iSC one, see size_disk) is its own, with nothing used.
       if (n.cls != "AppleAPFSContainer" || selector != 8 || n.parent < 0) {
         ILOG(kMissing, "io_connect_method_var_output %s selector %u", n.cls.c_str(), selector);
         out.ret = kIOReturnUnsupported;
@@ -7224,7 +7225,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       path::resolve("/private/var", true, hp);
       struct statfs hs{};
       statfs(hp, &hs);
-      const uint64_t size = uint64_t{hs.f_blocks} * hs.f_bsize, free = uint64_t{hs.f_bavail} * hs.f_bsize;
+      const uint64_t host = uint64_t{hs.f_blocks} * hs.f_bsize;
+      const Value* own = g_nodes[n.parent].props.get("Size");
+      const uint64_t size = own ? own->num : host;
+      const uint64_t free = size == host ? uint64_t{hs.f_bavail} * hs.f_bsize : size;
       Value info, cont;
       info.t = cont.t = Value::kDict;
       uint64_t volumes = 0;

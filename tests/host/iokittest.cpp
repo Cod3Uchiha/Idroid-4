@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -2947,6 +2948,30 @@ static void test_apfs_space_info() {
   expect("APFS space info has the Data volume",
          ool.find("<key>disk1s2</key>") != std::string::npos && ool.find("<key>fs_used</key>") != std::string::npos, 1);
   expect("APFS other selectors unsupported", call(9, &ool) != 0, 1);
+
+  // The iSC container has its disk's 512 MB, all free, not the host's storage.
+  std::string isc;
+  for (uint64_t c = node; c != ~0ull && isc.empty(); c = ask_port(2802, mig::Kobj::kIoIterator, iter)) {
+    const uint64_t other = ask_port(2862, mig::Kobj::kIoObject, c, type);
+    std::string req, reply;
+    put32(req, 8);
+    req.append(32, '\0');
+    if (other != ~0ull &&
+        ask(2872, static_cast<uint32_t>(other), req, nullptr, mig::Kobj::kIoConnect, nullptr, &reply) == 0 &&
+        reply.find("<key>disk2</key>") != std::string::npos)
+      isc = reply;
+  }
+  auto number = [&](const char* key) -> uint64_t {
+    size_t at = isc.find(std::string("<key>") + key + "</key>");
+    if (at == std::string::npos || (at = isc.find("<integer", at)) == std::string::npos ||
+        (at = isc.find('>', at)) == std::string::npos)
+      return ~0ull;
+    return strtoull(isc.c_str() + at + 1, nullptr, 0);
+  };
+  expect("iSC container's size", number("size") == uint64_t{512} << 20, 1);
+  expect("iSC container's free space", number("free") == uint64_t{512} << 20, 1);
+  expect("iSC container's used space", number("used") == 0, 1);
+  expect("iSC volume's size", number("fs_size") == uint64_t{512} << 20, 1);
 }
 
 // AppleKeyStore selector 17 (aks_get_device_state) and 35 (aks_get_extended_device_state, read by
@@ -3299,7 +3324,12 @@ int main() {
       {"id", Val(46)}, {"planes", Val(1)},
       {"props", Val::dictOf({{"BSD Name", Val("disk0s2")}, {"Whole", Val(false)}, {"Size", Val(uint64_t{512} << 20)},
                              {"Base", Val(uint64_t{24576})}})},
-      {"children", Val::arrOf({})},
+      {"children", Val::arrOf({apfs_node("AppleAPFSContainerScheme", 47, Val::dictOf({}), Val::arrOf({
+          apfs_node("AppleAPFSMedia", 48, Val::dictOf({{"BSD Name", Val("disk2")}, {"Whole", Val(true)},
+                                                       {"Size", Val(uint64_t{512} << 20)}}), Val::arrOf({
+              apfs_node("AppleAPFSContainer", 49, Val::dictOf({}), Val::arrOf({
+                  apfs_node("AppleAPFSVolume", 50, Val::dictOf({{"BSD Name", Val("disk2s1")}}),
+                            Val::arrOf({}))}))}))}))})},
   });
   Val physicalDisk = Val::dictOf({
       {"name", Val("APPLE SSD")}, {"class", Val("IOMedia")},
@@ -5506,10 +5536,17 @@ auto test_compass_motion = []() {
       putCStr(isc_match, "<dict><key>BSD Name</key><string>disk0s2</string></dict>");
       const uint64_t isc = ask_port(2873, mig::Kobj::kIoObject, 0, isc_match);
       const uint64_t part_base = disk_number(disk0s1, "Base"), part_size = disk_number(disk0s1, "Size");
-      expect("disk0s1 has the storage's size", part_size != 0 && part_size != uint64_t{128} << 30, 1);
-      expect("disk0s2 keeps its size", disk_number(isc, "Size"), uint64_t{512} << 20);
-      expect("disk0s1 starts where disk0s2 ends", part_base, disk_number(isc, "Base") + disk_number(isc, "Size"));
-      expect("disk0 ends with disk0s1", disk_number(first_par, "Size"), part_base + part_size);
+      struct statfs storage{};
+      char storage_path[path::kMax];
+      path::resolve("/private/var", true, storage_path);
+      expect("statfs of the storage", statfs(storage_path, &storage), 0);
+      // Compared whole: expect() takes 32 bits.
+      expect("disk0s1 has the storage's size",
+             part_size != 0 && part_size == uint64_t{storage.f_blocks} * storage.f_bsize, 1);
+      expect("disk0s2 keeps its size", disk_number(isc, "Size") == uint64_t{512} << 20, 1);
+      expect("disk0s1 starts where disk0s2 ends",
+             part_base != 0 && part_base == disk_number(isc, "Base") + disk_number(isc, "Size"), 1);
+      expect("disk0 ends with disk0s1", disk_number(first_par, "Size") == part_base + part_size, 1);
 
       if (blk_dev != ~0ull) {
         std::string req_down;
