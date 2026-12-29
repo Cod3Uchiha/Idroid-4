@@ -84,11 +84,8 @@ int open_flags_to_linux(int d, const char* host_path) {
   if (d & O_DIRECTORY_) l |= O_DIRECTORY;
   if (d & O_DSYNC_) l |= O_DSYNC;
   if (d & O_CLOEXEC_) l |= O_CLOEXEC;
-  if ((d & O_EVTONLY_) && (d & O_ACCMODE_) == O_RDONLY_ && !(d & (O_CREAT_ | O_TRUNC_))) {
-    // O_EVTONLY opens a vnode descriptor solely for event/stat queries without
-    // requiring read permission and with read()/write() returning EBADF, matching O_PATH.
-    l |= O_PATH;
-  }
+  // O_EVTONLY only keeps a volume free to unmount: the descriptor reads, lists and maps as any
+  // other, and needs the read permission (measured on a Mac). mds hands such ones to its importers.
   if (d & O_SYMLINK_) {
     // O_SYMLINK opens regular files normally. O_PATH would make fremovexattr
     // fail with EBADF when BrowserEngineKit marks a completed download syncable.

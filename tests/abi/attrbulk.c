@@ -122,6 +122,20 @@ int main(void) {
       ask_raw(dirfd, common, 0, fork, FSOPT_ATTR_CMN_EXTENDED));
 
   close(dirfd);
+
+  // An O_EVTONLY descriptor of a directory lists as any other (mdsync scans through these).
+  dirfd = open(dir, O_EVTONLY);
+  REC("bulk entries of O_EVTONLY", "%d", ask_raw(dirfd, common, 0, fork, FSOPT_ATTR_CMN_EXTENDED));
+  REC("bulk entries of O_EVTONLY at the end", "%d",
+      ask_raw(dirfd, common, 0, fork, FSOPT_ATTR_CMN_EXTENDED));
+
+  close(dirfd);
+  // A file's reads and maps as any other (mds passes these to mdworker, which reads the text).
+  fd = open(path, O_EVTONLY);
+  char byte;
+  errno = 0;
+  REC("read of O_EVTONLY", "%zd errno %d", pread(fd, &byte, 1, 0), errno);
+  close(fd);
   unlink(path);
   rmdir(dir);
   ABI_END();
