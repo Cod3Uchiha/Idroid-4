@@ -192,6 +192,13 @@ int main() {
     fprintf(stderr, "a closed descriptor left the subscription open\n");
     return 11;
   }
+  // The duplicate is closed in the same call, before the number can be given to anything else, so
+  // no close is left to land on a file that has since taken it. Checked here, while the number is
+  // still the one this subscription used, and not after a later registration could reuse it.
+  if (private_fd >= 0 && fcntl(private_fd, F_GETFD) >= 0) {
+    fprintf(stderr, "the ended subscription's duplicate was left open\n");
+    return 18;
+  }
   route_up(0xc0a80133);
   net_route_changed(fixture);
   if (receive(fd, message, sizeof message) >= 0) {
@@ -199,8 +206,29 @@ int main() {
     return 12;
   }
 
-  // A forked child keeps no subscription: the parent notifies the socket it shares.
+  // A live subscription is replaced: the duplicate the first one made is closed, and exactly one
+  // private descriptor is left. Registered while the subscription is still live, so this runs the
+  // replacement path and not a first registration.
   route_socket_opened(fd);
+  int replaced = -1;
+  for (int i = idroid::fileport::kPrivate; i < idroid::fileport::kPrivate + 1024; ++i)
+    if (net_route_is_private_fd(i)) replaced = i;
+  const int again = guest_socket();
+  if (again < 0) return 15;
+  route_socket_opened(again);
+  if (replaced < 0 || fcntl(replaced, F_GETFD) >= 0) {
+    fprintf(stderr, "the replaced subscription's duplicate was left open\n");
+    return 19;
+  }
+  int still_private = 0;
+  for (int i = idroid::fileport::kPrivate; i < idroid::fileport::kPrivate + 1024; ++i)
+    if (net_route_is_private_fd(i)) ++still_private;
+  if (still_private != 1) {
+    fprintf(stderr, "the replacement left %d private descriptors\n", still_private);
+    return 20;
+  }
+
+  // A forked child keeps no subscription: the parent notifies the socket it shares.
   net_route_after_fork();
   if (route_sockets_open()) {
     fprintf(stderr, "a forked child kept the subscription\n");
@@ -208,28 +236,13 @@ int main() {
   }
   route_up(0xc0a80134);
   net_route_changed(fixture);
-  if (receive(fd, message, sizeof message) >= 0) {
+  if (receive(again, message, sizeof message) >= 0) {
     fprintf(stderr, "a forked child's copy delivered a second message\n");
     return 14;
   }
 
   // The next subscriber takes the state it finds as the one it already knows.
-  const int again = guest_socket();
-  if (again < 0) return 15;
   route_socket_opened(again);
-  // The replaced subscription's duplicate is closed rather than leaked or left named: the number
-  // the first subscriber's duplicate had is gone, and exactly one private descriptor is left.
-  if (private_fd >= 0 && fcntl(private_fd, F_GETFD) >= 0) {
-    fprintf(stderr, "the replaced subscription's duplicate was left open\n");
-    return 18;
-  }
-  int still_private = 0;
-  for (int i = idroid::fileport::kPrivate; i < idroid::fileport::kPrivate + 1024; ++i)
-    if (net_route_is_private_fd(i)) ++still_private;
-  if (still_private != 1) {
-    fprintf(stderr, "the replacement left %d private descriptors\n", still_private);
-    return 19;
-  }
   net_route_changed(fixture);
   if (receive(again, message, sizeof message) >= 0) {
     fprintf(stderr, "a new first subscriber was told about a change it never saw\n");

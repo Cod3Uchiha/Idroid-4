@@ -348,7 +348,8 @@ std::atomic<int> g_route_closing{-1};
 std::atomic<uint64_t> g_route_notified{0};
 std::atomic<bool> g_route_notified_set{false};
 // A send and the close that follows it must not overlap: the close would end a number the send is
-// still writing to. Held only around the send itself, never across a call that could wait.
+// still writing to. Held around the send, and around the close of a duplicate the guest can name,
+// which is a close of our own socket and does not wait.
 std::mutex g_route_send_lock;
 
 // The interface's flags as a notification reports them: a route the grace period still holds up
@@ -417,11 +418,14 @@ void route_socket_opened(int fd) {
     previous = g_route_dup.load();
     if (previous >= 0 && previous != mine) g_route_closing = previous;
     g_route_dup = mine;
-  }
-  if (previous >= 0 && previous != mine) {
-    close(previous);
-    std::lock_guard<std::mutex> lock(g_route_send_lock);
-    if (g_route_closing.load() == previous) g_route_closing = -1;
+    // Closed under the lock, as net_route_fd_closed does: a registration waiting on it would
+    // otherwise take the lock the moment it is released and publish its own transition over this
+    // one, leaving the number unnamed while this close runs. One transition is in the air at a
+    // time, so one closing slot is enough.
+    if (previous >= 0 && previous != mine) {
+      close(previous);
+      g_route_closing = -1;
+    }
   }
   // The guest may be the only subscriber, so nothing else starts the monitor -- but only once
   // there is a subscription to see, or the timer can wake, find none, and sleep past the first
