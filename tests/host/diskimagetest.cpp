@@ -1212,6 +1212,26 @@ static void test_fsopt_return_realdev_and_data_flags(const std::string& top) {
             real_fsid[1] == 0x1a,
         "getattrlist on firmlink returns Data dev/fsid with FSOPT_RETURN_REALDEV");
 
+  // A child of Data names as its parent the number Data's root goes by with the same options.
+  mkdir((root + "/System").c_str(), 0755);
+  mkdir((root + "/System/Volumes").c_str(), 0755);
+  mkdir((root + "/System/Volumes/Data").c_str(), 0755);
+  mkdir((root + "/System/Volumes/Data/usr").c_str(), 0755);
+  auto number = [&](const char* guest, uint32_t attr, uint64_t options) {
+    uint32_t al[6] = {5, attr, 0, 0, 0, 0};
+    memset(gbuf, 0, 32);
+    uint64_t id = 0;
+    if (!trap::getattrlist_path(guest, reinterpret_cast<uint64_t>(al), reinterpret_cast<uint64_t>(gbuf), 32, options).err)
+      memcpy(&id, gbuf + 4, 8);
+    return id;
+  };
+  constexpr uint32_t kFileId = 0x2000000, kParentId = 0x4000000;
+  const uint64_t joined = number("/System/Volumes/Data", kFileId, 0x1), real = number("/System/Volumes/Data", kFileId, 0x201);
+  check(joined == 0xfffffff00000002 && number("/System/Volumes/Data/usr", kParentId, 0x1) == joined,
+        "a child of Data has the joined root as its parent");
+  check(real == 2 && number("/System/Volumes/Data/usr", kParentId, 0x201) == real,
+        "a child of Data has the volume's root as its parent with FSOPT_RETURN_REALDEV");
+
   uint32_t al_sfe[6] = {5, 0x4u, 0x80080000u, 0, 0, 0};  // ATTR_CMN_FSID | ATTR_VOL_INFO | ATTR_VOL_MOUNTEXTFLAGS
   uint8_t* sbuf = gbuf + 64;
   memset(sbuf, 0, 32);

@@ -1084,8 +1084,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   }
   // Translate the root ID only after taking locks on the real inode.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
+  const uint64_t root_ino = (options & kFsoptReturnRealDev) ? 2 : mount_root_id(mnt);  // as volume_dev's real
   if (vol_root)
-    st.st_ino = (options & kFsoptReturnRealDev) ? 2 : mount_root_id(mnt);  // as volume_dev's real
+    st.st_ino = root_ino;
   else
     record_inode_path(devid, st.st_ino, guest_path, listed);
   // On macOS the two roots of the joined System/Data tree report themselves
@@ -1101,7 +1102,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         memcpy(pg, guest_path, plen);
         pg[plen] = 0;
         if (strcmp(pg, mnt.on) == 0) {
-          parent_ino = mount_root_id(mnt);
+          parent_ino = root_ino;
         } else if (bulk && bulk->sealed_parent) {
           if (!bulk->ino) {
             struct stat pst;
