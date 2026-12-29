@@ -649,5 +649,11 @@
 	<true/>
 	<key>user-preference-write</key>
 	<true/>
+	<key>com.apple.private.tcc.allow</key>
+	<array>
+		<string>kTCCServiceAddressBook</string>
+	</array>
+	<key>com.apple.private.contacts.access</key>
+	<true/>
 </dict>
 </plist>

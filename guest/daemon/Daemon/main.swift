@@ -11,6 +11,10 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--orientation-
     exit(idroid_orientation_helper_main(CommandLine.arguments[2]))
 }
 
+if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--sync-contacts" {
+    exit(idroid_contacts_helper_main())
+}
+
 let mode = vp_native_process_mode()
 if mode == 2 {
     // A scripting session, spawned by the daemon for one script or one

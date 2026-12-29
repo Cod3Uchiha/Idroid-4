@@ -281,6 +281,7 @@ final class Kernel {
                 GuestFiles.install(c, root, camera, packages, islandFill, lockScreen);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
+            if (device.ios()) ContactsSync.sync(c, root);
         };
         Gpu.Launch graphics;
         if (device == Device.VISION && !GuestFiles.prepareVision(c, root)) {

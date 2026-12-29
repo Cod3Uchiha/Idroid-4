@@ -1527,6 +1527,7 @@ public class MainActivity extends Activity {
             batteryDialog = null;
         }
         refreshPowerState();
+        ContactsSync.syncAsync(this);
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncGuestDisplay();
         syncDisplayRefreshRate();
