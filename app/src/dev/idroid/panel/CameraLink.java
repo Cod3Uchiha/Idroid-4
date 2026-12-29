@@ -1132,6 +1132,14 @@ final class CameraLink implements Closeable {
         if (c == null || current != c || paused || closed || c.requestedOptical <= 0
                 || c.lenses == null || session == null || c.sentPreview == null) return;
         StillShot head = c.pendingStillShots.peekFirst();
+        if (head != null && !needsBaseline(c, head) && !waitingForLens) {
+            // Exposure may have settled while this decision waited. Resume the
+            // earlier shutter even when a newer slider position wants another lens.
+            int beforeCapture = generation;
+            preparePendingStill(c);
+            if (generation != beforeCapture || activeClient != c || session == null) return;
+            head = c.pendingStillShots.peekFirst();
+        }
         boolean forShutter = head != null && needsBaseline(c, head);
         boolean torchRequested = TorchLink.isCurrentCameraRequest(torch, true);
         List<Lens> eligible = eligibleLenses(c, c.requestedFps);
@@ -1153,8 +1161,6 @@ final class CameraLink implements Closeable {
                     Log.i("iDroidCamera", "Keeping baseline for close focus (" + c.focusedDiopters
                             + " D, lens " + farther.id + " limit " + farther.closestDiopters + " D)");
             }
-            if (head != null && !needsBaseline(c, head) && !waitingForLens)
-                preparePendingStill(c);
             return;
         }
         if (activeFlash != null || c.previewShots.isBusyForNextFlash() ||

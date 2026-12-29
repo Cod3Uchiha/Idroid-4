@@ -1156,22 +1156,29 @@ public class CameraLinkLifecycleTest {
                                 "auto flash used another sensor's exposure or retained stale metadata");
                     });
         }
-        for (Integer af : new Integer[]{CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN, null}) {
-            Cameras cameras = new Cameras();
-            cameras.autoFlash = true;
-            cameras.aeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
-            cameras.afState = af;
-            zoomStream(cameras, CameraFlash.CMD_ENABLE_SCENE_META, tick,
-                    (Runnable)cameras::validateTele, CameraFlash.CMD_STILL_FLASH_AUTO,
-                    (Runnable)() -> {
-                        cameras.aeState = CaptureResult.CONTROL_AE_STATE_CONVERGED;
-                        cameras.result(1, 1);
-                    }, tick, (Runnable)() -> {
-                        if (af != null) check(cameras.captures.isEmpty(), "AF wait was bypassed");
-                        Handler.tickAf();
-                        check(cameras.captures.size() == 1 && "5".equals(cameras.opened),
-                                "newly bright lens must resume the deferred shutter with bounded AF");
-                    });
+        for (boolean zoomOut : new boolean[]{false, true}) {
+            for (Integer af : new Integer[]{CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN, null}) {
+                Cameras cameras = new Cameras();
+                cameras.autoFlash = true;
+                cameras.aeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
+                cameras.afState = af;
+                zoomStream(cameras, CameraFlash.CMD_ENABLE_SCENE_META, tick,
+                        (Runnable)cameras::validateTele, CameraFlash.CMD_STILL_FLASH_AUTO,
+                        (Runnable)() -> {
+                            cameras.aeState = CaptureResult.CONTROL_AE_STATE_CONVERGED;
+                            cameras.result(1, 1);
+                        }, 7, 0, 0, zoomOut ? 128 : 160, zoomOut ? 63 : 64, tick, (Runnable)() -> {
+                            if (af != null) check(cameras.captures.isEmpty(), "AF wait was bypassed");
+                            Handler.tickAf();
+                            check(cameras.captures.size() == 1 && "5".equals(cameras.opened),
+                                    "newly bright lens must resume the deferred shutter with bounded AF");
+                            ImageReader.still.emit();
+                        }, tick);
+                check((zoomOut ? "1" : "5").equals(cameras.opened),
+                        "finish the shutter before applying a newer zoom-out");
+                check(cameras.delivered.equals(java.util.Collections.singletonList(5f)),
+                        "deferred shutter must retain its telephoto framing");
+            }
         }
     }
 
