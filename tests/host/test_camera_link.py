@@ -17,6 +17,7 @@ PURE_SOURCES = [
     "CameraSelection.java",
     "CameraYuv.java",
     "LocalSocketInput.java",
+    "TorchLinkState.java",
 ]
 
 STUBS = {
@@ -169,18 +170,37 @@ STUBS = {
     "android.media.ImageReader": """
         public interface OnImageAvailableListener { void onImageAvailable(ImageReader reader); }
         private int width, height;
+        private OnImageAvailableListener listener;
+        private Image queued;
+        public static ImageReader preview, still;
         public static ImageReader newInstance(int w, int h, int fmt, int max) {
             ImageReader r = new ImageReader();
             r.width = w;
             r.height = h;
+            if (max == 3) preview = r; else still = r;
             return r;
         }
         public int getWidth() { return width; }
         public int getHeight() { return height; }
         public android.view.Surface getSurface() { return new android.view.Surface(); }
-        public void setOnImageAvailableListener(OnImageAvailableListener l, android.os.Handler h) {}
-        public Image acquireLatestImage() { return null; }
-        public Image acquireNextImage() { return null; }
+        public void setOnImageAvailableListener(OnImageAvailableListener l, android.os.Handler h) { listener = l; }
+        public Image acquireLatestImage() { return acquireNextImage(); }
+        public Image acquireNextImage() { Image image = queued; queued = null; return image; }
+        public void emit() {
+            queued = new Image() {
+                Plane plane(int w, int h) {
+                    return new Plane() {
+                        public java.nio.ByteBuffer getBuffer() { return java.nio.ByteBuffer.allocate(w * h); }
+                        public int getRowStride() { return w; }
+                        public int getPixelStride() { return 1; }
+                    };
+                }
+                public Plane[] getPlanes() {
+                    return new Plane[]{plane(width, height), plane(width/2, height/2), plane(width/2, height/2)};
+                }
+            };
+            listener.onImageAvailable(this);
+        }
         public void close() {}
     """,
     "android.os.Build": """
@@ -262,6 +282,7 @@ STUBS = {
         public volatile boolean shutdownCalled;
         public volatile boolean shutdownAfterClose;
         public volatile Thread ownerAcceptThread;
+        public volatile Thread closingThread;
         public LocalSocket() {
             lastCreated = this;
             android.system.Os.track(this);
@@ -289,6 +310,7 @@ STUBS = {
         public void shutdownInput() throws java.io.IOException {}
         public void shutdownOutput() throws java.io.IOException {}
         public void close() throws java.io.IOException {
+            closingThread = Thread.currentThread();
             if (ownerAcceptThread != null && Thread.currentThread() != ownerAcceptThread) {
                 closedOutsideAcceptThread = true;
             }
@@ -326,6 +348,10 @@ STUBS = {
                 notifyAll();
             }
         }
+        public synchronized void enqueue(LocalSocket peer) {
+            queuedPeer = peer;
+            notifyAll();
+        }
         public LocalSocket accept() throws java.io.IOException {
             ++acceptCalls;
             acceptThread = Thread.currentThread();
@@ -336,16 +362,16 @@ STUBS = {
                 --transientAcceptErrors;
                 throw new java.io.IOException("transient EMFILE");
             }
-            LocalSocket nextPeer = queuedPeer;
-            if (nextPeer != null) {
-                queuedPeer = null;
-                return nextPeer;
-            }
             if (spontaneousAcceptError != null) throw spontaneousAcceptError;
             synchronized (this) {
-                while (!woken) {
+                while (!woken && queuedPeer == null) {
                     try { wait(); }
                     catch (InterruptedException e) { throw new java.io.IOException("interrupted", e); }
+                }
+                if (!woken && queuedPeer != null) {
+                    LocalSocket next = queuedPeer;
+                    queuedPeer = null;
+                    return next;
                 }
             }
             throw new java.io.IOException("shutdown");
@@ -577,18 +603,44 @@ STUBS = {
     """,
     "dev.idroid.panel.TorchLink": """
         interface CameraTorch { void set(boolean on); }
-        static void cameraOpening(String id, boolean hasFlash, CameraTorch t) {}
-        static boolean cameraConfigured(String id, boolean hasFlash, CameraTorch t) { return false; }
-        static void cameraTorchSet(CameraTorch t, boolean on) {}
-        static void cameraClosed(CameraTorch t) {}
-        static boolean isCurrentCameraRequest(CameraTorch t, boolean on) { return false; }
+        static TorchLinkState state;
+        static CameraTorch owner;
+        static void cameraOpening(String id, boolean hasFlash, CameraTorch t) {
+            if (!hasFlash && !id.equals("1")) return;
+            owner = t;
+            state.beginCameraTakeover();
+        }
+        static boolean cameraConfigured(String id, boolean hasFlash, CameraTorch t) {
+            return owner == t && state.cameraConfigured();
+        }
+        static void cameraTorchSet(CameraTorch t, boolean on) {
+            if (owner == t) state.setCameraOn(on);
+        }
+        static void cameraClosed(CameraTorch t) {
+            if (owner == t) { owner = null; state.endCamera(); }
+        }
+        static boolean isCurrentCameraRequest(CameraTorch t, boolean on) {
+            return owner == t && state.isCurrentCameraRequest(on);
+        }
+        static void request(boolean on) {
+            state.onCameraTorchRequested(on);
+            owner.set(on);
+        }
+        static boolean lit() {
+            return (state.encodeStatus()[4] & TorchLinkState.FLAG_ON) != 0;
+        }
     """,
     "dev.idroid.panel.VideoEncoderLink": """
         static final int MODE_CAMERA_AVC = 8, MODE_SCREEN_HEVC = 9, MODE_CARPLAY_AVC = 11;
-        static void serve(android.net.LocalSocket s, int mode, int fps) {}
+        static int rate;
+        static void serve(android.net.LocalSocket s, int mode, int fps) { rate = fps; }
     """,
     "dev.idroid.panel.CameraJpeg": """
-        static byte[] decodeToNv12Frame(byte[] jpeg, int w, int h, int rot, long ts) { return null; }
+        static byte[] decodeToNv12Frame(byte[] jpeg, int w, int h, int rot, long ts) {
+            byte[] frame = new byte[9 + w * h * 3 / 2];
+            frame[0] = 1;
+            return frame;
+        }
     """,
 }
 
@@ -597,6 +649,7 @@ DRIVER = """package dev.idroid.panel;
 import android.app.Activity;
 import android.hardware.camera2.*;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.ImageReader;
 import android.os.Handler;
 import android.util.Range;
 import android.util.Size;
@@ -617,6 +670,9 @@ public class CameraLinkLifecycleTest {
     }
 
     private static void resetStubs() {
+        TorchLink.state = new TorchLinkState();
+        TorchLink.state.configureHardware(true, 1);
+        TorchLink.owner = null;
         LocalSocket.failBind = null;
         LocalSocket.lastCreated = null;
         LocalServerSocket.failConstruct = null;
@@ -636,6 +692,10 @@ public class CameraLinkLifecycleTest {
     // Simulate a main camera with flash, a fast 2x and a 5x whose paired
     // YUV still output limits it to 30 fps. All three use the same wire sizes.
     static class Cameras extends CameraManager {
+        CameraLink link;
+        boolean jpeg, teleFlash;
+        int previewFlash;
+        final java.util.List<Float> delivered = new java.util.ArrayList<>();
         String opened;
         CameraCaptureSession session;
         CameraCaptureSession.CaptureCallback preview;
@@ -649,7 +709,7 @@ public class CameraLinkLifecycleTest {
                 }
                 @SuppressWarnings("unchecked") public <T> T get(Key<T> key) {
                     if (key == LENS_FACING) return (T)Integer.valueOf(LENS_FACING_BACK);
-                    if (key == FLASH_INFO_AVAILABLE) return (T)Boolean.valueOf(id.equals("1"));
+                    if (key == FLASH_INFO_AVAILABLE) return (T)Boolean.valueOf(id.equals("1") || teleFlash);
                     if (key == LENS_INFO_FOCUS_DISTANCE_CALIBRATION) return (T)Integer.valueOf(1);
                     if (key == LENS_INFO_MINIMUM_FOCUS_DISTANCE) return (T)Float.valueOf(id.equals("5") ? 2 : 8);
                     if (key == LENS_INFO_AVAILABLE_FOCAL_LENGTHS) return (T)new float[]{Float.parseFloat(id)};
@@ -659,7 +719,7 @@ public class CameraLinkLifecycleTest {
                     if (key == CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) return (T)new Range[]{new Range<>(15, 60)};
                     if (key == SCALER_STREAM_CONFIGURATION_MAP) return (T)new StreamConfigurationMap() {
                         public Size[] getOutputSizes(int format) {
-                            return format == android.graphics.ImageFormat.JPEG ? null
+                            return format == android.graphics.ImageFormat.JPEG && !jpeg ? null
                                     : new Size[]{new Size(16, 16), new Size(2048, 1536)};
                         }
                         public long getOutputMinFrameDuration(int format, Size size) {
@@ -679,6 +739,7 @@ public class CameraLinkLifecycleTest {
                     session = new CameraCaptureSession() {
                         public int setRepeatingRequest(CaptureRequest r, CaptureCallback callback, Handler h) {
                             preview = callback;
+                            previewFlash = r.flash;
                             return 0;
                         }
                         public int capture(CaptureRequest r, CaptureCallback callback, Handler h) {
@@ -701,6 +762,14 @@ public class CameraLinkLifecycleTest {
                 }
             });
         }
+        void validate() {
+            result(1, 1);
+            ImageReader.preview.emit();
+        }
+        void validateTele() {
+            configure.run();
+            validate();
+        }
     }
 
     // Interleave real socket commands with deterministic Camera2 callbacks.
@@ -710,15 +779,30 @@ public class CameraLinkLifecycleTest {
         java.util.List<Object> script = new java.util.ArrayList<>(java.util.Arrays.asList(5, 7, 0, 0, 160, 64));
         script.addAll(java.util.Arrays.asList(steps));
         java.util.concurrent.CountDownLatch finished = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(1);
         Activity activity = new Activity() {
             public int checkSelfPermission(String permission) { return 0; }
         };
         activity.cameraManager = cameras;
         LocalSocket peer = new LocalSocket() {
+            final java.io.OutputStream output = new java.io.OutputStream() {
+                float nativeZoom;
+                public void write(int b) { throw new AssertionError("unexpected byte"); }
+                public void write(byte[] packet) {
+                    if (packet.length == 5 && packet[0] == 3)
+                        nativeZoom = java.nio.ByteBuffer.wrap(packet).order(java.nio.ByteOrder.LITTLE_ENDIAN).getFloat(1);
+                    if (packet.length > 16 && packet[0] == 1) cameras.delivered.add(nativeZoom);
+                }
+            };
+            public java.io.OutputStream getOutputStream() { return output; }
             public java.io.InputStream getInputStream() {
                 return new java.io.InputStream() {
                     int i;
                     public int read() {
+                        if (i == 0) {
+                            try { check(ready.await(2, TimeUnit.SECONDS), "link not ready"); }
+                            catch (InterruptedException e) { throw new AssertionError(e); }
+                        }
                         while (i < script.size()) {
                             Object step = script.get(i++);
                             if (step instanceof Integer) return (Integer)step;
@@ -732,9 +816,107 @@ public class CameraLinkLifecycleTest {
         };
         LocalServerSocket.queuedPeer = peer;
         try (CameraLink link = new CameraLink(activity)) {
+            cameras.link = link;
+            ready.countDown();
             check(peer.closedLatch.await(3, TimeUnit.SECONDS), "zoom stream did not finish");
+            peer.closingThread.join(2000);
+            check(!peer.closingThread.isAlive(), "camera peer did not finish cleanup");
             check(finished.getCount() == 0, "camera peer aborted before consuming the script");
         }
+        LocalServerSocket listener = LocalServerSocket.lastCreated;
+        check(listener.closedLatch.await(2, TimeUnit.SECONDS), "camera listener did not finish cleanup");
+        listener.acceptThread.join(2000);
+        check(!listener.acceptThread.isAlive(), "camera listener stayed alive");
+    }
+
+    // Open the encoder on a second socket before the delayed lens change runs.
+    private static int encoderRate(int mode, int pid) {
+        LocalSocket encoder = new LocalSocket() {
+            public android.net.Credentials getPeerCredentials() {
+                return new android.net.Credentials() { public int getPid() { return pid; } };
+            }
+            public java.io.InputStream getInputStream() {
+                return new java.io.ByteArrayInputStream(new byte[]{(byte)mode});
+            }
+        };
+        VideoEncoderLink.rate = 0;
+        LocalServerSocket.lastCreated.enqueue(encoder);
+        try { check(encoder.closedLatch.await(2, TimeUnit.SECONDS), "encoder not accepted"); }
+        catch (InterruptedException e) { throw new AssertionError(e); }
+        return VideoEncoderLink.rate;
+    }
+
+    private static void testShutterOrder() throws Exception {
+        Runnable tick = Handler::tick;
+        int still = CameraFlash.CMD_STILL_FLASH_OFF;
+        Cameras wide = new Cameras();
+        zoomStream(wide, tick, (Runnable)wide::validateTele,
+                7, 0, 0, 128, 63, still, 7, 0, 0, 160, 64, tick, (Runnable)() -> ImageReader.still.emit());
+        check(wide.shots.equals(java.util.Collections.singletonList("1/0"))
+                && wide.delivered.equals(java.util.Collections.singletonList(1f)),
+                "1x shutter between two 5x requests must use the main camera: " + wide.shots);
+
+        Cameras opening = new Cameras();
+        zoomStream(opening, tick, 7, 0, 0, 128, 63, still, (Runnable)opening::validateTele, tick);
+        check(opening.shots.equals(java.util.Collections.singletonList("1/0")),
+                "1x shutter on a reopening telephoto: " + opening.shots);
+
+        for (boolean jpeg : new boolean[]{false, true}) {
+            Cameras resumed = new Cameras();
+            resumed.jpeg = jpeg;
+            // Of two 2x submissions only the first gets an image before pause.
+            // The old reader's late callback must not consume the retried shot.
+            zoomStream(resumed, 7, 0, 0, 0, 64, tick, (Runnable)resumed::validate,
+                    still, still, (Runnable)() -> {
+                        ImageReader old = ImageReader.still;
+                        old.emit();
+                        resumed.link.pause();
+                        resumed.link.resume();
+                        resumed.validate();
+                        old.emit();
+                    }, 7, 0, 0, 128, 63, still, tick, (Runnable)() -> {
+                        check("2".equals(resumed.opened), "retried 2x shutter must finish first");
+                        ImageReader.still.emit();
+                    }, tick, (Runnable)() -> ImageReader.still.emit());
+            check(resumed.shots.equals(java.util.Arrays.asList("2/0", "2/0", "2/0", "1/0")),
+                    "retry only the unacquired shutter: " + resumed.shots);
+            check(resumed.delivered.equals(java.util.Arrays.asList(2f, 2f, 1f)),
+                    "wrong still sequence after resume: " + resumed.delivered);
+        }
+    }
+
+    private static void testTorchAndEncoder() throws Exception {
+        Runnable tick = Handler::tick;
+        Cameras lit = new Cameras();
+        zoomStream(lit, (Runnable)() -> TorchLink.request(true), tick, (Runnable)() -> {
+            check("1".equals(lit.opened) && lit.previewFlash == 2 && TorchLink.lit(),
+                    "retain the LED instead of opening a flashless lens");
+            TorchLink.request(false);
+        }, tick);
+        check("5".equals(lit.opened), "turning the torch off permits telephoto again");
+
+        Cameras dark = new Cameras();
+        zoomStream(dark, tick, (Runnable)dark::validateTele, (Runnable)() -> {
+            TorchLink.request(true);
+            check(!TorchLink.lit() && dark.previewFlash == 0, "flashless lens acknowledged the LED");
+        }, tick, (Runnable)() -> check("1".equals(dark.opened) && dark.previewFlash == 2 && TorchLink.lit(),
+                "return to the LED owner for continuous torch"));
+
+        Cameras capable = new Cameras();
+        capable.teleFlash = true;
+        zoomStream(capable, (Runnable)() -> TorchLink.request(true), tick, (Runnable)capable::validateTele,
+                (Runnable)() -> check("5".equals(capable.opened) && capable.previewFlash == 2 && TorchLink.lit(),
+                        "keep optical zoom on a torch-capable telephoto"));
+
+        Cameras slow = new Cameras();
+        zoomStream(slow, tick, (Runnable)slow::validateTele,
+                (Runnable)() -> check(encoderRate(8, 42) == 30, "default encoder rate"),
+                CameraFlash.CMD_TARGET_FPS, 15, 60, (Runnable)() -> {
+                    check("5".equals(slow.opened), "test must precede the lens transition");
+                    check(encoderRate(8, 42) == 60, "encoder must use the validated 60 fps fallback");
+                    check(encoderRate(8, 43) == 30 && encoderRate(9, 42) == 30, "unrelated encoder rate");
+                }, tick, CameraFlash.CMD_TARGET_FPS, 15, 30,
+                (Runnable)() -> check(encoderRate(8, 42) == 30, "explicit 30 fps encoder rate"));
     }
 
     private static void testSwitches() throws Exception {
@@ -781,6 +963,8 @@ public class CameraLinkLifecycleTest {
         Kernel.homeDir = home;
         File sockFile = new File(home, "camera.sock");
         testSwitches();
+        testShutterOrder();
+        testTorchAndEncoder();
 
         // 1. close() wakes blocked accept() via SHUT_RDWR, closes listener/bound only on
         //    camera-link thread, does not unlink camera.sock, and is idempotent.

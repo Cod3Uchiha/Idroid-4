@@ -57,12 +57,14 @@ final class CameraSelection<T> {
         final float factor;
         final float closestDiopters;
         final boolean standalone;
+        final boolean hasFlash;
 
-        Lens(String id, float factor, float closestDiopters, boolean standalone) {
+        Lens(String id, float factor, float closestDiopters, boolean standalone, boolean hasFlash) {
             this.id = id;
             this.factor = factor;
             this.closestDiopters = closestDiopters;
             this.standalone = standalone;
+            this.hasFlash = hasFlash;
         }
     }
 
@@ -83,9 +85,15 @@ final class CameraSelection<T> {
     // dead band on the way back to avoid reopening on slider jitter.
     // null denotes the original source, including the ultra-wide baseline.
     static Lens selectLens(List<Lens> lenses, float requested, Lens active, float focusDiopters) {
+        return selectLens(lenses, requested, active, focusDiopters, false);
+    }
+
+    static Lens selectLens(List<Lens> lenses, float requested, Lens active, float focusDiopters,
+                           boolean requireFlash) {
         if (!Float.isFinite(requested) || requested <= 1) return null;
         Lens best = null;
         for (Lens lens : lenses) {
+            if (requireFlash && !lens.hasFlash) continue;
             if (lens.closestDiopters > 0 && focusDiopters > lens.closestDiopters * 1.1f) continue;
             float threshold = lens == active ? lens.factor * 0.98f : lens.factor;
             if (requested >= threshold && (best == null || lens.factor > best.factor))

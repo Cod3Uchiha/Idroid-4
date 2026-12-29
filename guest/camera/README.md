@@ -13,7 +13,7 @@ The bridge sends NV12 preview and still buffers over a local socket. If Camera2
 rejects the paired streams, it uses preview frames for still capture. During a
 socket write, the bridge keeps just the most recent waiting preview. Still
 images are delivered in order. Frame-rate updates cross the stream control socket
-as `[3, minFps, maxFps]` so video capture can switch Camera2's
+as `[6, minFps, maxFps]` so video capture can switch Camera2's
 `CONTROL_AE_TARGET_FPS_RANGE` up to 60 fps on capable devices while keeping
 default 30 fps behavior for photo and 30 fps video modes.
 
@@ -76,10 +76,16 @@ uses digital zoom alone. Preview, video data and stills use the same
 centred crop, and metering follows the visible region.
 
 Each still uses the zoom at shutter time, even if the slider moves before
-the JPEG arrives. During a lens change, shutters wait for a native preview
-or the fallback session. A forced flash can temporarily return capture to
-the original flash-capable camera. At 60 fps, lens selection also checks
-the preview and paired still sizes against the frame-rate limit.
+the JPEG arrives. A shutter after a zoom-out waits for a camera wide enough
+to cover that field of view. If Android interrupts capture but the stream
+stays open, unacquired stills are retried in order ahead of newer shutters.
+An image already acquired by the reader completes delivery once.
+
+A forced flash can temporarily return capture to the original flash-capable
+camera. While the torch is on, only flash-capable lenses are eligible. At
+60 fps, selection checks the preview and paired still sizes. A camera encoder
+opening during a switch from a slower lens can use the original session's
+validated 60 fps capability.
 
 When the main rear stream's longest native stop rounds to 3.2×, the
 existing 3× position selects that measured stop. The capture scale is

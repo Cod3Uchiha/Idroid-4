@@ -270,10 +270,15 @@ static void test_optical_zoom(void) {
   state.hasStillOutput = true;
   int savedControl = state.control;
   state.control = -1;
+  // Simulate a deferred zoom-out. Retry it before accepting a shutter.
+  assert(!set(stream, key, (CFTypeRef)@2) && state.sentOpticalZoom == 3.2f);
   assert(set(stream, CFSTR("StillImageCaptureNow"), NULL) != 0);
+  assert(!state.stillZooms.count);
   state.control = savedControl;
-  assert(!set(stream, key, (CFTypeRef)@2));
   assert(!set(stream, CFSTR("StillImageCaptureNow"), NULL));
+  assert(recv(pair[1], cmd, sizeof(cmd), MSG_DONTWAIT) == 6 && cmd[0] == 7 && cmd[5] == 1);
+  memcpy(&factor, cmd + 1, 4);
+  assert(factor == 2);
   assert(!set(stream, key, (CFTypeRef)@6.4));
   assert(!set(stream, CFSTR("StillImageCaptureNow"), NULL));
   assert(!set(stream, CFSTR("StillImageCaptureNow"), NULL));

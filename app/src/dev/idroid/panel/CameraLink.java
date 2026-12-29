@@ -75,6 +75,14 @@ final class CameraLink implements Closeable {
             this.max = max;
         }
     }
+    private static final class StillShot {
+        final int flashMode;
+        final float optical;
+        StillShot(int flashMode, float optical) {
+            this.flashMode = flashMode;
+            this.optical = optical;
+        }
+    }
     private static final class Client {
         final LocalSocket socket;
         final int peerPid;
@@ -89,8 +97,11 @@ final class CameraLink implements Closeable {
         // Camera handler only. Tracks preview-only plain and flashed still captures independently.
         final CameraFlash.PreviewShotTracker previewShots = new CameraFlash.PreviewShotTracker();
         boolean retryingPreviewFlash;
-        // Camera handler only. Shutters deferred during an AF scan survive pause/resume.
-        final ArrayDeque<Integer> pendingStillShots = new ArrayDeque<>();
+        // Camera handler only. Keep separate captures until their reader
+        // acquires an image, so reopening can retry them before newer shots.
+        final ArrayDeque<StillShot> pendingStillShots = new ArrayDeque<>();
+        final ArrayDeque<StillShot> submittedStills = new ArrayDeque<>();
+        StillShot previewFlash;
         // Camera handler only. Acquired JPEG stills still decoding or awaiting socket delivery.
         int inFlightJpegStills;
         // Set by camera-peer when the guest opts in to tag-2 scene metadata packets.
@@ -108,14 +119,13 @@ final class CameraLink implements Closeable {
         float focusedDiopters;
         boolean baselineHasFlash;
         volatile float requestedOptical;
-        int pendingStillImages;
         // Socket sender only. A change precedes the first frame from that reader.
         float sentOptical;
         volatile float maxGuestZoom = -1f;
         // Written only by the stream's socket reader thread; read by camera handler and mode 8 encoder.
         volatile FpsRequest requestedFps;
         // Written only by camera handler after validating the live Camera2 source and preview size.
-        volatile boolean supportsHighFps;
+        volatile boolean supportsHighFps, baselineHighFps;
         Client(LocalSocket socket, int peerPid, boolean front, boolean wide) {
             this.socket = socket;
             this.peerPid = peerPid;
@@ -191,7 +201,7 @@ final class CameraLink implements Closeable {
         if (activeClient != null && activeClient.selected != null)
             rejectLens(activeClient, "no preview frame");
     };
-    private int activeFlashCaptureMode;
+    private StillShot activeFlash;
     private boolean waitingForAePrecapture;
     private boolean deferredFocusRelease;
     private long precaptureTriggerFrame = -1;
@@ -227,7 +237,7 @@ final class CameraLink implements Closeable {
                 }
                 return;
             }
-            if (af != null && activeFlashCaptureMode == 0) {
+            if (af != null && activeFlash == null) {
                 Client active = activeClient;
                 if (active != null && !active.pendingStillShots.isEmpty()
                         && af != CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
@@ -348,9 +358,13 @@ final class CameraLink implements Closeable {
                     // apply the camera's 60 fps rate only to encoder connections from the same
                     // process that owns a live 60 fps-capable camera stream.
                     if (mode == VideoEncoderLink.MODE_CAMERA_AVC && !paused && current != null
-                            && current.peerPid == peerPid && current.supportsHighFps) {
+                            && current.peerPid == peerPid) {
                         FpsRequest req = current.requestedFps;
-                        if (req != null && req.max == 60) cameraRate = 60;
+                        // Mode 8 can arrive before the handler switches off
+                        // a slow telephoto. The original session has already
+                        // validated its fallback pair for these wire sizes.
+                        if (req != null && req.max == 60 && (current.supportsHighFps
+                                || (current.requestedOptical > 0 && current.baselineHighFps))) cameraRate = 60;
                     }
                 }
                 try { VideoEncoderLink.serve(socket, mode, cameraRate); }
@@ -541,7 +555,9 @@ final class CameraLink implements Closeable {
                 int softwareRotation = rotation != null && rotation != CaptureRequest.SCALER_ROTATE_AND_CROP_NONE
                         ? 0 : degrees;
                 boolean hasFlash = Boolean.TRUE.equals(info.get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
-                TorchLink.cameraOpening(source.id, !client.front && hasFlash, torch);
+                // Keep receiving torch commands even if a standalone
+                // physical output must return to the original LED owner.
+                TorchLink.cameraOpening(source.id, !client.front && (hasFlash || client.baselineHasFlash), torch);
                 manager.openCamera(source.id, new CameraDevice.StateCallback() {
                     @Override public void onOpened(CameraDevice device) {
                         if (opened != generation || current != client || closed || paused) {
@@ -910,7 +926,7 @@ final class CameraLink implements Closeable {
             if (!clear && (width == 0 || height == 0)) return;
             focus = client.point.update(command, width, height);
         } else client.bias = command;
-        if (activeClient != client || session == null || activeFlashCaptureMode != 0) return;
+        if (activeClient != client || session == null || activeFlash != null) return;
         if (clear && client.scanning) {
             handler.removeCallbacks(releaseFocus);
             releaseFocus.run();
@@ -927,7 +943,7 @@ final class CameraLink implements Closeable {
     // template's normal AF mode. A session close discards the pending release.
     private final Runnable releaseFocus = () -> {
         if (activeClient == null || session == null) return;
-        if (activeFlashCaptureMode != 0) {
+        if (activeFlash != null) {
             deferredFocusRelease = true;
             return;
         }
@@ -937,6 +953,7 @@ final class CameraLink implements Closeable {
             } finally {
                 activeClient.scanning = false;
                 repeatPreview(activeClient, false);
+                TorchLink.cameraTorchSet(torch, torchOn);
             }
         } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
             Log.w("iDroidCamera", "Cannot release focus", e);
@@ -1031,8 +1048,9 @@ final class CameraLink implements Closeable {
                     Integer calibration = c.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION);
                     boolean calibrated = calibration != null &&
                             calibration != CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED;
+                    boolean flash = Boolean.TRUE.equals(c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
                     lenses.add(new Lens(id, factor, calibrated && closest != null ? closest : 0,
-                            standalone.contains(id)));
+                            standalone.contains(id), flash));
                 } catch (CameraAccessException | IllegalArgumentException | SecurityException e) {
                     // A hidden physical ID may be unavailable to this app.
                 }
@@ -1112,20 +1130,23 @@ final class CameraLink implements Closeable {
         Client c = activeClient;
         if (c == null || current != c || paused || closed || c.requestedOptical <= 0
                 || c.lenses == null || session == null || c.sentPreview == null) return;
-        boolean flashFallback = !c.pendingStillShots.isEmpty()
-                && needsFlashFallback(c, c.pendingStillShots.peekFirst());
+        StillShot head = c.pendingStillShots.peekFirst();
+        boolean forShutter = head != null && needsBaseline(c, head);
+        boolean torchRequested = TorchLink.isCurrentCameraRequest(torch, true);
         List<Lens> eligible = eligibleLenses(c, c.requestedFps);
-        Lens next = flashFallback ? null
-                : CameraSelection.selectLens(eligible, c.requestedOptical, c.selected, c.focusedDiopters);
+        // A wider source can always be cropped. Do not apply hysteresis
+        // or a later slider position to a waiting zoom-out shutter.
+        Lens next = forShutter ? null : CameraSelection.selectLens(
+                eligible, c.requestedOptical, c.selected, c.focusedDiopters, torchRequested);
         Log.d("iDroidCamera", "zoom decision requested=" + c.requestedOptical
                 + " current=" + (c.selected == null ? "baseline" : c.selected.id)
                 + " target=" + (next == null ? "baseline" : next.id)
                 + " native=" + (next == null ? 1 : next.factor)
                 + " max=" + CameraSelection.maximum(eligible) + " focusedD=" + c.focusedDiopters
-                + " pendingStills=" + (c.pendingStillImages + c.pendingStillShots.size())
-                + " flash=" + activeFlashCaptureMode);
+                + " pendingStills=" + (c.submittedStills.size() + c.pendingStillShots.size())
+                + " flash=" + (activeFlash == null ? 0 : activeFlash.flashMode));
         if (next == c.selected) {
-            if (next == null && c.requestedOptical > 1) {
+            if (next == null && !torchRequested && c.requestedOptical > 1) {
                 Lens farther = CameraSelection.selectLens(eligible, c.requestedOptical, null, 0);
                 if (farther != null)
                     Log.i("iDroidCamera", "Keeping baseline for close focus (" + c.focusedDiopters
@@ -1133,9 +1154,8 @@ final class CameraLink implements Closeable {
             }
             return;
         }
-        if (activeFlashCaptureMode != 0 || c.previewShots.isBusyForNextFlash() ||
-                (!flashFallback && !c.pendingStillShots.isEmpty())
-                || c.inFlightJpegStills != 0 || c.pendingStillImages > 0) {
+        if (activeFlash != null || c.previewShots.isBusyForNextFlash() ||
+                (!forShutter && head != null) || c.inFlightJpegStills != 0 || !c.submittedStills.isEmpty()) {
             scheduleLensChange();
             return;
         }
@@ -1225,9 +1245,10 @@ final class CameraLink implements Closeable {
             if (distance != null && calibration != null && Float.isFinite(distance) && distance >= 0 &&
                     calibration != CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED) {
                 List<Lens> eligible = eligibleLenses(client, client.requestedFps);
-                Lens before = CameraSelection.selectLens(eligible, client.requestedOptical, lens, client.focusedDiopters);
+                Lens before = CameraSelection.selectLens(eligible, client.requestedOptical, lens,
+                        client.focusedDiopters, torchOn);
                 client.focusedDiopters = distance;
-                if (before != CameraSelection.selectLens(eligible, client.requestedOptical, lens, distance))
+                if (before != CameraSelection.selectLens(eligible, client.requestedOptical, lens, distance, torchOn))
                     scheduleLensChange();
             }
         }
@@ -1305,7 +1326,7 @@ final class CameraLink implements Closeable {
         if (target == null) return;
         if (zoomRatio != null && Math.abs(zoomRatio - target) < 0.005f) return;
         zoomRatio = target;
-        if (activeFlashCaptureMode != 0) {
+        if (activeFlash != null) {
             client.userGuestZoom = requested;
             return;
         }
@@ -1390,7 +1411,7 @@ final class CameraLink implements Closeable {
                 + (resolved == null ? "default (<=30)" : resolved)
                 + (req == null ? "" : " (requested " + req.min + "-" + req.max + ")"));
         // Remember the new range, but do not replace an active flash metering request.
-        if (activeFlashCaptureMode != 0) return;
+        if (activeFlash != null) return;
         try {
             repeatPreview(client, false);
         } catch (CameraAccessException | IllegalStateException e) {
@@ -1552,6 +1573,7 @@ final class CameraLink implements Closeable {
                     Size pairedStill = stillReader != null ? new Size(stillReader.getWidth(), stillReader.getHeight()) : null;
                     client.supportsHighFps = advertisedMaxFrameRate(
                             activity, cameraInfo, previewSize, pairedStill, stillReaderIsJpeg) >= 60;
+                    if (client.selected == null) client.baselineHighFps = client.supportsHighFps;
                     FpsRequest fps = client.requestedFps;
                     targetFpsRange = resolveFpsRange(cameraInfo, previewSize, pairedStill, stillReaderIsJpeg, fps);
                     // FPS may have changed during open, or a JPEG session
@@ -1575,7 +1597,8 @@ final class CameraLink implements Closeable {
                     } else if (stillReader != null && client.selected == null) {
                         client.sentStillJpeg = stillReaderIsJpeg;
                     }
-                    torchOn = TorchLink.cameraConfigured(camera.getId(), !client.front && cameraHasFlash, torch);
+                    torchOn = TorchLink.cameraConfigured(camera.getId(),
+                            !client.front && (cameraHasFlash || client.baselineHasFlash), torch) && cameraHasFlash;
                     Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight()
                           + (stillReaderIsJpeg ? " (JPEG)" : " (YUV)") + " copy rotation " + copyRotation
@@ -1696,7 +1719,7 @@ final class CameraLink implements Closeable {
                 if (busy) return;
                 Image next = source.acquireNextImage();
                 if (next == null) return;
-                if (client.pendingStillImages > 0) client.pendingStillImages--;
+                client.submittedStills.pollFirst();
                 float optical = client.requestedOptical > 0 ? nativeZoom : 0;
                 byte[] jpeg;
                 long ts;
@@ -1771,7 +1794,7 @@ final class CameraLink implements Closeable {
         if (client.pendingStillShots.isEmpty() || current != client || activeClient != client || session == null)
             return;
         if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) return;
-        if (activeFlashCaptureMode != 0) return;
+        if (activeFlash != null) return;
         if (afTimeoutScheduled) return;
         firePendingAfCaptures();
     }
@@ -1801,7 +1824,7 @@ final class CameraLink implements Closeable {
                 if (tag == 1) {
                     Image next = source.acquireNextImage();
                     if (next == null) return;
-                    if (client.pendingStillImages > 0) client.pendingStillImages--;
+                    client.submittedStills.pollFirst();
                     shotAtAcquisition = false;
                     send(source, next);
                     return;
@@ -1898,58 +1921,34 @@ final class CameraLink implements Closeable {
         return images;
     }
 
-    private boolean needsFlashFallback(Client client, int flashMode) {
-        return flashMode == CameraFlash.CMD_STILL_FLASH_ON && client.selected != null
-                && client.baselineHasFlash && !cameraHasFlash;
+    private boolean needsBaseline(Client client, StillShot shot) {
+        return client.selected != null && (client.selected.factor > shot.optical
+                || (client.baselineHasFlash && !cameraHasFlash
+                    && (shot.flashMode == CameraFlash.CMD_STILL_FLASH_ON
+                        || TorchLink.isCurrentCameraRequest(torch, true))));
     }
 
     private void captureStill(Client client, int flashMode) {
         if (current != client || closed) return;
-        if (activeClient != client || session == null || waitingForLens) {
-            // If a shutter arrives while paused/reopening, keep it queued on the surviving Client.
-            client.pendingStillShots.addLast(flashMode);
-            return;
-        }
-        if (needsFlashFallback(client, flashMode)) {
-            client.pendingStillShots.addLast(flashMode);
+        StillShot shot = new StillShot(flashMode, client.requestedOptical);
+        client.pendingStillShots.addLast(shot);
+        if (activeClient != client || session == null) return;
+        if (needsBaseline(client, client.pendingStillShots.peekFirst())) {
             scheduleLensChange();
             return;
         }
-        if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) {
-            // Keep non-JPEG stills behind any in-flight JPEG from an earlier session so still
-            // delivery remains strictly FIFO across a JPEG-to-YUV/preview fallback on resume.
-            client.pendingStillShots.addLast(flashMode);
-            return;
-        }
-        if (activeFlashCaptureMode != 0) {
-            client.pendingStillShots.addLast(flashMode);
-            return;
-        }
+        if (waitingForLens || activeFlash != null || afTimeoutScheduled) return;
+        if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) return;
+        if (stillReader == null && client.previewShots.isBusyForNextFlash()) return;
         boolean flashNeeded = flashMode != CameraFlash.CMD_STILL_FLASH_OFF && !torchOn && cameraHasFlash;
-        if (stillReader == null && client.previewShots.isBusyForNextFlash()) {
-            client.pendingStillShots.addLast(flashMode);
-            return;
-        }
-        if (stillReader == null && !flashNeeded && client.pendingStillShots.isEmpty() && !afTimeoutScheduled) {
-            client.previewShots.requestPlainShot();
-            return;
-        }
         boolean afScanning = cameraHasAutoFocus && (lastAfState == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
                 || lastAfState == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN);
-        if (afTimeoutScheduled || afScanning) {
-            client.pendingStillShots.addLast(flashMode);
-            if (!afTimeoutScheduled) {
-                afTimeoutScheduled = true;
-                handler.postDelayed(afCaptureTimeout, 350);
-            }
+        if (afScanning && (stillReader != null || flashNeeded)) {
+            afTimeoutScheduled = true;
+            handler.postDelayed(afCaptureTimeout, 350);
             return;
         }
-        if (!client.pendingStillShots.isEmpty()) {
-            client.pendingStillShots.addLast(flashMode);
-            firePendingAfCaptures();
-            return;
-        }
-        startStillCapture(client, flashMode);
+        firePendingAfCaptures();
     }
 
     private void firePendingAfCaptures() {
@@ -1961,19 +1960,19 @@ final class CameraLink implements Closeable {
         if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) return;
         // A synchronous capture failure can close the session and requeue the same shutter.
         while (session != null && activeClient == client && current == client
-                && !client.pendingStillShots.isEmpty() && activeFlashCaptureMode == 0) {
+                && !client.pendingStillShots.isEmpty() && activeFlash == null) {
             if (stillReader == null && client.previewShots.isBusyForNextFlash()) break;
-            if (needsFlashFallback(client, client.pendingStillShots.peekFirst())) {
+            if (needsBaseline(client, client.pendingStillShots.peekFirst())) {
                 scheduleLensChange();
                 break;
             }
-            int flashMode = client.pendingStillShots.removeFirst();
-            startStillCapture(client, flashMode);
+            startStillCapture(client, client.pendingStillShots.removeFirst());
         }
     }
 
-    private void startStillCapture(Client client, int flashMode) {
+    private void startStillCapture(Client client, StillShot shot) {
         if (current != client || activeClient != client || session == null) return;
+        int flashMode = shot.flashMode;
         boolean supportsAeAutoFlash = supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES,
                 CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
         boolean supportsAeAlwaysFlash = supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES,
@@ -1982,7 +1981,7 @@ final class CameraLink implements Closeable {
         boolean isDarkOrUnknown = lastSceneMeta == null || !lastSceneMeta.isConfirmedBright();
         if (CameraFlash.needsAePrecapture(flashMode, torchOn, cameraHasFlash,
                 supportsAeAutoFlash, supportsAeAlwaysFlash, lastAeState, isDarkOrUnknown)) {
-            beginAePrecapture(client, flashMode);
+            beginAePrecapture(client, shot);
             return;
         }
         boolean previewStillRequest = !torchOn && cameraHasFlash
@@ -1993,12 +1992,13 @@ final class CameraLink implements Closeable {
             client.previewShots.requestPlainShot();
             return;
         }
-        fireStillCapture(client, flashMode);
+        fireStillCapture(client, shot);
     }
 
-    private void beginAePrecapture(Client client, int flashMode) {
+    private void beginAePrecapture(Client client, StillShot shot) {
         if (current != client || activeClient != client || session == null || reader == null) return;
-        activeFlashCaptureMode = flashMode;
+        activeFlash = shot;
+        int flashMode = shot.flashMode;
         waitingForAePrecapture = true;
         precaptureTriggerFrame = -1;
         final CameraCaptureSession activeSession = session;
@@ -2033,9 +2033,7 @@ final class CameraLink implements Closeable {
                 recoverPreviewFlash();
                 return;
             }
-            activeFlashCaptureMode = 0;
-            waitingForAePrecapture = false;
-            precaptureTriggerFrame = -1;
+            releaseCamera();  // restore the unsubmitted shutter before retry
             lose();
         }
     }
@@ -2046,22 +2044,26 @@ final class CameraLink implements Closeable {
         waitingForAePrecapture = false;
         precaptureTriggerFrame = -1;
         Client client = activeClient;
-        int flashMode = activeFlashCaptureMode;
+        StillShot shot = activeFlash;
         if (client == null || current != client || session == null) {
-            activeFlashCaptureMode = 0;
+            activeFlash = null;
             return;
         }
-        fireStillCapture(client, flashMode);
+        fireStillCapture(client, shot);
     }
 
-    private void fireStillCapture(Client client, int flashMode) {
+    private void fireStillCapture(Client client, StillShot still) {
         if (current != client || activeClient != client || session == null) return;
+        int flashMode = still.flashMode;
         Surface target = stillReader != null ? stillReader.getSurface() : reader != null ? reader.getSurface() : null;
         if (target == null) return;
-        final boolean finishFlash = activeFlashCaptureMode != 0;
+        final boolean finishFlash = activeFlash != null;
         final boolean previewFlashShot = stillReader == null;
         final CameraCaptureSession activeSession = session;
-        if (previewFlashShot) client.previewShots.expectFlashShot(flashMode);
+        if (previewFlashShot) {
+            client.previewFlash = still;
+            client.previewShots.expectFlashShot(flashMode);
+        }
         try {
             if (flashMode != CameraFlash.CMD_STILL_FLASH_OFF)
                 Log.i("iDroidCamera", "capturing still with flash=" + flashMode + " ae=" + lastAeState);
@@ -2081,23 +2083,27 @@ final class CameraLink implements Closeable {
                 }
                 @Override public void onCaptureFailed(CameraCaptureSession s, CaptureRequest req,
                                                       CaptureFailure failure) {
-                    if (s != session || s != activeSession || current != client) return;
+                    // A pause/loss is already closing this reader. Keep any
+                    // unmatched reservation for releaseCamera to restore.
+                    if (s != session || s != activeSession || current != client || paused || lost) return;
                     if (previewFlashShot) {
                         handler.removeCallbacks(previewFlashTimeout);
                         client.previewShots.cancelFlashShot();
                     }
                     if (finishFlash) finishFlashCapture(client);
-                    if (!paused && !lost) disconnect(client.socket);
+                    disconnect(client.socket);
                 }
             }, handler);
-            if (stillReader != null) client.pendingStillImages++;
+            if (stillReader != null) client.submittedStills.addLast(still);
             if (previewFlashShot) handler.postDelayed(previewFlashTimeout, PREVIEW_FLASH_TIMEOUT_MS);
         } catch (CameraAccessException | IllegalStateException e) {
-            activeFlashCaptureMode = 0;
+            activeFlash = null;
             if (previewFlashShot) {
                 recoverPreviewFlash();
                 return;
             }
+            client.pendingStillShots.addFirst(still);
+            releaseCamera();
             lose();
         }
     }
@@ -2119,8 +2125,11 @@ final class CameraLink implements Closeable {
     }
 
     private void finishFlashCapture(Client client) {
-        activeFlashCaptureMode = 0;
+        activeFlash = null;
         if (session == null || reader == null || current != client || activeClient != client) return;
+        // A torch change during precapture must wait for the repeating
+        // request to resume before it can be reported to the guest.
+        if (cameraHasFlash) torchOn = TorchLink.isCurrentCameraRequest(torch, true);
         if (deferredFocusRelease) {
             deferredFocusRelease = false;
             releaseFocus.run();
@@ -2131,6 +2140,7 @@ final class CameraLink implements Closeable {
             session.setRepeatingRequest(
                     request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()),
                     previewCallback, handler);
+            TorchLink.cameraTorchSet(torch, torchOn);
         } catch (CameraAccessException | IllegalStateException e) {
             lose();
             return;
@@ -2141,7 +2151,7 @@ final class CameraLink implements Closeable {
     private void maybeSendSceneMeta(TotalCaptureResult result) {
         Client client = activeClient;
         if (client == null || current != client || closed || !client.sceneMetaEnabled
-                || client.sentPreview == null || activeFlashCaptureMode != 0 || torchOn) return;
+                || client.sentPreview == null || activeFlash != null || torchOn) return;
         boolean aeSettled = lastAeState == CaptureResult.CONTROL_AE_STATE_CONVERGED
                 || lastAeState == CaptureResult.CONTROL_AE_STATE_LOCKED
                 || lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED;
@@ -2186,16 +2196,20 @@ final class CameraLink implements Closeable {
             // The socket reader can accept a newer ON/OFF while this setter waits behind
             // onConfigured. Do not replay a request that the newer command already revoked.
             if (!TorchLink.isCurrentCameraRequest(torch, on)) return;
+            if (activeClient.requestedOptical > 0) scheduleLensChange();
+            if (on && !cameraHasFlash) {
+                TorchLink.cameraTorchSet(torch, false);
+                return;
+            }
+            if (activeFlash != null) return;
             if (torchOn != on) {
                 torchOn = on;
-                if (activeFlashCaptureMode == 0) {
-                    try {
-                        session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()), previewCallback, handler);
-                    } catch (CameraAccessException | IllegalStateException e) {
-                        releaseCamera();  // or the reopening would undo a later request
-                        lose();
-                        return;
-                    }
+                try {
+                    session.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()), previewCallback, handler);
+                } catch (CameraAccessException | IllegalStateException e) {
+                    releaseCamera();  // or the reopening would undo a later request
+                    lose();
+                    return;
                 }
             }
             TorchLink.cameraTorchSet(torch, torchOn);
@@ -2234,16 +2248,15 @@ final class CameraLink implements Closeable {
         waitingForLens = false;
         lastFocusLogMs = 0;
         lastLoggedAf = -1;
-        if (activeClient != null) activeClient.pendingStillImages = 0;
         lastPhysicalId = null;
         handler.removeCallbacks(aePrecaptureTimeout);
         handler.removeCallbacks(previewFlashTimeout);
-        if (waitingForAePrecapture && activeFlashCaptureMode != 0
+        if (waitingForAePrecapture && activeFlash != null
                 && activeClient != null && activeClient == current && !closed) {
             // Return an unsubmitted flash shutter to the surviving client in FIFO order.
-            activeClient.pendingStillShots.addFirst(activeFlashCaptureMode);
+            activeClient.pendingStillShots.addFirst(activeFlash);
         }
-        activeFlashCaptureMode = 0;
+        activeFlash = null;
         waitingForAePrecapture = false;
         precaptureTriggerFrame = -1;
         lastAeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
@@ -2252,8 +2265,16 @@ final class CameraLink implements Closeable {
         framesSinceSceneMeta = 0;
         unstableAeFrames = 0;
         if (activeClient != null) {
-            int restoredFlash = activeClient.previewShots.onReaderClosed(activeClient == current && !closed);
-            if (restoredFlash != 0) activeClient.pendingStillShots.addFirst(restoredFlash);
+            boolean survives = activeClient == current && !closed;
+            int restoredFlash = activeClient.previewShots.onReaderClosed(survives);
+            if (restoredFlash != 0) activeClient.pendingStillShots.addFirst(activeClient.previewFlash);
+            activeClient.previewFlash = null;
+            // The guest consumes zoom snapshots in reply order. Preserve
+            // every shutter still waiting for its image, before later ones.
+            if (survives) {
+                while (!activeClient.submittedStills.isEmpty())
+                    activeClient.pendingStillShots.addFirst(activeClient.submittedStills.removeLast());
+            }
         }
         activeClient = null;
         activeSource = null;

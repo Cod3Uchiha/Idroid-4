@@ -115,8 +115,8 @@ public final class CameraSelectionTest {
         assertClose(tele / wide, 3.19967f, "sensor-normalized telephoto");
         assertClose(CameraSelection.relativeField(1, 0, 1), 0, "invalid geometry");
         assertClose(CameraSelection.relativeField(Float.NaN, 1, 1), 0, "invalid focal length");
-        Lens main = new Lens("main", 1.5f, 10, false);
-        Lens longer = new Lens("tele", 3.2f, 1.72f, true);
+        Lens main = new Lens("main", 1.5f, 10, false, true);
+        Lens longer = new Lens("tele", 3.2f, 1.72f, true, false);
         List<Lens> one = Collections.singletonList(longer);
         List<Lens> both = Arrays.asList(longer, main);
         assertClose(CameraSelection.maximum(one), 3.2f, "native maximum");
@@ -133,6 +133,8 @@ public final class CameraSelectionTest {
                 || CameraSelection.selectLens(both, 2.9f, null, 0) != main
                 || CameraSelection.selectLens(both, 3.2f, longer, 4) != main
                 || CameraSelection.selectLens(both, 16, null, 0) != longer
+                || CameraSelection.selectLens(both, 16, longer, 0, true) != main
+                || CameraSelection.selectLens(one, 16, longer, 0, true) != null
                 || CameraSelection.selectLens(Collections.emptyList(), 16, null, 0) != null)
             throw new AssertionError("native stops, hysteresis, close focus or clamping");
     }

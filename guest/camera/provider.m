@@ -583,10 +583,11 @@ static void send_target_fps_locked(struct StreamState *state) {
 
 // One command per change, on the same socket as the frames. A full send
 // buffer is retried at the next preview. Never append to a partial packet.
-static void send_zoom_locked(struct StreamState *state) {
-  if (!state->control || state->maxOpticalZoom < 1) return;
+static bool send_zoom_locked(struct StreamState *state) {
+  if (state->maxOpticalZoom < 1) return true;
+  if (!state->control) return false;
   float optical = fminf(state->maxOpticalZoom, capture_zoom(state, state->requestedZoom));
-  if (state->sentOpticalZoom == optical) return;
+  if (state->sentOpticalZoom == optical) return true;
   uint8_t cmd[5] = {CAMERA_CMD_OPTICAL_ZOOM};
   memcpy(cmd + 1, &optical, sizeof(optical));
   int fd = state->control - 1;
@@ -596,6 +597,7 @@ static void send_zoom_locked(struct StreamState *state) {
   } while (n < 0 && errno == EINTR);
   if (n == sizeof(cmd)) state->sentOpticalZoom = optical;
   else if (n > 0) shutdown(fd, SHUT_WR);
+  return n == sizeof(cmd);
 }
 
 static void start_controls(struct StreamState *state, int fd) {
@@ -696,7 +698,8 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   if (CFEqual(k, CFSTR("StillImageCaptureNow"))) {
     int err = -12780;
     pthread_mutex_lock(&state->lock);
-    if (state->control && state->hasStillOutput) {
+    // A shutter must not overtake a zoom-out command deferred by backpressure.
+    if (state->control && state->hasStillOutput && send_zoom_locked(state)) {
       id flashVal = nil;
       if (v && [(id)v isKindOfClass:[NSDictionary class]]) {
         NSDictionary *opts = (NSDictionary *)v;
