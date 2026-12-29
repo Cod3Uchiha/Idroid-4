@@ -2210,7 +2210,7 @@ func TestEnsureMacLinearWindowServerSurfacesPreservesPreferences(t *testing.T) {
 // airportd triggers, restores on-demand services, removes legacy desktop backdrop helper files
 // and jobs, stamps .launchd.pruned, and skips subsequent runs once current.
 func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
-	for _, previous := range []string{"mac-7", "mac-8", "mac-9", "mac-13"} {
+	for _, previous := range []string{"mac-7", "mac-8", "mac-9", "mac-13", "mac-19"} {
 		t.Run(previous, func(t *testing.T) { checkMacLaunchdUpgrade(t, previous) })
 	}
 }
@@ -2250,6 +2250,11 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		t.Fatal(err)
 	}
 
+	account := map[string]any{
+		"Label": "com.apple.appleaccountd", "KeepAlive": true,
+		"LaunchEvents": map[string]any{"com.apple.xpc.activity": map[string]any{}},
+		"MachServices": map[string]any{"com.apple.aa.accountService.xpc": true},
+	}
 	origCache := map[string]any{
 		"LaunchDaemons": map[string]any{
 			"/System/Library/LaunchDaemons/com.apple.WindowServer.plist": map[string]any{
@@ -2272,6 +2277,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 			"/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist": map[string]any{
 				"Label": "com.apple.PowerUIAgent", "MachServices": map[string]any{"com.apple.PowerUIAgent": true},
 			},
+			"/System/Library/LaunchAgents/com.apple.appleaccountd.plist": account,
 			"/System/Library/LaunchAgents/com.apple.Finder.plist": map[string]any{
 				"Label": "com.apple.Finder", "RunAtLoad": true,
 			},
@@ -2301,17 +2307,22 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	// mac-8 retained airportd. Development roots stamped mac-9 retained
 	// softwareupdated but predated the airportd change. mac-7 kept neither.
 	// mac-13 kept both, and disabled the Shortcuts agents siriactionsd and linkd, and replayd.
+	// mac-19 has those jobs but removes appleaccountd from both active copies.
+	hasAgentBackup := previous == "mac-13" || previous == "mac-19"
 	jobs := origCache["LaunchDaemons"].(map[string]any)
-	if previous != "mac-8" && previous != "mac-13" {
+	if previous != "mac-8" && !hasAgentBackup {
 		delete(jobs, airportPath)
 	}
-	if previous != "mac-9" && previous != "mac-13" {
+	if previous != "mac-9" && !hasAgentBackup {
 		delete(jobs, updateKey)
 	}
 	cutAgents := map[string]bool{
 		"com.apple.siriactionsd.plist": true, "com.apple.linkd.plist": true, "com.apple.replayd.plist": true,
 	}
-	if previous == "mac-13" {
+	if previous == "mac-19" {
+		cutAgents = map[string]bool{"com.apple.appleaccountd.plist": true}
+	}
+	if hasAgentBackup {
 		for name := range cutAgents {
 			delete(jobs, "/System/Library/LaunchAgents/"+name)
 		}
@@ -2325,13 +2336,14 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	// A root pruned before keeps the firmware's agents in LaunchAgents.orig, and LaunchAgents
 	// without the ones that prune disabled. One never pruned has only LaunchAgents.
 	agentsDir := filepath.Join(root, "System/Library/LaunchAgents")
-	if previous == "mac-13" {
+	if hasAgentBackup {
 		if err := os.MkdirAll(agentsDir+".orig", 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for name, job := range map[string]map[string]any{
-		"com.apple.Finder.plist": {"Label": "com.apple.Finder", "RunAtLoad": true},
+		"com.apple.appleaccountd.plist": account,
+		"com.apple.Finder.plist":        {"Label": "com.apple.Finder", "RunAtLoad": true},
 		"com.apple.replayd.plist": {
 			"Label": "com.apple.replayd", "MachServices": map[string]any{"com.apple.replayd": true},
 		},
@@ -2348,7 +2360,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if previous == "mac-13" {
+		if hasAgentBackup {
 			if err := os.WriteFile(filepath.Join(agentsDir+".orig", name), b, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -2460,9 +2472,10 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		t.Errorf("airportd job differs from launchd cache: %v, %v", fileJob, err)
 	}
 	for label, endpoint := range map[string]string{
-		"com.apple.siriactionsd": "com.apple.siri.VoiceShortcuts.xpc",
-		"com.apple.linkd":        "com.apple.linkd.autoShortcut",
-		"com.apple.replayd":      "com.apple.replayd",
+		"com.apple.siriactionsd":  "com.apple.siri.VoiceShortcuts.xpc",
+		"com.apple.linkd":         "com.apple.linkd.autoShortcut",
+		"com.apple.replayd":       "com.apple.replayd",
+		"com.apple.appleaccountd": "com.apple.aa.accountService.xpc",
 	} {
 		job, _ := lds["/System/Library/LaunchAgents/"+label+".plist"].(map[string]any)
 		services, _ := job["MachServices"].(map[string]any)
@@ -2476,7 +2489,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		} else if _, err := plist.Unmarshal(b, &fileJob); err != nil {
 			t.Errorf("%s LaunchAgent: %v", label, err)
 		} else if fileServices, _ := fileJob["MachServices"].(map[string]any); fileServices[endpoint] != true ||
-			fileJob["RunAtLoad"] != nil || fileJob["KeepAlive"] != nil {
+			fileJob["RunAtLoad"] != nil || fileJob["KeepAlive"] != nil || fileJob["LaunchEvents"] != nil {
 			t.Errorf("expected %s's LaunchAgent on demand, got %v", label, fileJob)
 		}
 	}

@@ -852,6 +852,8 @@ var macCoreAgents = map[string]bool{
 // com.apple.chronod is deliberately absent: it is required by WidgetKit and lives in
 // macCoreAgents above. Photos uses photolibraryd to open and create its library,
 // and its widget uses photoanalysisd. Keep their Mach services on demand.
+// Likewise appleaccountd provides the Apple Account XPC service in the Aqua
+// session. Keep the endpoint, without its background LaunchEvents.
 var macDisabledAgents = map[string]bool{
 	"dev.idroid.macos.desktop":                               true,
 	"com.apple.Siri":                                         true,
@@ -888,7 +890,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.routined":                                     true,
 	"com.apple.amsaccountsd":                                 true,
 	"com.apple.amsengagementd":                               true,
-	"com.apple.appleaccountd":                                true,
 	"com.apple.parsecd":                                      true,
 	"com.apple.transparencyd":                                true,
 	"com.apple.ScreenTimeAgent":                              true,
@@ -945,7 +946,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-19\n"
+const macLaunchdPruneVersion = "mac-20\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
