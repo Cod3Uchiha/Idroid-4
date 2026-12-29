@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace idroid::trap {
@@ -76,13 +78,50 @@ inline Transfer write_surface(int socket, int ram, uint32_t start, uint32_t uv) 
   uint32_t ack = 0;
   size_t got = 0;
   if (total_sent == sizeof wire) {
+    timeval orig_tv{};
+    socklen_t tv_len = sizeof orig_tv;
+    bool has_deadline = false;
+    bool tv_modified = false;
+    int64_t deadline_ns = 0;
+    auto monotonic_ns = []() -> int64_t {
+      timespec ts{};
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL + ts.tv_nsec;
+    };
+    if (getsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &orig_tv, &tv_len) == 0 &&
+        tv_len == sizeof orig_tv && (orig_tv.tv_sec > 0 || orig_tv.tv_usec > 0)) {
+      has_deadline = true;
+      deadline_ns = monotonic_ns() +
+                    static_cast<int64_t>(orig_tv.tv_sec) * 1'000'000'000LL +
+                    static_cast<int64_t>(orig_tv.tv_usec) * 1'000LL;
+    }
     uint8_t* ack_bytes = reinterpret_cast<uint8_t*>(&ack);
     while (got < sizeof ack) {
       ssize_t r = recv(socket, ack_bytes + got, sizeof ack - got, 0);
-      if (r < 0 && errno == EINTR) continue;
+      if (r < 0 && errno == EINTR) {
+        if (has_deadline) {
+          int64_t rem_ns = deadline_ns - monotonic_ns();
+          if (rem_ns <= 0) {
+            errno = EAGAIN;
+            break;
+          }
+          timeval rem_tv{
+              static_cast<time_t>(rem_ns / 1'000'000'000LL),
+              static_cast<suseconds_t>((rem_ns % 1'000'000'000LL + 999LL) / 1'000LL),
+          };
+          if (rem_tv.tv_usec >= 1'000'000) {
+            rem_tv.tv_sec += 1;
+            rem_tv.tv_usec -= 1'000'000;
+          }
+          setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &rem_tv, sizeof rem_tv);
+          tv_modified = true;
+        }
+        continue;
+      }
       if (r <= 0) break;
       got += static_cast<size_t>(r);
     }
+    if (tv_modified) setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &orig_tv, sizeof orig_tv);
   }
   bool done = total_sent == sizeof wire && got == sizeof ack && ack == __builtin_bswap32(1u);
   if (!done) {
