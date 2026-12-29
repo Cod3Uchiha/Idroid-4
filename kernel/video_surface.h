@@ -36,7 +36,12 @@ enum class Transfer { Fallback, Complete, Failed };
 inline Transfer write_surface(int socket, int ram, uint32_t start, uint32_t uv) {
   trap::VideoFence fence;
   uint8_t mode = 1;
-  if (fence.writer < 0 || write(fence.writer, &mode, 1) != 1) return Transfer::Fallback;
+  if (fence.writer < 0) return Transfer::Fallback;
+  ssize_t tok;
+  do {
+    tok = write(fence.writer, &mode, 1);
+  } while (tok < 0 && errno == EINTR);
+  if (tok != 1) return Transfer::Fallback;
 
   uint32_t offsets[] = {__builtin_bswap32(start), __builtin_bswap32(uv)};
   iovec io[] = {{&mode, 1}, {offsets, sizeof offsets}};
@@ -52,11 +57,35 @@ inline Transfer write_surface(int socket, int ram, uint32_t start, uint32_t uv) 
   hdr->cmsg_type = SCM_RIGHTS;
   hdr->cmsg_len = CMSG_LEN(sizeof rights);
   memcpy(CMSG_DATA(hdr), rights, sizeof rights);
-  ssize_t sent = sendmsg(socket, &message, MSG_NOSIGNAL);
-  uint32_t ack;
-  bool done = sent == 1 + sizeof offsets &&
-              recv(socket, &ack, sizeof ack, MSG_WAITALL) == sizeof ack && ack == __builtin_bswap32(1u);
-  if (!done && sent > 0) {
+  ssize_t sent;
+  do {
+    sent = sendmsg(socket, &message, MSG_NOSIGNAL);
+  } while (sent < 0 && errno == EINTR);
+  if (sent <= 0) return Transfer::Fallback;
+  // On AF_UNIX SOCK_STREAM, complete any partial payload write without re-sending SCM_RIGHTS.
+  uint8_t wire[1 + sizeof offsets];
+  memcpy(wire, &mode, 1);
+  memcpy(wire + 1, offsets, sizeof offsets);
+  size_t total_sent = static_cast<size_t>(sent);
+  while (total_sent < sizeof wire) {
+    ssize_t more = send(socket, wire + total_sent, sizeof wire - total_sent, MSG_NOSIGNAL);
+    if (more < 0 && errno == EINTR) continue;
+    if (more <= 0) break;
+    total_sent += static_cast<size_t>(more);
+  }
+  uint32_t ack = 0;
+  size_t got = 0;
+  if (total_sent == sizeof wire) {
+    uint8_t* ack_bytes = reinterpret_cast<uint8_t*>(&ack);
+    while (got < sizeof ack) {
+      ssize_t r = recv(socket, ack_bytes + got, sizeof ack - got, 0);
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) break;
+      got += static_cast<size_t>(r);
+    }
+  }
+  bool done = total_sent == sizeof wire && got == sizeof ack && ack == __builtin_bswap32(1u);
+  if (!done) {
     uint8_t token;
     ssize_t n;
     do {
@@ -70,7 +99,6 @@ inline Transfer write_surface(int socket, int ram, uint32_t start, uint32_t uv) 
       while (poll(&writer, 1, -1) < 0 && errno == EINTR) {}
     }
   }
-  if (sent <= 0) return Transfer::Fallback;
   return done ? Transfer::Complete : Transfer::Failed;
 }
 
