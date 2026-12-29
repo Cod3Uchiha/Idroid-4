@@ -104,7 +104,10 @@ struct Knote {
     uint32_t p_execs;      // EVFILT_PROC: the target's exec count when last seen
     uint32_t vnode_links;  // EVFILT_VNODE: the file's link count when last seen
   };
-  uint32_t p_forks;  // EVFILT_PROC: the target's fork count when last seen
+  union {
+    uint32_t p_forks;      // EVFILT_PROC: the target's fork count when last seen
+    uint32_t vnode_mtime;  // EVFILT_VNODE: the file's modification time when last seen (modified_ns)
+  };
   union {
     uint32_t p_pending;      // EVFILT_PROC: NOTE_* bits not yet delivered
     uint32_t vnode_pending;  // EVFILT_VNODE: NOTE_* bits not yet delivered
@@ -852,7 +855,7 @@ uint32_t inotify_mask_for_vnode(uint32_t fflags) {
 uint32_t vnode_notes_from_inotify(uint32_t mask) {
   uint32_t notes = 0;
   if (mask & (IN_DELETE_SELF | IN_UNMOUNT)) notes |= NOTE_DELETE | NOTE_LINK | NOTE_REVOKE;
-  if (mask & (IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
+  if (mask & (IN_MODIFY | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
     notes |= NOTE_WRITE | NOTE_EXTEND;
   if (mask & IN_ATTRIB) notes |= NOTE_ATTRIB;  // and vnode_link_notes
   if (mask & IN_MOVE_SELF) notes |= NOTE_RENAME;
@@ -872,6 +875,25 @@ uint32_t vnode_link_notes(Knote& k) {
   return links ? NOTE_LINK : NOTE_DELETE | NOTE_LINK;
 }
 
+// The low bits of the time in nanoseconds: enough to tell one write from the next.
+uint32_t modified_ns(const struct stat& st) {
+  return static_cast<uint32_t>(static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ull +
+                               static_cast<uint64_t>(st.st_mtim.tv_nsec));
+}
+
+// A write through a mapping has no event of its own: only the close of the file tells of it, as
+// IN_CLOSE_WRITE. So does the close of a file opened for writing and left as it was, which XNU
+// tells nobody of: mds watches /var/run/utmpx, which getutxent opens so, and took every reading
+// of its own for a new write. The modification time tells the two apart.
+uint32_t vnode_write_notes(Knote& k, uint32_t mask) {
+  struct stat st{};
+  if (fstat(static_cast<int>(k.kev.ident), &st) != 0) return 0;
+  const uint32_t modified = modified_ns(st);
+  const bool changed = modified != k.vnode_mtime;
+  k.vnode_mtime = modified;
+  return changed && (mask & IN_CLOSE_WRITE) ? NOTE_WRITE | NOTE_EXTEND : 0;
+}
+
 // `counted`: the watch already there told of every change of the link count.
 void arm_vnode_watch(int i, int fd, bool counted = false) {
   Knote& k = g_knotes[i];
@@ -880,6 +902,7 @@ void arm_vnode_watch(int i, int fd, bool counted = false) {
   // Before the watch, so that no change is missed. A count kept up so far stays: a change of
   // it may still be queued.
   if (known && (k.vnode_wd < 0 || !counted)) k.vnode_links = static_cast<uint32_t>(st.st_nlink);
+  if (known && k.vnode_wd < 0) k.vnode_mtime = modified_ns(st);
   if (known && st.st_nlink == 0) {
     uint32_t matched = (NOTE_DELETE | NOTE_LINK) & k.kev.fflags;
     if (matched) {
@@ -941,6 +964,7 @@ void drain_vnode_events() {
         if (ev->mask & IN_IGNORED) k.vnode_wd = -1;
         uint32_t matched = notes;
         if (ev->mask & IN_ATTRIB) matched |= vnode_link_notes(k);
+        if (ev->mask & (IN_MODIFY | IN_CLOSE_WRITE)) matched |= vnode_write_notes(k, ev->mask);
         matched &= k.kev.fflags;
         if (matched) {
           k.vnode_pending |= matched;

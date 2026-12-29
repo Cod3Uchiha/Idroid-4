@@ -3,6 +3,7 @@
 // of an extended attribute is no new link (SQLite gives a database up at NOTE_LINK).
 #include <fcntl.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/xattr.h>
@@ -162,6 +163,27 @@ bool test_vnode() {
       { KevHold hold; w.change(kDatabase); }
       ok &= check("linked just before a change of the watch", w.notes(), NOTE_LINK);
     }
+  }
+  {
+    // mds watches /var/run/utmpx, which getutxent opens for writing: told of a write at its
+    // close, it read the file again for ever.
+    Watch w(NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_RENAME);
+    auto reopen = [&] { return open(w.path.c_str(), O_RDWR | O_CLOEXEC); };
+    // The clock file systems stamp a change with has ticked since the last one.
+    auto tick = [] { usleep(30000); };
+    ok &= check("opened for writing and closed", (close(reopen()), w.notes()), 0);
+    tick();
+    int fd = reopen();
+    ok &= check("write", (pwrite(fd, "abcd", 4, 0), w.notes()), NOTE_WRITE | NOTE_EXTEND);
+    ok &= check("closed after that write", (close(fd), w.notes()), 0);
+    tick();
+    fd = reopen();
+    void* page = mmap(nullptr, 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (page == MAP_FAILED) { perror("mmap"); return false; }
+    *static_cast<volatile char*>(page) = 'z';
+    msync(page, 4, MS_SYNC);
+    munmap(page, 4);
+    ok &= check("written through a mapping", (close(fd), w.notes()), NOTE_WRITE | NOTE_EXTEND);
   }
   return ok;
 }
