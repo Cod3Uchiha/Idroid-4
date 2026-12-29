@@ -2245,7 +2245,9 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
   if (!path) return -1;
   const std::string_view gp(path);
   if (gp.find(".appex/") != std::string_view::npos) {
-    if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
+    // WebKit helpers sit behind idle non-core daemons so a transient dip below severe_pct
+    // sheds background daemons first instead of reloading the foreground page in the same tick.
+    if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 2 : -1;
     if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
     return pct < levels.interactive_pct ? 0 : -1;
   }
@@ -3001,8 +3003,10 @@ void shed_under_pressure() {
       if (respawn_guarded) idle_history.reaped(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
-           tier == 2 ? ", at work" : "");
+           tier == 2 && !is_webkit_helper(victims[i].path) ? ", at work" : "");
     }
+    // Wait one tick to re-sample MemAvailable after shedding lower tiers unless memory is critical.
+    if (tier == 1 && orig_killed > 0 && pct >= levels.critical_pct) break;
   }
 
   // 3. Proactive XNU-style idle-exit for clean kIdleExit processes (longest-idle first),
