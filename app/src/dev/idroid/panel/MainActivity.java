@@ -693,6 +693,9 @@ public class MainActivity extends Activity {
         }
     }
 
+    // Android took this window's last touch away, wherever it was, and no key came since: a gesture.
+    private boolean touchTaken;
+
     /**
      * A back before Android 14, which says nothing of its gesture: the panel saw where the touch
      * that became it came down (PanelView.takenEdge). From the right edge it is Home, as on
@@ -712,8 +715,9 @@ public class MainActivity extends Activity {
             return;
         }
         if (mac || !panel.showsIos()) {
-            if (panel.takenEdge() != PanelView.EDGE_NONE || macControls == null || !macControls.commandDelete())
-                backWithoutGesture();
+            boolean swiped = touchTaken;
+            touchTaken = false;
+            if (swiped || macControls == null || !macControls.commandDelete()) backWithoutGesture();
             return;
         }
         int edge = panel.takenEdge();
@@ -857,6 +861,7 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) touchTaken = false;
         if (tv) {
             int code = e.getKeyCode();
             // Apple TV outputs fixed-level HDMI; let Android handle volume/mute keys from both
@@ -924,6 +929,8 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) touchTaken = false;
+        else if (e.getActionMasked() == android.view.MotionEvent.ACTION_CANCEL) touchTaken = true;
         if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
         boolean wakeAfter = macControls != null && macControls.onPhoneTouchBeforeDispatch(e);
         boolean handled = super.dispatchTouchEvent(e);

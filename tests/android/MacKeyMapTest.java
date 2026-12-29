@@ -131,6 +131,11 @@ public final class MacKeyMapTest {
         released = keys.clear();
         check(released.cardinality() == 2 && released.get(ctrl) && released.get(letter) && keys.isEmpty(),
                 "focus loss releases all held keys");
+        check(keys.press(2, ctrl) && keys.press(3, alt) && !keys.press(3, ctrl), "holds on two keyboards");
+        java.util.Set<String> told = new java.util.TreeSet<>();
+        keys.drain((device, key) -> told.add(device + ":" + key));
+        check(told.equals(java.util.Set.of("2:" + ctrl, "3:" + ctrl, "3:" + alt)) && keys.isEmpty(),
+                "draining names each hold's keyboard");
     }
 
     private static void testOneShotCommand() {

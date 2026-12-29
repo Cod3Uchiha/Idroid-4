@@ -130,6 +130,13 @@ final class MacKeyMap {
             });
         }
 
+        /** Forgets every hold, telling each with its keyboard. */
+        void drain(java.util.function.BiConsumer<Integer, Integer> each) {
+            Map<Integer, BitSet> held = new HashMap<>(devices);
+            devices.clear();
+            held.forEach((device, keys) -> keys.stream().forEach(key -> each.accept(device, key)));
+        }
+
         BitSet clear() {
             BitSet released = new BitSet();
             for (BitSet keys : devices.values()) released.or(keys);

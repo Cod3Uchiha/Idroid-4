@@ -545,12 +545,12 @@ final class MacControls extends FrameLayout {
     void releaseAllKeys() {
         stopUnicode();
         releaseLatchedModifiers();
-        forgetCanceled();
+        canceled.clear();
         releasePhysicalKeys(pressedKeys.clear());
     }
 
     void inputDeviceRemoved(int deviceId) {
-        if (deviceId == canceledFrom) forgetCanceled();
+        canceled.removeDevice(deviceId);
         java.util.BitSet released = pressedKeys.removeDevice(deviceId);
         releasePhysicalKeys(released);
         if (MacKeyMap.HeldKeys.consumesLatch(released)) releaseLatchedModifiers();
@@ -783,19 +783,8 @@ final class MacControls extends FrameLayout {
     // They stay down in macOS if the Back such a chord becomes follows, until their real release;
     // without one the canceled release was the last word on them, and they are let go.
     private static final int CHORD_BACK_MS = 500;
-    private final java.util.BitSet canceled = new java.util.BitSet();
-    private int canceledFrom;  // the keyboard they are held on
-    private final Runnable releaseCanceled = () -> {
-        java.util.BitSet keys = forgetCanceled();
-        for (int key = keys.nextSetBit(0); key >= 0; key = keys.nextSetBit(key + 1))
-            keyboardUsage(canceledFrom, key, false);
-    };
-
-    private java.util.BitSet forgetCanceled() {
-        java.util.BitSet keys = (java.util.BitSet) canceled.clone();
-        canceled.clear();
-        return keys;
-    }
+    private final MacKeyMap.HeldKeys canceled = new MacKeyMap.HeldKeys();
+    private final Runnable releaseCanceled = () -> canceled.drain((device, key) -> keyboardUsage(device, key, false));
 
     /**
      * Android's input dispatcher turns Meta+Backspace into Back before any window sees it, and
@@ -831,13 +820,12 @@ final class MacControls extends FrameLayout {
         if (usage == 0) usage = MacKeyMap.scanCodeToHid(e.getScanCode());
         if (MacKeyMap.isModifier(usage)) {
             if (!down && e.isCanceled()) {
-                canceledFrom = e.getDeviceId();
-                canceled.set(usage);
+                canceled.press(e.getDeviceId(), usage);
                 removeCallbacks(releaseCanceled);
                 postDelayed(releaseCanceled, CHORD_BACK_MS);
                 return true;
             }
-            canceled.clear(usage);
+            canceled.release(e.getDeviceId(), usage);
         }
         if (usage != 0) {
             // A soft keyboard's Shift is in each key's meta state; its own Shift key events
@@ -909,7 +897,7 @@ final class MacControls extends FrameLayout {
 
     private void toggleSwapAltCmd() {
         releaseLatchedModifiers();
-        forgetCanceled();
+        canceled.clear();
         for (int key : new int[]{HID_LALT, HID_LGUI, HID_RALT, HID_RGUI}) {
             pressedKeys.clear(key);
             sendHid(key, false);
