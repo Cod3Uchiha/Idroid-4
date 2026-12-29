@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abdelrahman Rabaa <365200000+abdoropa505-maker@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:41:56 +0200
+Subject: [PATCH] A heap texture placed off the image's alignment is made as an
+ image of its own
+
+The guest packs a heap's textures on a grid of its own, which is not the
+alignment the device answers for them. In the log of #5529 a 253,952-byte
+texture of a 7 MiB Shared heap is asked for at offset 608,128, a multiple of
+128 and not of 4,096, the alignment the size query had answered for it.
+#5518 asks at 354,048 on another phone with another driver, and #5086 counts
+the same artifacts on a third. rt refuses every such place
+(`Refusal::HeapTexturePlace`): 6,717 times in that one log, and the draw that
+needs the texture never happens.
+
+A texture the guest places off its image's alignment is now made as an image of
+its own, in the memory a texture block or an allocation of its own gives it, as
+a Shared heap's image on a device without unified memory already is. It aliases
+none of the heap's bytes, and its range in the heap is left unused. A place
+past the heap's end, or a heap range past its block, is refused as before.
+
+The choice is made where the texture's source is chosen, so an image of its own
+records no placement and no heap offset: a write to it cannot mark an
+overlapping heap texture stale. The separate images the device already makes
+for a Shared heap it cannot share, for an exported DMA_BUF block, and for an
+image that excludes the Shared type take an in-bounds place whatever its
+alignment, as they hold none of the heap's bytes. A Shared block's requirements are
+the ones its compatibility check already took, not a second query of the same
+image.
+
+The guarantee the tree documents is for Private heaps only (`heap.rs`: the
+guest pins its Private heaps at a multiple of 256 KiB, so a texture it places
+there lies at the image's alignment), and the textures refused here lie in
+Shared heaps, which are outside it. On XNU and an Apple GPU such a place is
+taken; Vulkan binds an image only at its alignment, so the choice is a place of
+the texture's own or a refusal.
+
+Advance RUNTIME_VERSION to 2720 because the same workload can now make a
+texture where it refused one.
+
+Upstream-Status: Pending
+Signed-off-by: Abdelrahman Rabaa <365200000+abdoropa505-maker@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/tests/heap.rs | 39 +++++++---
+ .../src/tests/sampling.rs                     |  5 +-
+ crates/metal2vulkan-runtime/src/texture.rs    | 73 ++++++++++++++++---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ 4 files changed, 97 insertions(+), 22 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/heap.rs b/crates/metal2vulkan-runtime/src/tests/heap.rs
+index 805ac49319a055a0e363c5e8f9aacbc163080308..484cec4d8929c67f01e0c710c7809480463aa757 100644
+--- a/crates/metal2vulkan-runtime/src/tests/heap.rs
++++ b/crates/metal2vulkan-runtime/src/tests/heap.rs
+@@ -2,7 +2,8 @@
+ //! answer is the device's image's own size rounded to its buffer-image granularity; textures
+ //! placed first-fit by that answer in one heap range of a Private block take no allocation and no
+ //! texture block, and each keeps its own bytes; a texture may alias another; a placement past the
+-//! heap's end, one off the image's alignment and a heap range past its block are refused; and
++//! heap's end and a heap range past its block are refused, and one off the image's alignment is
++//! made as an image of its own that aliases none of the heap's bytes; and
+ //! every gauge reads zero after teardown. A Shared heap's textures are `sampling.rs`'s, and an
+ //! exported block's heap `export.rs`'s. A compute encoder's `use_heap`
+ //! holds the heap's block for its command buffer once, past the consumer's release, until the
+@@ -137,7 +138,27 @@ mod on_device {
+             let past = (heap.len - fit.size + 1).next_multiple_of(fit.align);
+             refused(heap, past, "past the heap's end");
+             if fit.align > 1 {
+-                refused(heap, fit.align / 2, "off the alignment");
++                // The guest's own placement grid is finer than the image's alignment: the
++                // texture is made as an image of its own, and takes none of the heap's bytes.
++                let off = (device.new_heap_texture_for_views(&d, heap, fit.align / 2))
++                    .unwrap_or_else(|error| panic!("{name}: off the alignment: {error}"));
++                (off.replace_region(
++                    whole,
++                    0,
++                    0,
++                    crate::HostBytes::from(&vec![0x5a; len][..]),
++                    row,
++                    0,
++                ))
++                .unwrap_or_else(|error| panic!("{name}: off the alignment: a write: {error}"));
++                let mut read = vec![0; len];
++                (textures[0].get_bytes(&mut read, row, len as u64, whole, 0, 0))
++                    .unwrap_or_else(|error| panic!("{name}: off the alignment: a read: {error}"));
++                assert!(
++                    read.iter().all(|&byte| byte == 1),
++                    "{name}: off the alignment: the image of its own aliases the heap's bytes"
++                );
++                drop(off);
+             }
+             let outside = HeapRange {
+                 offset: block.len - MIB,
+@@ -158,8 +179,8 @@ mod on_device {
+ 
+     /// A texture for views placed in a heap range of a Private block: its make allocates nothing
+     /// (no texture's allocation of its own, no texture block, no block), a view of it reads what
+-    /// the texture's writes left and the texture what the view's writes left, and the heap rule's
+-    /// refusal is the indexed texture's: a placement off the image's alignment.
++    /// the texture's writes left and the texture what the view's writes left, and a placement off
++    /// the image's alignment is the indexed texture's too: made as an image of its own.
+     #[test]
+     fn every_device_places_a_texture_for_views_in_a_heap() {
+         each_device(Label::HeapViews, |name, _, device| {
+@@ -236,13 +257,11 @@ mod on_device {
+                 .unwrap_or_else(|error| panic!("{name}: a read through the view: {error}"));
+             assert!(read == again, "{name}: the view reads the texture's write");
+ 
+-            // The heap rule's refusal.
++            // The heap rule: a place off the image's alignment is made as an image of its own.
+             if fit.align > 1 {
+-                match device.new_heap_texture_for_views(&d, heap, fit.align / 2) {
+-                    Err(Error::Refused(Refusal::HeapTexturePlace { .. })) => {}
+-                    Err(error) => panic!("{name}: off the alignment: {error}"),
+-                    Ok(_) => panic!("{name}: off the alignment: made"),
+-                }
++                let off = (device.new_heap_texture_for_views(&d, heap, fit.align / 2))
++                    .unwrap_or_else(|error| panic!("{name}: off the alignment: {error}"));
++                drop(off);
+             }
+             println!(
+                 "heap views: {name}: a texture for views at {offset} in a heap of {} bytes \
+diff --git a/crates/metal2vulkan-runtime/src/tests/sampling.rs b/crates/metal2vulkan-runtime/src/tests/sampling.rs
+index 0bb0cc42d67b5403ece2bdb4e9c617768b643488..6351562449c45d3f00fbc2fb7dd85c714ecba806 100644
+--- a/crates/metal2vulkan-runtime/src/tests/sampling.rs
++++ b/crates/metal2vulkan-runtime/src/tests/sampling.rs
+@@ -699,7 +699,10 @@ mod on_device {
+             let past = (heap.len - source_fit.size + 1).next_multiple_of(source_fit.align);
+             refused(past, "past the heap's end");
+             if source_fit.align > 1 {
+-                refused(source_fit.align / 2, "off the alignment");
++                // The guest's own placement grid is finer than the image's alignment: the
++                // texture is made as an image of its own instead of refused (#5529).
++                (device.new_heap_texture_for_views(&source_d, heap, source_fit.align / 2))
++                    .unwrap_or_else(|error| panic!("{name}: off the alignment: {error}"));
+             }
+             fill(name, &source);
+             let written: Vec<f32> = (0..SIDE)
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index e71a3bed8b0863fd3b42f724105818f3ba3ebcfa..db171c84cd2aa203277103c5595409b2e2f196d5 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2688,8 +2688,10 @@ impl Device {
+     /// the device requires an allocation of its own for or that does not take the memory type of
+     /// the block's class (the Private or the Shared type; for a Shared heap's image of its own,
+     /// as [`Device::heap_texture_size_and_align`]); [`Refusal::HeapTexturePlace`] for a heap range
+-    /// that leaves its block, or a texture that does not fit in the heap at `offset` or is not
+-    /// aligned there as the device requires ([`Device::heap_texture_size_and_align`]). A
++    /// that leaves its block, or a texture that does not fit in the heap at `offset`. A texture
++    /// the guest places off the image's alignment ([`Device::heap_texture_size_and_align`]) is
++    /// made as an image of its own, as on a device without unified memory, rather than refused:
++    /// the guest's own placement grid is not the device's alignment. A
+     /// `Memoryless` descriptor's texture, an image of its own whose place is not checked, takes
+     /// none of these but [`Error::NoSuchBlock`].
+     pub fn new_heap_texture(
+@@ -2767,18 +2769,25 @@ impl Device {
+         // export info (which forbids binding a non-external image directly:
+         // VUID-vkBindImageMemory-memory-02728). An imported allocation keeps
+         // its own binding rules below.
++        let mut queried: Option<(vk::MemoryRequirements, bool)> = None;
+         if block.memory.class == MemoryClass::Shared
+             && (!core.unified_memory()
+                 || block.memory.is_exported_dmabuf()
+                 || (block.memory.own.is_none() && shared != core.memory_type(private)))
+         {
+             let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
++            queried = Some((requirements, dedicated));
+             if !core.unified_memory()
+                 || block.memory.is_exported_dmabuf()
+                 || requirements.memory_type_bits & (1 << shared) == 0
+             {
+                 let fit = heap_fit(core, descriptor, private, &requirements, dedicated)?;
+-                heap_place(heap, offset, fit, block.memory.base(), block.memory.len)?;
++                // An image of its own takes none of the heap's bytes, so only the range has to
++                // lie in the heap and its block; the guest's placement grid is not the image's
++                // alignment (#5529).
++                if !heap_place_in_bounds(heap, offset, fit, block.memory.len) {
++                    return Err(heap_place_refusal(heap, offset, fit));
++                }
+                 return Ok(Source::HeapOwn(block, heap));
+             }
+         }
+@@ -2787,7 +2796,30 @@ impl Device {
+                 pixel_format: descriptor.pixel_format,
+             }));
+         }
+-        Ok(Source::Heap(block, heap, offset))
++        // The guest packs a heap's textures on a grid of its own, which is not the image's
++        // alignment: 128 bytes against an image asking 4,096 in the logs of #5529. Metal on an
++        // Apple GPU takes such a place; Vulkan binds an image only at its alignment, so the
++        // texture is made as an image of its own, as a Shared heap's on a device without unified
++        // memory is, instead of every draw that uses it being refused. A place past the heap's
++        // end, or a heap range past its block, is refused as before.
++        // The fit the place is judged by is the block's own class's, as the binding below takes
++        // it: the size query's is the Private type's, which an image that excludes it would be
++        // refused by even where its place is aligned. A Shared block's requirements are the ones
++        // its compatibility check above took, not a second query of the same image.
++        let (requirements, dedicated) = match queried {
++            Some(asked) => asked,
++            None => self.heap_image_requirements(descriptor)?,
++        };
++        let fit = heap_fit(core, descriptor, block.memory.class, &requirements, dedicated)?;
++        let (base, block_len) = (block.memory.base(), block.memory.len);
++        match heap_place(heap, offset, fit, base, block_len) {
++            Ok(_) => Ok(Source::Heap(block, heap, offset)),
++            Err(error) if heap_place_in_bounds(heap, offset, fit, block_len) => {
++                let _ = error;
++                Ok(Source::HeapOwn(block, heap))
++            }
++            Err(error) => Err(error),
++        }
+     }
+ 
+     /// A descriptor's checks, as Metal makes them, and what its texture is made of: the shape,
+@@ -7515,15 +7547,36 @@ fn heap_place(
+         {
+             Ok(at)
+         }
+-        _ => Err(Error::Refused(Refusal::HeapTexturePlace {
+-            offset,
+-            size: fit.size,
+-            align: fit.align,
+-            heap_len: heap.len,
+-        })),
++        _ => Err(heap_place_refusal(heap, offset, fit)),
+     }
+ }
+ 
++/// The refusal a heap texture's place gets: the offset, the image's size and alignment, the
++/// heap's length.
++fn heap_place_refusal(heap: HeapRange, offset: u64, fit: SizeAndAlign) -> Error {
++    Error::Refused(Refusal::HeapTexturePlace {
++        offset,
++        size: fit.size,
++        align: fit.align,
++        heap_len: heap.len,
++    })
++}
++
++/// Whether a heap texture's range lies inside its heap and inside the heap's block, whatever its
++/// alignment.
++fn heap_place_in_bounds(heap: HeapRange, offset: u64, fit: SizeAndAlign, block_len: u64) -> bool {
++    let Some(heap_end) = heap.offset.checked_add(heap.len) else {
++        return false;
++    };
++    if heap_end > block_len {
++        return false;
++    }
++    let Some(end) = offset.checked_add(fit.size) else {
++        return false;
++    };
++    end <= heap.len
++}
++
+ /// What [`make`] has made so far.
+ #[derive(Default)]
+ struct Made {
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f45e395c9cba0082271c0300f4af7217982372f0..aca76a91767f79e10eda80472c75e9ee79950878 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2720;
++pub const RUNTIME_VERSION: u32 = 2721;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

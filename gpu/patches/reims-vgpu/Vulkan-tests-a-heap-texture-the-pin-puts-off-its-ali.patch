@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abdelrahman Rabaa <365200000+abdoropa505-maker@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:07:06 +0200
+Subject: [PATCH] Vulkan tests: a heap texture the pin puts off its alignment
+ is made, not refused
+
+metal2vulkan now makes a heap texture the guest placed off its image's
+alignment as an image of its own, which holds none of the heap's bytes, so the
+place is judged by its range alone. A heap pinned 32 KiB into its block at a
+guest alignment of 64 KiB or more therefore has its texture made at offset 0
+instead of refused, and no heap-texture-place refusal is counted.
+
+Upstream-Status: Pending
+Signed-off-by: Abdelrahman Rabaa <365200000+abdoropa505-maker@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/heap.rs | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+index 36d1b56515185c21a7692b325bc2dfa3e8d2a23c..b7fff2e10625e40fab589a647b882efc77aa964f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+@@ -1054,8 +1054,9 @@ mod tests {
+     /// at a multiple of the guest's heap alignment from the block's first byte (where the guest
+     /// pins its heaps), and of a heap of its own (where a heap the guest pins outside its blocks
+     /// lies), is made. In a heap pinned 32 KiB into the block, where the guest pinned its heaps
+-    /// before, Metal places the texture at offset 0 and rt refuses one aligned to more than 32 KiB,
+-    /// counted apart from Metal's refusals. The test's output lists each alignment asked and the
++    /// before, Metal places the texture at offset 0 and rt makes one aligned to more than 32 KiB as
++    /// an image of its own, as metal2vulkan does for a texture the guest placed off its image's
++    /// alignment, counting no refusal. The test's output lists each alignment asked and the
+     /// smallest shape that asks it.
+     #[test]
+     fn a_heap_pinned_in_a_block_places_textures_at_the_guest_s_alignment_on_vulkan() {
+@@ -1108,7 +1109,6 @@ mod tests {
+ 
+         let metal = RtRefusal::Refused.code();
+         let (places, metals) = (counted(HEAP_TEXTURE_PLACE), counted(metal));
+-        let mut refused = 0;
+         for (&align, (desc, size)) in &asked {
+             let texture = platform.texture_descriptor(desc);
+             let size = (align + size).next_multiple_of(HEAP_PAGE);
+@@ -1132,8 +1132,9 @@ mod tests {
+             let off = heap(&in_block(block_at + 0x8000));
+             let off = off.expect("a heap in the block");
+             let placed = off.new_texture(&texture, 0).expect("never a raise");
+-            assert_eq!(placed.is_some(), align <= 0x8000, "{what}, 32 KiB in");
+-            refused += u64::from(align > 0x8000);
++            // Off its alignment the pin puts it, the texture is made as an image of its own
++            // rather than refused (metal2vulkan's heap placement, #5529).
++            assert!(placed.is_some(), "{what}, 32 KiB in");
+ 
+             let at = heap(&in_block(block_at + pinned));
+             let at = at.expect("a heap in the block");
+@@ -1148,7 +1149,7 @@ mod tests {
+             }
+             assert!(device.known_blocks().forget(block.id).is_some());
+         }
+-        assert_eq!(counted(HEAP_TEXTURE_PLACE), places + refused);
++        assert_eq!(counted(HEAP_TEXTURE_PLACE), places);
+         assert_eq!(counted(metal), metals);
+     }
+ 

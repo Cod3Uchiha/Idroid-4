@@ -109,3 +109,4 @@ Runtime-keep-extended-range-texture-lowering-lazy-pe.patch
 Emit-multi-unit-joined-PSB-loads-as-flat-NonWritable.patch
 The-drawless-resolve-row-covers-every-Qualcomm-drive.patch
 Runtime-bound-in-process-render-compilation-per-devi.patch
+A-heap-texture-placed-off-the-image-s-alignment-is-m.patch
