@@ -185,6 +185,17 @@ bool test_vnode() {
     munmap(page, 4);
     ok &= check("written through a mapping", (close(fd), w.notes()), NOTE_WRITE | NOTE_EXTEND);
   }
+  {
+    // Written while nobody asked for writes: old news once somebody does.
+    Watch w(NOTE_RENAME);
+    usleep(30000);
+    int fd = open(w.path.c_str(), O_RDWR | O_CLOEXEC);
+    if (pwrite(fd, "abcd", 4, 0) != 4) { perror("pwrite"); return false; }
+    close(fd);
+    { KevHold hold; w.change(NOTE_RENAME | NOTE_WRITE); }
+    ok &= check("closed as it was, written before writes were asked for",
+                (close(open(w.path.c_str(), O_RDWR | O_CLOEXEC)), w.notes()), 0);
+  }
   return ok;
 }
 }  // namespace kevent

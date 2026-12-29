@@ -882,8 +882,8 @@ uint32_t modified_ns(const struct stat& st) {
 }
 
 // A write through a mapping has no event of its own: only the close of the file tells of it, as
-// IN_CLOSE_WRITE. So does the close of a file opened for writing and left as it was, which XNU
-// tells nobody of: mds watches /var/run/utmpx, which getutxent opens so, and took every reading
+// IN_CLOSE_WRITE. (XNU tells of it at msync, and of no close at all: measured on a Mac.) So does
+// the close of a file opened for writing and left as it was: mds watches /var/run/utmpx, which getutxent opens so, and took every reading
 // of its own for a new write. The modification time tells the two apart.
 uint32_t vnode_write_notes(Knote& k, uint32_t mask) {
   struct stat st{};
@@ -894,15 +894,16 @@ uint32_t vnode_write_notes(Knote& k, uint32_t mask) {
   return changed && (mask & IN_CLOSE_WRITE) ? NOTE_WRITE | NOTE_EXTEND : 0;
 }
 
-// `counted`: the watch already there told of every change of the link count.
-void arm_vnode_watch(int i, int fd, bool counted = false) {
+// `told`: the events (IN_*) that the watch already there asked for.
+void arm_vnode_watch(int i, int fd, uint32_t told = 0) {
   Knote& k = g_knotes[i];
   struct stat st{};
   const bool known = fstat(fd, &st) == 0;
-  // Before the watch, so that no change is missed. A count kept up so far stays: a change of
-  // it may still be queued.
-  if (known && (k.vnode_wd < 0 || !counted)) k.vnode_links = static_cast<uint32_t>(st.st_nlink);
-  if (known && k.vnode_wd < 0) k.vnode_mtime = modified_ns(st);
+  // Before the watch, so that no change is missed. A count or time kept up so far stays: a
+  // change of it may still be queued.
+  if (k.vnode_wd < 0) told = 0;
+  if (known && !(told & IN_ATTRIB)) k.vnode_links = static_cast<uint32_t>(st.st_nlink);
+  if (known && !(told & IN_CLOSE_WRITE)) k.vnode_mtime = modified_ns(st);
   if (known && st.st_nlink == 0) {
     uint32_t matched = (NOTE_DELETE | NOTE_LINK) & k.kev.fflags;
     if (matched) {
@@ -1807,9 +1808,9 @@ int apply(int kq, const Kev& c) {
       timer_set(i);
     }
     if (c.filter == EVFILT_VNODE && k.kev.fflags != c.fflags) {
-      const bool counted = inotify_mask_for_vnode(k.kev.fflags) & IN_ATTRIB;
+      const uint32_t told = inotify_mask_for_vnode(k.kev.fflags);
       k.kev.fflags = c.fflags;
-      arm_vnode_watch(i, static_cast<int>(c.ident), counted);
+      arm_vnode_watch(i, static_cast<int>(c.ident), told);
     }
     // A descriptor knote re-added with EV_ADD is watched again if it is still enabled
     // and inactive (epoll_arm is a no-op if already armed or edge-watched).
