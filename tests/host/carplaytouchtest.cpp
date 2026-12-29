@@ -980,5 +980,37 @@ int main() {
                                  edges, edge_count, &scroll));
   assert(edge_count == 1 && edges[0].usage == 0x92u && !edges[0].down);
 
+  // Full 32-edge buffer must not drop a pending hat release: retain the unemitted direction bit
+  // until a later report has room to emit the release edge.
+  static constexpr uint8_t full_buf_hat_ctrl[] = {
+      0x05, 0x01, 0x09, 0x08, 0xa1, 0x01,
+      0x05, 0x0c, 0x19, 0x30, 0x29, 0x4f, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x20, 0x81, 0x02,
+      0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42,
+      0x75, 0x04, 0x95, 0x01, 0x81, 0x03,
+      0xc0,
+  };
+  ButtonLayout full_hat_layout{};
+  assert(parse_button_descriptor(
+      std::string_view(reinterpret_cast<const char*>(full_buf_hat_ctrl), sizeof full_buf_hat_ctrl),
+      &full_hat_layout));
+  ButtonState full_hat_state{};
+  // Press hat Up while all 32 buttons are released.
+  assert(decode_button_report_ex(full_hat_layout, full_hat_state,
+                                 std::string_view("\x00\x00\x00\x00\x00", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x01u && edges[0].usage == 0x90u && edges[0].down);
+  // Press all 32 buttons (filling out[32]) and release hat to neutral (0x08) in the same report.
+  assert(decode_button_report_ex(full_hat_layout, full_hat_state,
+                                 std::string_view("\xff\xff\xff\xff\x08", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 32);
+  assert((full_hat_state.hat_dir_mask & 1u) != 0u);
+  // Next report keeps buttons pressed and hat neutral: the deferred Up release must now emit.
+  assert(decode_button_report_ex(full_hat_layout, full_hat_state,
+                                 std::string_view("\xff\xff\xff\xff\x08", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x01u && edges[0].usage == 0x90u && !edges[0].down);
+  assert(full_hat_state.hat_dir_mask == 0u);
+
   puts("CarPlay touchscreen + buttons/dial: HID layout, reports and bounds passed");
 }

@@ -1419,15 +1419,21 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
   if (saw_hat || saw_axis) {
     const uint8_t old_dpad = state.hat_dir_mask | state.axis_dir_mask;
     const uint8_t new_dpad = next_hat_mask | next_axis_mask;
+    uint8_t commit_hat = state.hat_dir_mask;
+    uint8_t commit_axis = state.axis_dir_mask;
     for (uint8_t d = 0; d < 4u; ++d) {
-      bool was = (old_dpad & (1u << d)) != 0u;
-      bool now = (new_dpad & (1u << d)) != 0u;
-      if (now != was && out_count < 32u) {
+      const uint8_t bit = static_cast<uint8_t>(1u << d);
+      const bool was = (old_dpad & bit) != 0u;
+      const bool now = (new_dpad & bit) != 0u;
+      if (now != was) {
+        if (out_count >= 32u) continue;
         out[out_count++] = {0x01u, kDpadUsages[d], now};
       }
+      commit_hat = static_cast<uint8_t>((commit_hat & ~bit) | (next_hat_mask & bit));
+      commit_axis = static_cast<uint8_t>((commit_axis & ~bit) | (next_axis_mask & bit));
     }
-    state.hat_dir_mask = next_hat_mask;
-    state.axis_dir_mask = next_axis_mask;
+    state.hat_dir_mask = commit_hat;
+    state.axis_dir_mask = commit_axis;
   }
   if (saw_any_array) {
     uint16_t old_union[ButtonLayout::kMaxArrayGroups * ButtonState::kMaxArrayUsages]{};
