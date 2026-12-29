@@ -88,7 +88,7 @@ final class TorchLinkState {
      * provisionally until Android confirms acquisition via onTorchModeUnavailable or streaming.
      */
     boolean beginCameraTakeover() {
-        boolean carryOn = ownedOn || (cameraReady && cameraOn) || pendingRestartOn;
+        boolean carryOn = ownedOn || (cameraReady && cameraDesiredOn) || pendingRestartOn;
         boolean fromStandalone = ownedOn && !(cameraReady && cameraOn) && !pendingRestartOn;
         cameraReady = true;
         cameraOn = carryOn;

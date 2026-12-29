@@ -623,24 +623,28 @@ STUBS = {
         interface CameraTorch { void set(boolean on); }
         static TorchLinkState state;
         static CameraTorch owner;
+        static float guestLevel;
+        static void publish() { if (!lit()) guestLevel = 0; }
         static void cameraOpening(String id, boolean hasFlash, CameraTorch t) {
             if (!hasFlash && !id.equals("1")) return;
             owner = t;
             state.beginCameraTakeover();
+            publish();
         }
         static boolean cameraConfigured(String id, boolean hasFlash, CameraTorch t) {
             return owner == t && state.cameraConfigured();
         }
         static void cameraTorchSet(CameraTorch t, boolean on) {
-            if (owner == t) state.setCameraOn(on);
+            if (owner == t) { state.setCameraOn(on); publish(); }
         }
         static void cameraClosed(CameraTorch t) {
-            if (owner == t) { owner = null; state.endCamera(); }
+            if (owner == t) { owner = null; state.endCamera(); publish(); }
         }
         static boolean isCurrentCameraRequest(CameraTorch t, boolean on) {
             return owner == t && state.isCurrentCameraRequest(on);
         }
         static void request(boolean on) {
+            guestLevel = on ? 1 : 0;
             state.onCameraTorchRequested(on);
             owner.set(on);
         }
@@ -691,6 +695,7 @@ public class CameraLinkLifecycleTest {
         TorchLink.state = new TorchLinkState();
         TorchLink.state.configureHardware(true, 1);
         TorchLink.owner = null;
+        TorchLink.guestLevel = 0;
         LocalSocket.failBind = null;
         LocalSocket.lastCreated = null;
         LocalServerSocket.failConstruct = null;
@@ -712,7 +717,7 @@ public class CameraLinkLifecycleTest {
     static class Cameras extends CameraManager {
         CameraLink link;
         boolean jpeg, teleFlash, autoFlash, failSubmission, failPrecapture;
-        boolean bound, boundOutput, missingPhysical;
+        boolean bound, boundOutput, missingPhysical, mismatchedRotation;
         Integer afState = CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED;
         long physicalExposure = 1000000L;
         int aeState = CaptureResult.CONTROL_AE_STATE_CONVERGED;
@@ -755,6 +760,9 @@ public class CameraLinkLifecycleTest {
                                 CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH};
                     if (key == CONTROL_AF_AVAILABLE_MODES) return (T)new int[]{CaptureRequest.CONTROL_AF_MODE_AUTO};
                     if (key == LENS_INFO_FOCUS_DISTANCE_CALIBRATION) return (T)Integer.valueOf(1);
+                    if (key == SENSOR_ORIENTATION && mismatchedRotation) return (T)Integer.valueOf(180);
+                    if (key == SCALER_AVAILABLE_ROTATE_AND_CROP_MODES && mismatchedRotation)
+                        return id.equals("5") ? null : (T)new int[]{CaptureRequest.SCALER_ROTATE_AND_CROP_90};
                     if (key == LENS_INFO_MINIMUM_FOCUS_DISTANCE) return (T)Float.valueOf(id.equals("5") ? 2 : 8);
                     if (key == LENS_INFO_AVAILABLE_FOCAL_LENGTHS) return (T)new float[]{Float.parseFloat(id)};
                     if (key == SENSOR_INFO_PHYSICAL_SIZE) return (T)new SizeF(4, 3);
@@ -990,7 +998,27 @@ public class CameraLinkLifecycleTest {
         capable.teleFlash = true;
         zoomStream(capable, (Runnable)() -> TorchLink.request(true), tick, (Runnable)capable::validateTele,
                 (Runnable)() -> check("5".equals(capable.opened) && capable.previewFlash == 2 && TorchLink.lit(),
-                        "keep optical zoom on a torch-capable telephoto"));
+                        "keep optical zoom on a torch-capable telephoto"),
+                (Runnable)() -> check(TorchLink.guestLevel == 1, "guest torch readback survives the handoff"));
+
+        Cameras cancelled = new Cameras();
+        cancelled.teleFlash = true;
+        zoomStream(cancelled, (Runnable)() -> TorchLink.request(true), tick, (Runnable)() -> {
+            check(TorchLink.guestLevel == 1, "torch stays on while the new session configures");
+            TorchLink.request(false);
+        }, (Runnable)cancelled::validateTele, (Runnable)() ->
+                check(!TorchLink.lit() && TorchLink.guestLevel == 0 && cancelled.previewFlash == 0,
+                        "off during handoff must cancel the inherited torch"));
+
+        Cameras stopped = new Cameras();
+        stopped.teleFlash = true;
+        zoomStream(stopped, (Runnable)() -> TorchLink.request(true), tick, (Runnable)() -> {
+            stopped.link.pause();
+            check(TorchLink.owner == null && !TorchLink.lit() && TorchLink.guestLevel == 0,
+                    "pause during the handoff releases torch ownership and guest readback");
+            stopped.configure.run();
+            check(TorchLink.owner == null, "stale configuration cannot reclaim the torch");
+        });
 
         Cameras slow = new Cameras();
         zoomStream(slow, tick, (Runnable)slow::validateTele,
@@ -1001,6 +1029,29 @@ public class CameraLinkLifecycleTest {
                     check(encoderRate(8, 43) == 30 && encoderRate(9, 42) == 30, "unrelated encoder rate");
                 }, tick, CameraFlash.CMD_TARGET_FPS, 15, 30,
                 (Runnable)() -> check(encoderRate(8, 42) == 30, "explicit 30 fps encoder rate"));
+    }
+
+    private static void testLensValidation() throws Exception {
+        for (boolean timeout : new boolean[]{false, true}) {
+            Cameras focusing = new Cameras();
+            focusing.afState = CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN;
+            zoomStream(focusing, (Runnable)Handler::tick, CameraFlash.CMD_STILL_FLASH_OFF,
+                    (Runnable)focusing::validateTele, (Runnable)() -> {
+                        check(focusing.shots.isEmpty(), "validated lens must finish AF before the shutter");
+                        if (timeout) Handler.tickAf();
+                        else {
+                            focusing.afState = CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED;
+                            focusing.result(1, 1);
+                        }
+                        check(focusing.shots.equals(java.util.Collections.singletonList("5/0")),
+                                "focus completion or timeout releases the queued shutter");
+                    });
+        }
+        Cameras rotated = new Cameras();
+        rotated.mismatchedRotation = true;
+        zoomStream(rotated, (Runnable)Handler::tick, (Runnable)Handler::tick,
+                (Runnable)() -> check("2".equals(rotated.opened),
+                        "skip a lens that changes the wire rotation-swap decision"));
     }
 
     private static void testSwitches() throws Exception {
@@ -1186,6 +1237,7 @@ public class CameraLinkLifecycleTest {
         File home = new File(args[0]);
         Kernel.homeDir = home;
         File sockFile = new File(home, "camera.sock");
+        testLensValidation();
         testSwitches();
         testShutterOrder();
         testTorchAndEncoder();

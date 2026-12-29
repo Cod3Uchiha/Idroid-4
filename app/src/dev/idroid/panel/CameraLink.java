@@ -112,6 +112,7 @@ final class CameraLink implements Closeable {
         // told, as the streams deliver them (before rotation), for every camera opened after.
         String sentCameraId;
         Size sentPreview, sentStill;
+        boolean sentRotationSwap;
         Boolean sentStillJpeg;
         Float userGuestZoom;
         // One set of native stops per stream. Only the legacy peer also reads requestedOptical.
@@ -147,6 +148,7 @@ final class CameraLink implements Closeable {
     /** Android's camera went from under an open stream: open it again on the next resume. */
     private volatile boolean lost;
     private Client activeClient;
+    private Client torchHandoffClient;
     /** Camera handler only. Counts the opens and releases: a callback of an earlier one is stale. */
     private int generation;
     /** Timed retries, and hardware errors, since the last frame or resume. */
@@ -516,8 +518,12 @@ final class CameraLink implements Closeable {
     }
 
     private void open(Client client) {
+        open(client, false);
+    }
+
+    private void open(Client client, boolean torchHandoff) {
         if (closed || paused || current != client || !granted()) return;
-        releaseCamera();
+        releaseCamera(torchHandoff);
         lost = false;
         handler.removeCallbacks(retry);
         final int opened = generation;
@@ -559,6 +565,7 @@ final class CameraLink implements Closeable {
                 // Keep receiving torch commands even if a standalone
                 // physical output must return to the original LED owner.
                 TorchLink.cameraOpening(source.id, !client.front && (hasFlash || client.baselineHasFlash), torch);
+                torchHandoffClient = null;
                 manager.openCamera(source.id, new CameraDevice.StateCallback() {
                     @Override public void onOpened(CameraDevice device) {
                         if (opened != generation || current != client || closed || paused) {
@@ -1065,6 +1072,11 @@ final class CameraLink implements Closeable {
     private static Source physicalSource(CameraManager manager, Source base, Lens lens, Client client)
             throws CameraAccessException {
         CameraCharacteristics c = manager.getCameraCharacteristics(lens.id);
+        Integer mount = c.get(CameraCharacteristics.SENSOR_ORIENTATION);
+        int degrees = mount == null ? 0 : (mount + 270) % 360;
+        Integer rotation = scalerRotation(c, degrees);
+        int software = rotation != null && rotation != CaptureRequest.SCALER_ROTATE_AND_CROP_NONE ? 0 : degrees;
+        if ((software == 90 || software == 270) != client.sentRotationSwap) return null;
         Size[] sizes = yuvSizes(c);
         if (!java.util.Objects.equals(c.get(CameraCharacteristics.SENSOR_ORIENTATION),
                 base.info.get(CameraCharacteristics.SENSOR_ORIENTATION))
@@ -1171,7 +1183,7 @@ final class CameraLink implements Closeable {
         Log.i("iDroidCamera", "optical request " + c.requestedOptical + " -> " +
                 (next != null ? next.id + " native " + next.factor : "baseline"));
         c.selected = next;
-        open(c);
+        open(c, true);
     }
 
     private void rejectLens(Client client, String reason) {
@@ -1187,8 +1199,8 @@ final class CameraLink implements Closeable {
         // Preserve the requested factor. The restored session will try the
         // next compatible lens even if the guest never moves the slider.
         client.selected = null;
-        releaseCamera();
-        handler.post(() -> open(client));
+        releaseCamera(true);
+        handler.post(() -> open(client, true));
     }
 
     // Only log capture metadata. Bound AF transitions to 5/s, with a
@@ -1605,6 +1617,7 @@ final class CameraLink implements Closeable {
                     if (client.sentPreview == null) {
                         client.socket.getOutputStream().write(dimensions.array());
                         client.sentCameraId = camera.getId();
+                        client.sentRotationSwap = swap;
                         client.sentPreview = new Size(reader.getWidth(), reader.getHeight());
                         client.sentStill = new Size(still.getWidth(), still.getHeight());
                         client.sentStillJpeg = stillReader != null && stillReaderIsJpeg;
@@ -1810,7 +1823,7 @@ final class CameraLink implements Closeable {
         if (!stillReaderIsJpeg && client.inFlightJpegStills > 0) return;
         if (activeFlash != null) return;
         if (afTimeoutScheduled) return;
-        firePendingAfCaptures();
+        preparePendingStill(client);
     }
 
     private ImageReader makeReader(Client client, OutputStream out, Size size, int tag) {
@@ -2288,10 +2301,15 @@ final class CameraLink implements Closeable {
     }
 
     private void releaseCameraIf(Client owner) {
-        if (activeClient == owner) releaseCamera();
+        if (activeClient == owner || torchHandoffClient == owner) releaseCamera();
     }
 
     private void releaseCamera() {
+        releaseCamera(false);
+    }
+
+    private void releaseCamera(boolean torchHandoff) {
+        if (torchHandoff && activeClient != null) torchHandoffClient = activeClient;
         generation++;
         handler.removeCallbacks(releaseFocus);
         deferredFocusRelease = false;
@@ -2341,7 +2359,13 @@ final class CameraLink implements Closeable {
         torchOn = false;
         if (session != null) { session.close(); session = null; }
         if (camera != null) { camera.close(); camera = null; }
-        TorchLink.cameraClosed(torch);
+        // An intentional lens handoff keeps the same torch command owner.
+        // Publishing a temporary OFF would clear the guest's requested level.
+        // Failure, cancellation and normal close still release ownership.
+        if (!torchHandoff) {
+            TorchLink.cameraClosed(torch);
+            torchHandoffClient = null;
+        }
         cameraInfo = null;
         cameraHasAutoFocus = false;
         cameraHasFlash = false;
