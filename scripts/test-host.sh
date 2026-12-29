@@ -158,6 +158,7 @@ HOST_TESTS="
   aiotest
   shareabletest
   threadinfotest
+  vmstatstest
   tsdtest
   pacgatest
   shmtest
@@ -474,6 +475,11 @@ if [ "$TARGET" = local ] && [ ! -x build/host/loaderheadertest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/loaderheadertest.cpp -o build/host/loaderheadertest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/vmstatstest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/vmstatstest.cpp -o build/host/vmstatstest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/machotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

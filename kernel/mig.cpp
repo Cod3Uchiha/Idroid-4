@@ -28,6 +28,7 @@
 #include "kcdata.h"
 #include "proc.h"
 #include "memobj.h"
+#include "vmstats.h"
 #include "iokit.h"
 #include "isa_compat.h"
 #include "signals.h"
@@ -553,26 +554,15 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
 
 // HOST_VM_INFO64 reports counts in guest pages (16 KiB), even on 4 KiB hosts.
 uint32_t vm_stats(int32_t* out, uint32_t cap, bool* have_occupancy = nullptr) {
-  uint32_t v[40] = {};
-  unsigned occupancy = 0;
-  FILE* f = fopen("/proc/meminfo", "re");
-  if (f) {
-    char line[128], key[32];
-    unsigned long long kb = 0;
-    while (fgets(line, sizeof line, f)) {
-      if (sscanf(line, "%31s %llu", key, &kb) != 2) continue;
-      uint32_t pages = static_cast<uint32_t>(kb / 16);
-      if (!strcmp(key, "MemFree:")) { v[0] = pages; occupancy |= 1; }
-      else if (!strcmp(key, "Active:")) { v[1] = pages; occupancy |= 2; }
-      else if (!strcmp(key, "Inactive:")) { v[2] = pages; occupancy |= 4; }
-      else if (!strcmp(key, "Unevictable:") || !strcmp(key, "SUnreclaim:") ||
-               !strcmp(key, "KernelStack:") || !strcmp(key, "PageTables:")) v[3] += pages;
-      else if (!strcmp(key, "Active(file):") || !strcmp(key, "Inactive(file):")) v[34] += pages;
-      else if (!strcmp(key, "Active(anon):") || !strcmp(key, "Inactive(anon):")) v[35] += pages;
-    }
+  vmstats::Sums sums;
+  if (FILE* f = fopen("/proc/meminfo", "re")) {
+    sums = vmstats::read(f);
     fclose(f);
   }
-  if (have_occupancy) *have_occupancy = occupancy == 7;
+  // The counters are summed in KiB and turned into guest pages once: kernel/vmstats.h holds the
+  // reading and the word layout, so a host test can feed it a body instead of the machine's own.
+  int32_t v[40] = {};
+  vmstats::fill_words(sums, v, 40, have_occupancy);
   uint32_t n = cap < 40 ? cap : 40;
   memcpy(out, v, n * 4);
   return n;

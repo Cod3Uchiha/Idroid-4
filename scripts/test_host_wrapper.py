@@ -115,6 +115,7 @@ EXPECTED_HOST_ORDER = [
     "aiotest",
     "shareabletest",
     "threadinfotest",
+    "vmstatstest",
     "tsdtest",
     "pacgatest",
     "shmtest",
