@@ -12,6 +12,15 @@ final class AvcProtocol {
     // Bit 5 was the unfenced surface protocol. Never advertise it to an older guest.
     static final int AVC = 1, HEVC = 2, AERIAL = 4, VP9 = 8, AV1 = 16, SURFACES = 64;
     static final int AERIAL_REQUEST = 0x49484130; // IHA0
+    static final int FULL_RANGE_PROBE = 0x49484630; // IHF0
+    static final int FULL_RANGE_FLAG = 0x00800000;
+    static final int RANGE_COPY = 0, RANGE_FULL_TO_VIDEO = 1, RANGE_VIDEO_TO_FULL = 2;
+    static final int COLOR_RANGE_UNKNOWN = 0, COLOR_RANGE_FULL = 1, COLOR_RANGE_LIMITED = 2;
+
+    static int rangeConversion(boolean destFullRange, int decoderColorRange) {
+        if (destFullRange) return decoderColorRange == COLOR_RANGE_LIMITED ? RANGE_VIDEO_TO_FULL : RANGE_COPY;
+        return decoderColorRange == COLOR_RANGE_FULL ? RANGE_FULL_TO_VIDEO : RANGE_COPY;
+    }
     // 首字节与旧版的固定回复 1 区分。工厂此时没有 SPS，不能先接管再判断位深。
     static int admission(boolean avc, boolean hevcMain, boolean hevcMain10P010) {
         return 0x80 | (avc ? AVC : 0) | (hevcMain && hevcMain10P010 ? HEVC : 0);
@@ -57,6 +66,8 @@ final class AvcProtocol {
     private static final int MAX_PENDING = 64;
     private static final byte[] VIDEO_Y = videoLevels(235);
     private static final byte[] VIDEO_UV = videoLevels(240);
+    private static final byte[] FULL_Y = fullLevels(219);
+    private static final byte[] FULL_UV = fullLevels(224);
     final int width, height, panelWidth, panelHeight;
     final boolean hevc, tenBit, aerial, surfaces, keepFullRange, vp9, av1;
     final ByteBuffer sps, pps, csd0;
@@ -72,11 +83,29 @@ final class AvcProtocol {
         return table;
     }
 
+    private static byte[] fullLevels(int span) {
+        byte[] table = new byte[256];
+        int half = span / 2;
+        for (int i = 0; i < table.length; i++) {
+            if (i <= 16) table[i] = 0;
+            else if (i >= 16 + span) table[i] = (byte) 255;
+            else table[i] = (byte) (((i - 16) * 255 + half) / span);
+        }
+        return table;
+    }
+
     // Direct slices start at the crop and the destination is writable, with
     // the given byte offset from the first luma sample to the Cb/Cr plane.
-    static native boolean packNative(ByteBuffer dst, int offset, ByteBuffer y, int yRow,
-                                     ByteBuffer u, int uRow, ByteBuffer v, int vRow,
-                                     int width, int height, boolean tenBit, boolean fullRange);
+    static native boolean packNativeRange(ByteBuffer dst, int offset, ByteBuffer y, int yRow,
+                                          ByteBuffer u, int uRow, ByteBuffer v, int vRow,
+                                          int width, int height, boolean tenBit, int rangeMode);
+
+    static boolean packNative(ByteBuffer dst, int offset, ByteBuffer y, int yRow,
+                              ByteBuffer u, int uRow, ByteBuffer v, int vRow,
+                              int width, int height, boolean tenBit, boolean fullRange) {
+        return packNativeRange(dst, offset, y, yRow, u, uRow, v, vRow, width, height, tenBit,
+                fullRange ? RANGE_FULL_TO_VIDEO : RANGE_COPY);
+    }
 
     // P010's Cb plane is interleaved Cb/Cr, but its view can end at the last Cb.
     // Read the last pair's Cr from its own view. No row padding crosses the wire.
@@ -102,9 +131,10 @@ final class AvcProtocol {
         }
     }
 
-    // Only a full-range Main 10 stream needs the two 1024-entry tables.
+    // Only a range-converting Main 10 stream needs the 1024-entry tables.
     private static final class P010 {
         static final short[] Y = levels(876), UV = levels(896);
+        static final short[] FULL_Y = fullLevels(876), FULL_UV = fullLevels(896);
 
         private static short[] levels(int span) {
             short[] table = new short[1024];
@@ -113,7 +143,18 @@ final class AvcProtocol {
             return table;
         }
 
-        // P010 and x420 use the high ten bits of each little-endian word.
+        private static short[] fullLevels(int span) {
+            short[] table = new short[1024];
+            int half = span / 2;
+            for (int i = 0; i < table.length; i++) {
+                if (i <= 64) table[i] = 0;
+                else if (i >= 64 + span) table[i] = (short) (1023 << 6);
+                else table[i] = (short) ((((i - 64) * 1023 + half) / span) << 6);
+            }
+            return table;
+        }
+
+        // P010 and x420/xf20 use the high ten bits of each little-endian word.
         static void convert(byte[] data, int start, int end, short[] table) {
             for (int i = start; i < end; i += 2) {
                 int sample = ((data[i] & 255) >> 6) | ((data[i + 1] & 255) << 2);
@@ -124,30 +165,39 @@ final class AvcProtocol {
         }
     }
 
-    // The guest publishes 420v or x420. Only rescale explicitly full-range decoder output.
-    void toVideoRange(byte[] nv12, boolean fullRange) {
-        if (!fullRange) return;
+    // Rescale between full and video range when decoder output disagrees with negotiated format.
+    void convertRange(byte[] nv12, int rangeMode) {
+        if (rangeMode == RANGE_COPY) return;
         int chroma = width * height;
         if (tenBit && !aerial) {
-            P010.convert(nv12, 0, 2 * chroma, P010.Y);
-            P010.convert(nv12, 2 * chroma, nv12.length, P010.UV);
+            P010.convert(nv12, 0, 2 * chroma, rangeMode == RANGE_FULL_TO_VIDEO ? P010.Y : P010.FULL_Y);
+            P010.convert(nv12, 2 * chroma, nv12.length, rangeMode == RANGE_FULL_TO_VIDEO ? P010.UV : P010.FULL_UV);
             return;
         }
-        for (int i = 0; i < chroma; i++) nv12[i] = VIDEO_Y[nv12[i] & 255];
-        for (int i = chroma; i < nv12.length; i++) nv12[i] = VIDEO_UV[nv12[i] & 255];
+        byte[] yTbl = rangeMode == RANGE_FULL_TO_VIDEO ? VIDEO_Y : FULL_Y;
+        byte[] uvTbl = rangeMode == RANGE_FULL_TO_VIDEO ? VIDEO_UV : FULL_UV;
+        for (int i = 0; i < chroma; i++) nv12[i] = yTbl[nv12[i] & 255];
+        for (int i = chroma; i < nv12.length; i++) nv12[i] = uvTbl[nv12[i] & 255];
+    }
+
+    // The guest publishes 420v or x420. Only rescale explicitly full-range decoder output.
+    void toVideoRange(byte[] nv12, boolean fullRange) {
+        convertRange(nv12, fullRange ? RANGE_FULL_TO_VIDEO : RANGE_COPY);
     }
 
     AvcProtocol(DataInputStream in, int magic, boolean aerialReady) throws IOException {
         this.in = in;
         surfaces = (magic & 0x80000000) != 0;
-        boolean supportsFull = (magic & 0x00800000) != 0;
-        magic &= 0x7f7fffff;
+        boolean supportsFull = (magic & FULL_RANGE_FLAG) != 0;
+        magic &= 0x7fffffff & ~FULL_RANGE_FLAG;
         aerial = magic == 0x49485632;
         if (aerial != aerialReady) throw new IOException("Unexpected Aerial header");
         hevc = aerial || magic == 0x49485631;
         vp9 = magic == 0x49565039; // IVP9
         av1 = magic == 0x49414f31; // IAO1 (IAV1 already denotes AVC)
         if (!hevc && !vp9 && !av1 && magic != 0x49415631) throw new IOException("Bad video header");
+        // Only non-Aerial HEVC negotiates the full-range extension flag.
+        if (supportsFull && (!hevc || aerial)) throw new IOException("Bad video header");
         width = in.readInt();
         height = in.readInt();
         if (width <= 0 || height <= 0 || ((width | height) & 1) != 0 ||

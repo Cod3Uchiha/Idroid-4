@@ -214,17 +214,21 @@ survive losing its Android codec.
 
 ## How it works and where it stops
 
-* On iOS the existing process-local probe observes decoder registration in
-  `videocodecd`. For `avc1` it substitutes the selected factory in place. For
-  `hvc1` it redirects once into `avc::register_ios_hevc`, which keeps the
-  built-in `VCPHEVCDecoder` factory registered (so `ImageIO` / `CMPhoto` HEIC
-  still images, including monochrome alpha channels, fall back cleanly) and
-  registers `avc::create_hevc` alongside it at `VTRating` 500 for hardware
-  video playback. The probe retires once all requested registrations match. The
-  cache fingerprint, executable mappings and expected factory address guard the
-  version-specific ABI. The registration point and resolver are guest exports.
-  The factory argument was observed at registration. No on-disk firmware
-  changes are made. Explicit debugger probes and pokes take priority.
+* On iOS and tvOS the existing process-local probe observes decoder registration
+  in `videocodecd`. Ordinary `AppleTV14,1` boots enable supported AVC and HEVC
+  decoders automatically (with direct IOSurface writes and up to two concurrent
+  sessions). For both `avc1` and `hvc1`, the probe redirects once into
+  `avc::register_ios_avc` / `avc::register_ios_hevc`, which keep the built-in
+  decoder factory registered (so `ImageIO` / `CMPhoto` HEIC still images,
+  including monochrome alpha channels, fall back cleanly) and register
+  `avc::create` / `avc::create_hevc` alongside it at `VTRating` 500 with
+  `VTIsHardwareAccelerated=true`. `forBoot()` filters requested codec flags
+  against hardware capabilities on every guest (iPhone, tvOS, and macOS). The
+  probe retires once all requested registrations match. The cache fingerprint,
+  executable mappings and expected factory address guard the version-specific
+  ABI. The registration point and resolver are guest exports. The factory
+  argument was observed at registration. No on-disk firmware changes are made.
+  Explicit debugger probes and pokes take priority.
 * The factory uses the guest's CoreMedia object and VideoToolbox decoder
   interfaces (see [WebKit r268805](https://www.mail-archive.com/webkit-changes@lists.webkit.org/msg163548.html)).
   Missing symbols, an absent listener or a busy slot at creation leave the
@@ -245,8 +249,20 @@ survive losing its Android codec.
   IAV1 carries SPS/PPS for AVC. IHV1 carries VPS/SPS/PPS for HEVC. Optional
   prefix and suffix SEI entries in hvcC are skipped. IHV2 adds the panel
   dimensions before the HEVC parameter sets. IVP9 and IAO1 carry a single
-  optional vpcC or av1C record. The decoder replies with 0 for NV12 or
-  10 for P010. IHV2 also returns the highest accepted temporal ID plus
+  optional vpcC or av1C record. The decoder replies with 0 for NV12 (`420v`)
+  or 10 for P010 (`x420`). For non-Aerial HEVC, the kernel probes `IHF0`
+  (`0x49484630`) first; a newer listener replies with byte `1` and accepts bit
+  `0x00800000` on `IHV1`, allowing replies `1` (`420f`) and `11` (`xf20`) for
+  full-range streams. An older listener closes on `IHF0`, and the kernel
+  reconnects on legacy `IHV1` without `0x00800000`. If MediaCodec reports
+  limited-range output for a negotiated full-range stream (or vice versa), the
+  bridge rescales samples to match the negotiated range. On Android 13 / API 33+
+  (the minimum API for P010 10-bit decoding), P010 sessions use MediaCodec block
+  mode (an API 30+ API) to pack `HardwareBuffer` planes directly
+  into IOSurface RAM (with 4 threads for large frames), validating the first
+  output buffer before committing and replaying queued access units on the
+  synchronous `Image` path (remembering incompatible codecs) if block output
+  is unreadable. IHV2 also returns the highest accepted temporal ID plus
   one and the output dimensions. Each request sends size, tag and Annex B
   bytes for AVC/HEVC or the original packet for VP9/AV1.
   Zero size drains the decoder. Each reply has zero or more
