@@ -83,6 +83,18 @@ public final class MacMenuBarTest {
             return 3000;
         });
 
+        // Scenario 3: Stale worker reply is ALREADY posted and queued on the UI thread
+        // before cancel() and re-begin() run. Executing the task synchronously guarantees
+        // ui.post(staleReply) lands behind this callback on the main Looper before cancel().
+        List<Integer> direct3 = new ArrayList<>();
+        List<String> pointer3 = new ArrayList<>();
+        AtomicInteger callSeq3 = new AtomicInteger();
+        ManualExecutor exec3 = new ManualExecutor();
+        MacMenuBar bar3 = new MacMenuBar(16, e -> direct3.add(e.getActionMasked()), exec3, () -> {
+            int n = callSeq3.incrementAndGet();
+            return n == 1 ? 0 : 3000;
+        });
+
         main.post(() -> {
             try {
                 long t = SystemClock.uptimeMillis();
@@ -129,6 +141,25 @@ public final class MacMenuBarTest {
                 a3u.recycle();
 
                 exec2.runAll();
+
+                // --- Scenario 3 ---
+                MotionEvent q1 = event(t + 70, MotionEvent.ACTION_DOWN, 160, 40);
+                check(bar3.begin(q1, SCREEN, (ns, b, f, x, y) -> {}), "s3 first begin accepted");
+                q1.recycle();
+                // Run the first worker synchronously so its stale reply (height=0) is already
+                // queued on the main Looper before cancel() and the replacement tap run.
+                exec3.runAll();
+                bar3.cancel();
+
+                MotionEvent q2 = event(t + 80, MotionEvent.ACTION_DOWN, 260, 50);
+                check(bar3.begin(q2, SCREEN,
+                        (ns, b, f, x, y) -> pointer3.add(b + "@" + Math.round(x * 100) + "," + Math.round(y * 100))),
+                        "s3 re-begin with stale queued UI reply accepted");
+                q2.recycle();
+                MotionEvent q2u = event(t + 90, MotionEvent.ACTION_UP, 260, 50);
+                check(bar3.follow(q2u), "s3 follow up on second tap accepted");
+                q2u.recycle();
+                exec3.runAll();
             } catch (Throwable err) {
                 failure.set(err);
             }
@@ -139,6 +170,8 @@ public final class MacMenuBarTest {
                     check(pointer1.size() == 3, "s1 expected hover/down/up for second tap, got " + pointer1);
                     check(calls2.get() == 1, "s2 only latest queued task should query, calls2=" + calls2.get());
                     check(pointer2.size() == 3, "s2 expected hover/down/up for third tap, got " + pointer2);
+                    check(direct3.isEmpty(), "s3 stale queued UI reply must not restore second tap: " + direct3);
+                    check(pointer3.size() == 3, "s3 expected hover/down/up for second tap, got " + pointer3);
                     System.out.println("MacMenuBarTest: ok");
                     System.out.flush();
                 } catch (Throwable err) {
