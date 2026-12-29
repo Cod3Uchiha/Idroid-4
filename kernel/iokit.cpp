@@ -5236,12 +5236,26 @@ void schedule_drain() {
   g_drain_pid = getpid();
 }
 
+// Diagnostics only: names why an input report did not go straight to the guest, a bounded number
+// of times, so a log says whether the guest ever opened the HID service (#5727). It decides
+// nothing and never changes what happens to the report. Called under g_hid_lock, and it logs at
+// most four times, then every thousand and twenty-fourth.
+void say_report_held(const HidService& d, const InputSlot& slot, const hostlink::Input& in, size_t pending) {
+  static uint32_t held = 0;
+  const uint32_t n = __atomic_add_fetch(&held, 1, __ATOMIC_RELAXED);
+  if (n > 4 && n % 1024 != 0) return;
+  logf("ikernel: input report held (%u so far): the guest's HID queue is %s, its port is %s, "
+       "source %d against %d, %zu waiting", n, d.queue ? "mapped" : "not mapped",
+       d.notify_port ? "registered" : "not registered", slot.source, in.source, pending);
+}
+
 void submit_report(InputSlot& slot, const hostlink::Input& in) {
   if (slot.source != in.source) return;
   HidService& d = *hid_service(slot.node);
   auto& pending = slot.pending;
   if (!pending.empty()) drain_reports(d);
   if (pending.empty() && report_fits(d)) return deliver_report(in);
+  say_report_held(d, slot, in, pending.size());
 
   // Keep short taps in order during discovery and transient stalls. Beyond the
   // burst budget retain the final state per usage (the valid set is finite),
