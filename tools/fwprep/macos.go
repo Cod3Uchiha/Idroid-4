@@ -342,6 +342,10 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			}},
 		}
 	}
+	// DiskManagement takes a disk's IOMedia for partitions only if they say where they start
+	// (Base) and which entry of the map they are (Partition ID): without, disk0 had none, and
+	// Settings' Storage found no volume and loaded for ever. The iSC partition is the first.
+	const partitionsBase = 24576
 	physical := &regNode{
 		name: "APPLE SSD", class: "IOMedia", chain: media, planes: 1, id: id.take(),
 		props: vDict{
@@ -364,6 +368,7 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 					{"Content Hint", vStr(strings.Replace(apfsContent, "41504653", "7C3457EF", 1))},
 					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(1)}, {"Preferred Block Size", vNum(4096)},
 					{"Whole", vBool(false)}, {"Size", vNum(128 << 30)}, {"BSD Unit", vNum(0)}, {"Leaf", vBool(false)},
+					{"Base", vNum(partitionsBase + (512 << 20))}, {"Partition ID", vNum(1)},
 					{"Writable", vBool(true)}, {"Removable", vBool(false)}, {"Ejectable", vBool(false)},
 				},
 				children: []*regNode{apfsDisk(1, 128<<30, container)},
@@ -376,6 +381,7 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 					{"Content Hint", vStr(iscGUID)},
 					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(2)}, {"Preferred Block Size", vNum(4096)},
 					{"Whole", vBool(false)}, {"Size", vNum(512 << 20)}, {"BSD Unit", vNum(0)}, {"Leaf", vBool(false)},
+					{"Base", vNum(partitionsBase)}, {"Partition ID", vNum(2)},
 					{"Writable", vBool(true)}, {"Removable", vBool(false)}, {"Ejectable", vBool(false)},
 				},
 				children: []*regNode{apfsDisk(2, 512<<20, iscContainer)},
