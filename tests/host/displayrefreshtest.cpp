@@ -718,12 +718,20 @@ void test_display_pace() {
   for (int iter = 0; iter < 20; ++iter) {
     const int before = failures;
     constexpr int64_t kShortCapNs = 40'000'000LL;
+    constexpr int64_t kStopLongCapNs = 10'000'000'000LL;  // well past the 2s admission timeout
     DisplayPace stop_pace;
     stop_pace.set_release_callback(&Sink::on_release, &sink);
     stop_pace.set_active(true);
     stop_pace.set_period(kShortCapNs);
     sink.clear();
     sink.block_first = true;
+    auto unblock_sink = [&] {
+      {
+        std::lock_guard<std::mutex> hold(sink.lock);
+        sink.allow_unblock = true;
+      }
+      sink.cv.notify_all();
+    };
 
     check(!stop_pace.defer_release(k120Hz, 100, 1), "stop-wait anchor");
     check(stop_pace.defer_release(k120Hz, 100, 2), "stop-wait first queued");
@@ -734,6 +742,11 @@ void test_display_pace() {
                                  [&] { return sink.entered_blocked; });
     }
     check(entered, "stop-wait worker entered callback");
+    if (!entered) {
+      unblock_sink();
+      stop_pace.stop();
+      break;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(45));
     bool waiter_deferred = true;
     std::thread waiter([&] {
@@ -749,8 +762,15 @@ void test_display_pace() {
       std::this_thread::yield();
     }
     check(admitted, "stop-wait defer_release entered wait on in_flight_ == 0");
-    // Lengthen period and enqueue (100, 4) so pending_ is non-empty when waiter wakes under stop_.
-    stop_pace.set_period(kLongCapNs);
+    if (!admitted) {
+      unblock_sink();
+      waiter.join();
+      stop_pace.stop();
+      break;
+    }
+    // Lengthen period well beyond the admission wait and enqueue (100, 4) so pending_ is
+    // non-empty when the waiter wakes under stop_ and release 4 cannot block on the callback.
+    stop_pace.set_period(kStopLongCapNs);
     check(stop_pace.defer_release(k120Hz, 100, 4), "stop-wait pending item queued");
     std::thread stopper([&] { stop_pace.stop(); });
     const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -763,13 +783,10 @@ void test_display_pace() {
       std::this_thread::yield();
     }
     check(stopped, "stop() sets stopped state before unblocking in-flight callback");
-    {
-      std::lock_guard<std::mutex> hold(sink.lock);
-      sink.allow_unblock = true;
-    }
-    sink.cv.notify_all();
+    unblock_sink();
     waiter.join();
     stopper.join();
+    if (!stopped) break;
     check(!waiter_deferred, "defer_release waiter does not queue onto stopped DisplayPace");
     const auto ev = sink.snapshot();
     check(ev.size() == 2 && ev[0].name == 100 && ev[0].value == 2 &&
