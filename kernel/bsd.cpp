@@ -1717,7 +1717,7 @@ Sys do_fcntl(const uint64_t* a) {
     case 58: {  // F_CHECK_OPENEVT: report opens of this file to the Mac's AV hooks, which do not exist
       struct stat st;  // here. The answer is the mark it had: none.
       if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
-      return S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) ? Sys::fail(d::EBADF_) : Sys::ok();
+      return fd_of_a_file(fd, st) ? Sys::ok() : Sys::fail(d::EBADF_);
     }
     case 0: return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
     case 67: {
