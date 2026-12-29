@@ -359,7 +359,8 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     size_t saved = olen;
     if (!append(out, &olen, pending + pos, n)) return darwin::ENAMETOOLONG_;
     pos = end;
-    if (last && !follow_last) break;
+    const bool on_data = on_mac_data(out);  // where a link may be a firmlink
+    if (last && !follow_last && !on_data) break;
     // A lookup that may pass through no link is left to the walk below, which answers it.
     const bool cacheable = !prefixed && !no_link_anywhere && is_cacheable_system_path(out, olen);
     uint64_t ch = 0;
@@ -376,6 +377,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
         if (ckind == 1 && (!last || !st_out)) continue;
         if (ckind == 2) {
           ln = static_cast<ssize_t>(clen);
+          link[ln] = 0;
           goto follow_link;
         }
       }
@@ -429,15 +431,16 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     // the middle of the path, the way XNU's namei answers FSOPT_NOFOLLOW_ANY. A path
     // under "/.nofollow/" (that prefix taken off above) passes through none: that is
     // XNU's own rule (vfs_lookup.c), and the one main's resolver keeps as well.
-    if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
+    if ((prefixed || no_link_anywhere) && !on_data) return darwin::ELOOP_;
     ln = readlink(tmp, link, sizeof link - 1);
     if (ln <= 0) continue;
     link[ln] = 0;
     if (cacheable) sys_cache_insert(out, olen, ch, cgen, 2, link, static_cast<size_t>(ln));
-    goto do_rewrite;
   follow_link:
-    if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
-  do_rewrite:
+    if (!on_data || strcmp(link, out + sizeof kMacData - 1) != 0) {
+      if (last && !follow_last) break;
+      if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
+    }
     // New pending = link target + rest of the old pending.
     size_t rest = strlen(pending + pos);
     if (static_cast<size_t>(ln) + rest + 1 >= kMax) return darwin::ENAMETOOLONG_;

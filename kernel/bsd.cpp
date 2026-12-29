@@ -111,7 +111,6 @@ bool net_ctl_fd(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
 bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
-const char* mount_point(int32_t fsid);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a, bool with_audit_token);
 
@@ -1214,10 +1213,10 @@ int access_guest(const char* host_path, int mode, bool use_effective) {
 
 // Match ATTR_CMN_FILEID on each mount, including a root found by openbyid_np.
 void stat_volume(const char* host, d::stat64_* st) {
-  bool root;
+  uint64_t root;
   if (int32_t dev = volume_dev(host, &root); dev >= 0) {
     st->dev = dev;
-    if (root && S_ISDIR(st->mode)) st->ino = 2;
+    if (root && S_ISDIR(st->mode)) st->ino = root;
   }
 }
 
@@ -2299,33 +2298,41 @@ Sys do_getdirentries64(const uint64_t* a) {
     const size_t base_len = dlen + 1;
     size_t at = 0;
     bsd_fd::Listed e;
-    const uint64_t root_id = 2;
     while (at < static_cast<size_t>(bytes)) {
       size_t record = at;
       if (!bsd_fd::listed_at(stage, static_cast<size_t>(bytes), &at, &e)) break;
       if (!e.namlen) continue;
       if (bsd_fd::listed_is_dot(e)) {
         // Match stat(".") and stat(".."), even at the guest root.
-        bool root = volume_root(dir);
+        uint64_t root = volume_root_id(dir);
         if (e.namlen == 2 && dlen) {
           char* slash = strrchr(dir, '/');
-          root = slash == dir;
+          root = slash == dir ? 2 : 0;
           if (slash && !root) {
             *slash = 0;
-            root = volume_root(dir);
+            root = volume_root_id(dir);
             *slash = '/';
           }
         }
-        if (root) memcpy(stage + record, &root_id, sizeof root_id);
+        if (root) memcpy(stage + record, &root, sizeof root);
         continue;
       }
       if (base_len + e.namlen < sizeof g) {
         memcpy(g + base_len, e.name, e.namlen);
         g[base_len + e.namlen] = '\0';
         struct stat entry;
-        if (volume_root(g) && !fstatat(static_cast<int>(a[0]), e.name, &entry, AT_SYMLINK_NOFOLLOW) &&
-            S_ISDIR(entry.st_mode))
-          memcpy(stage + record, &root_id, sizeof root_id);
+        if (const uint64_t root = volume_root_id(g);
+            root && !fstatat(static_cast<int>(a[0]), e.name, &entry, AT_SYMLINK_NOFOLLOW) && S_ISDIR(entry.st_mode))
+          memcpy(stage + record, &root, sizeof root);
+        // A firmlink of the Data volume is the folder it names (path::resolve).
+        uint8_t& type = stage[record + 20];
+        char host[path::kMax];
+        if (type == DT_LNK && path::on_mac_data(g) && !path::resolve(g, false, host) && !lstat(host, &entry) &&
+            S_ISDIR(entry.st_mode)) {
+          const uint64_t id = entry.st_ino;
+          memcpy(stage + record, &id, sizeof id);
+          type = DT_DIR;
+        }
       }
     }
   };
@@ -2448,7 +2455,9 @@ Sys do_getdirentries64(const uint64_t* a) {
         if (base_len + e.namlen < sizeof g) {
           memcpy(g + base_len, e.name, e.namlen);
           g[base_len + e.namlen] = '\0';
-          if (e.ino != 2 || !volume_root(g)) note_inode_path(fsid, e.ino, g);
+          // Neither a volume's root nor a firmlink is kept under the name it is listed by.
+          if (volume_root_id(g) == e.ino || (path::on_mac_data(g) && firmlink_mount(g + strlen(path::kMacData)))) continue;
+          note_inode_path(fsid, e.ino, g);
         }
       }
     }
@@ -5660,7 +5669,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // getattrlist returns object 2 for a volume root. revisiond reopens
       // that directory by ID before it will store a document version. It
       // has no entry in the inode cache and its Linux inode need not be 2.
-      const char* root = ino == 2 ? mount_point(fsid) : nullptr;
+      const char* root = volume_root_path(fsid, ino);
       if (ino == 2 && !root) return Sys::fail(d::ENOENT_);
       char guest[path::kMax], local[path::kMax];
       auto try_open = [&](const char* guest, int* err_out, bool* stale_out) -> int {
@@ -5712,7 +5721,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // come from a call that answers with one of this kernel's own (stat's st_dev,
         // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
         struct stat got;
-        if (fstat(fd, &got) != 0 || (root ? volume_dev(host) != fsid : !identity_matches(fsid, host)) ||
+        if (fstat(fd, &got) != 0 || !identity_matches(fsid, host) ||
             (root ? !S_ISDIR(got.st_mode) || !fd_guest_path(fd, local) || strcmp(local, root) != 0
                   : static_cast<uint64_t>(got.st_ino) != ino)) {
           close(fd);
@@ -5768,7 +5777,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       };
       char cached[path::kMax], local[path::kMax];
       // APFS object 2 names the mount itself. Don't walk its contents.
-      const char* known = a[3] == 2 ? mount_point(dev) : loader::known_path(fsid[0], a[3]);
+      const char* known = volume_root_path(dev, a[3]);
+      if (!known && a[3] != 2) known = loader::known_path(static_cast<uint32_t>(joined_dev(dev)), a[3]);
       if (!known && lookup_inode_path(dev, a[3], cached, sizeof cached)) {
         if (matches_live(cached)) {
           known = cached;

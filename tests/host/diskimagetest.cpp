@@ -1198,7 +1198,7 @@ static void test_fsopt_return_realdev_and_data_flags(const std::string& top) {
   memcpy(log_fsid, dbuf + 8, 8);
   check(!r_log.err && log_len == 16 && log_dev == 0x1000001u && log_fsid[0] == 0x1000001 &&
             log_fsid[1] == 0x1a,
-        "getattrlist on firmlink returns logical / dev/fsid without FSOPT_RETURN_REALDEV");
+        "getattrlist on firmlink returns the joined volumes' dev/fsid without FSOPT_RETURN_REALDEV");
 
   memset(dbuf, 0, 32);
   trap::Sys r_real = trap::getattrlist_path("/Library", reinterpret_cast<uint64_t>(al_dev),
@@ -1300,7 +1300,7 @@ static void test_fsopt_return_realdev_and_data_flags(const std::string& top) {
   check(stat(lib.c_str(), &vst) == 0 &&
             trap::lookup_inode_path(0x1000001, vst.st_ino, cached_log, sizeof cached_log) &&
             strcmp(cached_log, "/Library") == 0,
-        "FSOPT_RETURN_REALDEV keeps inode-path cache indexed under logical / device");
+        "FSOPT_RETURN_REALDEV keeps inode-path cache indexed under the joined device");
 
   munmap(gpage, vm::kPage);
   darwin::g_macos_ssv = was_mac;
