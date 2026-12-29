@@ -136,11 +136,21 @@ final class BluetoothCarPlay extends BroadcastReceiver {
     }
 
     private void offer(BluetoothSocket socket) {
+        // The admission conditions as this decision reads them, so the diagnostic below reports what
+        // the decision saw instead of reading the same conditions again after it. A null entry is a
+        // condition the decision never reached.
+        Boolean[] read = new Boolean[4];
         try {
-            if (active() && acceptAllowed.getAsBoolean() && BluetoothLink.permitted(activity) && bonded(socket)) {
+            boolean admitted = active();
+            read[0] = admitted;
+            if (admitted) { admitted = acceptAllowed.getAsBoolean(); read[1] = admitted; }
+            if (admitted) { admitted = BluetoothLink.permitted(activity); read[2] = admitted; }
+            if (admitted) { admitted = bonded(socket); read[3] = admitted; }
+            if (admitted) {
                 Session live = activeSession;
                 BluetoothDevice peer = socket.getRemoteDevice();
                 boolean retiredSpent = false;
+                boolean refusedReattach = false;
                 if (live != null && peer != null && peer.equals(live.peer)) {
                     if (live.isHandoffSpent()) {
                         // The previous session's one-shot Wi-Fi handoff is already spent and
@@ -150,36 +160,42 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                         retiredSpent = true;
                     } else if (live.tryReattach(socket, sizes.getOrDefault(peer, 0))) {
                         return;
+                    } else {
+                        refusedReattach = true;
                     }
                 }
                 if (retiredSpent) {
                     // The spent session was retired just above, so this connection is the first of a
                     // new inquiry and goes on to guest selection. Nothing was refused.
                     Log.i(TAG, "retired the spent handoff session and offered the new connection for selection");
-                } else {
+                } else if (refusedReattach) {
                     Log.i(TAG, "released an inbound connection: the head unit asked to reattach and was refused");
+                } else {
+                    // No live session, or a live session with another peer: this connection becomes
+                    // the candidate for guest selection, and nothing was refused.
+                    Log.i(TAG, "offered an inbound connection for selection");
                 }
                 release(incoming.replace(socket));
                 return;
             }
         } catch (RuntimeException unavailable) { }
-        whyReleased(socket);
+        whyReleased(read);
         release(socket);
     }
 
-    // Diagnostics only: names the first admission condition that let an inbound connection go, in
-    // the order offer() reads them. It decides nothing and never changes what happens to the
-    // socket, so a failure to read a condition is logged rather than raised. The conditions are
-    // read again here, after the decision, so a line says what they read now, not then.
-    private void whyReleased(BluetoothSocket socket) {
+    // Diagnostics only: names the first admission condition the decision above read as false, from
+    // the values that decision saw. It decides nothing and never changes what happens to the socket.
+    private void whyReleased(Boolean[] read) {
         try {
-            if (!active()) {
+            if (read[0] == null) {
+                Log.i(TAG, "released an inbound connection: the admission conditions could not be read");
+            } else if (!read[0]) {
                 Log.i(TAG, "released an inbound connection: the inquiry is no longer active");
-            } else if (!acceptAllowed.getAsBoolean()) {
+            } else if (!read[1]) {
                 Log.i(TAG, "released an inbound connection: the app does not have the foreground focus");
-            } else if (!BluetoothLink.permitted(activity)) {
+            } else if (!read[2]) {
                 Log.i(TAG, "released an inbound connection: Bluetooth is not permitted");
-            } else if (!bonded(socket)) {
+            } else if (!read[3]) {
                 Log.i(TAG, "released an inbound connection: the peer is not a bonded Classic device");
             } else {
                 Log.i(TAG, "released an inbound connection: every admission condition held, so the decision threw");
