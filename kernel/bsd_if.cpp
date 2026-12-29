@@ -22,6 +22,7 @@
 
 #include "darwin.h"
 #include "device_id.h"
+#include "fileport.h"
 #include "path.h"
 #include "network_route.h"
 #include "proc.h"
@@ -378,25 +379,25 @@ bool route_sockets_open() { return g_route_dup.load() >= 0; }
 bool net_route_is_private_fd(int fd) { return fd >= 0 && fd == g_route_dup.load(); }
 
 void route_socket_opened(int fd) {
-  const int mine = dup(fd);
+  // The duplicate is made out of the guest's reach: fileport::kPrivate is the first number a guest
+  // cannot name, so a guest close or dup2 cannot take the subscription's descriptor.
+  const int mine = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
   if (mine < 0) return;
-  fcntl(mine, F_SETFD, FD_CLOEXEC);
-  // The baseline is taken before the subscription is published: a refresh that runs in between
-  // would otherwise see no baseline and send a message for a state the guest already has.
-  const bool have_baseline = g_route_notified_set.load();
-  uint64_t baseline = 0;
-  if (!have_baseline) {
-    const NetworkRoute seeded = network_route();
-    const NetIfInfo seeded_info = net_if_info();
-    baseline = route_state(seeded, seeded_info, route_flags(seeded, seeded_info));
-  }
+  // The first subscriber takes the state it finds as the one it already knows: a notification
+  // reports a change, not the state the guest just read. It is taken before the subscription is
+  // published, so a refresh that runs in between cannot find a subscription with no baseline and
+  // send a message for a state the guest already has. Whether it is still needed is decided under
+  // the lock: another registration can publish its own baseline in the meantime.
+  const NetworkRoute seeded = network_route();
+  const NetIfInfo seeded_info = net_if_info();
+  const uint64_t baseline = route_state(seeded, seeded_info, route_flags(seeded, seeded_info));
   int previous = -1;
   {
     std::lock_guard<std::mutex> lock(g_route_send_lock);
     // The guest's number, the duplicate and the baseline are published as one update: taken in
     // separate steps two registrations can name one descriptor and deliver to the other, and a
     // refresh can find a subscription whose baseline is not there yet.
-    if (!have_baseline) {
+    if (!g_route_notified_set.load()) {
       g_route_notified = baseline;
       g_route_notified_set = true;
     }
@@ -414,25 +415,12 @@ void route_socket_opened(int fd) {
 // with it, and the next subscriber takes the state it finds as the one it already knows.
 void net_route_fd_closed(int fd) {
   std::lock_guard<std::mutex> lock(g_route_send_lock);
-  // A guest close or dup2 can target the duplicate's own number. The subscription is the socket,
-  // not the number: move the duplicate while the number is still ours and leave the slot to the
-  // guest, the way kernel/kevent.cpp re-arms a private edge watch. Ending the subscription here
-  // would take the notification away from a guest whose routing socket is still open.
-  if (fd == g_route_dup.load()) {
-    const int moved = dup(fd);
-    if (moved >= 0) {
-      fcntl(moved, F_SETFD, FD_CLOEXEC);
-      g_route_dup = moved;
-      return;
-    }
-    g_route_dup = -1;
-    g_route_guest_fd = -1;
-    g_route_notified_set = false;
-    return;
-  }
+  // The duplicate is allocated at fileport::kPrivate or above, out of the guest's reach, so a guest
+  // close or dup2 cannot name it. Only the guest's own number ends the subscription.
   if (g_route_guest_fd.load() != fd) return;
   g_route_guest_fd = -1;
   const int mine = g_route_dup.exchange(-1);
+  // The guest's number is left to the caller; only our own duplicate is closed here, and once.
   if (mine >= 0) close(mine);
   g_route_notified_set = false;
 }
