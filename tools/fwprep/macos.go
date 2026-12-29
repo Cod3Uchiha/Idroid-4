@@ -252,6 +252,10 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 		nextMinor++
 		var unit uint64
 		fmt.Sscanf(bsd, "disk%d", &unit)
+		size := uint64(64 << 30)
+		if unit == 2 {
+			size = 512 << 20 // the iSC container's
+		}
 		sealedStr := "No"
 		if sealed {
 			sealedStr = "Yes"
@@ -263,7 +267,7 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			{"Content", vStr(apfsContent)}, {"Content Hint", vStr(apfsContent)}, {"Writable", vBool(writable)},
 			{"Sealed", vStr(sealedStr)},
 			{"Whole", vBool(false)}, {"Leaf", vBool(true)}, {"Removable", vBool(false)},
-			{"Ejectable", vBool(false)}, {"Encrypted", vBool(false)}, {"Size", vNum(64 << 30)},
+			{"Ejectable", vBool(false)}, {"Encrypted", vBool(false)}, {"Size", vNum(size)},
 			{"Preferred Block Size", vNum(4096)}, {"Open", vBool(true)}, {"Status", vStr("Online")},
 		}
 		if role == "System" || role == "Data" {
@@ -345,6 +349,7 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 	// DiskManagement takes a disk's IOMedia for partitions only if they say where they start
 	// (Base) and which entry of the map they are (Partition ID): without, disk0 had none, and
 	// Settings' Storage found no volume and loaded for ever. The iSC partition is the first.
+	// ikernel sizes all but the iSC partition, its disk and volumes (size_disk).
 	const partitionsBase = 24576
 	physical := &regNode{
 		name: "APPLE SSD", class: "IOMedia", chain: media, planes: 1, id: id.take(),
