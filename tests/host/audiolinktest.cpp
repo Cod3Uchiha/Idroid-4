@@ -6,9 +6,11 @@
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +36,43 @@ int create_host_thread(pthread_t* t, const pthread_attr_t*, void* (*fn)(void*), 
   return err;
 }
 }  // namespace idroid
+
+namespace {
+// Deterministic fault injection for volume_main()'s outbound send() calls (works under -static).
+std::atomic<bool> g_inject_volume_send{false};
+std::atomic<int> g_inject_step{0};
+std::atomic<int> g_inject_hits{0};
+}  // namespace
+
+extern "C" ssize_t send(int fd, const void* buf, size_t len, int flags) {
+  if (g_inject_volume_send.load(std::memory_order_acquire) && buf != nullptr && len > 0) {
+    int step = g_inject_step.fetch_add(1, std::memory_order_acq_rel);
+    if (step == 0) {
+      g_inject_hits.fetch_add(1, std::memory_order_acq_rel);
+      errno = EINTR;
+      return -1;
+    }
+    if (step == 1 && len > 3) {
+      g_inject_hits.fetch_add(1, std::memory_order_acq_rel);
+      return syscall(SYS_sendto, fd, buf, static_cast<size_t>(3), flags, nullptr, 0);
+    }
+    if (step == 2) {
+      g_inject_hits.fetch_add(1, std::memory_order_acq_rel);
+      errno = EAGAIN;
+      return -1;
+    }
+    if (step == 3) {
+      g_inject_hits.fetch_add(1, std::memory_order_acq_rel);
+      errno = EINTR;
+      return -1;
+    }
+    if (step == 4 && len > 2) {
+      g_inject_hits.fetch_add(1, std::memory_order_acq_rel);
+      return syscall(SYS_sendto, fd, buf, static_cast<size_t>(2), flags, nullptr, 0);
+    }
+  }
+  return syscall(SYS_sendto, fd, buf, len, flags, nullptr, 0);
+}
 
 static void check(bool ok, const char* what) {
   if (!ok) {
@@ -177,23 +216,40 @@ static void check_volume_link() {
     memcpy(level, rec + 4, 4);
   };
 
-  // Send a volume update while no client is attached, then confirm replay framing on connect.
+  // Synchronize the initial volume update by observing it live on a probe client before
+  // verifying replay framing on a subsequent connection (no sleep-based race).
+  int c0 = connect_client();
   send_rec(kVolumeMagic, 0.25f);
-  usleep(20000);
-  int c1 = connect_client();
   uint32_t m = 0;
   float v = -1.f;
+  recv_rec(c0, &m, &v);
+  check(m == kVolumeMagic && v == 0.25f, "initial live record before replay");
+  close(c0);
+
+  int c1 = connect_client();
   recv_rec(c1, &m, &v);
   check(m == kVolumeReplayMagic && v == 0.25f, "volume replay record");
+
+  // Exercise EINTR, short writes, and EAGAIN across one 8-byte outbound record; the client
+  // must still receive the complete, aligned record followed by the next live record.
+  g_inject_step.store(0, std::memory_order_release);
+  g_inject_hits.store(0, std::memory_order_release);
+  g_inject_volume_send.store(true, std::memory_order_release);
   send_rec(kVolumeMagic, 0.50f);
   recv_rec(c1, &m, &v);
-  check(m == kVolumeMagic && v == 0.50f, "volume live record");
+  g_inject_volume_send.store(false, std::memory_order_release);
+  check(g_inject_hits.load(std::memory_order_acquire) == 5, "fault injection steps exercised");
+  check(m == kVolumeMagic && v == 0.50f, "volume live record across EINTR/short-write/EAGAIN");
+
+  send_rec(kVolumeMagic, 0.75f);
+  recv_rec(c1, &m, &v);
+  check(m == kVolumeMagic && v == 0.75f, "aligned record after fragmented send");
 
   // Reconnect with a fresh client; the previous update must replay cleanly.
   close(c1);
   int c2 = connect_client();
   recv_rec(c2, &m, &v);
-  check(m == kVolumeReplayMagic && v == 0.50f, "volume replay after reconnect");
+  check(m == kVolumeReplayMagic && v == 0.75f, "volume replay after reconnect");
   close(c2);
 
   close(volume);
