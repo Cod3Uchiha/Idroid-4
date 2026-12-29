@@ -544,8 +544,9 @@ also reports that encrypted output to the guest, with a local RSSI
 placeholder of zero, after one inquiry interval so Settings can subscribe on
 its first visit; the inquiry still runs for other devices and does not
 report the routed output twice. If an inquiry sighting of the same headset
-arrived first, it is registered as the routed selection and no second record
-is sent. Closing the socket cancels the wait.
+arrived first, it is registered as the routed selection as soon as it is
+sent, so an early tap reuses the routed connection instead of starting a
+bond, and no second record is sent. Closing the socket cancels the wait.
 To test radio discovery, put an accessory in discoverable mode before
 opening **Settings → Bluetooth** with no voice call active. Look for its name under
 Devices. Leave and reopen the page for another scan. After each radio search,

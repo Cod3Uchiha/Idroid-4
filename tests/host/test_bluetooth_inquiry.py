@@ -119,13 +119,19 @@ STUBS = {
         public static int i(String tag, String message) { last = message; return 0; }
     """,
     "android.system.Os": """
-        public static boolean shortWrite, acl, ended;
+        public static boolean shortWrite, acl, ended, early;
         public static long written;
+        public static Runnable tap;
         public static final java.util.List<byte[]> packets = new java.util.ArrayList<>();
         public static final java.util.List<android.content.Intent> broadcasts = new java.util.ArrayList<>();
         public static int poll(StructPollfd[] fds, int timeout) throws ErrnoException {
+            if (timeout > 0 && early) {
+                for (android.content.Intent i : broadcasts) android.content.Context.listener.onReceive(null, i);
+                broadcasts.clear();
+                if (tap != null) { Runnable r = tap; tap = null; r.run(); }
+            }
             android.os.SystemClock.now += timeout;
-            if (timeout > 0) {
+            if (timeout > 0 && !early) {
                 for (android.content.Intent i : broadcasts) android.content.Context.listener.onReceive(null, i);
                 broadcasts.clear();
             }
@@ -308,6 +314,44 @@ public class InquiryReplay {
         check(pairing.audio.routed(request, SystemClock.now + 2));
         check(pairing.audio.take(request, SystemClock.now + 2) == null);
     }
+    private static void routedEarlyTap() throws Exception {
+        android.os.Build.VERSION.SDK_INT = 37;
+        SystemClock.now = 350;
+        BluetoothAdapter.connected = BluetoothProfile.A2DP;
+        BluetoothAdapter.started = BluetoothAdapter.cancelled = Os.written = -1;
+        BluetoothAdapter.discovering = BluetoothAdapter.reject = false;
+        Kernel.carPlay = true;
+        Os.shortWrite = Os.ended = Os.acl = false;
+        Os.packets.clear();
+        Os.broadcasts.clear();
+        android.media.AudioManager.mode = android.media.AudioManager.MODE_NORMAL;
+        final byte[] request = {'C',1,2,3,4,5,6};
+        final BluetoothPairing pairing = new BluetoothPairing();
+        BluetoothDevice device = new BluetoothDevice();
+        Os.broadcasts.add(new Intent(ACTION_FOUND).putExtra(EXTRA_DEVICE, device)
+                .putExtra(EXTRA_CLASS, new BluetoothClass()));
+        Os.early = true;
+        Os.tap = () -> {
+            // The sighting was sent during the 1280ms delay, before routeActive.
+            long at = SystemClock.now + 2;
+            pairing.audio.input(at);
+            check(pairing.audio.routed(request, at));
+            check(pairing.audio.take(request, at) == null);
+        };
+        try {
+            BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()},
+                    new BluetoothDiscovery(), pairing, 0);
+        } finally {
+            Os.early = false;
+            Os.tap = null;
+        }
+        // One record, and the tapped active headset stays a routed selection.
+        check(Os.packets.size() == 1);
+        long at = SystemClock.now + 1;
+        pairing.audio.input(at);
+        check(pairing.audio.routed(request, at));
+        check(pairing.audio.take(request, at) == null);
+    }
     private static void routedExternalDiscovery(boolean carPlay) throws Exception {
         android.os.Build.VERSION.SDK_INT = 37;
         SystemClock.now = 350;
@@ -452,6 +496,7 @@ public class InquiryReplay {
         scan(BluetoothProfile.HEADSET, true, true);
         routedSighting(true);
         routedSighting(false);
+        routedEarlyTap();
         routedExternalDiscovery(false);
         routedExternalDiscovery(true);
         routedDuringStop(false);

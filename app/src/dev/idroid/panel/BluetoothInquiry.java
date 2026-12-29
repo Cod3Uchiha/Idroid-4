@@ -44,6 +44,9 @@ final class BluetoothInquiry extends BroadcastReceiver {
 
     private final FileDescriptor fd;
     private final BluetoothDiscovery.AudioPeers<BluetoothDevice> audio;
+    // The connected output reported by routeActive; an earlier sighting of
+    // the same headset is still a routed selection, never a new bond.
+    private final BluetoothDevice routedDevice;
     private final Map<BluetoothDevice, Sighting> found = new HashMap<>();
     // onReceive runs on the main thread while routeActive runs on the
     // inquiry worker: sighting publication and segmented selection share it.
@@ -53,10 +56,11 @@ final class BluetoothInquiry extends BroadcastReceiver {
     private volatile int broadcasts, classic, missingRssi, forwarded;
 
     private BluetoothInquiry(FileDescriptor fd, BluetoothDiscovery.AudioPeers<BluetoothDevice> audio,
-                             boolean observeAccessory) {
+                             boolean observeAccessory, BluetoothDevice routedDevice) {
         this.fd = fd;
         this.audio = audio;
         this.observeAccessory = observeAccessory;
+        this.routedDevice = routedDevice;
     }
 
     // A phone keeps headsets, watches and other LE peers connected all day.
@@ -99,12 +103,13 @@ final class BluetoothInquiry extends BroadcastReceiver {
         if (adapter == null) return;
         BluetoothDiscovery.AudioPeers<BluetoothDevice> audio = pairing.audio;
         boolean observeAccessory = Build.VERSION.SDK_INT >= 36 && Kernel.carPlayBluetooth();
-        BluetoothInquiry receiver = new BluetoothInquiry(fds[0].fd, audio, observeAccessory);
         // Android 17 can already route media to a connected A2DP output.
         // Report that output after the first inquiry interval, as before,
         // but let the inquiry run as well for other devices.
         boolean routed = Build.VERSION.SDK_INT >= 37
                 && adapter.getProfileConnectionState(BluetoothProfile.A2DP) == BluetoothProfile.STATE_CONNECTED;
+        BluetoothInquiry receiver = new BluetoothInquiry(fds[0].fd, audio, observeAccessory,
+                routed ? BluetoothOutput.active(context, adapter) : null);
         receiver.routePending = routed;
         IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_FOUND);
         filter.addAction(BluetoothDevice.ACTION_NAME_CHANGED);
@@ -275,7 +280,15 @@ final class BluetoothInquiry extends BroadcastReceiver {
                 if (packet != null && !stopped && Os.write(fd, packet, 0, packet.length) == packet.length) {
                     found.put(device, null);
                     ++forwarded;
-                    audio.report(packet, device, SystemClock.elapsedRealtime());
+                    long now = SystemClock.elapsedRealtime();
+                    // An early sighting of the active A2DP output is already
+                    // the routed selection; a tap before the delayed report
+                    // must reuse that connection instead of starting a bond.
+                    if (device.equals(routedDevice)
+                            && (seen.cod & 0x1f00) == BluetoothClass.Device.Major.AUDIO_VIDEO)
+                        audio.route(packet, now);
+                    else
+                        audio.report(packet, device, now);
                 }
             } catch (ErrnoException | IOException | RuntimeException ignored) {
                 // Permission revoked, late callback or full socket. Never log the device.
