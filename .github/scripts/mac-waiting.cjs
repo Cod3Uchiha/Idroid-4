@@ -2,7 +2,8 @@
 
 // Starts runs again that wait for a Mac to build what main has kept since (mac-retry.yml).
 // apk.yml and test.yml look for kept parts once, as they start: a run that looked before main
-// kept them goes on waiting for a Mac it no longer needs. Only all of the run looks again.
+// kept them goes on waiting for a Mac it no longer needs, or has failed because GitHub gave it
+// none. Only all of the run looks again.
 const WORKFLOWS = ['apk.yml', 'test.yml'];
 // The job that waits for a Mac, the one that looked for what it makes, and the key's start.
 const MAC_JOBS = {
@@ -10,6 +11,8 @@ const MAC_JOBS = {
     'guest-build': { looked: 'guest-kept', prefix: 'guest-xcode-' },
 };
 const MAX_ATTEMPTS = 6;
+// Of the failed runs only the last day's: main keeps its last few parts alone (cache-prune.cjs).
+const FAILED_MS = 24 * 60 * 60 * 1000;
 const POLL_MS = 5 * 1000;
 const POLLS = 36;
 
@@ -21,10 +24,11 @@ function keyFromLog(log, prefix) {
     return keys.filter(key => key.startsWith(prefix)).at(-1) ?? null;
 }
 
-// The Mac job of a run that no Mac has taken yet, with the job that looked for its parts.
+// The Mac job of a run that no Mac has taken, with the job that looked for its parts. A job
+// GitHub gives up is cancelled, and its run a failure (one a person cancelled is not).
 function waitingJob(jobs) {
     for (const [name, { looked, prefix }] of Object.entries(MAC_JOBS)) {
-        const mac = jobs.find(job => job.name === name && job.status === 'queued');
+        const mac = jobs.find(job => job.name === name && (job.status === 'queued' || job.conclusion === 'cancelled'));
         const look = jobs.find(job => job.name === looked && job.conclusion === 'success');
         if (mac && look) return { name, lookId: look.id, prefix };
     }
@@ -38,18 +42,22 @@ async function rerunWaiting({
     const defaultBranch = context.payload?.repository?.default_branch || 'main';
     const actions = github.rest.actions;
 
+    const pulls = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+    const openHeads = new Set(pulls.map(pull => pull.head.sha));
+
+    // Open pull requests' last commits and releases' tags. Not main's own: started again it would
+    // take the place of a newer one that waits.
     const waitingRuns = async workflow => {
         const runs = new Map();
         // Queued where all but the Mac's job has ended, in progress before.
-        for (const status of ['queued', 'in_progress']) {
-            const { data } = await actions.listWorkflowRuns({ owner, repo, workflow_id: workflow, status, per_page: 100 });
+        for (const status of ['queued', 'in_progress', 'failure']) {
+            const created = status === 'failure' ? { created: `>=${new Date(Date.now() - FAILED_MS).toISOString()}` } : {};
+            const { data } = await actions.listWorkflowRuns({ owner, repo, workflow_id: workflow, status, per_page: 100, ...created });
             for (const run of data.workflow_runs) runs.set(run.id, run);
         }
-        // Not main's own: it runs one at a time, so each looks after the one before has kept its
-        // parts, and started again it would take the place of a newer one that waits. A pull
-        // request's branch may be called main as well.
         return [...runs.values()].filter(run => run.run_attempt < MAX_ATTEMPTS
-            && !(run.head_branch === defaultBranch && run.event !== 'pull_request'));
+            && (run.event === 'pull_request' ? openHeads.has(run.head_sha)
+                : run.event === 'push' && /^v\d/.test(run.head_branch)));
     };
 
     const keptOnMain = new Map();
@@ -70,7 +78,8 @@ async function rerunWaiting({
         return !newest || newest.id === run.id;
     };
 
-    const restart = async (workflow, run) => {
+    // Only a run that has ended can be started again.
+    const end = async run => {
         try {
             await actions.cancelWorkflowRun({ owner, repo, run_id: run.id });
         } catch (err) {
@@ -78,17 +87,18 @@ async function rerunWaiting({
             core.info(`run ${run.id} has ended by itself`);
             return false;
         }
-        // Only a run that has ended can be started again.
         let now = null;
         for (let i = 0; i < POLLS && now?.status !== 'completed'; i += 1) {
             await sleep(POLL_MS);
             now = (await actions.getWorkflowRun({ owner, repo, run_id: run.id })).data;
         }
         if (now?.status !== 'completed') throw new Error('cancelled, but has not ended: start it again by hand');
-        if (now.conclusion !== 'cancelled') {
-            core.info(`run ${run.id} has ended by itself: ${now.conclusion}`);
-            return false;
-        }
+        if (now.conclusion !== 'cancelled') core.info(`run ${run.id} has ended by itself: ${now.conclusion}`);
+        return now.conclusion === 'cancelled';
+    };
+
+    const restart = async (workflow, run) => {
+        if (run.status !== 'completed' && !await end(run)) return false;
         if (!await isNewest(workflow, run)) {
             core.info(`run ${run.id}: a newer push has its own run`);
             return false;

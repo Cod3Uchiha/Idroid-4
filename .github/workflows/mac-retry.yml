@@ -8,9 +8,10 @@
 # main fails, and hourly for what that misses.
 #
 # `waiting` is for the other runs (pull requests, tags): one that looked for kept parts before
-# main kept them waits for a Mac to make them again, though they are there by now. When a run of
-# main ends, those are cancelled and started again (.github/scripts/mac-waiting.cjs), which finds
-# the parts and leaves the Mac to a run that needs it.
+# main kept them waits for a Mac to make them again, though they are there by now, or has failed
+# as GitHub gave it none. When a run of main ends, those are started again, cancelled first where
+# they still wait (.github/scripts/mac-waiting.cjs), which finds the parts and leaves the Macs to
+# the runs that need them.
 name: Mac retry
 
 on:
@@ -78,6 +79,7 @@ jobs:
     permissions:
       contents: read
       actions: write
+      pull-requests: read   # which are open
     steps:
       - uses: actions/checkout@v7
         with:

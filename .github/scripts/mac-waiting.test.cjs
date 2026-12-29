@@ -14,6 +14,7 @@ function run(id, extra = {}) {
         event: 'pull_request',
         head_branch: `branch-${id}`,
         head_repository: { id: 1 },
+        head_sha: `sha-${id}`,
         run_attempt: 1,
         workflow: 'apk.yml',
         key: KEPT,
@@ -25,19 +26,19 @@ function jobsOf(r) {
     const [mac, looked] = r.workflow === 'apk.yml' ? ['ios', 'ios-kept'] : ['guest-build', 'guest-kept'];
     return [
         { id: r.id * 10, name: looked, status: 'completed', conclusion: 'success' },
-        { id: r.id * 10 + 1, name: mac, status: r.mac ?? 'queued', conclusion: null },
+        { id: r.id * 10 + 1, name: mac, status: r.mac ?? 'queued', conclusion: r.macConclusion ?? null },
     ];
 }
 
 // GitHub as far as the script uses it. onCancel says what becomes of a cancelled run.
-function fake(runs, { onCancel = r => { r.status = 'completed'; r.conclusion = 'cancelled'; } } = {}) {
+function fake(runs, { closed = [], onCancel = r => { r.status = 'completed'; r.conclusion = 'cancelled'; } } = {}) {
     const calls = [];
     const byId = id => runs.find(r => r.id === id);
     const actions = {
         listWorkflowRuns: async ({ workflow_id, status, branch, event }) => ({
             data: {
                 workflow_runs: runs
-                    .filter(r => r.workflow === workflow_id && (!status || r.status === status)
+                    .filter(r => r.workflow === workflow_id && (!status || r.status === status || r.conclusion === status)
                         && (!branch || r.head_branch === branch) && (!event || r.event === event))
                     .sort((a, b) => b.id - a.id)
                     .map(r => ({ ...r })),
@@ -60,7 +61,14 @@ function fake(runs, { onCancel = r => { r.status = 'completed'; r.conclusion = '
         calls,
         core,
         go: options => rerunWaiting({
-            github: { rest: { actions } },
+            github: {
+                rest: { actions, pulls: { list: 'pulls' } },
+                paginate: async what => {
+                    assert.equal(what, 'pulls');
+                    return runs.filter(r => r.event === 'pull_request' && !closed.includes(r.id))
+                        .map(r => ({ head: { sha: r.head_sha } }));
+                },
+            },
             context: { repo: { owner: 'o', repo: 'r' }, payload: {} },
             core,
             sleep: async () => {},
@@ -103,8 +111,34 @@ test('leaves main alone, but not a pull request from a branch called main', asyn
         run(1, { event: 'push', head_branch: 'main' }),
         run(2, { event: 'workflow_dispatch', head_branch: 'main' }),
         run(3, { head_branch: 'main', head_repository: { id: 2 } }),
+        run(4, { event: 'push', head_branch: 'ci/v2' }),
     ]);
     assert.deepEqual((await f.go()).restarted, [3]);
+});
+
+const GAVE_UP = { status: 'completed', conclusion: 'failure', mac: 'completed', macConclusion: 'cancelled' };
+
+test('starts again a run GitHub gave no Mac, without cancelling it', async () => {
+    const f = fake([
+        run(1, GAVE_UP),
+        run(2, { ...GAVE_UP, key: NOT_KEPT }),
+        run(3, { ...GAVE_UP, macConclusion: 'failure' }),
+        run(4, { ...GAVE_UP, conclusion: 'cancelled' }),
+        run(5, { ...GAVE_UP, event: 'push', head_branch: 'v1.0' }),
+    ]);
+    assert.deepEqual((await f.go()).restarted, [5, 1]);
+    assert.deepEqual(f.calls, ['rerun 5', 'rerun 1']);
+});
+
+test('leaves closed pull requests, and failed runs since run again, alone', async () => {
+    const closed = fake([run(1), run(2, GAVE_UP)], { closed: [1, 2] });
+    assert.deepEqual((await closed.go()).restarted, []);
+    const again = fake([
+        run(1, { ...GAVE_UP, head_branch: 'fix', head_sha: 'same' }),
+        run(2, { head_branch: 'fix', head_sha: 'same', status: 'completed', conclusion: 'success', mac: 'completed' }),
+    ]);
+    assert.deepEqual((await again.go()).restarted, []);
+    assert.deepEqual([...closed.calls, ...again.calls], []);
 });
 
 test('does not start again a run a newer push has replaced', async () => {
