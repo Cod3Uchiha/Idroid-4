@@ -1226,7 +1226,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x20000: {
           // capabilities: format, interfaces (valid masks then values)
           // As APFS on iOS: persistent ids, symlinks, hard links, sparse, zero runs, case
-          // sensitive and preserving, fast statfs, 2TB, hidden files, 64-bit ids.
+          // sensitive and preserving, fast statfs, 2TB, hidden files, 64-bit ids, document
+          // ids (tracking a document assigns it one: set_guest_flags and UF_TRACKED).
           // Omit VOL_CAP_FMT_DECMPFS_COMPRESSION (0x10000): reads do not decompress decmpfs
           // and setxattr/fsetxattr refuse com.apple.decmpfs with ENOTSUP.
           // Use the real file IDs on the Mac's Preboot volume. Carbon's fallback
@@ -1241,6 +1242,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
                   : 0u;
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | sensitive | 0x200 | 0x400 | 0x800 |
                                     0x2000 | (path_from_id ? 0x4000u : 0u) | 0x20000 |
+                                    0x80000 /*VOL_CAP_FMT_DOCUMENT_ID*/ |
                                     vol_groups |
                                     // VOL_CAP_FMT_CLONE_MAPPING (Darwin <sys/attr.h>)
                                     0x04000000u |
