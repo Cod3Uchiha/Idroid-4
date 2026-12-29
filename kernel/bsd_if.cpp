@@ -13,8 +13,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <vector>
 
 #include "darwin.h"
@@ -317,6 +319,150 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
 }
 
 // NET_RT_DUMP (op == 1), NET_RT_DUMP2 (op == 7), and NET_RT_FLAGS[_PRIV] (op == 2, 10):
+}  // namespace
+
+bool net_route_fd(int fd);  // bsd_net.cpp: is this fd still a guest PF_ROUTE socket?
+
+// A guest's PF_ROUTE socket, and one duplicate of it that this file holds.
+//
+// A guest asks the routing table for its current state, but configd, SCNetworkReachability and
+// nw_path_monitor expect the kernel to tell them when that state changes: without a message they
+// keep whatever they concluded when they subscribed, and an app that came up before the default
+// route did stays "offline" until it is relaunched (#210).
+//
+// The duplicate is the subscription. It keeps the socket object alive, so a number the guest
+// closes and the kernel hands out again cannot stand in for it, and a send needs no check of what
+// the number refers to now. One socket: a routing socket is opened by one daemon at a time, and a
+// registry of them is what this does not keep. A guest that opens a second one replaces the first,
+// and a guest that closes the descriptor it opened the socket with ends the subscription even if
+// it kept a duplicate of it -- following that duplicate would mean searching the descriptor table
+// for another reference to the same socket, which is the machinery this does not have.
+std::atomic<int> g_route_guest_fd{-1};  // the guest's number, to notice it going away
+std::atomic<int> g_route_dup{-1};       // our duplicate of it: the subscription itself
+std::atomic<uint64_t> g_route_notified{0};
+std::atomic<bool> g_route_notified_set{false};
+
+// The interface's flags as a notification reports them: a route the grace period still holds up
+// means the link carries traffic, whatever the interface's own address says this instant.
+int32_t route_flags(const NetworkRoute& route, const NetIfInfo& info) {
+  int32_t flags = en0_flags(info);
+  if (route.addr) flags |= 0x1 | 0x40;  // IFF_UP, IFF_RUNNING
+  return flags;
+}
+
+// The state a notification describes: the route and the interface's flags, hashed over every
+// field rather than combined, where two different routes could cancel out.
+uint64_t route_state(const NetworkRoute& route, const NetIfInfo& info, int32_t flags) {
+  uint64_t state = 1469598103934665603ull;
+  for (uint64_t field : {static_cast<uint64_t>(route.addr), static_cast<uint64_t>(route.mask),
+                         static_cast<uint64_t>(route.gateway), static_cast<uint64_t>(route.flags),
+                         static_cast<uint64_t>(flags)}) {
+    state = (state ^ field) * 1099511628211ull;
+  }
+  return state;
+}
+
+__attribute__((weak)) void net_route_socket_registered();  // bsd_net.cpp
+
+bool route_sockets_open() { return g_route_dup.load() >= 0; }
+
+void route_socket_opened(int fd) {
+  // The guest may be the only subscriber: nothing else would start the monitor.
+  if (net_route_socket_registered) net_route_socket_registered();
+  const int mine = dup(fd);
+  if (mine < 0) return;
+  fcntl(mine, F_SETFD, FD_CLOEXEC);
+  g_route_guest_fd = fd;
+  const int previous = g_route_dup.exchange(mine);
+  if (previous >= 0 && previous != mine) close(previous);
+  // The first subscriber takes the state it finds as the one it already knows: a notification
+  // reports a change, not the state the guest just read.
+  if (!g_route_notified_set.load()) {
+    const NetworkRoute seeded = network_route();
+    const NetIfInfo seeded_info = net_if_info();
+    g_route_notified = route_state(seeded, seeded_info, route_flags(seeded, seeded_info));
+    g_route_notified_set = true;
+  }
+}
+
+// The guest closed or replaced the descriptor it opened the socket with: the subscription ends
+// with it, and the next subscriber takes the state it finds as the one it already knows.
+void net_route_fd_closed(int fd) {
+  if (g_route_guest_fd.load() != fd) return;
+  g_route_guest_fd = -1;
+  const int mine = g_route_dup.exchange(-1);
+  if (mine >= 0) close(mine);
+  g_route_notified_set = false;
+}
+
+// A forked child inherits the duplicate, and its own copy would deliver a second message to the
+// socket the parent already notifies. It drops it here, and subscribes again if it opens one.
+void net_route_after_fork() {
+  g_route_guest_fd = -1;
+  const int mine = g_route_dup.exchange(-1);
+  if (mine >= 0) close(mine);
+  g_route_notified_set = false;
+}
+
+// One RTM_IFINFO for en0 in its current state: the same message NET_RT_IFLIST carries, so a guest
+// reading either path sees one interface description.
+size_t ifinfo_message(uint8_t* out, size_t cap, const NetIfInfo& info, int32_t flags) {
+  constexpr size_t hdr_len = 112;  // Darwin arm64 if_msghdr
+  constexpr size_t sdl_len = 24;   // sockaddr_dl
+  if (cap < hdr_len + sdl_len) return 0;
+  const uint16_t index = 4;
+  memset(out, 0, hdr_len + sdl_len);
+  uint16_t msglen16 = static_cast<uint16_t>(hdr_len + sdl_len);
+  memcpy(out + 0, &msglen16, 2);
+  out[2] = 5;     // RTM_VERSION
+  out[3] = 0x0e;  // RTM_IFINFO
+  int32_t addrs = 0x10;  // RTA_IFP
+  memcpy(out + 4, &addrs, 4);
+  memcpy(out + 8, &flags, 4);
+  memcpy(out + 12, &index, 2);
+  uint8_t* id = out + 16;  // if_data64 begins here in if_msghdr
+  id[0] = 0x06;            // ifi_type: IFT_ETHER
+  uint32_t mtu = 1500;
+  memcpy(id + 8, &mtu, 4);
+  interface_stats(id, false, false);
+  // The link-layer record that follows: a sockaddr_dl naming en0, with the address in its data
+  // and its lengths filled in, as XNU writes it.
+  uint8_t* sdl = out + hdr_len;
+  sdl[0] = static_cast<uint8_t>(sdl_len);  // sdl_len
+  sdl[1] = 18;                             // AF_LINK
+  memcpy(sdl + 2, &index, 2);              // sdl_index
+  sdl[4] = 0x06;                           // IFT_ETHER
+  sdl[5] = 3;                              // sdl_nlen: the interface's name
+  const uint8_t* mac = device_id::mac_wifi();
+  sdl[6] = mac ? 6 : 0;                    // sdl_alen
+  sdl[7] = 0;                              // sdl_slen
+  memcpy(sdl + 8, "en0", 3);
+  if (mac) memcpy(sdl + 8 + 3, mac, 6);
+  id[3] = sdl[6];  // ifi_addrlen
+  id[4] = sdl[6] ? 14 : 0;
+  return hdr_len + sdl_len;
+}
+
+// Called when the default route or the interface state changes. The subscriber gets one message;
+// a state that did not change sends none.
+void net_route_changed(const NetworkRoute& route) {
+  const int fd = g_route_dup.load();
+  if (fd < 0) return;  // nobody to tell, and no probe to run
+  // One sample of the interface, so the key and the message describe the same state.
+  const NetIfInfo info = net_if_info();
+  const int32_t flags = route_flags(route, info);
+  const uint64_t state = route_state(route, info, flags);
+  if (g_route_notified_set.load() && g_route_notified.load() == state) return;
+  g_route_notified = state;
+  g_route_notified_set = true;
+  uint8_t message[112 + 24];
+  const size_t len = ifinfo_message(message, sizeof message, info, flags);
+  if (!len) return;
+  send(fd, message, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+
+namespace {
+
 // Darwin arm64 routing table dump (XNU bsd/net/route.h rt_msghdr / rt_msghdr2, 92 bytes).
 // Emits a default IPv4 route via en0 (index 4) when online so SCNetworkReachability and
 // configd see a default path.

@@ -42,6 +42,7 @@ EXPECTED_HOST_ORDER = [
     "bluetoothaudiotest",
     "audiolinktest",
     "torchtest",
+    "netnotifytest",
     "wifitest",
     "fileporttest",
     "sensorstest",

@@ -33,6 +33,7 @@ PREBUILT_TESTS="
   keventdeletetest
   keventservicetest
   keygrabtest
+  netnotifytest
   locktest
   logtest
   memwarmtest
@@ -85,6 +86,7 @@ HOST_TESTS="
   bluetoothaudiotest
   audiolinktest
   torchtest
+  netnotifytest
   wifitest
   fileporttest
   sensorstest
@@ -304,6 +306,7 @@ if [ -x "$CXX" ]; then
   link_test fileporttest   -Wl,-z,separate-code tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test audiolinktest  tests/host/audiolinktest.cpp "$OBJ/hostlink.o"
   link_test torchtest      -Wl,-z,separate-code tests/host/torchtest.cpp "$OBJ/torch.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test netnotifytest  tests/host/netnotifytest.cpp kernel/bsd_if.cpp "$OBJ/device_id.o" "$OBJ/darwin.o"
   link_test wifitest       -Wl,-z,separate-code tests/host/wifitest.cpp "$OBJ/wifi.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test sensorstest    tests/host/sensorstest.cpp "$OBJ/sensors.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test batterytest    tests/host/batterytest.cpp kernel/battery.cpp "$OBJ/shm.o" "$OBJ/counter.o"
@@ -699,6 +702,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/audiolinktest ]; then
     "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
       -ffunction-sections -fdata-sections -Wl,--gc-sections \
       tests/host/audiolinktest.cpp kernel/hostlink.cpp -o build/host/audiolinktest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/netnotifytest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/netnotifytest.cpp kernel/bsd_if.cpp kernel/device_id.cpp kernel/darwin.cpp -o build/host/netnotifytest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/wifitest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \

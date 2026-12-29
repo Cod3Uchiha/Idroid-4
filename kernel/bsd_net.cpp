@@ -63,6 +63,11 @@
 namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
+// Defined by bsd_if.cpp. Weak, so a test that links the socket layer without the
+// interface layer still links: there is nothing to notify then.
+__attribute__((weak)) void route_socket_opened(int fd);
+__attribute__((weak)) void net_route_changed(const NetworkRoute& route);
+__attribute__((weak)) bool route_sockets_open();
 bool net_route_fd(int fd);
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
@@ -1124,6 +1129,7 @@ Sys open_route_socket(int type) {
   set_local_dgram(fd, true);
   meta_install_fresh(fd, false);
   g_has_routes = true;
+  if (route_socket_opened) route_socket_opened(fd);
   return Sys::ok(fd);
 }
 
@@ -4970,9 +4976,12 @@ void start_route_watch() {
   // A retry watch can exist before a usable route snapshot. Keep the existing
   // on-read fallback for its lifetime, including later snapshot withdrawals.
   g_poll_route_reads = access((home + "/network-v4").c_str(), F_OK) != 0;
+  const bool guest_subscribers = route_sockets_open && route_sockets_open();
   if (!g_poll_route_reads || access((home + "/network-dns").c_str(), F_OK) == 0) {
-    // The timer and its lazy epoll descriptor take priority over a retry watch.
-    if (g_poll_route_reads) kevent::watch_network(-1);
+    // The timer and its lazy epoll descriptor take priority over a retry watch. A guest
+    // that holds a route socket gets the periodic check too: its changes need not come
+    // through the file the watch is on.
+    if (g_poll_route_reads || guest_subscribers) kevent::watch_network(-1);
     fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
     // Leave one descriptor for the live UDP source probe.
     if (fd >= 0 && g_poll_route_reads) {
@@ -4998,6 +5007,9 @@ void start_route_watch() {
 }
 
 bool have_clients() {
+  // A guest holding a PF_ROUTE socket waits for our notifications, so it keeps
+  // the route monitor alive as much as an NECP client does.
+  if (route_sockets_open && route_sockets_open()) return true;
   return std::any_of(g_necp.begin(), g_necp.end(), [](const auto& d) { return d.state->nclients != 0; });
 }
 
@@ -5052,6 +5064,9 @@ void refresh_route() {
     changed |= different || (generation && generation != state.generation);
     generation = std::max(generation, state.generation + different);
   }
+  // A guest holding a PF_ROUTE socket learns about the change the way it would on a
+  // device: one RTM_IFINFO, whether or not an NECP client happens to be open.
+  if (net_route_changed) net_route_changed(route);
   if (!changed) return;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
@@ -5671,6 +5686,14 @@ int carplay_socket_alias(int closing, dev_t dev, ino_t ino) {
   return -1;
 }
 
+// A guest's PF_ROUTE socket is a subscriber in its own right, so opening one starts the
+// monitor that NECP clients otherwise start. Defined outside the anonymous namespace: an
+// internal symbol is dropped and the guest's weak reference stays null.
+void net_route_socket_registered() {
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  start_route_watch();
+}
+
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
   sockaddr_un local{}, peer{};
@@ -5703,7 +5726,8 @@ bool necp_has_route_watch() { return g_has_necp.load(std::memory_order_acquire);
 // A network-v4 file can outlive its publisher, e.g. a standalone guest
 // running against the app root. Check even when inotify is available.
 void necp_route_tick() {
-  if (!g_has_necp) return;
+  // A guest holding a PF_ROUTE socket is a subscriber even when no NECP client is open.
+  if (!g_has_necp && !(route_sockets_open && route_sockets_open())) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (have_clients()) refresh_route();
   else stop_unused_route_watch();
@@ -5884,7 +5908,7 @@ void necp_reset(NecpReset how) {
       g_has_nstat.store(false, std::memory_order_release);
     }
   }
-  if (!g_has_necp) return;
+  if (!g_has_necp && !(route_sockets_open && route_sockets_open())) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (g_route_source >= 0) close(g_route_source);
   g_route_source = -1;
