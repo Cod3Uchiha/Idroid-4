@@ -32,6 +32,7 @@ enum class End {
   Normal,
   AckInterrupted,
   AckSplitInterrupted,
+  AckPartialTimeout,
   AckTimeoutInterrupted,
   BeforeClaim,
   BetweenPlanes,
@@ -80,7 +81,7 @@ static void transfer(End end) {
   std::atomic<pthread_t> guest_tid{};
   std::atomic<bool> tid_ready{false};
   std::atomic<int64_t> elapsed_ms{0};
-  if (end == End::Timeout || end == End::AckTimeoutInterrupted) {
+  if (end == End::Timeout || end == End::AckPartialTimeout || end == End::AckTimeoutInterrupted) {
     timeval timeout{0, 100000};
     assert(!setsockopt(link[0], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout));
   }
@@ -143,18 +144,22 @@ static void transfer(End end) {
     assert(read(fds[0], &token, 1) == 1 && token == 1);
     assert(pwrite(fds[1], "old", 3, 4) == 3);
     if (end == End::BetweenPlanes || end == End::Fork) shutdown(link[0], SHUT_RDWR);
-    if (!want_complete && end != End::AckTimeoutInterrupted) {
+    if (!want_complete && end != End::AckTimeoutInterrupted && end != End::AckPartialTimeout) {
       usleep(end == End::Timeout ? 200000 : 30000);
       assert(!reused);
     }
     assert(pwrite(fds[1], "old", 3, 12) == 3);
   }
   if (end == End::AckInterrupted) {
-    // Allow guest to enter recv(), then confirm EINTR delivery before writing ack.
-    usleep(5000);
-    assert(!reused);
-    assert(!pthread_kill(guest_tid.load(std::memory_order_acquire), SIGUSR1));
-    assert(wait_for_signals(1) && !reused);
+    // Wait until write_surface has sent the frame and is waiting for the ack, then deliver
+    // multiple SIGUSR1 interrupts spaced over 20ms so at least one interrupts blocking recv().
+    assert(wait_for_socket_drained(link[1]));
+    for (int i = 0; i < 4; ++i) {
+      usleep(5000);
+      assert(!reused);
+      assert(!pthread_kill(guest_tid.load(std::memory_order_acquire), SIGUSR1));
+    }
+    assert(wait_for_signals(4) && !reused);
   } else if (end == End::AckSplitInterrupted) {
     uint32_t ack = __builtin_bswap32(1u);
     const uint8_t* p = reinterpret_cast<const uint8_t*>(&ack);
@@ -164,6 +169,19 @@ static void transfer(End end) {
     assert(!pthread_kill(guest_tid.load(std::memory_order_acquire), SIGUSR1));
     assert(wait_for_signals(1) && !reused);
     assert(write(link[1], p + 2, 2) == 2);
+  } else if (end == End::AckPartialTimeout) {
+    // Close fence ends before dripping partial ack bytes so write_surface exits promptly on
+    // timeout. With a 100ms SO_RCVTIMEO, sending 1 byte every 60ms finishes in 180ms if each
+    // partial read resets SO_RCVTIMEO, but must time out around 100ms with deadline tracking.
+    close(fds[0]);
+    close(fds[1]);
+    fds[0] = fds[1] = -1;
+    uint32_t ack = __builtin_bswap32(1u);
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&ack);
+    for (int i = 0; i < 4 && !reused; ++i) {
+      if (write(link[1], p + i, 1) != 1) break;
+      usleep(60000);
+    }
   } else if (end == End::AckTimeoutInterrupted) {
     // Close fence ends before the interrupt storm so write_surface exits as soon
     // as recv() times out instead of blocking in poll() until this loop finishes.
@@ -193,9 +211,9 @@ static void transfer(End end) {
     assert(write(link[1], &ack, sizeof ack) == sizeof ack);
   }
   if (guest.joinable()) guest.join();
-  if (end == End::AckTimeoutInterrupted) {
-    // Ensure the 100ms deadline fired promptly despite repeated EINTR interrupts
-    // (without deadline tracking, 12x35ms interrupts push exit past 400ms)
+  if (end == End::AckTimeoutInterrupted || end == End::AckPartialTimeout) {
+    // Ensure the 100ms deadline fired promptly (without deadline tracking, repeated EINTR
+    // pushes exit past 400ms and dripped 1-byte acks every 60ms complete at ~180ms as Complete)
     // and that the original SO_RCVTIMEO was restored on link[0].
     assert(elapsed_ms.load(std::memory_order_acquire) < 250);
     timeval after{};
@@ -219,8 +237,8 @@ int main() {
     assert(!setrlimit(RLIMIT_NOFILE, &files));
   }
   for (End end : {End::Normal, End::AckInterrupted, End::AckSplitInterrupted,
-                  End::AckTimeoutInterrupted, End::BeforeClaim, End::BetweenPlanes,
-                  End::Timeout, End::Fork})
+                  End::AckPartialTimeout, End::AckTimeoutInterrupted, End::BeforeClaim,
+                  End::BetweenPlanes, End::Timeout, End::Fork})
     transfer(end);
   puts("ok video surface cancellation");
 }

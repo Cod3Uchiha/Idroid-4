@@ -95,31 +95,35 @@ inline Transfer write_surface(int socket, int ram, uint32_t start, uint32_t uv) 
                     static_cast<int64_t>(orig_tv.tv_sec) * 1'000'000'000LL +
                     static_cast<int64_t>(orig_tv.tv_usec) * 1'000LL;
     }
+    auto update_timeout = [&]() -> bool {
+      if (!has_deadline) return true;
+      int64_t rem_ns = deadline_ns - monotonic_ns();
+      if (rem_ns <= 0) {
+        errno = EAGAIN;
+        return false;
+      }
+      timeval rem_tv{
+          static_cast<time_t>(rem_ns / 1'000'000'000LL),
+          static_cast<suseconds_t>((rem_ns % 1'000'000'000LL + 999LL) / 1'000LL),
+      };
+      if (rem_tv.tv_usec >= 1'000'000) {
+        rem_tv.tv_sec += 1;
+        rem_tv.tv_usec -= 1'000'000;
+      }
+      setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &rem_tv, sizeof rem_tv);
+      tv_modified = true;
+      return true;
+    };
     uint8_t* ack_bytes = reinterpret_cast<uint8_t*>(&ack);
     while (got < sizeof ack) {
       ssize_t r = recv(socket, ack_bytes + got, sizeof ack - got, 0);
       if (r < 0 && errno == EINTR) {
-        if (has_deadline) {
-          int64_t rem_ns = deadline_ns - monotonic_ns();
-          if (rem_ns <= 0) {
-            errno = EAGAIN;
-            break;
-          }
-          timeval rem_tv{
-              static_cast<time_t>(rem_ns / 1'000'000'000LL),
-              static_cast<suseconds_t>((rem_ns % 1'000'000'000LL + 999LL) / 1'000LL),
-          };
-          if (rem_tv.tv_usec >= 1'000'000) {
-            rem_tv.tv_sec += 1;
-            rem_tv.tv_usec -= 1'000'000;
-          }
-          setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &rem_tv, sizeof rem_tv);
-          tv_modified = true;
-        }
+        if (!update_timeout()) break;
         continue;
       }
       if (r <= 0) break;
       got += static_cast<size_t>(r);
+      if (got < sizeof ack && !update_timeout()) break;
     }
     if (tv_modified) setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &orig_tv, sizeof orig_tv);
   }
