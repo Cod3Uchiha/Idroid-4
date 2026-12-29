@@ -212,7 +212,17 @@ STUBS = {
     "android.os.Looper": "public static Looper getMainLooper() { return new Looper(); }",
     "android.os.Handler": """
         public Handler(Looper looper) {}
-        public boolean post(Runnable r) { r.run(); return true; }
+        public static boolean deferNextPost;
+        private static Runnable posted;
+        public boolean post(Runnable r) {
+            if (deferNextPost) { deferNextPost = false; posted = r; }
+            else r.run();
+            return true;
+        }
+        public static void tickPosted() {
+            Runnable next = posted; posted = null;
+            if (next != null) next.run();
+        }
         private static Runnable pending;
         private static Runnable afPending;
         public boolean postDelayed(Runnable r, long delay) {
@@ -750,7 +760,7 @@ public class CameraLinkLifecycleTest {
         String opened;
         CameraCaptureSession session;
         CameraCaptureSession.CaptureCallback preview;
-        Runnable configure, beforePhysicalOpen;
+        Runnable configure, beforePhysicalOpen, cameraError;
         final java.util.List<String> shots = new java.util.ArrayList<>();
         public String[] getCameraIdList() { return bound ? new String[]{"1"} : new String[]{"1", "2", "5"}; }
         public CameraCharacteristics getCameraCharacteristics(String id) {
@@ -798,7 +808,7 @@ public class CameraLinkLifecycleTest {
                 throw new CameraAccessException();
             }
             opened = id;
-            cb.onOpened(new CameraDevice() {
+            CameraDevice device = new CameraDevice() {
                 public String getId() { return id; }
                 public CaptureRequest.Builder createCaptureRequest(int template) {
                     return new CaptureRequest.Builder(template);
@@ -837,7 +847,9 @@ public class CameraLinkLifecycleTest {
                     createCaptureSession(java.util.Collections.emptyList(), callback, h);
                     boundOutput = true;
                 }
-            });
+            };
+            cameraError = () -> cb.onError(device, CameraDevice.StateCallback.ERROR_CAMERA_DEVICE);
+            cb.onOpened(device);
         }
         void result(float ratio, float distance) {
             preview.onCaptureCompleted(session, null, new TotalCaptureResult() {
@@ -1113,6 +1125,36 @@ public class CameraLinkLifecycleTest {
                         }
                         check(interrupted.shots.equals(java.util.Collections.singletonList("1/0")),
                                 "recovered main shutter waits for focus completion or its timeout");
+                    });
+        }
+        for (boolean timeout : new boolean[]{false, true}) {
+            Cameras pausedFallback = new Cameras();
+            zoomStream(pausedFallback, (Runnable)Handler::tick, (Runnable)pausedFallback::validateTele,
+                    (Runnable)() -> {
+                        pausedFallback.afState = CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN;
+                        pausedFallback.result(1, 1);
+                    }, CameraFlash.CMD_STILL_FLASH_OFF, (Runnable)() -> {
+                        check(pausedFallback.shots.isEmpty(), "telephoto shutter waits for autofocus");
+                        // Camera2 posts the fallback open after releasing the validated telephoto.
+                        // Let the activity pause before that queued open can mark validation pending.
+                        Handler.deferNextPost = true;
+                        pausedFallback.cameraError.run();
+                        pausedFallback.link.pause();
+                        Handler.tickPosted();
+                        pausedFallback.link.resume();
+                        check("1".equals(pausedFallback.opened), "paused fallback reopens the baseline");
+                        check(pausedFallback.shots.isEmpty(), "paused fallback must still await baseline validation");
+                        ImageReader.preview.emit();
+                        check(pausedFallback.shots.isEmpty(), "fallback image needs a capture result");
+                        pausedFallback.validate();
+                        check(pausedFallback.shots.isEmpty(), "validated fallback must still await autofocus");
+                        if (timeout) Handler.tickAf();
+                        else {
+                            pausedFallback.afState = CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED;
+                            pausedFallback.result(1, 1);
+                        }
+                        check(pausedFallback.shots.equals(java.util.Collections.singletonList("1/0")),
+                                "paused fallback shutter waits for focus completion or its timeout");
                     });
         }
         Cameras rotated = new Cameras();

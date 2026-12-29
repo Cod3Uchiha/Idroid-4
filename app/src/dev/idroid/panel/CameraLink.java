@@ -1188,6 +1188,7 @@ final class CameraLink implements Closeable {
         }
         Log.i("iDroidCamera", "optical request " + c.requestedOptical + " -> " +
                 (next != null ? next.id + " native " + next.factor : "baseline"));
+        c.pendingLensValidation = true;
         c.selected = next;
         open(c, true);
     }
@@ -1204,6 +1205,7 @@ final class CameraLink implements Closeable {
         if (client.highFpsLenses != null) client.highFpsLenses.remove(lens);
         // Preserve the requested factor. The restored session will try the
         // next compatible lens even if the guest never moves the slider.
+        client.pendingLensValidation = true;
         client.selected = null;
         releaseCamera(true);
         handler.post(() -> open(client, true));
