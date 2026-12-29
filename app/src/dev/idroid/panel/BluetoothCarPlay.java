@@ -117,8 +117,14 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                 if (!main.post(() -> offer(incoming))) release(incoming);
             }
         } catch (IOException | RuntimeException unavailable) {
-            Log.w(TAG, "the Wireless iAP listener ended", unavailable);
-            if (active()) main.post(this::close);
+            // Closing the listener lands here too, so the exception is only a warning while the
+            // inquiry is still supposed to be listening.
+            if (active()) {
+                Log.w(TAG, "the Wireless iAP listener ended", unavailable);
+                main.post(this::close);
+            } else {
+                Log.i(TAG, "the Wireless iAP listener ended after the inquiry closed");
+            }
         }
     }
 
@@ -134,17 +140,25 @@ final class BluetoothCarPlay extends BroadcastReceiver {
             if (active() && acceptAllowed.getAsBoolean() && BluetoothLink.permitted(activity) && bonded(socket)) {
                 Session live = activeSession;
                 BluetoothDevice peer = socket.getRemoteDevice();
+                boolean retiredSpent = false;
                 if (live != null && peer != null && peer.equals(live.peer)) {
                     if (live.isHandoffSpent()) {
                         // The previous session's one-shot Wi-Fi handoff is already spent and
                         // no Wi-Fi request or route remains active; retire it so this fresh
                         // inquiry goes through normal guest selection with a fresh target.
                         live.close();
+                        retiredSpent = true;
                     } else if (live.tryReattach(socket, sizes.getOrDefault(peer, 0))) {
                         return;
                     }
                 }
-                Log.i(TAG, "released an inbound connection: the head unit asked to reattach and was refused");
+                if (retiredSpent) {
+                    // The spent session was retired just above, so this connection is the first of a
+                    // new inquiry and goes on to guest selection. Nothing was refused.
+                    Log.i(TAG, "retired the spent handoff session and offered the new connection for selection");
+                } else {
+                    Log.i(TAG, "released an inbound connection: the head unit asked to reattach and was refused");
+                }
                 release(incoming.replace(socket));
                 return;
             }
@@ -153,15 +167,23 @@ final class BluetoothCarPlay extends BroadcastReceiver {
         release(socket);
     }
 
-    // Diagnostics only: names the condition that let an inbound connection go. It decides nothing
-    // and never changes what happens to the socket, so a failure to read a condition is logged
-    // rather than raised.
+    // Diagnostics only: names the first admission condition that let an inbound connection go, in
+    // the order offer() reads them. It decides nothing and never changes what happens to the
+    // socket, so a failure to read a condition is logged rather than raised. The conditions are
+    // read again here, after the decision, so a line says what they read now, not then.
     private void whyReleased(BluetoothSocket socket) {
         try {
-            Log.i(TAG, "released an inbound connection: active=" + active()
-                    + " focus=" + acceptAllowed.getAsBoolean()
-                    + " permitted=" + BluetoothLink.permitted(activity)
-                    + " bonded=" + bonded(socket));
+            if (!active()) {
+                Log.i(TAG, "released an inbound connection: the inquiry is no longer active");
+            } else if (!acceptAllowed.getAsBoolean()) {
+                Log.i(TAG, "released an inbound connection: the app does not have the foreground focus");
+            } else if (!BluetoothLink.permitted(activity)) {
+                Log.i(TAG, "released an inbound connection: Bluetooth is not permitted");
+            } else if (!bonded(socket)) {
+                Log.i(TAG, "released an inbound connection: the peer is not a bonded Classic device");
+            } else {
+                Log.i(TAG, "released an inbound connection: every admission condition held, so the decision threw");
+            }
         } catch (RuntimeException unreadable) {
             Log.i(TAG, "released an inbound connection: the reason could not be read", unreadable);
         }
