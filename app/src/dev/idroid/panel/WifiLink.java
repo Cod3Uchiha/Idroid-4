@@ -160,17 +160,6 @@ final class WifiLink {
         if (cur != null) cur.publish();
     }
 
-    private static NetEntry activeWifi(ConnectivityManager cm, Network network) {
-        if (network == null) return null;
-        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return null;
-        NetEntry entry = new NetEntry();
-        entry.caps = caps;
-        entry.props = cm.getLinkProperties(network);
-        return entry;
-    }
-
     private void begin() {
         boolean cancelled;
         ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
@@ -427,6 +416,17 @@ final class WifiLink {
             if (wifiNetworks.remove(network) == null) return;
         }
         publish();
+    }
+
+    private static NetEntry activeWifi(ConnectivityManager cm, Network network) {
+        if (network == null) return null;
+        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return null;
+        NetEntry entry = new NetEntry();
+        entry.caps = caps;
+        entry.props = cm.getLinkProperties(network);
+        return entry;
     }
 
     private NetEntry selectActiveWifiLocked(Network active) {
