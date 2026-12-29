@@ -2,14 +2,33 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds the GPU path's parts into build/gpu (the sources: scripts/gpu-sources.sh).
-#   scripts/build-gpu.sh bundle
+#   scripts/build-gpu.sh host | bundle
 #
+#   host    gpu-host (gpu/host) with reims-vgpu's library and its shader compile helper, for this
+#           machine: build/gpu/host. Needs rustup, and the packages of reims-vgpu's
+#           scripts/install-ctl.sh for SDL: libx11-dev libxext-dev libxrandr-dev libxcursor-dev
+#           libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev
+#           libdecor-0-dev libegl-dev libgbm-dev libdrm-dev libdbus-1-dev.
 #   bundle  reims-vgpu's guest Metal bundle for iOS (arm64e), out of its tree:
 #           build/gpu/bundle/reims-graphics.bundle. Needs a Mac with the iOS SDK (without one,
 #           .github/workflows/gpu-bundle.yml); the private IOGPU framework, which the SDK lacks,
 #           is linked against gpu/bundle/compat's stub.
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
+
+build_host() {
+    local H=$GPU_OUT/host C=$RVG/crates R=$RVG/target/release
+    gpu_check_m2v
+    (cd "$RVG" && cargo build --release -p reims-vgpu-c --no-default-features &&
+        cargo build --release -p reims-vgpu-c -p reims-vgpu-vulkan --no-default-features --bin reims-vgpu-compile)
+    mkdir -p "$H"
+    strip --strip-debug -o "$H/libreims_vgpu_c.so" "$R/libreims_vgpu_c.so"
+    cp "$R/reims-vgpu-compile" "$H/"
+    g++ -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter -I "$REPO/gpu/host" -I "$REPO/kernel" \
+        -I "$C/reims-vgpu-c/include" -I "$C/reims-vgpu-graphics/include" -I "$RVG/guest/kext/src" \
+        "$REPO/gpu/host/gpu-host.cpp" -o "$H/gpu-host" -L "$R" -l:libreims_vgpu_c.so -Wl,-rpath,'$ORIGIN'
+    echo "built $H"
+}
 
 build_bundle() {
     local SRC=$RVG/guest/bundle OUT=$GPU_OUT/bundle COMPAT=$REPO/gpu/bundle/compat
@@ -82,10 +101,11 @@ build_bundle() {
     echo "built $B (wire $WIRE)"
 }
 
-[ $# -gt 0 ] || { sed -n '4,11p' "$0"; exit 2; }
+[ $# -gt 0 ] || { sed -n '4,17p' "$0"; exit 2; }
 for part in "$@"; do
     case $part in
+        host) build_host ;;
         bundle) build_bundle ;;
-        *) echo "build-gpu.sh: no part '$part' (bundle)" >&2; exit 2 ;;
+        *) echo "build-gpu.sh: no part '$part' (host, bundle)" >&2; exit 2 ;;
     esac
 done

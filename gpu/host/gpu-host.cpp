@@ -106,6 +106,7 @@
 #include "control_wait.hpp"
 #include "display_events.hpp"
 #include "display_out.hpp"
+#include "display_link.h"
 #include "frame_hint.hpp"
 #include "frame_trace.hpp"
 #include "gpu_perf.hpp"
@@ -503,17 +504,6 @@ class Host {
       cb.pool_remove = &Host::on_pool_remove;
       config.pool_physical_address = std::max(kPoolPhysBaseMin, after_ram);
       config.pool_physical_length = kPoolPhysLen;
-    }
-    // The display's window, the image reader's: the library draws what is presented into it.
-    RvgWindowConfig window = {};
-    window.struct_size = sizeof window;
-    if (display) {
-      window.mode_width = static_cast<uint16_t>(display->width());
-      window.mode_height = static_cast<uint16_t>(display->height());
-      rvg_android_set_native_window(display->window());
-      const RvgAndroidAhbSink ahb_sink = display->ahb_sink();
-      rvg_android_set_ahb_sink(&ahb_sink);
-      config.window = &window;
     }
     if (ram_size_) config.memory_map = &ram_map;
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
