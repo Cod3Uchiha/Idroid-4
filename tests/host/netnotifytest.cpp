@@ -19,6 +19,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "../../kernel/fileport.h"
 #include "../../kernel/network_route.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/trap.h"
@@ -114,10 +115,11 @@ int main() {
     return 2;
   }
 
-  // The kernel's duplicate is not the guest's descriptor: exactly one number in the table is
-  // private, and it is not the one the guest opened.
+  // The kernel's duplicate is not the guest's descriptor: exactly one number is private, it is at
+  // fileport::kPrivate or above, out of the range a guest can name, and it is not the one the guest
+  // opened.
   int private_fds = 0, private_fd = -1;
-  for (int i = 0; i < 1024; ++i) {
+  for (int i = idroid::fileport::kPrivate; i < idroid::fileport::kPrivate + 1024; ++i) {
     if (i != fd && net_route_is_private_fd(i)) {
       ++private_fds;
       private_fd = i;
