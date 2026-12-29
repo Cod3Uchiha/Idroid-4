@@ -644,6 +644,66 @@ void test_display_pace() {
     recover_pace.stop();
   }
 
+  // Verify lengthening the period while waiting on in_flight_ == 0 defers until the new period is due.
+  {
+    constexpr int64_t kShortCapNs = 40'000'000LL;  // 25 Hz
+    constexpr int64_t kSlowerCapNs = 200'000'000LL;  // 5 Hz
+    DisplayPace lengthen_pace;
+    lengthen_pace.set_release_callback(&Sink::on_release, &sink);
+    lengthen_pace.set_active(true);
+    lengthen_pace.set_period(kShortCapNs);
+    sink.clear();
+    sink.block_first = true;
+
+    check(!lengthen_pace.defer_release(k120Hz, 96, 1), "lengthen-wait anchor release");
+    check(lengthen_pace.defer_release(k120Hz, 96, 2), "lengthen-wait queued release");
+    bool entered = false;
+    {
+      std::unique_lock<std::mutex> hold(sink.lock);
+      entered = sink.cv.wait_for(hold, std::chrono::milliseconds(150),
+                                 [&] { return sink.entered_blocked; });
+    }
+    check(entered, "lengthen-wait worker entered in-flight callback");
+
+    // Advance past kShortCapNs so (96, 3) passes the initial due check and blocks on in_flight_ == 0.
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    std::atomic<bool> waiter_done{false};
+    bool waiter_deferred = false;
+    std::thread waiter([&] {
+      waiter_deferred = lengthen_pace.defer_release(k120Hz, 96, 3);
+      waiter_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    check(!waiter_done.load(std::memory_order_acquire),
+          "lengthen-wait defer_release blocks while prior release is in flight");
+
+    // Lengthen period while waiter sleeps; ~75ms elapsed is past kShortCapNs but well before kSlowerCapNs.
+    lengthen_pace.set_period(kSlowerCapNs);
+    const auto wake_time = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> hold(sink.lock);
+      sink.allow_unblock = true;
+    }
+    sink.cv.notify_all();
+    waiter.join();
+    check(waiter_deferred, "waiter defers when lengthened period is not yet due");
+
+    // Wait for worker to deliver (96, 3) and confirm it respected the lengthened period.
+    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+    while (sink.snapshot().size() < 2 && std::chrono::steady_clock::now() < wait_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto ev = sink.snapshot();
+    check(ev.size() == 2 && ev[0].name == 96 && ev[0].value == 2 &&
+              ev[1].name == 96 && ev[1].value == 3,
+          "lengthened waiter emits both releases in FIFO order");
+    if (ev.size() == 2) {
+      check(ev[1].at - wake_time >= std::chrono::milliseconds(70),
+            "lengthened waiter delays release until new period elapses");
+    }
+    lengthen_pace.stop();
+  }
+
   // Verify stop() while a waiter sleeps on in_flight_ == 0 never strands a queued release.
   for (int iter = 0; iter < 20; ++iter) {
     const int before = failures;
@@ -674,7 +734,16 @@ void test_display_pace() {
     stop_pace.set_period(kLongCapNs);
     check(stop_pace.defer_release(k120Hz, 100, 4), "stop-wait pending item queued");
     std::thread stopper([&] { stop_pace.stop(); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool stopped = false;
+    while (std::chrono::steady_clock::now() < stop_deadline) {
+      if (stop_pace.is_stopped()) {
+        stopped = true;
+        break;
+      }
+      std::this_thread::yield();
+    }
+    check(stopped, "stop() sets stopped state before unblocking in-flight callback");
     {
       std::lock_guard<std::mutex> hold(sink.lock);
       sink.allow_unblock = true;
@@ -683,6 +752,10 @@ void test_display_pace() {
     waiter.join();
     stopper.join();
     check(!waiter_deferred, "defer_release waiter does not queue onto stopped DisplayPace");
+    const auto ev = sink.snapshot();
+    check(ev.size() == 2 && ev[0].name == 100 && ev[0].value == 2 &&
+              ev[1].name == 100 && ev[1].value == 4,
+          "stop() flushes queued release (100, 4) without stranding");
     if (failures > before) break;
   }
 }

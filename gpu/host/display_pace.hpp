@@ -110,12 +110,14 @@ class DisplayPace {
       if (pending_.empty()) {
         const auto live_period = std::chrono::nanoseconds(live_period_ns_);
         const auto after = Clock::now();
-        if (last_release_ == Clock::time_point{} || after - last_release_ >= live_period * 2) {
-          last_release_ = after;
-        } else {
-          last_release_ += live_period;
+        if (last_release_ == Clock::time_point{} || after - last_release_ >= live_period) {
+          if (last_release_ == Clock::time_point{} || after - last_release_ >= live_period * 2) {
+            last_release_ = after;
+          } else {
+            last_release_ += live_period;
+          }
+          return false;
         }
-        return false;
       }
     }
     pending_.push_back({guest_ns, name, value});
@@ -149,6 +151,12 @@ class DisplayPace {
   void end_unname(uint64_t name) {
     std::lock_guard<std::mutex> hold(lock_);
     closing_.erase(name);
+  }
+
+  // Returns true once stop() has begun shutting down the pacer.
+  bool is_stopped() const {
+    std::lock_guard<std::mutex> hold(lock_);
+    return stop_;
   }
 
   // Synchronously flushes any queued releases and stops the background worker.
@@ -254,7 +262,7 @@ class DisplayPace {
     }
   }
 
-  std::mutex lock_;
+  mutable std::mutex lock_;
   std::condition_variable changed_;
   ReleaseFn release_fn_ = nullptr;
   void* release_ctx_ = nullptr;
