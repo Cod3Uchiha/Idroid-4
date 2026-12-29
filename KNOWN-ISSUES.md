@@ -3,17 +3,19 @@
 Read this before reporting. Please don't open a new issue for what is listed here; if you have
 something new about one, add it with your logs to the issue named.
 
-## Wine cannot map its shared page on macOS
+## Wine shared page on macOS
 
-Wine can stop before server startup with status `0xc0000017` when it needs a
-fixed mapping at `0x7ffe0000` ([#5390](https://github.com/tiann/iDroid/issues/5390)).
-iDroid reserves guest addresses starting at 4 GiB. Reducing the executable's
-`__PAGEZERO` does not change that limit. A non-fixed hint may succeed at
-another address, which does not satisfy Wine's fixed request.
+Wine needs a fixed mapping at `0x7ffe0000` for its shared user data
+([#5390](https://github.com/tiann/iDroid/issues/5390)). An ordinary arm64
+executable reserves the first 4 GiB with `__PAGEZERO`, which covers that address.
+The [mapping test](tests/abi/vmfixed.c) gets `KERN_INVALID_ADDRESS` with this
+layout on native Apple silicon macOS too.
 
-The [mapping test](tests/abi/vmfixed.c) also gets `KERN_INVALID_ADDRESS` for
-this request on native Apple silicon macOS with the standard executable layout.
-There is no iDroid setting to enable that address.
+iDroid supports fixed mappings in the gap left by a macOS executable with
+an explicit smaller `__PAGEZERO` and `__TEXT` at or above 4 GiB. This requires
+the host range from 1 GiB to 4 GiB to be free at startup. If it is occupied,
+iDroid keeps the 4 GiB minimum. Check `TASK_VM_INFO.min_address` in the
+loader process. A successful mapping at another address cannot satisfy Wine.
 
 ## Bluetooth stays off in macOS
 

@@ -775,7 +775,7 @@ int acquire_open(void* arg) {
   // Closing inherited file descriptors isn't enough: an inherited mmap
   // also pins its open description. This clone has a private address space
   // and runs on a host stack, outside the guest reservation.
-  if (munmap(reinterpret_cast<void*>(vm::kGuestLo), vm::guest_hi() - vm::kGuestLo)) return errno;
+  if (munmap(reinterpret_cast<void*>(vm::reserved_lo()), vm::guest_hi() - vm::reserved_lo())) return errno;
   int dir = open("/proc/self/fd", O_DIRECTORY | O_RDONLY);
   if (dir < 0) return errno;
   alignas(dirent) char entries[4096];
@@ -1394,7 +1394,7 @@ Sys do_mmap(const uint64_t* a) {
     // below the map minimum. Never pass such an address to the host.
     constexpr int sharing = d::MAP_PRIVATE_ | d::MAP_SHARED_;
     constexpr int ordinary = d::MAP_FIXED_ | d::MAP_ANON_ | d::MAP_NORESERVE_ | d::MAP_UNIX03_ | sharing;
-    if (addr < vm::kGuestLo && anon && (flags & sharing) && !(flags & ~ordinary) &&
+    if (addr < vm::guest_lo() && anon && (flags & sharing) && !(flags & ~ordinary) &&
         off >= 0 && !(off & (vm::kPage - 1)) && len <= UINT64_MAX - addr)
       return Sys::fail(d::ENOMEM_);
     if (!vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
@@ -4799,7 +4799,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           return p > 0 ? static_cast<uint64_t>(p) : 4096ull;
         }();
         uint64_t plo = 0, plen = 0;
-        if (readahead::align_advice_range(a[0], a[1], host_page, vm::kGuestLo, vm::guest_hi(),
+        if (readahead::align_advice_range(a[0], a[1], host_page, vm::guest_lo(), vm::guest_hi(),
                                           &plo, &plen)) {
           if (ladvice == MADV_WILLNEED) {
             readahead::advise_willneed_chunked(

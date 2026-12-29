@@ -542,7 +542,7 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
     if (vsize < rss) vsize = rss;
   } else {
     // Exclude the PROT_NONE guest reservation from remote host VmSize.
-    const uint64_t reserved = vm::guest_hi() - vm::kGuestLo;
+    const uint64_t reserved = vm::guest_hi() - vm::reserved_lo();
     vsize = host_vsize > reserved ? host_vsize - reserved : rss;
     if (vsize < rss) vsize = rss;
   }
@@ -706,6 +706,21 @@ uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
   return remaining;
 }
 
+// The reservation is inherited, but the target executable can have a different
+// __PAGEZERO from the querying process. Use the normal floor until it is mapped.
+uint64_t task_min_address(int32_t pid) {
+  if (vm::reserved_lo() == vm::kGuestLo) return vm::kGuestLo;
+  if (pid <= 0 || pid == proc::self_pid()) return vm::guest_lo();
+  proc::ExecImage image;
+  if (!proc::image_of(pid, nullptr, 0, &image) || !image.min_address) return vm::kGuestLo;
+  return image.min_address;
+}
+
+bool task_range_in_guest(int32_t pid, uint64_t addr, uint64_t size) {
+  if (addr >= vm::kGuestLo) return vm::range_in_guest(addr, size);
+  return vm::range_in_guest_from(addr, size, task_min_address(pid));
+}
+
 uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
   memset(out, 0, cap * 4);
   switch (flavor) {
@@ -858,7 +873,7 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       put64(48, rss);             // internal
       put64(56, rss_peak);        // internal_peak
       put64(144, rss);            // phys_footprint
-      put64(152, vm::kGuestLo);   // min_address
+      put64(152, task_min_address(pid));  // min_address
       put64(160, vm::guest_hi()); // max_address
       put64(168, rss_peak);       // ledger_phys_footprint_peak
       put64(336, remaining);      // limit_bytes_remaining
@@ -2000,8 +2015,9 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t addr = arg<uint64_t>(rq, 0);
       uint64_t size = arg<uint64_t>(rq, 8);
       uint64_t dst = arg<uint64_t>(rq, 16);
-      int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
-      if (hp <= 0 || (size > 0 && (!vm::range_in_guest(addr, size) || !vm::range_in_guest(dst, size)))) {
+      int32_t pid = ipc::pid_of_task(static_cast<int>(rq.kobj_data));
+      int32_t hp = proc::host_pid_of(pid);
+      if (hp <= 0 || (size > 0 && (!task_range_in_guest(pid, addr, size) || !vm::range_in_guest(dst, size)))) {
         n = r.simple(1);  // KERN_INVALID_ADDRESS
         return 0;
       }
@@ -2036,12 +2052,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         return 0;
       }
       uint64_t addr = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8);
-      int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
+      int32_t pid = ipc::pid_of_task(static_cast<int>(rq.kobj_data));
+      int32_t hp = proc::host_pid_of(pid);
       if (hp <= 0 || !size || size > (64u << 20)) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      if (!vm::range_in_guest(addr, size)) {
+      if (!task_range_in_guest(pid, addr, size)) {
         n = r.simple(1);  // KERN_INVALID_ADDRESS
         return 0;
       }

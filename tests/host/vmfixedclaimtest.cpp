@@ -11,6 +11,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -103,7 +104,8 @@ uint64_t absolute_time() { return 12345; }
 }  // namespace commpage
 
 namespace identity {
-bool mac() { return false; }
+static bool use_mac;
+bool mac() { return use_mac; }
 }  // namespace identity
 
 namespace memobj {
@@ -138,6 +140,62 @@ static int failures;
 static void check(bool ok, const char* what) {
   printf("%s %s\n", ok ? "ok" : "FAIL", what);
   if (!ok) ++failures;
+}
+
+// Run each host layout in a fresh address space before the regular iOS tests.
+static void test_mac_low_mapping(bool occupied) {
+  const pid_t pid = fork();
+  if (pid != 0) {
+    int status;
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status),
+          occupied ? "low reservation collision" : "Mac fixed mapping with a small PAGEZERO");
+    return;
+  }
+  identity::use_mac = true;
+  constexpr uint64_t low = 0x7ffe0000;
+  auto* word = reinterpret_cast<volatile uint32_t*>(low);
+  if (occupied) {
+    void* p = mmap(reinterpret_cast<void*>(low), vm::kPage, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p != word) _exit(1);
+    *word = 99;
+  }
+  vm::reserve_all();
+  uint64_t at = low;
+  check(vm::map_anon(&at, vm::kPage, 0, 0, PROT_NONE) == 1, "default guard excludes low addresses");
+  vm::set_pagezero(0x10000);
+  if (occupied) {
+    check(vm::reserved_lo() == vm::kGuestLo && vm::guest_lo() == vm::kGuestLo &&
+              vm::map_anon(&at, vm::kPage, 0, 0x4000, PROT_NONE) == 1 && *word == 99,
+          "a host mapping survives even an overwrite request");
+    _exit(failures != 0);
+  }
+  check(vm::guest_lo() == vm::kMacLowBase && !vm::in_guest(vm::kMacLowBase - 1),
+        "a small PAGEZERO never exposes host addresses");
+  if (vm::map_anon(&at, vm::kPage, 0, 0, PROT_READ | PROT_WRITE) || at != low) _exit(1);
+  *word = 42;
+  check(vm::map_anon(&at, vm::kPage, 0, 0, PROT_NONE) == 3 && *word == 42 &&
+            vm::mapped_bytes() == vm::kPage && !vm::page_free_unlocked(low),
+        "fixed Mach mappings respect low page ownership");
+  constexpr uint64_t crossing = vm::kGuestLo - vm::kPage;
+  check(vm::claim_if_free(crossing, 2 * vm::kPage) && !vm::is_free(vm::kGuestLo, vm::kPage) &&
+            !vm::is_free(crossing, vm::kPage), "a claim can straddle 4 GiB");
+  check(vm::allocate(vm::kPage, 0) >= vm::kGuestLo, "ordinary allocations stay high");
+  vm::reset_keeping(nullptr, 0);
+  check(vm::guest_lo() == vm::kGuestLo && !vm::mapped_bytes(), "cache-preserving exec restores the floor");
+  signal(SIGSEGV, reclaim_fault_handler);
+  uint64_t stale = 0;
+  check(idroid_guest_load_acq(reinterpret_cast<void*>(low), &stale, 8) != 0,
+        "the previous image's low page is inaccessible after exec");
+  vm::set_pagezero(0x80000000);
+  check(!vm::in_guest(low) && vm::in_guest(0x80000000), "honor a larger declared guard");
+  check(vm::claim_if_free(crossing, 2 * vm::kPage), "the cross-boundary claim was released");
+  vm::reset();
+  check(vm::guest_lo() == vm::kGuestLo && !vm::mapped_bytes(), "full exec restores the default floor");
+  vm::set_pagezero(0x10000);
+  check(vm::map_anon(&at, vm::kPage, 0, 0, PROT_READ) == 0 && *word == 0,
+        "a later low mapping is fresh");
+  _exit(failures != 0);
 }
 
 static void test_claim_if_free_unit() {
@@ -465,7 +523,11 @@ static void test_reclaim_fault_safety() {
 
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  test_mac_low_mapping(true);
+  test_mac_low_mapping(false);
   vm::reserve_all();
+  vm::set_pagezero(0x10000);
+  check(vm::guest_lo() == vm::kGuestLo, "non-Mac guests keep the default floor");
   test_reclaim_fault_safety();
   test_exec_reservations();
   test_claim_if_free_unit();
