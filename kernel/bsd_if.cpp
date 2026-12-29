@@ -341,6 +341,10 @@ bool net_route_fd(int fd);  // bsd_net.cpp: is this fd still a guest PF_ROUTE so
 // for another reference to the same socket, which is the machinery this does not have.
 std::atomic<int> g_route_guest_fd{-1};  // the guest's number, to notice it going away
 std::atomic<int> g_route_dup{-1};       // our duplicate of it: the subscription itself
+// A duplicate we still own but have taken out of g_route_dup: it stays named here until it is
+// closed, so the guards in bsd.cpp refuse a guest close or dup2 onto it and the close cannot land
+// on a number another file has since been given.
+std::atomic<int> g_route_closing{-1};
 std::atomic<uint64_t> g_route_notified{0};
 std::atomic<bool> g_route_notified_set{false};
 // A send and the close that follows it must not overlap: the close would end a number the send is
@@ -374,13 +378,17 @@ __attribute__((weak)) void net_route_socket_registered();  // bsd_net.cpp
 
 bool route_sockets_open() { return g_route_dup.load() >= 0; }
 
-// The duplicate is ours, not the guest's: bsd_net.cpp asks this so a guest that closes or reuses
-// the number cannot take the subscription's descriptor.
-bool net_route_is_private_fd(int fd) { return fd >= 0 && fd == g_route_dup.load(); }
+// The duplicate is ours, not the guest's: bsd_net.cpp asks this, and the descriptor guards in
+// bsd.cpp use it to refuse the number. It names the descriptor; refusing it is their work.
+bool net_route_is_private_fd(int fd) {
+  return fd >= 0 && (fd == g_route_dup.load() || fd == g_route_closing.load());
+}
 
 void route_socket_opened(int fd) {
-  // The duplicate is made out of the guest's reach: fileport::kPrivate is the first number a guest
-  // cannot name, so a guest close or dup2 cannot take the subscription's descriptor.
+  // fileport::kPrivate is the first number the guest's own opens are not given, but it is still a
+  // number the guest can name. The guards in bsd.cpp refuse that number: the trap entry for an fd
+  // argument, the dup2 and dup3 destinations, and close_guest_slot, which B_sem_close reaches
+  // without passing the entry.
   const int mine = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
   if (mine < 0) return;
   // The first subscriber takes the state it finds as the one it already knows: a notification
@@ -402,9 +410,19 @@ void route_socket_opened(int fd) {
       g_route_notified_set = true;
     }
     g_route_guest_fd = fd;
-    previous = g_route_dup.exchange(mine);
+    // The number stays ours until it is closed: it is named here and in g_route_dup, so the
+    // guards in bsd.cpp refuse a guest close or dup2 onto it, and the close below cannot land on a
+    // number another file has since been given. Publishing mine first would leave previous open
+    // and unprotected for the length of the close.
+    previous = g_route_dup.load();
+    if (previous >= 0 && previous != mine) g_route_closing = previous;
+    g_route_dup = mine;
   }
-  if (previous >= 0 && previous != mine) close(previous);
+  if (previous >= 0 && previous != mine) {
+    close(previous);
+    std::lock_guard<std::mutex> lock(g_route_send_lock);
+    if (g_route_closing.load() == previous) g_route_closing = -1;
+  }
   // The guest may be the only subscriber, so nothing else starts the monitor -- but only once
   // there is a subscription to see, or the timer can wake, find none, and sleep past the first
   // check it was started for.
@@ -415,13 +433,19 @@ void route_socket_opened(int fd) {
 // with it, and the next subscriber takes the state it finds as the one it already knows.
 void net_route_fd_closed(int fd) {
   std::lock_guard<std::mutex> lock(g_route_send_lock);
-  // The duplicate is allocated at fileport::kPrivate or above, out of the guest's reach, so a guest
-  // close or dup2 cannot name it. Only the guest's own number ends the subscription.
+  // The duplicate sits at fileport::kPrivate or above, a number the guest can name: bsd.cpp's
+  // guards refuse it there, so a close or dup2 on it never arrives here. Only the guest's own
+  // number ends the subscription.
   if (g_route_guest_fd.load() != fd) return;
   g_route_guest_fd = -1;
-  const int mine = g_route_dup.exchange(-1);
+  // Same as a replacement: the number stays named until it is closed, so a guest that names it in
+  // between is refused instead of racing this close onto another file's descriptor.
+  const int mine = g_route_dup.load();
+  if (mine >= 0) g_route_closing = mine;
+  g_route_dup = -1;
   // The guest's number is left to the caller; only our own duplicate is closed here, and once.
   if (mine >= 0) close(mine);
+  if (mine >= 0 && g_route_closing.load() == mine) g_route_closing = -1;
   g_route_notified_set = false;
 }
 

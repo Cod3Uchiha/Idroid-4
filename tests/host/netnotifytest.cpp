@@ -217,6 +217,19 @@ int main() {
   const int again = guest_socket();
   if (again < 0) return 15;
   route_socket_opened(again);
+  // The replaced subscription's duplicate is closed rather than leaked or left named: the number
+  // the first subscriber's duplicate had is gone, and exactly one private descriptor is left.
+  if (private_fd >= 0 && fcntl(private_fd, F_GETFD) >= 0) {
+    fprintf(stderr, "the replaced subscription's duplicate was left open\n");
+    return 18;
+  }
+  int still_private = 0;
+  for (int i = idroid::fileport::kPrivate; i < idroid::fileport::kPrivate + 1024; ++i)
+    if (net_route_is_private_fd(i)) ++still_private;
+  if (still_private != 1) {
+    fprintf(stderr, "the replacement left %d private descriptors\n", still_private);
+    return 19;
+  }
   net_route_changed(fixture);
   if (receive(again, message, sizeof message) >= 0) {
     fprintf(stderr, "a new first subscriber was told about a change it never saw\n");

@@ -212,6 +212,10 @@ int main() {
              "a dup3 destination cannot take the duplicate")) return 1;
   if (!check(rejected(trap::replace_guest_slot(mine, normal, 0)) && alive(),
              "the duplicate cannot become a guest dup source")) return 1;
+  // The spawn file actions reach replace_guest_slot without the trap entry: a PSFA_DUP2 onto the
+  // duplicate must fail the same way, from the same guard.
+  action(2, normal, mine);
+  if (!check(alive(), "a spawn DUP2 cannot take the duplicate")) return 1;
   // An ordinary descriptor keeps ordinary behavior, or the guard is wider than the duplicate.
   const int ordinary = fcntl(normal, F_DUPFD_CLOEXEC, 50);
   assert(ordinary >= 0 && ordinary < fileport::kPrivate);
@@ -225,6 +229,10 @@ int main() {
   assert(high >= 0);
   if (!check(trap::replace_guest_slot(normal, high, 0) == high,
              "an unrelated high descriptor still takes a guest dup2")) return 1;
+  action(2, normal, high);
+  if (!check(fcntl(high, F_GETFD) == 0, "a spawn DUP2 still lands on an unrelated high descriptor"))
+    return 1;
+  if (!check(alive(), "the duplicate is untouched by a spawn DUP2 elsewhere")) return 1;
   if (!check(trap::close_guest_slot(high) == 0, "an unrelated high descriptor still closes")) return 1;
   if (!check(alive(), "the duplicate is untouched by other high descriptors")) return 1;
   puts("route duplicate: trap entry, close, dup2 and dup3 refuse it; ordinary descriptors unaffected");
