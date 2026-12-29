@@ -681,7 +681,6 @@ public class MainActivity extends Activity {
 
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
     private void backWithoutGesture() {
-        if (macControls != null && macControls.commandDelete()) return;
         if (visionKeyboard != null && visionKeyboard.close()) return;
         if (macControls != null && macControls.isBarOpen()) {
             macControls.closeBar();
@@ -713,7 +712,8 @@ public class MainActivity extends Activity {
             return;
         }
         if (mac || !panel.showsIos()) {
-            backWithoutGesture();
+            if (panel.takenEdge() != PanelView.EDGE_NONE || macControls == null || !macControls.commandDelete())
+                backWithoutGesture();
             return;
         }
         int edge = panel.takenEdge();
@@ -768,6 +768,7 @@ public class MainActivity extends Activity {
                 new OnBackAnimationCallback() {
                     private boolean following;    // a gesture under way, which iOS takes
                     private boolean fromEdge;     // a gesture from an edge owned by iOS (taken or not)
+                    private boolean swiped;       // by a finger from an edge: no key's Back
                     private boolean homeGesture;  // right-edge swipe mapped to iOS's bottom-edge Home swipe
 
                     @Override
@@ -775,6 +776,8 @@ public class MainActivity extends Activity {
                         int swipeEdge = e.getSwipeEdge();
                         boolean left = swipeEdge == BackEvent.EDGE_LEFT;
                         boolean right = swipeEdge == BackEvent.EDGE_RIGHT;
+                        // A key's Back names an edge too, but no finger (0 or NaN).
+                        swiped = (left || right) && (e.getTouchX() > 0f || e.getTouchY() > 0f);
                         boolean rightForIos = right && rightEdgeForwardsToIos(MainActivity.this);
                         boolean rightForHome = right && !rightForIos && Device.current(MainActivity.this).ios();
                         fromEdge = !mac && !vision && (left || rightForIos || rightForHome);
@@ -803,15 +806,16 @@ public class MainActivity extends Activity {
                     @Override
                     public void onBackCancelled() {
                         if (following) panel.backEnd(false);
-                        following = fromEdge = homeGesture = false;
+                        following = fromEdge = homeGesture = swiped = false;
                     }
 
                     @Override
                     public void onBackInvoked() {
-                        boolean wasFollowing = following, wasFromEdge = fromEdge;
-                        following = fromEdge = homeGesture = false;
+                        boolean wasFollowing = following, wasFromEdge = fromEdge, wasSwiped = swiped;
+                        following = fromEdge = homeGesture = swiped = false;
                         if (wasFollowing) panel.backEnd(true);
                         // An edge swipe meant for iOS that iOS did not take is no Home either.
+                        else if (!wasSwiped && macControls != null && macControls.commandDelete()) return;
                         else if (!wasFromEdge || !panel.showsIos()) backWithoutGesture();
                     }
                 });
