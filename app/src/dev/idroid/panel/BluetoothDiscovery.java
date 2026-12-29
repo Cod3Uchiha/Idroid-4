@@ -237,8 +237,11 @@ final class BluetoothDiscovery {
         // The active media route is not a radio sighting. It can authorize
         // a new guest association, never a new Android bond.
         synchronized void route(byte[] record, long now) {
-            routed = address(record, 0);
-            routedAt = now;
+            long key = address(record, 0);
+            // Keep the first publication time of the same output during a
+            // live inquiry so a tap before the delayed report stays routed.
+            if (key != routed || routedAt == 0) routedAt = now;
+            routed = key;
             found.remove(routed);
         }
 

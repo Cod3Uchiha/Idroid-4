@@ -527,9 +527,11 @@ limit and the guest's deadline all close the inquiry socket.
 Android Classic discovery is system-wide. The inquiry skips during another
 discovery or an active voice call (`AudioManager.MODE_IN_CALL` or
 `MODE_IN_COMMUNICATION`); connected A2DP, headset, GATT and bonded LE links
-share the radio with the inquiry and do not block it. Visibility offers and
-outgoing bonds keep the idle-adapter policy and still wait while another
-discovery or an established profile link is active. A skipped request is
+share the radio with the inquiry and do not block it. Established links
+allow discovery but not a new outgoing bond: visibility offers and outgoing
+bonds keep the idle-adapter policy and are refused while another discovery
+or an established profile link (A2DP, headset, GATT or, on Android 17+, a
+connected bonded link) is active. A skipped request is
 logged as `Classic discovery skipped: <reason>`, including `rate limited` and
 `startDiscovery refused`. Its receiver stops when Android reports an ACL
 connection or an adapter connection-state change (the receiver does not check
@@ -548,8 +550,11 @@ arrived first, it is registered as the routed selection as soon as it is
 sent, so an early tap reuses the routed connection instead of starting a
 bond, and no second record is sent. Closing the socket cancels the wait.
 To test radio discovery, put an accessory in discoverable mode before
-opening **Settings → Bluetooth** with no voice call active. Look for its name under
-Devices. Leave and reopen the page for another scan. After each radio search,
+opening **Settings → Bluetooth** with no voice call active; connected
+headsets or wearables no longer stop the search. Look for its name under
+Devices. A connected profile or GATT link still prevents a new outgoing
+bond, so disconnect it before tapping an unpaired accessory. Leave and
+reopen the page for another scan. After each radio search,
 the `iDroidBluetooth` log counts discovery broadcasts, Classic or dual-mode
 results, those missing RSSI and records sent to the guest. It omits names
 and addresses.
@@ -616,7 +621,10 @@ panel needs per-transport bond and encryption information and the actual
 output devices of a playing track. Earlier releases still support
 discovery and the incoming pairing flow above.
 
-1. Put an unpaired Classic A2DP headset in pairing mode with no voice call active.
+1. Disconnect established headsets and wearables so the adapter is idle, then
+   put an unpaired Classic A2DP headset in pairing mode with no voice call
+   active. A connected profile or GATT link keeps discovery working but
+   refuses a new outgoing bond.
    Open **Settings → Bluetooth** on the virtual iPhone. Decline phone
    visibility if prompted. It is optional for outgoing pairing.
 2. Tap the headset under **Other Devices** and confirm any Android pairing

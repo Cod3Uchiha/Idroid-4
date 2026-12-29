@@ -156,6 +156,8 @@ final class BluetoothInquiry extends BroadcastReceiver {
     // Report the active encrypted A2DP output with the placeholder RSSI zero.
     // An inquiry sighting of the same headset may arrive first: whatever was
     // sent is still registered as the routed selection and never sent twice.
+    // AudioPeers.route keeps the first publication time of that output, so
+    // a tap before this delayed report keeps its routed selection.
     private void routeActive(StructPollfd[] fds, Context context, BluetoothAdapter adapter)
             throws ErrnoException {
         BluetoothDevice device = BluetoothOutput.active(context, adapter);

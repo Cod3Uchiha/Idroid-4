@@ -330,13 +330,14 @@ public class InquiryReplay {
         BluetoothDevice device = new BluetoothDevice();
         Os.broadcasts.add(new Intent(ACTION_FOUND).putExtra(EXTRA_DEVICE, device)
                 .putExtra(EXTRA_CLASS, new BluetoothClass()));
+        final long[] tapAt = new long[1];
         Os.early = true;
         Os.tap = () -> {
             // The sighting was sent during the 1280ms delay, before routeActive.
-            long at = SystemClock.now + 2;
-            pairing.audio.input(at);
-            check(pairing.audio.routed(request, at));
-            check(pairing.audio.take(request, at) == null);
+            tapAt[0] = SystemClock.now + 2;
+            pairing.audio.input(tapAt[0]);
+            check(pairing.audio.routed(request, tapAt[0]));
+            check(pairing.audio.take(request, tapAt[0]) == null);
         };
         try {
             BluetoothInquiry.scan(new Context(), new StructPollfd[]{new StructPollfd()},
@@ -345,12 +346,10 @@ public class InquiryReplay {
             Os.early = false;
             Os.tap = null;
         }
-        // One record, and the tapped active headset stays a routed selection.
+        // One record; the delayed route check keeps the tap's routed selection.
         check(Os.packets.size() == 1);
-        long at = SystemClock.now + 1;
-        pairing.audio.input(at);
-        check(pairing.audio.routed(request, at));
-        check(pairing.audio.take(request, at) == null);
+        check(pairing.audio.routed(request, tapAt[0]));
+        check(pairing.audio.take(request, tapAt[0]) == null);
     }
     private static void routedExternalDiscovery(boolean carPlay) throws Exception {
         android.os.Build.VERSION.SDK_INT = 37;
