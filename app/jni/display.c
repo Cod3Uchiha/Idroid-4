@@ -125,6 +125,7 @@ static int g_cursor_visible;
 static JavaVM* g_vm;
 static jclass g_display_link;
 static jmethodID g_on_frame_size;
+static jmethodID g_on_frame_flow;
 static jmethodID g_on_layer_shown;
 static jmethodID g_on_color_applied;
 static jmethodID g_apply_with_color;
@@ -288,6 +289,9 @@ static struct DisplayRefreshState g_display_state;  // active display refresh se
 static int64_t g_display_sent_ns;                   // last kDisplayRefresh period sent on g_client (g_client_lock)
 static int64_t g_frame_times[kDisplayFlowFrames];   // recent frame arrival timestamps (g_client_lock)
 static int g_frame_idx;                             // next slot in g_frame_times (g_client_lock)
+
+// One notification per idle vote. Reuse the display's existing frame history.
+static int g_watch_flow;  // g_client_lock
 
 static int frames_flowing_locked(int64_t now_ns) {  // g_client_lock held
   const int64_t newest = g_frame_times[(g_frame_idx + kDisplayFlowFrames - 1) % kDisplayFlowFrames];
@@ -1342,6 +1346,8 @@ static void serve(int fd) {
         g_frame_times[g_frame_idx] = t0;
         g_frame_idx = (g_frame_idx + 1) % kDisplayFlowFrames;
       }
+      int wake = g_watch_flow && had_frame && frames_flowing_locked(t0);
+      if (wake) g_watch_flow = 0;
       send_display_refresh_locked();
       pthread_mutex_unlock(&g_client_lock);
       if (g_hint_session && want != g_hint_applied_ns && g_hint_update_target &&
@@ -1351,6 +1357,7 @@ static void serve(int fd) {
         int64_t dt = mono_ns() - t0;
         if (dt > 0) g_hint_report_work(g_hint_session, dt);
       }
+      if (wake) tell_java(g_on_frame_flow);
       if (resized) tell_java(g_on_frame_size);
       if (color_changed) tell_java(g_on_color_applied);
     } else {
@@ -1494,6 +1501,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   if (g_on_frame_size == NULL) {
     g_on_frame_size = (*env)->GetStaticMethodID(env, cls, "onFrameSize", "()V");
     if (g_on_frame_size == NULL) (*env)->ExceptionClear(env);  // no such method: the panel stays as it is
+  }
+  if (g_on_frame_flow == NULL) {
+    g_on_frame_flow = (*env)->GetStaticMethodID(env, cls, "onFrameFlow", "()V");
+    if (g_on_frame_flow == NULL) (*env)->ExceptionClear(env);
   }
   if (g_on_layer_shown == NULL) {
     g_on_layer_shown = (*env)->GetStaticMethodID(env, cls, "onLayerShown", "()V");
@@ -1655,9 +1666,13 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPacing(JNIEnv* env, 
 }
 
 // How many pictures a second the host sends at most.
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* env, jclass cls, jfloat hz) {
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* env, jclass cls, jfloat hz,
+                                                                     jboolean watch_flow) {
   (void)env;
   (void)cls;
+  pthread_mutex_lock(&g_client_lock);
+  g_watch_flow = watch_flow;
+  pthread_mutex_unlock(&g_client_lock);
   pthread_mutex_lock(&g_lock);
   g_rate = hz;
   // Only recorded here: the listener applies a changed target before the next frame it

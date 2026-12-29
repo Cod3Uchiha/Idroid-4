@@ -2093,7 +2093,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */
     private void applyRate(int hz) {
         if (hz <= 0) return;
-        DisplayLink.frameRate(this, hz);
+        DisplayLink.frameRate(this, hz, idleMac && !saverOn);
         post(() -> {
             Display display = getDisplay();
             if (display == null || !(getContext() instanceof Activity)) return;

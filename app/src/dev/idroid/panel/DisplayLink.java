@@ -119,6 +119,14 @@ final class DisplayLink {
         if (view != null) view.post(view::layoutByFrameSize);
     }
 
+    // A video or animation can start without a touch, just after the one-second sample.
+    private static void onFrameFlow() {
+        PanelView view = owner;
+        if (view != null) view.post(() -> {
+            if (view == owner) view.macInteraction();
+        });
+    }
+
     /** Called when the layer's first frame transaction completes on SurfaceFlinger. */
     private static void onLayerShown() {
         PanelView view = owner;
@@ -145,8 +153,8 @@ final class DisplayLink {
     static native boolean commitNativeTx(long nativeCtx, SurfaceControl.Transaction tx);
 
     /** How many pictures a second the layer gets at most: what it asks the screen to refresh at. */
-    static synchronized void frameRate(PanelView view, float hz) {
-        if (view == owner) setFrameRate(hz);
+    static synchronized void frameRate(PanelView view, float hz, boolean watchFlow) {
+        if (view == owner) setFrameRate(hz, watchFlow);
     }
 
     static synchronized void press(PanelView view, int guestHz) {
@@ -178,7 +186,7 @@ final class DisplayLink {
 
     private static native void setSurface(Surface surface, SurfaceControl parent, boolean companion);
 
-    private static native void setFrameRate(float hz);
+    private static native void setFrameRate(float hz, boolean watchFlow);
 
     private static native void setAlpha(float alpha);
 
