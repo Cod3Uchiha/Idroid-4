@@ -62,10 +62,10 @@ index 1ce40657294ee8fb1d77fd50a3ee01231f5bc789..21b54a4a0fcf6a0d5bf3631f4a8a15e0
          None
      }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 763654fd866238b7ff5b653687ccc6d5816e7ad1..e95fd33fcc00123cc23da035a319a96b0abec76b 100644
+index 2cd5c1415714c75abd50d7ece006980678d53d23..1a31d414242b0308a7e2e4873403d224f343db7b 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -2214,7 +2214,7 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+@@ -2220,7 +2220,7 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
          pages: &Arc<crate::core::platform::resource::HostPages>,
          offset: u64,
          bytes_per_row: u64,

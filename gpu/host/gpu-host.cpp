@@ -527,7 +527,11 @@ class Host {
       rvg_android_set_ahb_sink(&ahb_sink);
       config.window = &window;
     }
-    if (ram_size_) config.memory_map = &ram_map;
+    if (ram_size_) {
+      // ram_map holds only the IOSurface RAM slab, not the guest's full RAM (iDroid has no VM).
+      config.memory_map = &ram_map;
+      config.memory_map_is_partial = 1;
+    }
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
     if (status != RVG_OK || !device_) {
       say("no graphics device (status %u)", status);

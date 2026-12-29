@@ -45,7 +45,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  crates/reims-vgpu-c/src/window.rs             |  103 +-
  crates/reims-vgpu-vulkan/src/rt_platform.rs   |    2 +
  .../src/rt_platform/ahb_swapchain.rs          | 1452 +++++++++++++++++
- .../src/rt_platform/device.rs                 |    7 +
+ .../src/rt_platform/device.rs                 |   13 +
  .../src/rt_platform/window_frames.rs          |   51 +
  crates/reims-vgpu-window/src/lib.rs           |    4 +-
  crates/reims-vgpu-window/src/native.rs        |    6 +-
@@ -54,7 +54,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  crates/reims-vgpu/src/graphics/rt_window.rs   |  107 +-
  crates/reims-vgpu/src/graphics/sink.rs        |   69 +-
  crates/reims-vgpu/src/lib.rs                  |    6 +
- 13 files changed, 1852 insertions(+), 64 deletions(-)
+ 13 files changed, 1858 insertions(+), 64 deletions(-)
  create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
 
 diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
@@ -1686,10 +1686,10 @@ index 0000000000000000000000000000000000000000..409caba23ba0b24b8aaa9b78e9db2cf3
 +    }
 +}
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index cd009b8acb34bb936b6418f299d1da4cc304b168..763654fd866238b7ff5b653687ccc6d5816e7ad1 100644
+index cd009b8acb34bb936b6418f299d1da4cc304b168..2cd5c1415714c75abd50d7ece006980678d53d23 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -1852,6 +1852,13 @@ pub(crate) fn shared_options(
+@@ -1852,6 +1852,19 @@ pub(crate) fn shared_options(
          let needs = |f: &FifoLatestReadyFeatures| f.present_mode_fifo_latest_ready == vk::TRUE;
          (options.extensions).push(rt::DeviceExtension::with_features(name, wanted, needs));
      }
@@ -1698,6 +1698,12 @@ index cd009b8acb34bb936b6418f299d1da4cc304b168..763654fd866238b7ff5b653687ccc6d5
 +        let ahb = ash::android::external_memory_android_hardware_buffer::NAME;
 +        if lists(ahb) && lists(ash::ext::queue_family_foreign::NAME) {
 +            options.extensions.push(rt::DeviceExtension::new(ahb));
++        }
++        // Required by AhbSwapchain for exporting/importing SYNC_FD binary semaphores;
++        // metal2vulkan-runtime no longer lists it in OPTIONAL_EXTENSIONS.
++        let sem_fd = ash::khr::external_semaphore_fd::NAME;
++        if lists(sem_fd) {
++            options.extensions.push(rt::DeviceExtension::new(sem_fd));
 +        }
 +    }
      (options, fences)
