@@ -112,6 +112,7 @@ bool is_internal_exec_fd(int fd) {
          is_open_receiver(fd) || net_is_internal_fd(fd);
 }
 void net_fd_closed(int) {}
+__attribute__((weak)) void net_route_fd_closed(int) {}
 void net_fd_received(int) {}
 void necp_duplicated(int, int) {}
 void note_exec_pipe(int) {}
