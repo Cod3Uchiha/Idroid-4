@@ -52,7 +52,6 @@ final class NativeStopwatch {
         synchronized (this) {
             p = phoneLink;
             w = watchLink;
-            phoneLink = watchLink = null;
         }
         close(p);
         close(w);
@@ -148,10 +147,13 @@ final class NativeStopwatch {
             }
             p.setSoTimeout(5000);
             w.setSoTimeout(5000);
-            if (stopped) return;
-            pair.beginLink();
-            Thread worker = new Thread(() -> follow(pair, p, 0), "phone-stopwatch");
-            worker.start();
+            Thread worker;
+            synchronized (this) {
+                if (stopped) return;
+                pair.beginLink();
+                worker = new Thread(() -> follow(pair, p, 0), "phone-stopwatch");
+                worker.start();
+            }
             follow(pair, w, 1);
             worker.join();
         } finally {
