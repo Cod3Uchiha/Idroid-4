@@ -182,7 +182,7 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
             notifyListener(false, false, "");
             return;
         }
-        String label = formatLabel(picked, activity.getString(R.string.mac_external_display));
+        String label = formatLabel(picked);
         if (!enabled) {
             dismissPresentation();
             notifyListener(true, false, label);
@@ -225,7 +225,7 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
         host.onExternalDisplayChanged(available, active, label);
     }
 
-    private static String formatLabel(Display d, String fallback) {
+    private static String formatLabel(Display d) {
         DisplayMetrics dm = new DisplayMetrics();
         d.getRealMetrics(dm);
         String res = dm.widthPixels > 0 && dm.heightPixels > 0
@@ -235,7 +235,9 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
         if (name != null) name = name.trim();
         if (name != null && !name.isEmpty() && !res.isEmpty()) return name + " (" + res + ")";
         if (!res.isEmpty()) return res;
-        return name != null && !name.isEmpty() ? name : fallback;
+        // Empty when unnamed: each consumer picks its own localized fallback
+        // (Mac chip, TV unnamed label), so no language sees another surface's label.
+        return name != null && !name.isEmpty() ? name : "";
     }
 
     private final class ExternalPresentation extends Presentation implements SurfaceHolder.Callback {
