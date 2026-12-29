@@ -177,7 +177,8 @@ bool rewrite_page(uint64_t pc) {
     for (size_t k = 0; k < count; ++k)
       if (const uint32_t p = plain_forms::plain_form(words[k], l)) words[k] = p, changed = true;
     if (!changed) continue;
-    if (!vm::write_code(lo, words, count * 4)) continue;
+    // A plain form does for the next program too: the cache is kept across its exec.
+    if (!vm::write_code(lo, words, count * 4, /*cache_kept=*/true)) continue;
     if (pc >= lo && pc < hi) done = true;
   }
   return done;

@@ -91,6 +91,7 @@ std::atomic<bool> g_cc_checked{false};
 // Whether this process's executable imports fipspost_post, the self-test whose integrity check
 // hashes corecrypto's code (cc_fips_test): only there does corecrypto wait for its check.
 bool g_cc_self_test;
+bool g_cc_rewritten;  // its code may not be the file's any more, here or since a program before this one
 uint64_t g_pacga_sites;
 std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
 
@@ -1216,6 +1217,7 @@ void map_shared_cache(const char* guest_dir) {
   g_nro_ranges = 0;
   g_cache_ready = false;
   g_cache_overflow = false;
+  g_cc_rewritten = false;
   g_cache_index.clear();
   g_nexec_maps = 0;
   snprintf(g_cache_dir, sizeof g_cache_dir, "%s", guest_dir);
@@ -1366,6 +1368,30 @@ uint64_t corecrypto_check_end() {
   return end;
 }
 
+// Puts the file's bytes back where an earlier program's traps rewrote corecrypto (the cache is kept
+// across exec), for one that checks them.
+void restore_corecrypto() {
+  if (!g_cc_rewritten) return;
+  for (int i = 0; i < g_nexec_maps; ++i) {
+    if (g_corecrypto.lo < g_exec_maps[i].lo || g_corecrypto.hi > g_exec_maps[i].hi) continue;
+    const int fd = open(g_exec_sources[i].host_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) break;
+    static uint8_t bytes[vm::kPage];
+    bool ok = true;
+    for (uint64_t at = g_corecrypto.lo; ok && at < g_corecrypto.hi;) {
+      const uint64_t n = std::min(vm::round_down(at) + vm::kPage, g_corecrypto.hi) - at;
+      ok = pread_all(fd, bytes, n, g_exec_sources[i].file_off + (at - g_exec_maps[i].lo)) &&
+           (!memcmp(bytes, reinterpret_cast<const void*>(at), n) || vm::write_code(at, bytes, n, true));
+      at += n;
+    }
+    close(fd);
+    if (!ok) break;
+    g_cc_rewritten = false;
+    return;
+  }
+  logf("ikernel: corecrypto's code could not be put back for its self-test");
+}
+
 }  // namespace
 
 void corecrypto_trap(uint64_t pc) {
@@ -1375,6 +1401,7 @@ void corecrypto_trap(uint64_t pc) {
     if (pc != g_cc_check_end) return;
   }
   if (g_cc_checked.exchange(true)) return;
+  g_cc_rewritten = true;
   ILOG(kLoad, "corecrypto: %s; its PAuth instructions take their plain forms from now on",
        g_cc_self_test ? "its code is checked" : "this program does not check its code");
   each_cache_code_section(g_corecrypto, [](uint64_t lo, uint64_t hi) { isa_compat::note_code(lo, hi); });
@@ -1449,6 +1476,11 @@ void reset_and_map_shared_cache(const char* guest_dir) {
          g_nro_ranges, g_nwr_maps, g_nwr_files);
     return;
   }
+  if (g_cache.base)
+    ILOG(kLoad, "shared cache mapped anew: %s",
+         !g_cache_ready ? "it cannot be kept"
+         : vm::ro_cache_dirty() ? "a program wrote on it"
+                                : "another set of patches");
   vm::reset();
   vm::clear_ro_cache_dirty();
   map_shared_cache(guest_dir);
@@ -1786,6 +1818,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (filetype == 2 && !strcmp(name, "__LINKEDIT")) {
             static constexpr char kImport[] = "\0_fipspost_post";  // and the NUL that ends it
             g_cc_self_test = memmem(reinterpret_cast<const void*>(vmaddr), filesize, kImport, sizeof kImport);
+            if (g_cc_self_test) restore_corecrypto();
           }
           mprotect(r, mapped, prot);
           if (seq_scan) (void)madvise(r, mapped, MADV_NORMAL);

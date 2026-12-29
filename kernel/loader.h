@@ -51,8 +51,8 @@ bool is_pacga_branch(uint64_t site, uint32_t insn);
 // instructions because its FIPS self-test hashes it. In a program that runs that test (its
 // executable imports fipspost_post), once the trap is the return that ends the test's check of
 // the code (fipspost_post_integrity); in any other, at its first trap there: this process's
-// corecrypto code is noted for isa_compat to rewrite page by page like a program's. Until the
-// next exec (which maps the cache's pages anew, written ones being marked).
+// corecrypto code is noted for isa_compat to rewrite page by page like a program's. The
+// next exec keeps those pages, and puts the file's back for a program that runs the test.
 void corecrypto_trap(uint64_t pc);
 
 struct Image {
