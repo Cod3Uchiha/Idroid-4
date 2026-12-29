@@ -22,13 +22,16 @@ class CameraTorchTest(unittest.TestCase):
                           provider.index("extern const void *FigCaptureDeviceGetClassID")]
         fields = provider[provider.index("  int torchFd;"):
                           provider.index("  uint64_t torchGen;")]
-        functions = provider[provider.index("static void torch_reconcile_status_locked"):
+        functions = provider[provider.index("static bool torch_retains_request"):
                              provider.index("static bool torch_status_supports_flash")]
         on_start = provider.index("  state->torchLevel = level;")
         on = provider[on_start:provider.index("  pthread_mutex_unlock", on_start)]
         off_start = provider.index("    state->torchLevel = 0.0f;",
                                    provider.index("static int torch_set_level"))
         off = provider[off_start:provider.index("    pthread_mutex_unlock", off_start)]
+        restart_start = provider.index("  if (state->torchFd) torch_drain_locked",
+                                       provider.index("static int start_stream"))
+        restart = provider[restart_start:provider.index("  if (state->requestedMaxFps", restart_start)]
         source = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -59,6 +62,16 @@ static void request_on(struct StreamState *state, float level) {
 static void request_off(struct StreamState *state) {
 """ + off + r"""
 }
+static int sent_on;
+static bool torch_send_request(int fd, uint32_t on, float level) {
+  (void)fd; (void)level;
+  assert(on == TORCH_REQUEST_ON);
+  sent_on++;
+  return true;
+}
+static void restart_stream(struct StreamState *state) {
+""" + restart + r"""
+}
 static void status_at(struct StreamState *state, uint64_t ms, uint32_t flags) {
   now_ns = ms * 1000000ULL;
   queued = (struct TorchStatus){TORCH_STATUS_MAGIC,
@@ -66,58 +79,116 @@ static void status_at(struct StreamState *state, uint64_t ms, uint32_t flags) {
   has_status = true;
   torch_drain_locked(state, 1);
 }
+static void owned_at(struct StreamState *state, uint64_t ms, uint32_t flags) {
+  status_at(state, ms, flags | TORCH_FLAG_OWNERSHIP_KNOWN | TORCH_FLAG_REQUEST_OWNED);
+}
 static void pending(struct StreamState *state) {
   memset(state, 0, sizeof *state);
   now_ns = 0;
   disconnected = false;
-  status_at(state, 0, TORCH_FLAG_AVAILABLE);
+  state->torchFd = 2;
+  status_at(state, 0, TORCH_FLAG_AVAILABLE | TORCH_FLAG_OWNERSHIP_KNOWN);
   request_on(state, 0.6f);
+  owned_at(state, 10, TORCH_FLAG_AVAILABLE);
 }
 int main(void) {
   struct StreamState state;
   pending(&state);
-  status_at(&state, 600, TORCH_FLAG_AVAILABLE);
+  owned_at(&state, 600, TORCH_FLAG_AVAILABLE);
   assert(state.torchLevel == 0 && !state.torchConfirmedOn);
-  status_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
+  owned_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
   assert(state.torchLevel == 0.6f && state.torchConfirmedOn);
-  status_at(&state, 950, TORCH_FLAG_AVAILABLE);
+  owned_at(&state, 950, TORCH_FLAG_AVAILABLE);
   assert(state.torchLevel == 0 && !state.torchConfirmedOn);
-  status_at(&state, 1000, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
+  owned_at(&state, 1000, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
   assert(state.torchLevel == 0); // external ON must not resurrect a completed request
 
   pending(&state);
   now_ns = 600000000ULL;
   torch_drain_locked(&state, 1); // getter after deadline, with no new status packet
   assert(state.torchLevel == 0 && !state.torchConfirmedOn);
-  status_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
+  owned_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
   assert(state.torchLevel == 0.6f && state.torchConfirmedOn);
 
   pending(&state);
-  status_at(&state, 600, 0); // camera reopen temporarily unavailable
+  owned_at(&state, 600, 0); // camera reopen temporarily unavailable
   assert(state.torchLevel == 0 && !state.torchConfirmedOn);
-  status_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
+  owned_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
   assert(state.torchLevel == 0.6f && state.torchConfirmedOn);
 
   pending(&state);
-  status_at(&state, 600, TORCH_FLAG_AVAILABLE);
+  owned_at(&state, 600, TORCH_FLAG_AVAILABLE);
   request_off(&state);
-  status_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
+  owned_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
   assert(state.torchLevel == 0 && !state.torchConfirmedOn);
 
   pending(&state);
-  status_at(&state, 600, TORCH_FLAG_AVAILABLE);
+  owned_at(&state, 600, TORCH_FLAG_AVAILABLE);
   disconnected = true;
   torch_drain_locked(&state, 1);
   disconnected = false;
-  status_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
+  owned_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
   assert(state.torchLevel == 0 && !state.torchConfirmedOn);
 
   pending(&state);
   queued = (struct TorchStatus){TORCH_STATUS_MAGIC, TORCH_FLAG_KNOWN, 0, 0};
   has_status = true;
   torch_drain_locked(&state, 1);
-  status_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
+  owned_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
   assert(state.torchLevel == 0 && !state.torchConfirmedOn);
+
+  // Another fd's explicit OFF revokes this pending command even without a physical change.
+  pending(&state);
+  owned_at(&state, 600, TORCH_FLAG_AVAILABLE);
+  status_at(&state, 650, TORCH_FLAG_AVAILABLE | TORCH_FLAG_OWNERSHIP_KNOWN);
+  assert(state.torchRequestedLevel == 0 && state.torchLevel == 0);
+  status_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON | TORCH_FLAG_OWNERSHIP_KNOWN);
+  assert(state.torchLevel == 0);
+  sent_on = 0;
+  restart_stream(&state);
+  assert(sent_on == 0); // restarting cannot reclaim a different fd's torch
+
+  pending(&state);
+  owned_at(&state, 600, TORCH_FLAG_AVAILABLE);
+  now_ns = 700000000ULL;
+  queued = (struct TorchStatus){TORCH_STATUS_MAGIC,
+      TORCH_FLAG_AVAILABLE | TORCH_FLAG_HAS_FLASH | TORCH_FLAG_OWNERSHIP_KNOWN, 5, 0};
+  has_status = true;
+  sent_on = 0;
+  restart_stream(&state); // the stream must consume ownership loss even without a property getter
+  assert(sent_on == 0 && state.torchRequestedLevel == 0);
+
+  // An older kernel supplies no ownership signal: retain the original 500 ms behavior.
+  memset(&state, 0, sizeof state);
+  now_ns = 0;
+  status_at(&state, 0, TORCH_FLAG_AVAILABLE);
+  request_on(&state, 0.6f);
+  status_at(&state, 600, TORCH_FLAG_AVAILABLE);
+  status_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
+  assert(state.torchLevel == 0 && state.torchRequestedLevel == 0);
+
+  // A queued snapshot from before ON is not an ownership revocation before acknowledgement.
+  memset(&state, 0, sizeof state);
+  now_ns = 0;
+  status_at(&state, 0, TORCH_FLAG_AVAILABLE | TORCH_FLAG_OWNERSHIP_KNOWN);
+  request_on(&state, 0.6f);
+  status_at(&state, 10, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON | TORCH_FLAG_OWNERSHIP_KNOWN);
+  assert(state.torchRequestedLevel == 0.6f && !state.torchConfirmedOn);
+  owned_at(&state, 20, TORCH_FLAG_AVAILABLE);
+  owned_at(&state, 600, TORCH_FLAG_AVAILABLE);
+  owned_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
+  assert(state.torchLevel == 0.6f && state.torchConfirmedOn);
+
+  // If ownership changes coalesce before any acknowledgement, expire conservatively.
+  memset(&state, 0, sizeof state);
+  now_ns = 0;
+  status_at(&state, 0, TORCH_FLAG_AVAILABLE | TORCH_FLAG_OWNERSHIP_KNOWN);
+  request_on(&state, 0.6f);
+  status_at(&state, 100, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON | TORCH_FLAG_OWNERSHIP_KNOWN);
+  now_ns = 600000000ULL;
+  torch_drain_locked(&state, 1);
+  owned_at(&state, 900, TORCH_FLAG_AVAILABLE | TORCH_FLAG_ON);
+  assert(state.torchLevel == 0 && state.torchRequestedLevel == 0);
   return 0;
 }
 """

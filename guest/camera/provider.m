@@ -33,6 +33,8 @@ extern bool cameraEncoderStarting(void);
 #define TORCH_FLAG_HAS_FLASH (1u << 2)
 #define TORCH_FLAG_KNOWN (1u << 3)
 #define TORCH_FLAG_BRIDGE_ENABLED (1u << 4)
+#define TORCH_FLAG_OWNERSHIP_KNOWN (1u << 5)
+#define TORCH_FLAG_REQUEST_OWNED (1u << 6)
 
 #define CAMERA_CMD_STILL_FLASH_OFF 1u
 #define CAMERA_CMD_STILL_FLASH_ON 3u
@@ -98,6 +100,7 @@ struct StreamState {
   int torchFd; /* /dev/idroid-torch fd + 1 while active */
   float torchLevel;
   float torchRequestedLevel; /* survives unconfirmed OFF readback during a lens handoff */
+  bool torchOwnershipConfirmed; /* kernel acknowledged this fd's current ON request */
   bool torchConfirmedOn;
   uint64_t torchOnDeadlineNs;
   bool torchStatusValid;
@@ -133,11 +136,29 @@ static bool torch_read_status(int fd, struct TorchStatus *out) {
   return got;
 }
 
+static bool torch_retains_request(const struct StreamState *state) {
+  const uint32_t ownership = TORCH_FLAG_OWNERSHIP_KNOWN | TORCH_FLAG_REQUEST_OWNED;
+  return state->torchOwnershipConfirmed && state->torchStatusValid &&
+         (state->torchStatus.flags & ownership) == ownership;
+}
+
 static void torch_reconcile_status_locked(struct StreamState *state,
                                           const struct TorchStatus *st,
                                           uint64_t now) {
   state->torchStatus = *st;
   state->torchStatusValid = true;
+  if (state->torchRequestedLevel > 0.0f && (st->flags & TORCH_FLAG_OWNERSHIP_KNOWN)) {
+    if (st->flags & TORCH_FLAG_REQUEST_OWNED) {
+      state->torchOwnershipConfirmed = true;
+    } else if (state->torchOwnershipConfirmed || now >= state->torchOnDeadlineNs) {
+      // A newer controller cancelled or replaced us. Before the first acknowledgement,
+      // allow snapshots already queued when ON was sent to pass until its normal deadline.
+      state->torchRequestedLevel = 0.0f;
+      state->torchLevel = 0.0f;
+      state->torchConfirmedOn = false;
+      state->torchOnDeadlineNs = 0;
+    }
+  }
   if (!(st->flags & TORCH_FLAG_HAS_FLASH)) {
     state->torchLevel = 0.0f;
     state->torchRequestedLevel = 0.0f;
@@ -150,14 +171,16 @@ static void torch_reconcile_status_locked(struct StreamState *state,
         now < state->torchOnDeadlineNs) {
       return;
     }
-    if (state->torchConfirmedOn) state->torchRequestedLevel = 0.0f;
+    if (state->torchConfirmedOn || !torch_retains_request(state)) state->torchRequestedLevel = 0.0f;
     state->torchLevel = 0.0f;
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = 0;
     return;
   }
   if (st->flags & TORCH_FLAG_ON) {
-    if (state->torchRequestedLevel > 0.0f) {
+    if (state->torchRequestedLevel > 0.0f &&
+        ((st->flags & TORCH_FLAG_OWNERSHIP_KNOWN) ? torch_retains_request(state)
+                                                : state->torchLevel > 0.0f)) {
       state->torchLevel = state->torchRequestedLevel;
       state->torchConfirmedOn = true;
     }
@@ -165,7 +188,7 @@ static void torch_reconcile_status_locked(struct StreamState *state,
   }
   if (state->torchLevel > 0.0f &&
       (state->torchConfirmedOn || now >= state->torchOnDeadlineNs)) {
-    if (state->torchConfirmedOn) state->torchRequestedLevel = 0.0f;
+    if (state->torchConfirmedOn || !torch_retains_request(state)) state->torchRequestedLevel = 0.0f;
     state->torchLevel = 0.0f;
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = 0;
@@ -192,10 +215,13 @@ static void torch_drain_locked(struct StreamState *state, int fd) {
       torch_reconcile_status_locked(state, &st, now);
   }
   if (state->torchLevel > 0.0f && !state->torchConfirmedOn &&
-      state->torchStatusValid && !(state->torchStatus.flags & TORCH_FLAG_ON) &&
+      state->torchStatusValid &&
+      (!(state->torchStatus.flags & TORCH_FLAG_ON) ||
+       ((state->torchStatus.flags & TORCH_FLAG_OWNERSHIP_KNOWN) && !torch_retains_request(state))) &&
       now >= state->torchOnDeadlineNs) {
-    // Bound optimistic readback, but keep the uncancelled command. Camera2 may
-    // confirm it after reopening the flash-capable lens; only then restore its level.
+    // Bound optimistic readback. Only a kernel that still assigns this fd the ON
+    // request lets a delayed confirmation restore it; legacy kernels keep the old timeout.
+    if (!torch_retains_request(state)) state->torchRequestedLevel = 0.0f;
     state->torchLevel = 0.0f;
     state->torchOnDeadlineNs = 0;
   }
@@ -364,8 +390,10 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
   }
   state->torchLevel = level;
   state->torchRequestedLevel = level;
+  state->torchOwnershipConfirmed = false;
   state->torchConfirmedOn =
-      state->torchStatusValid && (state->torchStatus.flags & TORCH_FLAG_ON) != 0;
+      state->torchStatusValid && !(state->torchStatus.flags & TORCH_FLAG_OWNERSHIP_KNOWN) &&
+      (state->torchStatus.flags & TORCH_FLAG_ON) != 0;
   state->torchOnDeadlineNs = torch_now_ns() + 500000000ULL;
   pthread_mutex_unlock(&state->lock);
   if (closeFd >= 0) close(closeFd);
@@ -1229,8 +1257,11 @@ static int start_stream(CFTypeRef stream) {
   start_controls(state, control);
   state->pumping = true;
   state->hasPumpThread = false;
-  if (state->torchFd && state->torchRequestedLevel > 0.0f) {
+  if (state->torchFd) torch_drain_locked(state, state->torchFd - 1);
+  if (state->torchFd && state->torchRequestedLevel > 0.0f &&
+      (state->torchLevel > 0.0f || torch_retains_request(state))) {
     (void)torch_send_request(state->torchFd - 1, TORCH_REQUEST_ON, state->torchRequestedLevel);
+    state->torchOwnershipConfirmed = false;
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = torch_now_ns() + 500000000ULL;
   }

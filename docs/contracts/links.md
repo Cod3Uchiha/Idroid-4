@@ -111,6 +111,36 @@ send no new commands.
   before sending command 7. Both directions use physical factors on the
   wire. Front streams crop locally without command 7 or tag 3.
 
+### Torch controller ownership
+
+The host torch link keeps its 12-byte `IDTR` requests and 16-byte `IDTS`
+status records (`kernel/torch.h`). Host status flags occupy bits 0 through 4:
+available, on, has flash, capability known and bridge enabled. `ikernel`
+rejects other bits from the host. A read-only `/dev/idroid-torch` observer
+receives this shared hardware status.
+
+On an `O_RDWR` guest controller, `ikernel` adds two descriptor-specific
+status flags: bit 5 (`OWNERSHIP_KNOWN`) and bit 6 (`REQUEST_OWNED`). The latter
+means that this descriptor still owns the latest guest ON request, regardless
+of whether hardware has lit yet. An explicit OFF from any controller, a new
+ON from another descriptor, owner close or owner process exit revokes it.
+Ownership changes wake status readers even if hardware status is unchanged.
+The flags and hardware fields are sampled together under the shared torch lock.
+These two bits are added only at the guest device boundary; the host link and
+read-only observers retain their existing flags and record sizes.
+
+The camera provider uses the ownership acknowledgement to retain an uncancelled
+torch level while a lens handoff is pending. Its optimistic level readback still
+expires after 500 ms; a later hardware ON can restore the requested level only
+while that controller retains ownership. Once acknowledged ownership is lost,
+another controller's ON cannot restore the earlier request, and restarting the
+camera stream consumes pending status before resending its own request. An
+unowned status already queued when ON was sent does not revoke the new request
+before acknowledgement; without acknowledgement the normal 500 ms expiry
+discards it. On an older kernel without `OWNERSHIP_KNOWN`, the provider keeps
+the original 500 ms behavior and does not retain expired intent. Earlier camera
+providers ignore the new flags.
+
 ### Unknown records
 
 - **L10. On the panel link, a record a peer does not know is passed over** and the
