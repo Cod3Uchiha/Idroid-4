@@ -1177,7 +1177,10 @@ const char* known_path(uint64_t dev, uint64_t ino) {
   return nullptr;
 }
 
+static const char* kept_dyld_path(const char* name, uint64_t& off);
+
 const char* cache_region_path(const char* name, uint64_t lo, uint64_t hi, uint64_t& off) {
+  if (const char* dyld = kept_dyld_path(name, off)) return dyld;
   if (strcmp(name, "/memfd:ikernel-tsd (deleted)") && strcmp(name, "/memfd:ikernel-tsd")) return name;
   // Subcaches have the same layout in every guest process. A later
   // mprotect may have split a run, so use the queried VMA's start.
@@ -1582,6 +1585,12 @@ static bool read_macho_header(int fd, const char* guest_path, uint64_t& base, ui
   return true;
 }
 
+static bool same_file(const struct stat& a, const struct stat& b) {
+  auto same_time = [](timespec x, timespec y) { return x.tv_sec == y.tv_sec && x.tv_nsec == y.tv_nsec; };
+  return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+         same_time(a.st_mtim, b.st_mtim) && same_time(a.st_ctim, b.st_ctim);
+}
+
 // exec runs single-threaded. A child of launchd inherits the index for the
 // sealed dynamic linker. Keep only indices into this segment: a new slide
 // still gets its own branches, and the writable mappings are always fresh.
@@ -1590,10 +1599,7 @@ static const std::vector<uint32_t>& dyld_candidates(const struct stat& file, uin
   static struct stat previous{};
   static uint64_t start, length;
   static std::vector<uint32_t> indices;
-  auto same_time = [](timespec a, timespec b) { return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec; };
-  if (previous.st_dev != file.st_dev || previous.st_ino != file.st_ino || previous.st_size != file.st_size ||
-      !same_time(previous.st_mtim, file.st_mtim) || !same_time(previous.st_ctim, file.st_ctim) ||
-      offset != start || size != length) {
+  if (!same_file(previous, file) || offset != start || size != length) {
     indices.clear();
     for (uint32_t i = 0; i < size / 4; ++i) {
       if ((words[i] & 0xFFFFFFC0u) == kMrsTpidrEl0 || words[i] == kSvcInsn) indices.push_back(i);
@@ -1603,6 +1609,64 @@ static const std::vector<uint32_t>& dyld_candidates(const struct stat& file, uin
     length = size;
   }
   return indices;
+}
+
+// dyld's __TEXT with everything map_macho and isa_compat change in it, kept in a file of this
+// boot's by the first process that maps it (launchd, which every other descends from). The others
+// map that file: they neither change the text again, page by page, nor hold a copy each.
+struct DyldText {
+  struct stat of{};       // the dyld it was made from
+  std::string host_path;  // and where that is
+  uint64_t offset = 0;    // of the text in it
+  std::string path;       // empty: none could be kept
+  uint64_t mapped = 0;
+  std::vector<uint32_t> svc;  // the words that branch to the trampolines, in their order
+};
+static DyldText g_dyld_text;
+
+static void keep_dyld_text(const struct stat& of, const char* host, uint64_t offset, uint64_t at, uint64_t mapped,
+                           const std::vector<uint64_t>& sites) {
+  g_dyld_text = {of, host, offset, "", 0, {}};
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_FSIZE, &limit) || mapped > limit.rlim_cur) return;
+  const std::string path = std::string(path::shm_dir()) + kDyldTextName;
+  mkdir(path::shm_dir(), 0777);
+  unlink(path.c_str());
+  const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  uint64_t done = 0;
+  while (done < mapped) {
+    const ssize_t n = write(fd, reinterpret_cast<const void*>(at + done), mapped - done);
+    if (n <= 0 && !(n < 0 && errno == EINTR)) break;
+    if (n > 0) done += n;
+  }
+  if (close(fd) || done != mapped) return;
+  for (uint64_t site : sites) g_dyld_text.svc.push_back(static_cast<uint32_t>((site - at) / 4));
+  char real[PATH_MAX];  // as /proc names it (kept_dyld_path)
+  g_dyld_text.path = realpath(path.c_str(), real) ? real : path;
+  g_dyld_text.mapped = mapped;
+}
+
+// The dyld a mapping of the kept text stands for, and the offset there; null for any other name.
+static const char* kept_dyld_path(const char* name, uint64_t& off) {
+  if (g_dyld_text.path.empty() || g_dyld_text.path != name) return nullptr;
+  off += g_dyld_text.offset;
+  return g_dyld_text.host_path.c_str();
+}
+
+// Maps the kept text at `at` and makes its trampolines, which name their sites, at `tramp`.
+static bool map_kept_dyld_text(const struct stat& of, uint64_t offset, uint64_t at, uint64_t mapped, uint64_t tramp) {
+  const DyldText& k = g_dyld_text;
+  if (k.path.empty() || k.mapped != mapped || k.offset != offset || !same_file(k.of, of)) return false;
+  const int fd = open(k.path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return false;
+  std::vector<uint64_t> sites;
+  for (uint32_t word : k.svc) sites.push_back(at + uint64_t{word} * 4);
+  const bool ok = emit_svc_trampoline(tramp, vm::kPage, sites) &&
+                  mmap(reinterpret_cast<void*>(at), mapped, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0) !=
+                      MAP_FAILED;
+  close(fd);
+  return ok;
 }
 
 static void flush_word(uint32_t* word) {
@@ -1761,17 +1825,23 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (base && (fileoff > limit || filesize > limit - fileoff)) { close(fd); return 8; }
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
-          void* r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
-                         MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(base + fileoff));
+          const bool sealed_dyld = filetype == 7 && (initprot & 4) && filesize <= UINT32_MAX &&
+                                   (!darwin::g_macos_ssv || darwin::is_macos_sealed_guest_path(canonical));
+          const bool whole_text = !fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr);
+          const bool kept = sealed_dyld && whole_text && dyld_tramp &&
+                            map_kept_dyld_text(st, base + fileoff, vmaddr, mapped, dyld_tramp);
+          if (kept) dyld_tramp = 0;  // made
+          void* r = reinterpret_cast<void*>(vmaddr);
+          if (!kept) r = mmap(r, mapped, prot | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd,
+                              static_cast<off_t>(base + fileoff));
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
-          if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
+          if (!kept && mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           const bool seq_scan = (initprot & 4) && filetype == 2 && mapped >= 64 * 1024;
           if (seq_scan) (void)madvise(r, mapped, MADV_SEQUENTIAL);
-          if (initprot & 4) {
+          if ((initprot & 4) && !kept) {
             auto* w = reinterpret_cast<uint32_t*>(vmaddr);
             const std::vector<uint32_t>* candidates = nullptr;
-            if (filetype == 7 && filesize <= UINT32_MAX &&
-                (!darwin::g_macos_ssv || darwin::is_macos_sealed_guest_path(canonical))) {
+            if (sealed_dyld) {
               candidates = &dyld_candidates(st, base + fileoff, w, filesize);
               for (uint32_t i : *candidates) {
                 if (rewrite_thread_read(w[i])) flush_word(w + i);
@@ -1779,10 +1849,6 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
             } else {
               rewrite_tpidrro(vmaddr, filesize);
             }
-            // write_code restores permissions a whole guest page at a time.
-            // A short segment can end on a 4 KiB host boundary inside one.
-            if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
-              isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               const uint64_t nw = filesize / 4;
@@ -1811,16 +1877,25 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                 ILOG(kLoad, "fast-svc: patched %zu svc sites in dyld @%#llx", sites.size(),
                      (unsigned long long)dyld_tramp);
                 dyld_tramp = 0;  // consumed
+                if (candidates && whole_text && !same_file(g_dyld_text.of, st)) {
+                  isa_compat::rewrite_image(vmaddr, filesize);
+                  __builtin___clear_cache(reinterpret_cast<char*>(vmaddr), reinterpret_cast<char*>(vmaddr + filesize));
+                  keep_dyld_text(st, host, base + fileoff, vmaddr, mapped, sites);
+                }
               }
             }
           }
+          // write_code restores permissions a whole guest page at a time.
+          // A short segment can end on a 4 KiB host boundary inside one.
+          if ((initprot & 4) && whole_text)
+            isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
           // An executable's imports are named in its __LINKEDIT (with their NULs either side).
           if (filetype == 2 && !strcmp(name, "__LINKEDIT")) {
             static constexpr char kImport[] = "\0_fipspost_post";  // and the NUL that ends it
             g_cc_self_test = memmem(reinterpret_cast<const void*>(vmaddr), filesize, kImport, sizeof kImport);
             if (g_cc_self_test) restore_corecrypto();
           }
-          mprotect(r, mapped, prot);
+          if (!kept) mprotect(r, mapped, prot);
           if (seq_scan) (void)madvise(r, mapped, MADV_NORMAL);
           if (filetype == 2 && !(initprot & 4) && (initprot & 1) &&
               prefetched_ro < kMaxPrefetchRo) {

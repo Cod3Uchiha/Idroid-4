@@ -440,6 +440,16 @@ void note_image(uint64_t header, uint64_t len) {
   plain_forms::each_code_section(header, len, [](uint64_t lo, uint64_t hi) { g_ranges.add(lo, hi); });
 }
 
+void rewrite_image(uint64_t header, uint64_t len) {
+  const auto l = lacks();
+  if (!l.address_pac && !l.rcpc && !l.cntpct) return;
+  plain_forms::each_code_section(header, len, [&](uint64_t lo, uint64_t hi) {
+    auto* w = reinterpret_cast<uint32_t*>((lo + 3) & ~3ull);
+    for (const auto* end = reinterpret_cast<uint32_t*>(hi & ~3ull); w < end; ++w)
+      if (const uint32_t p = plain_forms::plain_form(*w, l)) *w = p;
+  });
+}
+
 void note_code(uint64_t lo, uint64_t hi) {
   Hold hold(g_ranges_lock);
   g_ranges.add(lo, hi);
