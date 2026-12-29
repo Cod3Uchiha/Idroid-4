@@ -83,6 +83,34 @@ These are facts about the present, and the reason for the planned work below.
   machine or a browser boundary as they are.
 - **The battery link carries three unrelated things** (battery, location, cellular).
 
+### Camera stream zoom
+
+The first byte on `camera.sock` selects a mode. Capture modes 5, 6 and 7
+open the back, ultra-wide and front streams. The host sends four little-endian
+32-bit dimensions once, width and height for preview then still. Switching
+lenses preserves these dimensions and the connection.
+
+On rear streams `fwprep` copies the inventory field `opticalZoomMax` (1 through
+128) into the profile as `iDroidOpticalZoomMax`. Older profiles omit it and
+send no new commands.
+
+* Guest command 7 followed by a little-endian float32 requests an optical
+  factor relative to the original lens, capped at `opticalZoomMax`. The first
+  request opts in to frame tag 3 and disables the legacy mode 10 zoom socket
+  for this stream.
+* Host tag 3 followed by a little-endian float32 precedes the first frame
+  at a new factor, including the initial value. It reports the native
+  field-of-view ratio of the selected output until the next tag 3. It
+  has no timestamp or pixel payload. Tags 0, 1 and 2 retain their layout.
+* The host selects the longest usable lens at or below the request, with
+  a small dead band when zooming out. Unavailable lenses and close focus
+  can keep the original source active. The provider crops each frame by
+  the calibrated capture factor divided by its reported optical factor,
+  with a minimum of 1. The main rear stream [maps the guest's 3× mark
+  to a native 3.2× stop](../../guest/camera/README.md#capture-stream-zoom)
+  before sending command 7. Both directions use physical factors on the
+  wire. Front streams crop locally without command 7 or tag 3.
+
 ### Unknown records
 
 - **L10. On the panel link, a record a peer does not know is passed over** and the
