@@ -539,6 +539,23 @@ public class GpuDriverTest {
             throw new AssertionError("6 GB PanVK caps Auto refresh to 60 Hz via RAM threshold");
         if (!Gpu.capsAutoRefreshTo60(panvkSmall, ram16g))
             throw new AssertionError("small-floor PanVK caps Auto refresh to 60 Hz");
+        // Mid/low-tier CPU or <= 720p panel also caps Auto refresh to 60 Hz even on >= 8 GB RAM.
+        if (!Gpu.capsAutoRefreshTo60(systemFull, ram8g, 1080, true))
+            throw new AssertionError("8 GB mid/low CPU caps Auto refresh to 60 Hz");
+        if (!Gpu.capsAutoRefreshTo60(systemFull, ram8g, 720, false))
+            throw new AssertionError("720p panel caps Auto refresh to 60 Hz");
+        if (Gpu.capsAutoRefreshTo60(systemFull, ram8g, 1080, false))
+            throw new AssertionError("8 GB 1080p flagship keeps high refresh");
+        // Remembered small-floor check respects stamp and mode.
+        String stamp = "install fingerprint AUTO";
+        if (!Gpu.isRememberedSmallFloor(Arrays.asList("system", stamp, "small"), stamp))
+            throw new AssertionError("matching small-floor record detected");
+        if (Gpu.isRememberedSmallFloor(Arrays.asList("system", stamp, "adapt"), stamp))
+            throw new AssertionError("adapt mode is not small-floor");
+        if (Gpu.isRememberedSmallFloor(Arrays.asList("system", "stale stamp", "small"), stamp))
+            throw new AssertionError("stale stamp must not match");
+        if (Gpu.isRememberedSmallFloor(Arrays.asList("panvk", stamp), stamp))
+            throw new AssertionError("full-floor record is not small-floor");
     }
 
     public static void main(String[] args) throws Exception {
