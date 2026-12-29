@@ -106,6 +106,8 @@ struct Ctx {};
 struct Sys { int err; static Sys ok() { return {0}; } static Sys fail(int e) { return {e}; } };
 bool is_open_receiver(int) { return false; }
 bool net_is_internal_fd(int) { return false; }
+static bool no_private_fd(int) { return false; }
+bool (*net_route_is_private_fd)(int) = no_private_fd;
 bool is_internal_exec_fd(int fd) {
   return proc::is_image_fd(fd) || fileport::is_internal_fd(fd) ||
          kevent::is_internal_fd(fd) || wifi::is_internal_fd(fd) || gpu::is_host_pidfd(fd) ||

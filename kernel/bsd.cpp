@@ -107,6 +107,7 @@ Sys net_dgram_write(int fd, iovec* iov, int count);
 bool net_tcp_unconnected(int fd);
 bool net_route_fd(int fd);
 __attribute__((weak)) void net_route_fd_closed(int fd);  // bsd_if.cpp
+__attribute__((weak)) bool net_route_is_private_fd(int fd);  // bsd_if.cpp
 __attribute__((weak)) void net_route_after_fork();       // bsd_if.cpp
 Sys net_route_write(int fd, uint64_t buf, size_t len);
 bool net_ctl_fd(int fd);
@@ -3185,7 +3186,10 @@ void reset_fd_slots_after_fork() {
 }
 
 int close_guest_slot(int fd) {
-  if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
+  if (gpu::is_host_pidfd(fd) || (net_route_is_private_fd && net_route_is_private_fd(fd))) {
+    errno = EBADF;
+    return -1;
+  }
   Hold guard(fd_slot(fd));
   fd_replaced(fd);
   const uint64_t gen = exec_fd_gen(fd);
@@ -3195,7 +3199,11 @@ int close_guest_slot(int fd) {
 }
 
 int replace_guest_slot(int from, int to, int flags) {
-  if (gpu::is_host_pidfd(from) || gpu::is_host_pidfd(to)) { errno = EBADF; return -1; }
+  if (gpu::is_host_pidfd(from) || gpu::is_host_pidfd(to) ||
+      (net_route_is_private_fd && (net_route_is_private_fd(from) || net_route_is_private_fd(to)))) {
+    errno = EBADF;
+    return -1;
+  }
   Hold guard(fd_slot(to));
   if (!flags) {
     const uint64_t gen = from != to ? exec_fd_gen(to) : 0;
@@ -3961,7 +3969,8 @@ __attribute__((noinline)) static Sys readv_watcher(uint64_t watcher, int fd, con
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) &&
-      (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0]))))
+      (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0])) ||
+       (net_route_is_private_fd && net_route_is_private_fd(static_cast<int>(a[0])))))
     return Sys::fail(d::EBADF_);
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
@@ -4282,7 +4291,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to) ||
+          (net_route_is_private_fd && net_route_is_private_fd(to)))
+        return Sys::fail(d::EBADF_);
       bool replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
@@ -4298,7 +4309,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to) ||
+          (net_route_is_private_fd && net_route_is_private_fd(to)))
+        return Sys::fail(d::EBADF_);
       bool replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
