@@ -362,6 +362,35 @@ static void exerciseJBSync(void) {
   assert([fm removeItemAtPath:root error:nil]);
 }
 
+// The daemon can end between any two steps of a removal. The app is then installed again,
+// and has to be removable.
+static void exerciseRemoval(void) {
+  NSString *root = at(NSTemporaryDirectory(), NSUUID.UUID.UUIDString), *app = at(root, @"Install.app");
+  NSString *ident = @"dev.idroid.install";
+  writeBundle(app, ident, @"Install", @"1", @"v1");
+  __block int calls = 0;
+  // Refused: the app is back, and registered again.
+  assert(!removeBundle(app, ident, @{}, ^BOOL(NSString *bid, NSString *path, BOOL required, NSDictionary *info) {
+    assert(required == (calls++ == 1) && (required ? [path isEqual:app] : !path && absent(app)));
+    return required;
+  }));
+  assert(calls == 2 && realDirectory(app));
+  // Ended while LaunchServices rebuilds.
+  @try {
+    removeBundle(app, ident, @{}, ^BOOL(NSString *bid, NSString *path, BOOL required, NSDictionary *info) {
+      @throw @"stop";
+    });
+    assert(false);
+  } @catch (NSString *interruption) { }
+  assert(absent(app));
+  writeBundle(app, ident, @"Install", @"2", @"v2");
+  assert(removeBundle(app, ident, @{}, ^BOOL(NSString *bid, NSString *path, BOOL required, NSDictionary *info) {
+    return !required && absent(app);
+  }));
+  assert([NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil].count == 0);
+  assert([NSFileManager.defaultManager removeItemAtPath:root error:nil]);
+}
+
 int main(void) {
   @autoreleasepool {
     NSString *root = at(NSTemporaryDirectory(),NSUUID.UUID.UUIDString);
@@ -375,6 +404,7 @@ int main(void) {
     assert([NSFileManager.defaultManager removeItemAtPath:root error:nil]);
     for (int i=0;i<=9;i++) { exercise(i,NO); exercise(i,YES); }
     assert(!appName(@"../escape.app") && !appName(@"/foo.app") && !appName(@".app"));
+    exerciseRemoval();
     exerciseJBSync();
     puts("20 install cases, JB app sync rollback/scan checks, plus isolated inbox state passed");
     puts("done");

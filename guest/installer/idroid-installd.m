@@ -478,7 +478,7 @@ static void restoreClipboard(LSApplicationWorkspace *ws) {
 }
 
 // These bundled clients are installed by rebuilding LaunchServices. Remove the bundle
-// the same way, keeping it available for rollback until the registration is gone.
+// the same way.
 static BOOL removeHelper(NSString *ident, NSString *appName) {
   pthread_mutex_lock(&g_install_lock);
   LSApplicationProxy *proxy = [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:ident];
@@ -492,17 +492,7 @@ static BOOL removeHelper(NSString *ident, NSString *appName) {
     pthread_mutex_unlock(&g_install_lock);
     return NO;
   }
-  NSString *backup = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".helper-backup"];
-  if (!absent(backup) || !moveAside(path, backup)) {
-    pthread_mutex_unlock(&g_install_lock);
-    return NO;
-  }
-  if (!rebuildRegistration(ident, nil, NO, nil)) {
-    if (moveAside(backup, path)) rebuildRegistration(ident, path, YES, info);
-    pthread_mutex_unlock(&g_install_lock);
-    return NO;
-  }
-  BOOL removed = [NSFileManager.defaultManager removeItemAtPath:backup error:nil];
+  BOOL removed = removeBundle(path, ident, info, rebuildRegistration);
   pthread_mutex_unlock(&g_install_lock);
   return removed;
 }
