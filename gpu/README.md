@@ -566,8 +566,9 @@ least 1/12 refresh to spare against both deadlines, depth steps down on the
 next swap whose earlier target clears the previous swap's target by at least
 3/4 refresh (a skipped beat or brief gap), so two consecutive transactions
 never share one `desiredPresentTime`. When Android deadline data is available,
-the same margin must hold there too. A pause of four refreshes lets four such
-frames suffice. A gap of 120 refreshes or a change of guest period resets the
+the same margin must hold for send time on sampled frames (or raw slack when
+delivery is unsampled). A pause of four refreshes lets four such frames
+suffice. A gap of 120 refreshes or a change of guest period resets the
 estimate and depth. Only frames issued at the current depth contribute to
 these decisions.
 

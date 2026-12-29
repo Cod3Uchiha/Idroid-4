@@ -136,9 +136,14 @@ class FramePace {
     }
     // A late presentation is direct evidence. Predict marginal misses
     // only with recent delivery samples. Do not count an uncertain reply.
-    const bool miss = late || (estimate && room < 0) || (has_slack && slack < 0);
+    // Android's slack is min(deadline, latch) - ready, where ready includes
+    // GPU acquire-fence time (transit = ready - sent). Add transit back on
+    // valid samples so Android's deadline checks CPU send time while gpu_room
+    // checks GPU readiness against the learned display deadline.
+    const int64_t eff_slack = sample ? slack + int64_t(transit) : slack;
+    const bool miss = late || (estimate && room < 0) || (has_slack && eff_slack < 0);
     const bool spare = (estimate || reply) && room >= period + reserve &&
-                       (!has_slack || slack >= period + reserve);
+                       (!has_slack || eff_slack >= period + reserve);
     votes_ = ((votes_ << 1) | unsigned(miss)) & 0x3fu;
     gpu_miss_needs_[vote_slot_] = gpu_need;
     vote_slot_ = (vote_slot_ + 1) % kVotes;
