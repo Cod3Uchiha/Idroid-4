@@ -1578,6 +1578,8 @@ MappingLock mapped_flock(int fd) {
 // inode. Two may share one, which only costs what a lock would.
 constexpr uint32_t kLockedBits = 1u << 15;
 std::atomic<uint32_t>* g_locked_files;
+// As many again behind them: those whose first lock has waited for the processes that had left.
+constexpr uint32_t kLockedWords = kLockedBits / 32;
 
 // Those this process has mapped, by the same bit. More than fit, or one unknown: any.
 constexpr uint32_t kMappedFiles = 64;
@@ -3727,14 +3729,19 @@ bool close_all_files(int dir) {
   return len == 0;
 }
 
-void init_locked_files() { g_locked_files = shm::make<std::atomic<uint32_t>>(kLockedBits / 32); }
+void init_locked_files() { g_locked_files = shm::make<std::atomic<uint32_t>>(2 * kLockedWords); }
 
 void note_description_lock(int fd) {
   const int bit = locked_bit(fd);
   if (bit < 0 || !g_locked_files) return;
   const uint32_t mask = 1u << (bit % 32);
-  // The first of this file: a process that left before may still have it mapped in the host.
-  if (!(g_locked_files[bit / 32].fetch_or(mask) & mask)) proc::wait_for_leaving();
+  std::atomic<uint32_t>& waited = g_locked_files[kLockedWords + bit / 32];
+  if (waited.load() & mask) return;
+  // The first of this file: a process that left before may still have it mapped in the host. Another
+  // caller meanwhile waits as well.
+  g_locked_files[bit / 32].fetch_or(mask);
+  proc::wait_for_leaving();
+  waited.fetch_or(mask);
 }
 
 void forget_mapped_files() { g_mapped_count.store(0); }

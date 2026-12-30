@@ -2349,14 +2349,15 @@ void wait_for_leaving() {
     for (const Helper* h = g->helpers; h; h = h->next)
       if (h->leaving) hosts.push_back(h->host);
   }
-  // A zombie has none any more. Milliseconds each; two seconds in all, should the host be stuck.
-  for (int tries = 0; !hosts.empty() && tries < 10000; ++tries) {
+  // A zombie has none any more. Milliseconds each; a tenth of a second in all, should the host be
+  // stuck, and none without a descriptor to look with: the caller may not want to wait at all.
+  for (int tries = 0; !hosts.empty() && tries < 500; ++tries) {
     std::erase_if(hosts, [](pid_t host) {
       char file[48], stat[512];
       path::format_proc_pid(file, sizeof file, host, "/stat");
       Hold guard(trap::g_open_lock);
       const int fd = open(file, O_RDONLY | O_CLOEXEC);
-      if (fd < 0) return errno == ENOENT;
+      if (fd < 0) return true;
       const ssize_t n = read(fd, stat, sizeof stat - 1);
       close(fd);
       if (n <= 0) return true;  // gone meanwhile
