@@ -314,10 +314,11 @@ static int serve_queries(void) {
 // it (configd started again).
 //
 // The iOS SDK marks configd's store unavailable (it is the system's own interface there) and
-// has no <net/route.h>, so the store's functions, its key and property names, and the routing
-// messages' layout are declared here: the names as SystemConfiguration exports them and its
-// schema spells them, the layout as Darwin's routing sysctl writes it (struct rt_msghdr in
-// XNU's bsd/net/route.h).
+// has no <net/route.h>, so the store's functions, its key and property names, the routing
+// messages' layout, and the NECP client action/result constants are declared here: the names
+// as SystemConfiguration exports them and its schema spells them, the routing layout as
+// Darwin's routing sysctl writes it (struct rt_msghdr and RTF_*/RTAX_* in XNU's
+// bsd/net/route.h), and the NECP action, TLV, and flag values from XNU's bsd/net/necp.h.
 typedef const struct __SCDynamicStore* SCDynamicStoreRef;
 extern SCDynamicStoreRef store_create(CFAllocatorRef, CFStringRef, void*, void*) __asm__("_SCDynamicStoreCreate");
 extern Boolean store_set(SCDynamicStoreRef, CFDictionaryRef, CFArrayRef, CFArrayRef)
