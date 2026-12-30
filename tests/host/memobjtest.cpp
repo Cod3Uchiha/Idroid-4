@@ -237,6 +237,7 @@ int map_prepared(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, in
   return kr;
 }
 void note_ro_cache_write(uint64_t, uint64_t) {}
+void note_cache_data_change(uint64_t, uint64_t) {}
 void release(uint64_t addr, uint64_t len) {
   len = round_up(len);
   memobj::on_unmap(addr, len);

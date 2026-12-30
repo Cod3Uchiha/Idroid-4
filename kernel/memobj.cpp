@@ -1381,6 +1381,7 @@ bool begin_cow_guard(uint64_t addr, uint64_t len, int orig_prot) {
   for (int i = 0; i < g_local_used; ++i) {
     if (g_local[i].cow_ro && g_local[i].lo < end && g_local[i].hi > addr) return false;
   }
+  vm::note_cache_data_change(addr, len);  // (commit_cow_guard maps the snapshot in its place)
   remove_overlap_locked(addr, end);
   LocalMap m{addr, end, 0, 0, orig_prot, true, false, true};
   if (!insert_slot_locked(m)) return false;
@@ -2080,6 +2081,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len) return;
   gpu::on_protect(addr, len, new_prot);
+  vm::note_cache_data_change(addr, len);
   bump_maps_gen();
   g_regions.forget(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
   g_fresh.forget(addr, addr + len);
