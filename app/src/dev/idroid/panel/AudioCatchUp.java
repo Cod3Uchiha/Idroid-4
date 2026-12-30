@@ -54,4 +54,19 @@ final class AudioCatchUp {
             }
         }
     }
+
+    /** Smooth a recovery from silence into live PCM when no backlog was dropped. */
+    void fadeIn(int bytes) {
+        int overlap = Math.min(start.capacity() / frame, bytes / frame);
+        for (int i = 0; i < overlap; i++) {
+            float weight = (i + 1f) / (overlap + 1);
+            for (int offset = i * frame; offset < (i + 1) * frame; offset += sample) {
+                if (sample == 4) {
+                    end.putFloat(offset, end.getFloat(offset) * weight);
+                } else {
+                    end.putShort(offset, (short) Math.round(end.getShort(offset) * weight));
+                }
+            }
+        }
+    }
 }

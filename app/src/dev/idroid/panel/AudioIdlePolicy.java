@@ -12,8 +12,14 @@ package dev.idroid.panel;
 final class AudioIdlePolicy {
     /** Initial silence-hold window after the real audio tail drains before stopping the track. */
     static final int BASE_HOLD_MS = 100;
-    /** Maximum silence-hold window reached during rapid burst/gap churn. */
+    /** Maximum silence-hold window reached during rapid burst/gap churn on fast-start tracks. */
     static final int MAX_HOLD_MS = 400;
+    /** Start duration above which AudioTrack.play() is treated as a slow Binder/HAL restart. */
+    static final int SLOW_START_MS = 80;
+    /** Minimum silence-hold window once a slow AudioTrack.play() restart has been observed. */
+    static final int SLOW_START_BASE_HOLD_MS = 400;
+    /** Maximum silence-hold window on non-low-latency or slow-start tracks to absorb burst gaps. */
+    static final int SLOW_START_MAX_HOLD_MS = 2000;
     /** If audio resumes within this window after a stop, escalate the next hold duration. */
     static final int CHURN_WINDOW_MS = 2000;
     /** Continuous uninterrupted playback required to decay the hold duration one step down. */
@@ -23,6 +29,8 @@ final class AudioIdlePolicy {
     /** Upper bound on queued silence kept ahead of the playback head while holding. */
     static final int HOLD_KEEP_MS = 20;
 
+    private long baseHoldMs = BASE_HOLD_MS;
+    private long maxHoldMs = MAX_HOLD_MS;
     private long holdMs = BASE_HOLD_MS;
     private boolean holding;
     private long holdDeadlineMs;
@@ -33,6 +41,23 @@ final class AudioIdlePolicy {
 
     long currentHoldMs() {
         return holdMs;
+    }
+
+    /** Adapts the hold ceiling for tracks whose mixer/restart path is not low-latency. */
+    void configure(boolean lowLatency) {
+        baseHoldMs = BASE_HOLD_MS;
+        maxHoldMs = lowLatency ? MAX_HOLD_MS : SLOW_START_MAX_HOLD_MS;
+        if (holdMs < baseHoldMs) holdMs = baseHoldMs;
+        if (holdMs > maxHoldMs) holdMs = maxHoldMs;
+    }
+
+    /** Records AudioTrack.play() wall time; slow Binder starts raise the hold floor and ceiling. */
+    void onTrackStarted(long startDurationMs) {
+        if (startDurationMs >= SLOW_START_MS) {
+            baseHoldMs = Math.max(baseHoldMs, SLOW_START_BASE_HOLD_MS);
+            maxHoldMs = Math.max(maxHoldMs, SLOW_START_MAX_HOLD_MS);
+            if (holdMs < baseHoldMs) holdMs = baseHoldMs;
+        }
     }
 
     boolean isHolding() {
@@ -70,7 +95,7 @@ final class AudioIdlePolicy {
         if (holding) {
             holding = false;
             holdDeadlineMs = 0;
-            holdMs = Math.min(MAX_HOLD_MS, holdMs * 2L);
+            holdMs = Math.min(maxHoldMs, holdMs * 2L);
             activeSinceMs = nowMs;
             activeTiming = true;
             return;
@@ -78,9 +103,9 @@ final class AudioIdlePolicy {
         if (hasStopped) {
             long sinceStop = nowMs - lastStopMs;
             if (sinceStop >= 0 && sinceStop <= CHURN_WINDOW_MS) {
-                holdMs = Math.min(MAX_HOLD_MS, holdMs * 2L);
+                holdMs = Math.min(maxHoldMs, holdMs * 2L);
             } else {
-                holdMs = BASE_HOLD_MS;
+                holdMs = baseHoldMs;
             }
             hasStopped = false;
             activeSinceMs = nowMs;
@@ -93,8 +118,8 @@ final class AudioIdlePolicy {
             return;
         }
         long activeMs = nowMs - activeSinceMs;
-        if (activeMs >= STABLE_PLAY_MS && holdMs > BASE_HOLD_MS) {
-            holdMs = Math.max(BASE_HOLD_MS, holdMs / 2L);
+        if (activeMs >= STABLE_PLAY_MS && holdMs > baseHoldMs) {
+            holdMs = Math.max(baseHoldMs, holdMs / 2L);
             activeSinceMs = nowMs;
         }
     }
@@ -110,6 +135,8 @@ final class AudioIdlePolicy {
 
     /** Resets all policy state for a freshly opened AudioTrack connection. */
     void reset() {
+        baseHoldMs = BASE_HOLD_MS;
+        maxHoldMs = MAX_HOLD_MS;
         holdMs = BASE_HOLD_MS;
         holding = false;
         holdDeadlineMs = 0;
