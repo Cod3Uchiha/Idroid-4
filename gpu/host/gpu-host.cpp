@@ -4089,10 +4089,10 @@ class Host {
         return;
       }
       if (!client_closed) {
-        // Queue is full while the client is still live: never block selector 8 (ordered RPC,
-        // called from RgfxCompletionThread) on surface_release() / RGFX_EVT_COMPLETE, or it
-        // holds g_ordered_lock and blocks kRgfxSelDoorbell (deadlock). Unshare and park as
-        // idle so gpu-surf-rel drains it as soon as space frees up.
+        // Queue is full while the client is still live: never block selector 8 (called from
+        // RgfxCompletionThread on a pooled connection) synchronously on surface_release() /
+        // RGFX_EVT_COMPLETE, which stalls completion handling and can deadlock against pending
+        // work. Unshare and park as idle so gpu-surf-rel drains it as soon as space frees up.
         hold.lock();
         auto it = surfaces_.find(surface);
         if (it == surfaces_.end() || it->second.offset != offset || !it->second.releasing) {
