@@ -12,6 +12,7 @@
 #include "home_cores.h"
 #include "hostlink.h"
 #include "identity.h"
+#include "isa_compat.h"
 #include "launch_boost.h"
 #include "panel_clients.h"
 #include "iokit.h"
@@ -139,8 +140,10 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   {
     auto placement = home_cores::before_clone();
     launch_boost::CloneGuard boost_guard;
+    isa_compat::before_fork();
     child = ::fork();
     saved_errno = errno;
+    isa_compat::after_fork(child == 0);
     boost_guard.after_fork(child == 0);
   }
   vm::share_after_fork();
@@ -4059,6 +4062,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     stay_if_ending();
     sync_root();
     threads::kill_others();
+    isa_compat::reset_after_fork();  // one of them may have held its lock
     trap::reset_sync_after_fork(/*exec=*/true);
     gpu::reset_after_fork();
     iokit::forget_credentials();
@@ -4348,6 +4352,7 @@ static void prepare_exec_replace() {
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
   threads::kill_others();
+  isa_compat::reset_after_fork();  // one of them may have held its lock
   kevent::reset_after_exec();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();

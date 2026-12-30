@@ -31,6 +31,7 @@ namespace battery { void before_fork() {} void after_fork(bool) {} }
 namespace bluetooth::audio { void closed(int) {} void reset_after_fork() {} }
 namespace gpu { void before_fork() {} void after_fork(bool) {} }
 namespace iosurface { void before_fork() {} void after_fork(bool) {} void port_gone(uint32_t) {} }
+namespace isa_compat { void before_fork() {} void after_fork(bool) {} }
 namespace kevent {
 void before_fork() {}
 void after_fork(bool) {}

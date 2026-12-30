@@ -8,7 +8,8 @@
 //   Rustudio 0xd9410008), all 12 FEAT_LRCPC2 encodings, signed imm9 bounds (-256..+255),
 //   zero/sign extension for W and X targets, WZR/XZR, SP base + alignment check,
 //   unaligned and cross-page accesses, unallocated encodings, and SIGSEGV fault recovery
-//   on unmapped (PROT_NONE) and read-only (PROT_READ) guest pages.
+//   on unmapped (PROT_NONE) and read-only (PROT_READ) guest pages;
+// - Runs the stubs that replace FEAT_LRCPC2 and FEAT_SHA3 instructions of an image natively.
 //   scripts/test-host.sh
 #include <asm/hwcap.h>
 #include <signal.h>
@@ -59,8 +60,27 @@ void logf(const char* fmt, ...) {
   abort();
 }
 
+static bool g_room = false;  // for the stubs that replace a trapping instruction
+static int g_claimed = 0;
+
 namespace vm {
-bool write_code(uint64_t, const void*, size_t, bool) { return false; }
+bool write_code(uint64_t addr, const void* bytes, size_t n, bool) {
+  if (!g_room) return false;
+  memcpy(reinterpret_cast<void*>(addr), bytes, n);
+  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + n));
+  return true;
+}
+bool page_free_unlocked(uint64_t) { return g_room; }
+bool claim_if_free(uint64_t addr, uint64_t len) {
+  if (!g_room) return false;
+  void* p = mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (p == MAP_FAILED) return false;
+  if (reinterpret_cast<uint64_t>(p) == addr) return ++g_claimed, true;
+  munmap(p, len);
+  return false;
+}
+void mark(uint64_t, uint64_t, bool) {}
 }  // namespace vm
 
 namespace loader {
@@ -122,6 +142,150 @@ static bool run_insn(uint32_t* code_slot, ucontext_t& uc, uint32_t insn) {
   *code_slot = insn;
   uc.uc_mcontext.pc = reinterpret_cast<uint64_t>(code_slot);
   return isa_compat::emulate(&uc);
+}
+
+// An image of one page of code. Each instruction under test stands before a RET; the first trap
+// rewrites the page, and what is there then is called, so that the processor runs the stub.
+struct Regs { uint64_t x[2]; alignas(16) uint8_t q[4][16]; };
+
+// x0, x1 and v0-v3 from r, a call of code, and x0, x1 and v0-v3 back into r.
+static void call_native(const uint32_t* code, Regs* r) {
+  register uint64_t base asm("x19") = reinterpret_cast<uint64_t>(r);
+  register uint64_t to asm("x20") = reinterpret_cast<uint64_t>(code);
+  asm volatile(
+      "ldp q0, q1, [x19, #16]\n ldp q2, q3, [x19, #48]\n ldp x0, x1, [x19]\n"
+      "blr x20\n"
+      "stp x0, x1, [x19]\n stp q0, q1, [x19, #16]\n stp q2, q3, [x19, #48]\n"
+      : : "r"(base), "r"(to)
+      : "x0", "x1", "x30", "v0", "v1", "v2", "v3", "v16", "v17", "v18", "v19", "memory", "cc");
+}
+static_assert(offsetof(Regs, q) == 16);
+
+static void test_stubs(uint8_t* rw) {
+  static constexpr uint32_t kRet = 0xd65f03c0u;
+  // x1 the address (rw + 16), x0 the value.
+  static constexpr uint32_t kInsns[] = {
+      enc_rcpc2(3, 1, 8, 1, 0),    // LDAPUR   x0, [x1, #8]
+      enc_rcpc2(2, 1, 3, 1, 0),    // LDAPUR   w0, [x1, #3]: not aligned
+      enc_rcpc2(0, 2, -1, 1, 0),   // LDAPURSB x0, [x1, #-1]
+      enc_rcpc2(1, 3, 2, 1, 0),    // LDAPURSH w0, [x1, #2]
+      enc_rcpc2(3, 0, -16, 1, 0),  // STLUR    x0, [x1, #-16]
+      enc_rcpc2(1, 0, 5, 1, 0),    // STLURH   w0, [x1, #5]: not aligned
+      0xce020c20u,                 // EOR3 v0.16b, v1.16b, v2.16b, v3.16b
+      0xce020c22u,                 // EOR3 v2.16b, v1.16b, v2.16b, v3.16b: rd is rm
+      0xce000000u,                 // EOR3 v0.16b, v0.16b, v0.16b, v0.16b
+      0xce220c20u,                 // BCAX v0.16b, v1.16b, v2.16b, v3.16b
+      0xce628c21u,                 // RAX1 v1.2d, v1.2d, v2.2d: rd is rn
+      0xce825420u,                 // XAR  v0.2d, v1.2d, v2.2d, #21
+      0xce820020u,                 // XAR  v0.2d, v1.2d, v2.2d, #0
+  };
+  constexpr size_t kCount = sizeof kInsns / sizeof kInsns[0], kSha3From = 6;
+
+  auto* image = map_guest_region(vm::kPage);
+  if (mprotect(image, vm::kPage, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) fatal("no executable memory");
+  // mach_header_64, one LC_SEGMENT_64 with one section of instructions.
+  auto* h = reinterpret_cast<uint32_t*>(image);
+  constexpr uint32_t kCodeAt = 0x400;
+  h[0] = 0xfeedfacfu;
+  h[1] = 0x0100000cu;                          // arm64
+  h[3] = 6;                                    // MH_DYLIB
+  h[4] = 1, h[5] = 72 + 80;                    // ncmds, sizeofcmds
+  uint8_t* seg = image + 32;
+  auto put32 = [](uint8_t* at, uint32_t v) { memcpy(at, &v, 4); };
+  auto put64 = [](uint8_t* at, uint64_t v) { memcpy(at, &v, 8); };
+  put32(seg, 0x19), put32(seg + 4, 72 + 80);
+  memcpy(seg + 8, "__TEXT", 7);
+  put64(seg + 24, 0), put64(seg + 32, vm::kPage), put64(seg + 48, vm::kPage);
+  put32(seg + 56, 5), put32(seg + 60, 5), put32(seg + 64, 1);
+  uint8_t* sect = seg + 72;
+  memcpy(sect, "__text", 7), memcpy(sect + 16, "__TEXT", 7);
+  put64(sect + 32, kCodeAt), put64(sect + 40, kCount * 8), put32(sect + 48, kCodeAt);
+  put32(sect + 64, 0x80000400u);               // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+
+  auto* text = reinterpret_cast<uint32_t*>(image + kCodeAt);
+  for (size_t i = 0; i < kCount; ++i) text[i * 2] = kInsns[i], text[i * 2 + 1] = kRet;
+  __builtin___clear_cache(reinterpret_cast<char*>(text), reinterpret_cast<char*>(text + kCount * 2));
+
+  Regs start{};
+  start.x[1] = reinterpret_cast<uint64_t>(rw + 16);
+  start.x[0] = 0x8899aabbccddeeffull;
+  for (int k = 0; k < 4; ++k)
+    for (int b = 0; b < 16; ++b) start.q[k][b] = static_cast<uint8_t>(0x35 * (b + 1) + 0x5b * (k + 1) * (b ^ 3));
+  auto fill = [&] { for (int b = 0; b < 64; ++b) rw[b] = static_cast<uint8_t>(0xc3 + 7 * b); };
+
+  // What the emulation answers, one instruction at a time; the page is no image yet.
+  g_fake_hwcap = HWCAP_JSCVT | HWCAP_PACA | HWCAP_PACG | HWCAP_LRCPC;  // neither ILRCPC nor SHA3
+  isa_compat::init();
+  Regs want[kCount];
+  uint8_t memory[kCount][64];
+  bool emulated = true;
+  for (size_t i = 0; i < kCount; ++i) {
+    fill();
+    ucontext_t uc{};
+    auto& m = uc.uc_mcontext;
+    m.pc = reinterpret_cast<uint64_t>(text + i * 2);
+    m.regs[0] = start.x[0], m.regs[1] = start.x[1];
+    auto* fp = reinterpret_cast<fpsimd_context*>(m.__reserved);
+    fp->head = {FPSIMD_MAGIC, sizeof *fp};
+    memcpy(fp->vregs, start.q, sizeof start.q);
+    emulated &= isa_compat::emulate(&uc) && m.pc == reinterpret_cast<uint64_t>(text + i * 2 + 1);
+    want[i].x[0] = m.regs[0], want[i].x[1] = m.regs[1];
+    memcpy(want[i].q, fp->vregs, sizeof want[i].q);
+    memcpy(memory[i], rw, sizeof memory[i]);
+  }
+  check(emulated, "stubs: the emulation answers every instruction first");
+
+  auto trap_at = [&](size_t i) {
+    ucontext_t uc{};
+    uc.uc_mcontext.pc = reinterpret_cast<uint64_t>(text + i * 2);
+    uc.uc_mcontext.regs[1] = start.x[1];
+    auto* fp = reinterpret_cast<fpsimd_context*>(uc.uc_mcontext.__reserved);
+    fp->head = {FPSIMD_MAGIC, sizeof *fp};
+    const uint64_t before = uc.uc_mcontext.pc;
+    return isa_compat::emulate(&uc) ? (uc.uc_mcontext.pc == before ? 1 : 2) : 0;  // 1: to run again
+  };
+  isa_compat::note_image(reinterpret_cast<uint64_t>(image), vm::kPage);
+  check(trap_at(0) == 2 && text[0] == kInsns[0], "stubs: without room for them the page stays and the emulation answers");
+
+  isa_compat::forget_all();  // (and with it that there was no room)
+  isa_compat::note_image(reinterpret_cast<uint64_t>(image), vm::kPage);
+  g_room = true;
+  check(trap_at(0) == 1 && g_claimed == 1, "stubs: the first trap rewrites its page, to run again");
+  bool all = true;
+  for (size_t i = 0; i < kCount; ++i) all &= (text[i * 2] >> 26) == 5 && text[i * 2 + 1] == kRet;
+  check(all, "stubs: every instruction of the page is a branch, and what lies between is as it was");
+  check(trap_at(kSha3From) == 1, "stubs: a trap taken before the rewrite runs again");
+
+  for (size_t i = 0; i < kCount; ++i) {
+    fill();
+    Regs got = start;
+    call_native(text + i * 2, &got);
+    char what[96];
+    snprintf(what, sizeof what, "stubs: %08x run natively is what the emulation answers", kInsns[i]);
+    check(!memcmp(got.x, want[i].x, sizeof got.x) && !memcmp(got.q, want[i].q, sizeof got.q) &&
+              !memcmp(rw, memory[i], sizeof memory[i]),
+          what);
+  }
+
+  // mach_vm_remap's copy, 256 MB away: its branches would miss the stubs.
+  uint8_t* copy = nullptr;
+  for (uint64_t at = reinterpret_cast<uint64_t>(image) + (256ull << 20); !copy; at += 0x1000000ull) {
+    void* p = mmap(reinterpret_cast<void*>(at), vm::kPage, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == reinterpret_cast<void*>(at)) copy = static_cast<uint8_t*>(p);
+    else if (p != MAP_FAILED) munmap(p, vm::kPage);
+  }
+  memcpy(copy, image, vm::kPage);
+  isa_compat::note_copy(reinterpret_cast<uint64_t>(image), reinterpret_cast<uint64_t>(copy), vm::kPage);
+  auto* copied = reinterpret_cast<uint32_t*>(copy + kCodeAt);
+  all = true;
+  for (size_t i = 0; i < kCount; ++i) all &= copied[i * 2] == kInsns[i];
+  check(all, "stubs: a copy of the image has the instructions themselves again");
+
+  g_room = false;
+  isa_compat::forget_all();
+  munmap(copy, vm::kPage);
+  munmap(image, vm::kPage);
 }
 
 int main() {
@@ -385,6 +549,8 @@ int main() {
     check(!isa_compat::emulate(&uc) && uc.uc_mcontext.pc == reinterpret_cast<uint64_t>(none),
           "emulate with PROT_NONE pc returns false cleanly");
   }
+
+  test_stubs(rw);
 
   munmap(base, 4 * kPage);
   if (failures) {

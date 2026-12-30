@@ -30,6 +30,9 @@ void note_copy(uint64_t src, uint64_t dst, uint64_t len);
 void forget(uint64_t addr, uint64_t len);
 // The address space starts anew (exec); and in a fork's child, whose images stay.
 void forget_all();
+// Around fork: a copy made while another thread writes a stub would keep half of it.
+void before_fork();
+void after_fork(bool child);
 void reset_after_fork();
 
 }  // namespace idroid::isa_compat
