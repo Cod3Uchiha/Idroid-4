@@ -1115,11 +1115,12 @@ int main() {
     }
   }
 
-  // An app stages a completed file in its container's tmp/ and publishes it into a
-  // Shared/AppGroup container with a hard link (#4336, WhatsApp media). Android SELinux denies
-  // link on app_data_file; only that app-tmp -> AppGroup publication copies. Same-container,
-  // AppGroup, non-tmp, malformed-container, symlink, multi-linked, directory and existing-name
-  // links keep the original result.
+  // An app stages a completed file in its container's tmp/ and publishes it with a hard link
+  // (#4336, WhatsApp media). Android SELinux denies link on app_data_file; copy only the
+  // staging publications that stay in the app's tmp/ or go to Shared/AppGroup. Links from tmp/
+  // into the rest of the container, between two app containers, AppGroup links, non-tmp,
+  // malformed-container, symlink, multi-linked, directory and existing-name links keep the
+  // original result.
   {
     static constexpr char kAppData[] = "/private/var/mobile/Containers/Data/Application";
     static constexpr char kPlugins[] = "/private/var/mobile/Containers/Data/PluginKitPlugin";
@@ -1139,7 +1140,7 @@ int main() {
     const std::string app_tmp = app_a + "/tmp";
     const std::string send_dir = app_tmp + "/documents/ChatMediaSend";
     const std::string plugin_tmp = plugin_a + "/tmp/documents";
-    const std::string group_media = group_a + "/Message/Media/6558666743878@lid/5/a";
+    const std::string group_media = group_a + "/Message/Media/000000000000000@lid/5/a";
     const std::string app_lib = app_a + "/Library/Media";
     const std::string app_docs = app_a + "/Documents";
     const std::string app_b_lib = app_b + "/Library/Media";
@@ -1157,8 +1158,8 @@ int main() {
                 make(plugin_a) && make(plugin_a + "/tmp") && make(plugin_tmp) &&
                 make(group_a) && make(group_tmp) &&
                 make(group_a + "/Message") && make(group_a + "/Message/Media") &&
-                make(group_a + "/Message/Media/6558666743878@lid") &&
-                make(group_a + "/Message/Media/6558666743878@lid/5") &&
+                make(group_a + "/Message/Media/000000000000000@lid") &&
+                make(group_a + "/Message/Media/000000000000000@lid/5") &&
                 make(group_media);
     auto write_at = [](const std::string& path, const char* data, size_t len) {
       int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -1206,6 +1207,36 @@ int main() {
     const std::string same_dst = app_lib + "/same.jpg";
     int r_same = write_at(same_src, "same", 4)
         ? path::link_fallback(same_src.c_str(), same_dst.c_str(), EACCES)
+        : -1;
+    // Same-container staging publications under tmp/: outgoing media is staged from
+    // tmp/documents/<uuid>/ into tmp/documents/ChatMediaSend/, and sticker `.was` temp files
+    // are linked beside themselves in tmp/documents/.
+    const std::string stage_src = app_tmp + "/documents/stage.jpg";
+    const std::string stage_dst = send_dir + "/stage-out.jpg";
+    bool stage_ok = write_at(stage_src, "stage", 5);
+    if (stage_ok) (void)darwin::set_guest_mode(stage_src.c_str(), -1, 0640);
+    int r_stage = stage_ok ? path::link_fallback(stage_src.c_str(), stage_dst.c_str(), EACCES) : -1;
+    int r_stage_dup = stage_ok ? path::link_fallback(stage_src.c_str(), stage_dst.c_str(), EACCES) : -1;
+    struct stat stage_src_st{}, stage_dst_st{};
+    std::string stage_body;
+    stage_ok = stage_ok && r_stage == 0 && r_stage_dup == EEXIST &&
+               lstat(stage_src.c_str(), &stage_src_st) == 0 && stage_src_st.st_nlink == 1 &&
+               stat(stage_dst.c_str(), &stage_dst_st) == 0 && S_ISREG(stage_dst_st.st_mode) &&
+               read_at(stage_dst, stage_body) && stage_body == "stage";
+    if (stage_ok) {
+      darwin::apply_guest_mode(stage_dst_st, stage_dst.c_str(), -1);
+      stage_ok = (stage_dst_st.st_mode & 07777) == 0640;
+    }
+    const std::string was_src = app_tmp + "/documents/11111111-2222-3333-4444-555555555555.was";
+    const std::string was_dst = app_tmp + "/documents/66666666-7777-8888-9999-AAAAAAAAAAAA.was";
+    const std::string cross_tmp_src = app_tmp + "/documents/cross-tmp.jpg";
+    int r_was = write_at(was_src, "was", 3)
+        ? path::link_fallback(was_src.c_str(), was_dst.c_str(), EACCES)
+        : -1;
+    std::string was_body;
+    const bool was_ok = r_was == 0 && read_at(was_dst, was_body) && was_body == "was";
+    int r_cross_tmp = write_at(cross_tmp_src, "cross", 5)
+        ? path::link_fallback(cross_tmp_src.c_str(), (plugin_tmp + "/cross.jpg").c_str(), EACCES)
         : -1;
     // App to another app container, AppGroup to AppGroup, AppGroup to app, and outside Containers.
     const std::string other_src = app_tmp + "/documents/other.jpg";
@@ -1279,13 +1310,17 @@ int main() {
     std::string existing_body;
     existing_ok = existing_ok && r_existing == EEXIST && read_at(existing_dst, existing_body) &&
                   existing_body == "old";
-    ok_app = ok_app && r_plugin == 0 && r_same == EACCES && r_other_app == EACCES &&
+    ok_app = ok_app && r_plugin == 0 && stage_ok && r_was == 0 && was_ok &&
+             r_cross_tmp == EACCES && r_same == EACCES && r_other_app == EACCES &&
              r_group == EACCES && r_group_to_app == EACCES && r_outside == EACCES &&
              r_doc == EACCES && r_bad_uuid == EACCES && r_bad_src == EACCES &&
              r_group_root == EACCES && r_group_slash == EACCES && r_tmp_root == EACCES &&
              r_sym == EACCES && r_two == EACCES && r_dir == EPERM && existing_ok;
     unlink(staged.c_str()); unlink(published.c_str()); unlink(plugin_staged.c_str());
     unlink(plugin_published.c_str()); unlink(same_src.c_str()); unlink(same_dst.c_str());
+    unlink(stage_src.c_str()); unlink(stage_dst.c_str()); unlink(was_src.c_str());
+    unlink(was_dst.c_str()); unlink(cross_tmp_src.c_str());
+    unlink((plugin_tmp + "/cross.jpg").c_str());
     unlink(other_src.c_str()); unlink((app_b_lib + "/other.jpg").c_str());
     unlink(group_src.c_str()); unlink(group_dst.c_str());
     unlink((app_lib + "/from-group.jpg").c_str()); unlink(outside_src.c_str());
@@ -1293,28 +1328,37 @@ int main() {
     unlink(two_src.c_str()); unlink(two_alias.c_str()); unlink(existing_src.c_str());
     unlink(existing_dst.c_str());
     rmdir(dir_src.c_str());
-    for (const std::string& d : {send_dir, app_tmp + "/documents", app_tmp, app_lib, app_docs, app_a,
+    bool cleaned = true;
+    for (const std::string& d : {send_dir, app_tmp + "/documents", app_tmp, app_lib, app_docs,
+                                 app_a + "/Library", app_a,
                                  app_b_lib, app_b + "/Library", app_b,
                                  plugin_tmp, plugin_a + "/tmp", plugin_a,
-                                 group_media, group_a + "/Message/Media/6558666743878@lid/5",
-                                 group_a + "/Message/Media/6558666743878@lid",
+                                 group_media, group_a + "/Message/Media/000000000000000@lid/5",
+                                 group_a + "/Message/Media/000000000000000@lid",
                                  group_a + "/Message/Media", group_a + "/Message", group_tmp, group_a,
+                                 mobile + "/Containers/Data/Application",
+                                 mobile + "/Containers/Data/PluginKitPlugin",
+                                 mobile + "/Containers/Shared/AppGroup",
                                  mobile + "/Containers/Data", mobile + "/Containers/Shared",
                                  mobile + "/Containers", mobile,
                                  std::string(root) + "/private/var", std::string(root) + "/private"}) {
-      rmdir(d.c_str());
+      cleaned = rmdir(d.c_str()) == 0 && cleaned;
     }
+    ok_app = ok_app && cleaned;
     if (!ok_app) {
-      fprintf(stderr, "FAIL app tmp -> AppGroup link_fallback (r=%d r_dup=%d r_plugin=%d "
-              "r_same=%d r_other_app=%d r_group=%d r_group_to_app=%d r_outside=%d r_doc=%d "
+      fprintf(stderr, "FAIL app tmp link_fallback (r=%d r_dup=%d r_plugin=%d stage_ok=%d "
+              "r_stage=%d r_stage_dup=%d r_was=%d was_ok=%d r_cross_tmp=%d r_same=%d "
+              "r_other_app=%d r_group=%d r_group_to_app=%d r_outside=%d r_doc=%d "
               "r_bad_uuid=%d r_bad_src=%d r_group_root=%d r_group_slash=%d r_tmp_root=%d "
-              "r_sym=%d r_two=%d r_dir=%d r_existing=%d existing_ok=%d made=%d)\n",
-              r, r_dup, r_plugin, r_same, r_other_app, r_group, r_group_to_app, r_outside,
-              r_doc, r_bad_uuid, r_bad_src, r_group_root, r_group_slash, r_tmp_root, r_sym,
-              r_two, r_dir, r_existing, static_cast<int>(existing_ok), static_cast<int>(made));
+              "r_sym=%d r_two=%d r_dir=%d r_existing=%d existing_ok=%d made=%d cleaned=%d)\n",
+              r, r_dup, r_plugin, static_cast<int>(stage_ok), r_stage, r_stage_dup, r_was,
+              static_cast<int>(was_ok), r_cross_tmp, r_same, r_other_app, r_group,
+              r_group_to_app, r_outside, r_doc, r_bad_uuid, r_bad_src, r_group_root,
+              r_group_slash, r_tmp_root, r_sym, r_two, r_dir, r_existing,
+              static_cast<int>(existing_ok), static_cast<int>(made), static_cast<int>(cleaned));
       ++failures;
     } else {
-      printf("ok app tmp -> AppGroup link_fallback\n");
+      printf("ok app tmp link_fallback\n");
     }
   }
   // macOS BOMCopier SELinux linkat(2) fallback: same-directory ".BC.*" staged symlinks and
@@ -1523,7 +1567,10 @@ int main() {
   at("/dir", p); rmdir(p);
   at("/link", p); unlink(p);
   at("/other", p); rmdir(p);
-  rmdir(root);
+  if (rmdir(root) != 0) {
+    perror("pathtest: rmdir root");
+    ++failures;
+  }
 
   if (failures) {
     fprintf(stderr, "pathtest: %d failed\n", failures);

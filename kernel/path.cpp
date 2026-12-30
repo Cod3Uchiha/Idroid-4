@@ -848,8 +848,8 @@ const char* app_data_container_rest(const char* p) {
 // Shared/AppGroup container with a hard link (WhatsApp media sending and downloading, #4336).
 // Android SELinux denies link on app_data_file, so copy that cross-container publication.
 // Only a source inside the app container's tmp/ and a destination inside Shared/AppGroup
-// match; links within one container, between AppGroups, or from a non-tmp source keep the
-// original error, because nothing there says the source is a finished file to dispose of.
+// match; links between AppGroups or from a non-tmp source keep the original error, because
+// nothing there says the source is a finished file to dispose of.
 bool app_tmp_appgroup_publish_link(const char* src, const char* dst) {
   const char* src_rest = app_data_container_rest(src);
   const char* dst_rest = container_rest(dst, "Shared/AppGroup/");
@@ -857,6 +857,23 @@ bool app_tmp_appgroup_publish_link(const char* src, const char* dst) {
   if (strncmp(src_rest, "/tmp/", 5) != 0 || src_rest[5] == '\0') return false;
   if (dst_rest[1] == '\0' || dst[strlen(dst) - 1] == '/') return false;
   return true;
+}
+
+// WhatsApp also stages outgoing media inside its own app container's tmp/ (from
+// tmp/documents/<uuid>/ into tmp/documents/ChatMediaSend/) and materialises sticker `.was`
+// files with same-directory links in tmp/documents/. Both ends are temporary staging paths in
+// the same container, so copy those same-container publications too; links from tmp/ into the
+// rest of the container or across containers still keep the original error.
+bool app_tmp_same_container_publish_link(const char* src, const char* dst) {
+  const char* src_rest = app_data_container_rest(src);
+  const char* dst_rest = app_data_container_rest(dst);
+  if (!src_rest || !dst_rest) return false;
+  const size_t src_prefix = static_cast<size_t>(src_rest - src);
+  if (src_prefix != static_cast<size_t>(dst_rest - dst) || memcmp(src, dst, src_prefix) != 0)
+    return false;
+  if (strncmp(src_rest, "/tmp/", 5) != 0 || src_rest[5] == '\0') return false;
+  if (strncmp(dst_rest, "/tmp/", 5) != 0 || dst_rest[5] == '\0') return false;
+  return dst[strlen(dst) - 1] != '/';
 }
 
 // On macOS, BOMCopier (installd / ditto) stages framework symlinks (.BC.D_*) and payload
@@ -954,7 +971,7 @@ int copy_guest_xattrs(int in, int out) {
 // Android SELinux denies file:link / lnk_file:link on app_data_file (EACCES), which breaks
 // dpkg's status-old and .dpkg-tmp backup hard links under /private/var/jb, same-directory
 // staged `.tmp` atomic publication, an app publishing a tmp/ file into a Shared/AppGroup
-// container, and macOS BOMCopier `.BC.*` symlink/file publication.
+// container or within its own tmp/, and macOS BOMCopier `.BC.*` symlink/file publication.
 
 // Materialize an atomic sibling copy (or symlink) with preserved guest metadata/xattrs
 // and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
@@ -1125,6 +1142,9 @@ int link_fallback(const char* src, const char* dst, int error) {
     return copy_file_link(src, dst, /*allow_symlink=*/false, /*single_link_only=*/true, error);
   }
   if (app_tmp_appgroup_publish_link(src, dst)) {
+    return copy_file_link(src, dst, /*allow_symlink=*/false, /*single_link_only=*/true, error);
+  }
+  if (app_tmp_same_container_publish_link(src, dst)) {
     return copy_file_link(src, dst, /*allow_symlink=*/false, /*single_link_only=*/true, error);
   }
   if (macos_bomcopier_link(src, dst)) {
