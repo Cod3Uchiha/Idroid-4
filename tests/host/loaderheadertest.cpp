@@ -24,7 +24,8 @@ void idroid::fatal(const char*, ...) { std::abort(); }
 extern "C" void idroid_fast_svc_entry() {}
 void idroid::vm::mark(uint64_t, uint64_t, bool) {}
 bool idroid::vm::write_code(uint64_t, const void*, size_t, bool) { return false; }
-const char* idroid::path::shm_dir() { return "loaderheadertest.shm"; }
+static char shm_path[256];
+const char* idroid::path::shm_dir() { return shm_path; }
 
 static void check_macho_header() {
   using namespace idroid::loader;
@@ -166,6 +167,10 @@ static void check_self_test_import() {
 }
 
 int main() {
+  const char* base = getenv("TMPDIR");
+  if (!base || !*base) base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  snprintf(shm_path, sizeof shm_path, "%s/loaderheadertest.XXXXXX", base);
+  if (!mkdtemp(shm_path)) std::abort();
   check_macho_header();
   check_segment_bounds();
   check_kept_dyld_text();
