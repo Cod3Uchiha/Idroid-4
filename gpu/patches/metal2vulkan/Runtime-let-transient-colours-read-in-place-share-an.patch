@@ -44,9 +44,9 @@ Signed-off-by: jackie099 <jackie099@me.com>
  crates/metal2vulkan-runtime/README.md         |   5 +-
  crates/metal2vulkan-runtime/src/device.rs     |   3 +
  crates/metal2vulkan-runtime/src/pass.rs       |  61 +++++---
- .../src/tests/memoryless.rs                   | 140 +++++++++++++++---
+ .../src/tests/memoryless.rs                   | 142 +++++++++++++++---
  crates/metal2vulkan-runtime/src/texture.rs    | 107 +++++++++++--
- 5 files changed, 267 insertions(+), 49 deletions(-)
+ 5 files changed, 269 insertions(+), 49 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
 index 32c95ee260486822ff78d6e48f7eeb8339851cba..0cc2185479855b97f98504ee03be235da88d234f 100644
@@ -170,7 +170,7 @@ index 26b3d3dc497157d350bf291d6bda40f96e247da9..c5d21da943ef459da24fc6d80004994a
              if !swapped {
                  break;
 diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
-index 3884e6a50830e8c70bebb8eeae4088498a19bf4d..3407d3f35b3d243982e3b4e3452909ae44578ca4 100644
+index 3884e6a50830e8c70bebb8eeae4088498a19bf4d..e6e693e1f7eb616c8051c482c02a7c28d49bd944 100644
 --- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
 @@ -45,7 +45,8 @@
@@ -255,7 +255,7 @@ index 3884e6a50830e8c70bebb8eeae4088498a19bf4d..3407d3f35b3d243982e3b4e3452909ae
              let output = readable(&device, format, 1, 4096);
              let mut td = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
              td.usage = TextureUsage::RENDER_TARGET;
-@@ -1247,25 +1272,28 @@ define <{ <4 x i32> }> @fold_x1(<4 x float> noundef %0) local_unnamed_addr {
+@@ -1247,25 +1272,30 @@ define <{ <4 x i32> }> @fold_x1(<4 x float> noundef %0) local_unnamed_addr {
              let queue = device.new_command_queue(4).unwrap();
              // Whether the pass says beforehand that a draw reads a colour in place.
              let told = std::cell::Cell::new(false);
@@ -264,8 +264,10 @@ index 3884e6a50830e8c70bebb8eeae4088498a19bf4d..3407d3f35b3d243982e3b4e3452909ae
 -                            target: Texture,
 -                            step: &RenderPipelineState,
 -                            fold: &RenderPipelineState| {
++            // The targets move into the pass: a handle no caller keeps goes with its descriptor, before
++            // the command buffer is committed.
 +            let run_steps = |out: &Texture,
-+                             targets: &[(usize, &Texture)],
++                             targets: Vec<(usize, Texture)>,
 +                             steps: usize,
 +                             step: &RenderPipelineState,
 +                             fold: &RenderPipelineState| {
@@ -278,9 +280,9 @@ index 3884e6a50830e8c70bebb8eeae4088498a19bf4d..3407d3f35b3d243982e3b4e3452909ae
 -                p.color_attachments[slot].load_action = LoadAction::Clear;
 -                p.color_attachments[slot].clear_color = ClearColor::new(0.0, 0.0, 0.0, 0.0);
 -                p.color_attachments[slot].store_action = StoreAction::DontCare;
-+                for &(slot, target) in targets {
++                for (slot, target) in targets {
 +                    let a = &mut p.color_attachments[slot];
-+                    a.texture = Some(target.clone());
++                    a.texture = Some(target);
 +                    a.load_action = LoadAction::Clear;
 +                    a.clear_color = ClearColor::new(0.0, 0.0, 0.0, 0.0);
 +                    a.store_action = StoreAction::DontCare;
@@ -294,7 +296,7 @@ index 3884e6a50830e8c70bebb8eeae4088498a19bf4d..3407d3f35b3d243982e3b4e3452909ae
                      enc.set_render_pipeline_state(pso).unwrap();
                      for _ in 0..n {
                          let tri = PrimitiveType::Triangle;
-@@ -1276,6 +1304,13 @@ define <{ <4 x i32> }> @fold_x1(<4 x float> noundef %0) local_unnamed_addr {
+@@ -1276,6 +1306,13 @@ define <{ <4 x i32> }> @fold_x1(<4 x float> noundef %0) local_unnamed_addr {
                  drop(p);
                  ran(name, &cmd);
              };
@@ -303,12 +305,12 @@ index 3884e6a50830e8c70bebb8eeae4088498a19bf4d..3407d3f35b3d243982e3b4e3452909ae
 +                            target: Texture,
 +                            step: &RenderPipelineState,
 +                            fold: &RenderPipelineState| {
-+                run_steps(out, &[(slot, &target)], 2, step, fold);
++                run_steps(out, vec![(slot, target)], 2, step, fold);
 +            };
              let run_fetch = |out: &Texture, slot: usize, target: Texture| match slot {
                  1 => run_pair(out, slot, target, &sc1, &fc1),
                  _ => run_pair(out, slot, target, &sc4, &fc4),
-@@ -1395,11 +1430,78 @@ define <{ <4 x i32> }> @fold_x1(<4 x float> noundef %0) local_unnamed_addr {
+@@ -1395,11 +1432,78 @@ define <{ <4 x i32> }> @fold_x1(<4 x float> noundef %0) local_unnamed_addr {
                      let read_in_place = device.new_texture(&td, Some(4104)).unwrap();
                      run_fetch(&output, 1, read_in_place.clone());
                      assert_eq!(read(&output, 16), expected, "{name}: told, row {row}");
@@ -377,8 +379,8 @@ index 3884e6a50830e8c70bebb8eeae4088498a19bf4d..3407d3f35b3d243982e3b4e3452909ae
 +                        for turn in 0..3 {
 +                            run_fetch(&output, 4, another.clone());
 +                            assert_eq!(read(&output, 16), expected, "{name}: alone, turn {turn}");
-+                            let both = [(4, &read_in_place), (5, &another)];
-+                            run_steps(&output, &both, 1, &step, &fold);
++                            let both = vec![(4, read_in_place.clone()), (5, another.clone())];
++                            run_steps(&output, both, 1, &step, &fold);
 +                            assert_eq!(read(&output, 16), after(1), "{name}: both, turn {turn}");
 +                        }
 +                    }
