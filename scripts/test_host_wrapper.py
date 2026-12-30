@@ -167,6 +167,7 @@ EXPECTED_HOST_ORDER = [
     "writenofollowtest",
     "disknodeopentest",
     "openbyidtest",
+    "taskporttest",
     "workqtest",
     "locktest",
 ]
