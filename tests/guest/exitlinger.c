@@ -6,6 +6,8 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,9 +45,16 @@ static int run(const char* key, int seconds) {
     _exit(write(full[1], "x", 1) != 1);
   }
   close(full[1]);
-  int peer = accept(listener, NULL, NULL), status = -1;
+  if (child < 0) return 1;
+  struct pollfd ready = {listener, POLLIN, 0};
+  int peer = poll(&ready, 1, 10000) == 1 ? accept(listener, NULL, NULL) : -1, status = -1;
   char c;
-  if (child < 0 || peer < 0 || read(full[0], &c, 1) != 1) return 1;
+  if (peer < 0 || read(full[0], &c, 1) != 1) {
+    printf("FAIL %s: the child did not get ready\n", key);
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    return 1;
+  }
   double from = now();
   if (waitpid(child, &status, 0) != child) return 1;
   const double waited = now() - from;

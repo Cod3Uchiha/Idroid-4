@@ -428,34 +428,52 @@ void retire(Proc& p) {
 }
 
 // The last children leave_to_observer took, host pid and guest pid: the host's SIGCHLD for one comes
-// when its entry is gone from the table, and has to name it still.
-constexpr uint32_t kLeft = kMaxProcs;
-std::atomic<uint64_t> g_left[kLeft];
-std::atomic<uint32_t> g_left_next{0};
+// when its entry is gone from the table, and has to name it still. Another block where one is full of
+// children that the host still ends; none is ever freed, for a signal handler reads them.
+struct Left {
+  static constexpr uint32_t kSize = 64;
+  std::atomic<uint64_t> at[kSize];
+  uint32_t next;
+  std::atomic<Left*> more;
+};
+Left g_left;
 
-// Under the process lock: the place in g_left for one more, none that the host still ends; -1: none.
-int left_place() {
-  const uint32_t next = g_left_next.load(std::memory_order_relaxed);
-  for (uint32_t i = 0; i < kLeft; ++i) {
-    const uint32_t at = (next + i) % kLeft;
-    const pid_t host = static_cast<pid_t>(g_left[at].load(std::memory_order_relaxed) >> 32);
-    bool outstanding = false;
-    for (const Helper* h = host ? g->helpers : nullptr; h && !outstanding; h = h->next)
-      outstanding = h->leaving && h->owner_slot == g_self && h->owner == self().pid && h->host == host;
-    if (!outstanding) return static_cast<int>(at);
+// Under the process lock: the place for one more. Only without memory is it one still needed.
+std::atomic<uint64_t>& left_place() {
+  for (Left* block = &g_left;;) {
+    for (uint32_t i = 0; i < Left::kSize; ++i) {
+      const uint32_t at = (block->next + i) % Left::kSize;
+      const pid_t host = static_cast<pid_t>(block->at[at].load(std::memory_order_relaxed) >> 32);
+      bool outstanding = false;
+      for (const Helper* h = host ? g->helpers : nullptr; h && !outstanding; h = h->next)
+        outstanding = h->leaving && h->owner_slot == g_self && h->owner == self().pid && h->host == host;
+      if (outstanding) continue;
+      block->next = at + 1;
+      return block->at[at];
+    }
+    Left* more = block->more.load(std::memory_order_relaxed);
+    if (!more) {
+      more = static_cast<Left*>(calloc(1, sizeof(Left)));
+      if (!more) return g_left.at[g_left.next++ % Left::kSize];
+      block->more.store(more, std::memory_order_release);
+    }
+    block = more;
   }
-  return -1;
 }
 
 // Under the process lock: the host's record of a child whose status was taken while the host
 // still ended it (Proc::leaving) is left to collect_left. Where this process ends first the host
 // hands the child to pid 1, which knows it by the same entry.
-void leave_to_observer(const Proc& p, int place) {
+void leave_to_observer(const Proc& p) {
+  // The host uses its pids again: only one entry may name this one.
+  for (Left* block = &g_left; block; block = block->more.load(std::memory_order_relaxed))
+    for (auto& at : block->at)
+      if (static_cast<pid_t>(at.load(std::memory_order_relaxed) >> 32) == p.host_pid) at.store(0, std::memory_order_relaxed);
+  std::atomic<uint64_t>& place = left_place();
   Helper* h = shm::make<Helper>();
   *h = {g->helpers, g_self, self().pid, p.host_pid, true};
   g->helpers = h;
-  g_left[place].store(static_cast<uint64_t>(p.host_pid) << 32 | static_cast<uint32_t>(p.pid), std::memory_order_release);
-  g_left_next.store(static_cast<uint32_t>(place) + 1, std::memory_order_relaxed);
+  place.store(static_cast<uint64_t>(p.host_pid) << 32 | static_cast<uint32_t>(p.pid), std::memory_order_release);
 }
 
 // Collects those the host is done with, not under the process lock: it is where the host drops the
@@ -2310,12 +2328,44 @@ void leave(int32_t pid) {
   if (!trap::close_all_files(dir)) return;
   shm::Hold h(g->lock);
   if (!ours()) return;
+  // Again, for a lock taken since: either this sees it, or wait_for_leaving sees this process.
+  if (trap::may_hold_mapped_lock()) return;
   Proc& p = self();
   p.leaving = true;
   wake_parent(p);
   // A thread that waits for this very process is in the host's waitid, not at the parent's word.
   // One about to enter it misses this and has the status when the host is done.
   if (p.waiter_tid) syscall(SYS_tgkill, g->procs[p.parent_slot].host_pid, p.waiter_tid, kTerminateSignal);
+}
+
+// Until the host has dropped the mappings of the processes that have left (leave) by now.
+void wait_for_leaving() {
+  if (!g) return;
+  std::vector<pid_t> hosts;
+  {
+    shm::Hold h(g->lock);
+    for (const auto& p : g->procs)
+      if (p.used && p.leaving && p.host_pid > 0) hosts.push_back(p.host_pid);
+    for (const Helper* h = g->helpers; h; h = h->next)
+      if (h->leaving) hosts.push_back(h->host);
+  }
+  // A zombie has none any more. Milliseconds each; two seconds in all, should the host be stuck.
+  for (int tries = 0; !hosts.empty() && tries < 10000; ++tries) {
+    std::erase_if(hosts, [](pid_t host) {
+      char file[48], stat[512];
+      path::format_proc_pid(file, sizeof file, host, "/stat");
+      Hold guard(trap::g_open_lock);
+      const int fd = open(file, O_RDONLY | O_CLOEXEC);
+      if (fd < 0) return errno == ENOENT;
+      const ssize_t n = read(fd, stat, sizeof stat - 1);
+      close(fd);
+      if (n <= 0) return true;  // gone meanwhile
+      stat[n] = 0;
+      const char* state = strrchr(stat, ')');
+      return !state || state[1] != ' ' || state[2] == 'Z' || state[2] == 'X';
+    });
+    if (!hosts.empty()) usleep(200);
+  }
 }
 
 // Host memory pressure as the guest's memorystatus level (kern.memorystatus_level,
@@ -5393,11 +5443,11 @@ int32_t guest_pid_of_signal_safe(int32_t host_pid) {
         return pid;
     }
   }
-  const uint32_t next = g_left_next.load(std::memory_order_relaxed);
-  for (uint32_t i = 1; i <= kLeft; ++i) {  // the latest first: the host uses its pids again
-    const uint64_t v = g_left[(next - i) % kLeft].load(std::memory_order_acquire);
-    if (static_cast<int32_t>(v >> 32) == host_pid) return static_cast<int32_t>(v);
-  }
+  for (const Left* block = &g_left; block; block = block->more.load(std::memory_order_acquire))
+    for (const auto& at : block->at) {
+      const uint64_t v = at.load(std::memory_order_acquire);
+      if (static_cast<int32_t>(v >> 32) == host_pid) return static_cast<int32_t>(v);
+    }
   return -1;
 }
 
@@ -5459,8 +5509,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
         }
         // A child that the host still ends (leave) has its status already: an EVFILT_PROC knote may
         // have told of it, and what waits next has to find it.
-        const int place = p.leaving && (!report || (events & WEXITED)) ? left_place() : -1;
-        const bool left = place >= 0;
+        const bool left = p.leaving && (!report || (events & WEXITED));
         if (report && !events) {
           live = true;  // WNOHANG alone still checks for a matching child.
           continue;
@@ -5564,7 +5613,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
             // Eight bits of an exit code, as the host's: the rest is waitid's.
             st = WIFSIGNALED(p.status) ? p.status : p.status & 0xff00;
             if (ru) *ru = p.exit_ru;
-            leave_to_observer(p, place);
+            leave_to_observer(p);
             break;
           }
           host = ::wait4(p.host_pid, &st, WNOHANG | (options & WUNTRACED), ru);

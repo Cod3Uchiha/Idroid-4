@@ -3731,7 +3731,10 @@ void init_locked_files() { g_locked_files = shm::make<std::atomic<uint32_t>>(kLo
 
 void note_description_lock(int fd) {
   const int bit = locked_bit(fd);
-  if (bit >= 0 && g_locked_files) g_locked_files[bit / 32].fetch_or(1u << (bit % 32));
+  if (bit < 0 || !g_locked_files) return;
+  const uint32_t mask = 1u << (bit % 32);
+  // The first of this file: a process that left before may still have it mapped in the host.
+  if (!(g_locked_files[bit / 32].fetch_or(mask) & mask)) proc::wait_for_leaving();
 }
 
 void forget_mapped_files() { g_mapped_count.store(0); }

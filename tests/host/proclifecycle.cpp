@@ -7,9 +7,11 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/socket.h>
-#include <thread>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include <atomic>
+#include <thread>
 
 #include "../../kernel/proc.cpp"
 #include "../../kernel/ipc.cpp"
@@ -426,8 +428,13 @@ void early_status(bool specific) {
   check(p::guest_pid_of_signal_safe(0) == -1, "and no other");
   int status = 0;
   check(wait_guest(-1, WNOHANG, &status).err == d::ECHILD_, "its status is taken once");
+  std::atomic<bool> unmapped{false};
+  std::thread locker([&] { p::wait_for_leaving(); unmapped = true; });
+  usleep(50000);
+  check(!unmapped, "the first lock of a file waits for the host to unmap it");
   byte(go[1], true); close(go[1]);
   host_ended(c);
+  locker.join();
   p::poll_children();
   check(waitid(P_PID, c.host, &si, WEXITED | WNOWAIT | WNOHANG) < 0 && errno == ECHILD,
         "the host's record is collected after it");

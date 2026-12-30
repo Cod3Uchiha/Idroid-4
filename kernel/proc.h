@@ -131,6 +131,7 @@ void on_exit(int status);
 // Between on_exit and the host's _exit of a process that ends by itself: lets the parent have its
 // status without waiting for the host to take its memory apart.
 void leave(int32_t pid);
+void wait_for_leaving();  // until the host has unmapped the processes that have left by now
 // Records a suspected culprit tweak .dylib from a SpringBoard crash backtrace (or loaded list)
 // so the safe-mode fallback notice can report which tweak to remove.
 void note_tweak_culprit(const char* dylib_name, bool from_backtrace);

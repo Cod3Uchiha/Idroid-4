@@ -71,6 +71,23 @@ int main(void) {
   if (waitpid(child, &status, 0) != child || status) return 1;
   close(fd);
   attempt("mapped by one, locked by another", name, O_EXLOCK);
+  // And a file never locked before, after the one that mapped it is gone (with memory to take apart).
+  char fresh[] = "/tmp/openlock.XXXXXX";
+  fd = mkstemp(fresh);
+  if (fd < 0 || write(fd, "abc", 3) != 3) return 1;
+  child = fork();
+  if (child == 0) {
+    enum { kSize = 64 << 20 };
+    char *much = mmap(NULL, kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (much == MAP_FAILED || mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED) _exit(1);
+    for (int i = 0; i < kSize; i += 4096) much[i] = 1;
+    _exit(0);
+  }
+  if (child < 0 || waitpid(child, &status, 0) != child || status) return 1;
+  if (flock(fd, LOCK_EX | LOCK_NB)) return 1;
+  close(fd);
+  attempt("mapped by one that is gone, then locked", fresh, O_EXLOCK);
+  unlink(fresh);
   fd = open(name, O_RDONLY | O_EXLOCK | O_NONBLOCK | O_TRUNC);
   if (fd < 0 || fstat(fd, &st)) return 1;
   REC("truncate after release", "length %lld readonly %d", (long long)st.st_size,
