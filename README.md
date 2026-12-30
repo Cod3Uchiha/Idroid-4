@@ -146,11 +146,11 @@ The in-app setup guide checks your device automatically. See
 
 ### Getting back to Android
 
-There is no exit button inside the iOS screen. To leave, long press the iDroid icon on your home screen, open Settings, and scroll to the bottom of the first page. **Shut down all instances** stops the running systems, the GPU host and the background service, then closes the app, and you are back on Android. Apps and data stay where they are.
+Leave iDroid the way you leave any app, with the Android home gesture or the recents button, then long press the iDroid icon on your home screen, open Settings, and scroll to the bottom of the first page. **Shut down all instances** stops the running systems, the GPU host and the background service, then closes the app, and you are back on Android. Apps and data stay where they are.
 
 The Android back button will not do it. On iPhone it sends the iOS home command, which keeps you inside.
 
-Swiping the app away is not the same thing either. iOS keeps running in the background until you shut it down, unless you turn on **Shut down iOS on swipe** under Settings, Controls.
+Swiping the app away is not the same thing either. iOS keeps running in the background until you shut it down, unless you turn on **Shut down iOS on swipe** under Settings, Navigation and input.
 
 If you want the space back rather than a way out, delete the system instead: Settings, Device, **Delete a system**.
 
