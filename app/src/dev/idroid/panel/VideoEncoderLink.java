@@ -374,11 +374,9 @@ final class VideoEncoderLink {
 
     static byte[] copyOutput(ByteBuffer out, MediaCodec.BufferInfo info, byte[] dst) throws IOException {
         if (out == null) throw new IOException("Missing encoder output buffer");
-        if (info.offset < 0 || info.size <= 0 || info.offset > out.capacity() - info.size)
+        if (info.size <= 0 || out.remaining() < info.size)
             throw new IOException("Invalid encoder output bounds");
         if (info.size > dst.length) dst = new byte[info.size];
-        out.position(info.offset);
-        out.limit(info.offset + info.size);
         out.get(dst, 0, info.size);
         return dst;
     }
