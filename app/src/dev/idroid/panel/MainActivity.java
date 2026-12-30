@@ -877,7 +877,9 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
-        if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) touchTaken = false;
+        // (Not by Back: before Android 13 it is the gesture itself, and backUnseen has yet to look.)
+        if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0
+                && e.getKeyCode() != KeyEvent.KEYCODE_BACK) touchTaken = false;
         if (tv) {
             int code = e.getKeyCode();
             // Apple TV outputs fixed-level HDMI; let Android handle volume/mute keys from both
@@ -899,7 +901,10 @@ public class MainActivity extends Activity {
         // Before Android 13 back is a key (from 13 on, onCreate's callback has it), with nothing
         // of the gesture before its end.
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-            if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) backUnseen();
+            if (e.getAction() == KeyEvent.ACTION_UP) {
+                if (e.isCanceled()) touchTaken = false;
+                else backUnseen();
+            }
             return true;
         }
         if (macControls != null && macControls.handleKeyEvent(e)) return true;
