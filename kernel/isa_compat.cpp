@@ -199,6 +199,12 @@ bool rewritten_meanwhile(uint64_t pc) {
 // (tools/fwprep/cache.go: rewriteCode); what reaches here is the LDRAA whose offset no LDR
 // takes, corecrypto, and code outside the cache (dyld, the programs).
 bool address_pac(mcontext_t& m, uint32_t insn) {
+  // The hint forms trap on a host with no keys just as the register forms do, and skipping
+  // them is what they mean with the keys off.
+  if (plain_forms::is_pac_hint(insn)) {
+    m.pc += 4;
+    return true;
+  }
   const uint32_t op = insn & 0xffffe000u;
   const uint32_t unary = insn & 0xffffffe0u;
   if (op == 0xdac10000u || (op == 0xdac12000u && ((insn >> 5) & 31) == 31) ||

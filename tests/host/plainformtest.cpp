@@ -49,7 +49,22 @@ constexpr Case kPauth[] = {
     {"xpaci x0", 0xdac143e0u, 0xd503201fu},
     {"pacga x0, x1, x2: left", 0x9ac23020u, 0u},
     {"fjcvtzs w0, d1: left", 0x1e7e0020u, 0u},
-    {"pacibsp: a hint, left", 0xd503237fu, 0u},
+    // The hint forms are the same signing as PACIA and AUTIA, and a host with no keys traps
+    // on them too (report #6043, an Exynos 990): each has the plain form NOP.
+    {"pacibsp -> nop", 0xd503237fu, 0xd503201fu},
+    {"paciasp -> nop", 0xd503233fu, 0xd503201fu},
+    {"autiasp -> nop", 0xd50323bfu, 0xd503201fu},
+    {"autibsp -> nop", 0xd50323ffu, 0xd503201fu},
+    {"paciaz -> nop", 0xd503231fu, 0xd503201fu},
+    {"pacibz -> nop", 0xd503235fu, 0xd503201fu},
+    {"autiaz -> nop", 0xd503239fu, 0xd503201fu},
+    {"autibz -> nop", 0xd50323dfu, 0xd503201fu},
+    {"pacia1716 -> nop", 0xd503211fu, 0xd503201fu},
+    {"pacib1716 -> nop", 0xd503215fu, 0xd503201fu},
+    {"autia1716 -> nop", 0xd503219fu, 0xd503201fu},
+    {"autib1716 -> nop", 0xd50321dfu, 0xd503201fu},
+    {"xpaclri -> nop", 0xd50320ffu, 0xd503201fu},
+    {"bti: left, it is not a signing instruction", 0xd503241fu, 0u},
     {"ret", 0xd65f03c0u, 0u},
 };
 

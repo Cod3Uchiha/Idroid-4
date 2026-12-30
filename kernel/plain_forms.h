@@ -13,11 +13,36 @@ struct Lacks {
   bool address_pac, rcpc, cntpct;
 };
 
+// The pointer-authentication hints: the same signing and checking as PACIA and AUTIA, written in
+// the hint space (paciasp, pacibsp, autiasp, autibsp, paciaz, pacibz, autiaz, autibz, pacia1716,
+// pacib1716, autia1716, autib1716) and xpaclri. A processor without the keys may trap on them as
+// it does on the register forms, so they are skipped the same way.
+inline bool is_pac_hint(uint32_t w) {
+  switch (w) {
+    case 0xd503233fu:  // paciasp
+    case 0xd503237fu:  // pacibsp
+    case 0xd50323bfu:  // autiasp
+    case 0xd50323ffu:  // autibsp
+    case 0xd503231fu:  // paciaz
+    case 0xd503235fu:  // pacibz
+    case 0xd503239fu:  // autiaz
+    case 0xd50323dfu:  // autibz
+    case 0xd503211fu:  // pacia1716
+    case 0xd503215fu:  // pacib1716
+    case 0xd503219fu:  // autia1716
+    case 0xd50321dfu:  // autib1716
+    case 0xd50320ffu:  // xpaclri
+      return true;
+  }
+  return false;
+}
+
 // The plain form of w, which does what ikernel does for it in software where the address keys are
 // off (isa_compat.cpp), or 0 where it has none or is no such instruction: as plainPauth, plainLdapr
 // and Options.NoPauth in tools/fwprep/cache.go have it for the shared cache.
 inline uint32_t plain_form(uint32_t w, Lacks lacks) {
   if (lacks.address_pac) {
+    if (is_pac_hint(w)) return 0xd503201fu;  // PAC/AUT hints, XPACLRI: NOP
     if (w == 0xd65f0bffu || w == 0xd65f0fffu) return 0xd65f03c0u;  // RETAA, RETAB: RET
     const uint32_t branch = w & 0xffdff800u;
     if (branch == 0xd71f0800u || (branch == 0xd61f0800u && (w & 31) == 31))
