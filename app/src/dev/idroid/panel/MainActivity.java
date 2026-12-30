@@ -36,10 +36,10 @@ public class MainActivity extends Activity {
         @Override public void onReceive(android.content.Context context, android.content.Intent intent) {
             if (intent == null || !resumed || !hasWindowFocus() || isInPictureInPictureMode() || panel == null) return;
             String action = intent.getAction();
-            if (ACTION_OPLUS_PENCIL_DOUBLE_CLICK.equals(action)
-                    || (ACTION_OPLUS_PENCIL_SINGLE_CLICK.equals(action)
-                        && PenState.isOplusSingleClickTrigger(intent.getStringExtra("action")))) {
-                panel.triggerPencilDoubleTap(android.os.SystemClock.uptimeMillis() * 1_000_000L);
+            if (ACTION_OPLUS_PENCIL_DOUBLE_CLICK.equals(action)) {
+                panel.onOplusStylusClick(true, null);
+            } else if (ACTION_OPLUS_PENCIL_SINGLE_CLICK.equals(action)) {
+                panel.onOplusStylusClick(false, intent.getStringExtra("action"));
             }
         }
     };
