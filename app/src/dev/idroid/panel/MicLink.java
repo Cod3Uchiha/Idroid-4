@@ -58,6 +58,9 @@ final class MicLink {
             return;
         }
         a.getSharedPreferences("panel", 0).edit().putBoolean(preferenceKey(a), on).apply();
+        if (Device.current(a) == Device.PHONE) {
+            prepare(a, a.getFilesDir());
+        }
     }
 
     MicLink(MainActivity panel) {
@@ -65,8 +68,8 @@ final class MicLink {
         this.home = Kernel.home(panel);
     }
 
-    // 只有冷启动能增加输入设备。重连时只检查现有通道，不给运行中的系统补建。
-    static void prepare(Context c, File home) {
+    // Prepare the selected guest’s pipes at boot. Only iPhone supports live hot-plug.
+    static synchronized void prepare(Context c, File home) {
         if (!enabled(c)) {
             removePipes(home);
             return;
@@ -85,7 +88,11 @@ final class MicLink {
         if (!prepared(home)) removePipes(home);
     }
 
-    private static void removePipes(File home) {
+    private static synchronized void removePipesIfDisabled(Context c) {
+        if (!enabled(c)) removePipes(Kernel.home(c));
+    }
+
+    private static synchronized void removePipes(File home) {
         for (String name : new String[]{PCM, DEMAND}) {
             String path = new File(home, name).getPath();
             try {
@@ -111,13 +118,14 @@ final class MicLink {
         }
     }
 
-    static boolean available(Context c) {
+    static synchronized boolean available(Context c) {
         if (!supported(Device.current(c))) return false;
         File home = Kernel.home(c);
         if (!enabled(c)) {
             removePipes(home);
             return false;
         }
+        if (Device.current(c) == Device.PHONE && !prepared(home)) prepare(c, home);
         return prepared(home);
     }
 
@@ -317,6 +325,7 @@ final class MicLink {
             close(demand);
             if (echo != null) echo.release();
             if (recorder != null) recorder.release();
+            removePipesIfDisabled(panel);
         }
     }
 }
