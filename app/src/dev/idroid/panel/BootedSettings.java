@@ -14,26 +14,38 @@ import java.util.TreeMap;
  */
 final class BootedSettings {
     private static final String PREFS = "booted-settings";
+    private static final String CELLULAR = "cellular";
 
     private BootedSettings() { }
 
-    /** What of the display page's choices a boot reads, each under a name of this class's own. */
+    /** What of the settings a boot reads, each under a name of this class's own. */
     private static Map<String, String> now(Context c) {
         Map<String, String> now = new TreeMap<>();
         SharedPreferences panel = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
         Device device = Device.current(c);
         if (device == Device.PHONE) {
             SharedPreferences display = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            now.put("width", "" + display.getInt(PhoneDisplay.WIDTH, PhoneDisplay.DEFAULT_WIDTH));
+            int width = display.getInt(PhoneDisplay.WIDTH, PhoneDisplay.DEFAULT_WIDTH);
+            now.put("width", "" + width);
             now.put("scale", "" + display.getInt(PhoneDisplay.SCALE, PhoneDisplay.DEFAULT_SCALE));
-            now.put("immersive", "" + display.getBoolean(PhoneDisplay.IMMERSIVE, false));
+            // The iPhone 14's own size stays as it is (PhoneDisplay).
+            if (width != PhoneDisplay.IPHONE_14) now.put("immersive", "" + display.getBoolean(PhoneDisplay.IMMERSIVE, false));
             now.put("island", panel.getString(Kernel.DYNAMIC_ISLAND, "off"));
             now.put("lock", "" + panel.getBoolean(LockScreen.LOCK_PREF, false));
+            now.put("camera", "" + panel.getBoolean(CameraLink.ENABLED, true));
+            now.put(CELLULAR, "" + (CellularLink.optedIn(c) && CellularLink.granted(c)));
+            now.put("alarms", "" + panel.getBoolean(NativeAlarms.ENABLED, false));
         } else if (device == Device.MAC) {
             now.put("orientation", Device.MacOrientation.current(c).name());
             now.put("resolution", Device.MacResolutionCap.current(c).name());
+            MacDesktop.Config desktop = MacDesktopPrefs.load(c);
+            now.put("desktop", !desktop.enabled ? "off"
+                    : desktop.preset + " " + desktop.customWidth + "x" + desktop.customHeight);
         }
-        now.put("refresh", Gpu.RefreshMode.current(c).name());
+        if (device.ios()) now.put("language", AppLanguage.guest(c));
+        now.put("tweaks", "" + panel.getBoolean(DaemonClient.TWEAKS_ENABLED + device.model, false));
+        now.put("serial", String.valueOf(Kernel.serial(c)));  // the user's own: the first boot makes the default
+        if (device != Device.VISION) now.put("refresh", Gpu.RefreshMode.current(c).name());
         now.put("driver", Gpu.DriverMode.current(c).name());
         now.put("turnip", Gpu.TurnipMode.current(c).name());
         now.put("cpu", "" + Gpu.cpuChosen(c));
@@ -59,10 +71,16 @@ final class BootedSettings {
     static int waiting(Context c) {
         if (!Kernel.running(c)) return 0;
         SharedPreferences booted = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        int waiting = 0;
+        // Asked for once, and forgotten by the boot that does it.
+        boolean icons = c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                .getBoolean(IconCache.REBUILD + Device.current(c).model, false);
+        int waiting = icons && Kernel.rebuildsIcons(c) ? 1 : 0;
         for (Map.Entry<String, String> setting : now(c).entrySet()) {
-            String then = booted.getString(key(c, setting.getKey()), null);
-            if (then != null && !then.equals(setting.getValue())) ++waiting;
+            String name = setting.getKey(), value = setting.getValue();
+            // Turned off it ends at once; only what shows it in iOS starts with a boot.
+            if (name.equals(CELLULAR) && value.equals("false")) continue;
+            String then = booted.getString(key(c, name), null);
+            if (then != null && !then.equals(value)) ++waiting;
         }
         return waiting;
     }
