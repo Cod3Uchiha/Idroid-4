@@ -2074,6 +2074,54 @@ static void unix_path_policy() {
     rmdir(dir);
     return;
   }
+  // connect asks the same policy as a read: the refused name is refused before any address
+  // reaches the host, and a name the policy allows is reached.
+  auto address_for = [&](const char* leaf, uint8_t* raw, int* n_out) {
+    char guest_path[108];
+    const int n = snprintf(guest_path, sizeof guest_path, "/policy/%s", leaf);
+    if (n < 0 || static_cast<size_t>(n) >= sizeof guest_path) return false;
+    memset(raw, 0, 2 + sizeof guest_path);
+    raw[0] = static_cast<uint8_t>(2 + n + 1);
+    raw[1] = 1;
+    memcpy(raw + 2, guest_path, static_cast<size_t>(n) + 1);
+    *n_out = 2 + n + 1;
+    return true;
+  };
+  auto connect_at = [&](const char* leaf) {
+    uint8_t raw[2 + 108];
+    int size = 0;
+    if (!address_for(leaf, raw, &size)) return -ENAMETOOLONG;
+    memcpy(P<void>(kAddr), raw, sizeof raw);
+    const auto made = call(B_socket, {1 /* AF_UNIX */, SOCK_STREAM, 0});
+    if (made.err) return -made.err;
+    const int fd = static_cast<int>(made.v0);
+    const int err = call(B_connect, {uint64_t(fd), G(kAddr), uint64_t(size)}).err;
+    close(fd);
+    return err;
+  };
+  uint8_t raw[2 + 108];
+  int size = 0;
+  int listener = -1;
+  if (address_for("listened.sock", raw, &size)) {
+    memcpy(P<void>(kAddr), raw, sizeof raw);
+    const auto made = call(B_socket, {1 /* AF_UNIX */, SOCK_STREAM, 0});
+    if (!made.err) {
+      const int fd = static_cast<int>(made.v0);
+      if (!call(B_bind, {uint64_t(fd), G(kAddr), uint64_t(size)}).err &&
+          !call(B_listen, {uint64_t(fd), 1}).err)
+        listener = fd;
+      else
+        close(fd);
+    }
+  }
+  check("a listener on a name the policy allows", listener >= 0);
+  if (listener >= 0) {
+    check("connect to a name the policy allows", connect_at("listened.sock") == 0);
+    check("connect to a name the policy refuses",
+          connect_at("denied-by-policy.sock") == darwin::EPERM_);
+    close(listener);
+    unlink((test_root + "/policy/listened.sock").c_str());
+  }
   const int refused = bind_at("denied-by-policy.sock");
   printf("  unix policy: refused %d, allowed %d\n", refused, allowed);
   check("a Unix address the policy refuses", refused == darwin::EPERM_);
