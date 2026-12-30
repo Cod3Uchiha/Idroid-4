@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Static integration checks for the macOS rotation compatibility wiring.
-The Android sources have no host-side Java test harness; these checks protect
-important cross-file policy connections without requiring a device or SDK.
-"""
+"""Host-side decision tests and integration checks for Mac rotation compatibility."""
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,8 +25,9 @@ class MacRotationStrategyTest(unittest.TestCase):
     def test_compatibility_mode_is_off_by_default_and_gates_strategy(self):
         prefs = source("MacDesktopPrefs.java")
         self.assertIn("getBoolean(KEY_ROTATION_COMPATIBILITY_ENABLED, false)", prefs)
-        self.assertIn("if (!rotationCompatibilityEnabled(c)) return MACOS;", prefs)
-        self.assertIn("return saved(c);", prefs)
+        self.assertIn("MacDesktop.effectiveRotationStrategyName(", prefs)
+        self.assertIn("RotationStrategy active(Context c)", prefs)
+        self.assertIn('BootedSettings.last(c, "rotationStrategy")', prefs)
 
     def test_compose_hides_strategy_choices_until_compatibility_is_enabled(self):
         page = source("DisplayActivity.kt")
@@ -43,13 +44,10 @@ class MacRotationStrategyTest(unittest.TestCase):
 
     def test_new_guest_geometry_ignores_legacy_portrait_preference(self):
         device = source("Device.java")
-        self.assertRegex(
-            device,
-            re.compile(
-                r"boolean portrait = strategy == MacDesktopPrefs\.RotationStrategy\.MACOS\s*"
-                r"&& external == null && MacOrientation\.current\(c\) == MacOrientation\.PORTRAIT;"
-            ),
-        )
+        self.assertIn("MacDesktop.rotationUsesLocalPortrait(strategy.name()", device)
+        page = source("DisplayActivity.kt")
+        self.assertIn("val portrait = MacDesktop.rotationUsesLocalPortrait(", page)
+        self.assertIn("MacDesktop.resolveLocalGeometry(it, w, h, dpi, portrait)", page)
 
     def test_host_orientation_has_distinct_vision_and_apple_tv_policies(self):
         activity = source("MainActivity.java")
@@ -64,27 +62,28 @@ class MacRotationStrategyTest(unittest.TestCase):
             activity,
         )
 
-    def test_apple_tv_routes_by_saved_display_id_without_fallback_to_another_display(self):
+    def test_apple_tv_routes_by_stable_identity_without_wrong_display_fallback(self):
         external = source("ExternalDisplay.java")
-        self.assertIn("d.getDisplayId() == targetDisplayId", external)
+        self.assertIn("d.getUniqueId()", external)
+        self.assertIn("MacDesktop.matchesDisplayIdentity(targetIdentity, d.getUniqueId())", external)
+        self.assertIn("MacDesktop.hasDisplayIdentity(d.getUniqueId())", external)
         self.assertRegex(
             external,
             re.compile(
-                r"if \(strategy == MacDesktopPrefs\.RotationStrategy\.APPLE_TV\)\s*"
-                r"return pickMacTargetDisplay\(activity, activityId\);"
+                r"if \(MacDesktop\.rotationUsesSelectedDisplay\(strategy\.name\(\)\)\)\s*"
+                r"return pickMacTargetDisplay\(activity, activityId,"
             ),
         )
-        self.assertIn(
-            "if (MacDesktopPrefs.targetDisplayId(c) >= 0 || id == Display.DEFAULT_DISPLAY)",
-            external,
-        )
+        self.assertIn("if (targetConfigured || id == Display.DEFAULT_DISPLAY)", external)
+        self.assertIn("static Display pickMacSessionDisplay(Context c)", external)
 
     def test_compose_page_allows_target_selection_and_warns_for_external_mode(self):
         page = source("DisplayActivity.kt")
         external = source("ExternalDisplay.java")
         self.assertIn("ExternalDisplay.presentationDisplays(c)", page)
-        self.assertIn("MacDesktopPrefs.setTargetDisplayId(c, displayId)", page)
-        self.assertIn("if (externalDisplayMode) add(RowItem(", page)
+        self.assertIn("MacDesktopPrefs.setTargetDisplay(c, display.displayId, display.uniqueId)", page)
+        self.assertIn("MacDesktopPrefs.setTargetDisplay(c, -1, null)", page)
+        self.assertIn("MacDesktop.showRotationExternalWarning(compatibilityEnabled, externalDisplayMode)", page)
         self.assertIn("getString(R.string.settings_mac_rotation_external_warning)", page)
         self.assertIn("enabled = !orientationManaged", page)
         self.assertIn("enabled = elsewhere == null && !targetControlsResolution", page)
@@ -92,9 +91,48 @@ class MacRotationStrategyTest(unittest.TestCase):
 
     def test_rotation_preferences_are_counted_as_boot_pending(self):
         booted = source("BootedSettings.java")
-        self.assertIn('now.put("rotationCompatibility",', booted)
         self.assertIn('now.put("rotationStrategy",', booted)
-        self.assertIn('now.put("rotationTarget",', booted)
+        self.assertIn('now.put("rotationTargetUniqueId",', booted)
+        self.assertIn('"activeRotationTargetUniqueId"', booted)
+        self.assertNotIn('now.put("rotationCompatibility",', booted)
+
+    def test_running_mac_orientation_and_refresh_rate_use_boot_snapshot(self):
+        activity = source("MainActivity.java")
+        gpu = source("Gpu.java")
+        external = source("ExternalDisplay.java")
+        self.assertIn("MacDesktopPrefs.RotationStrategy.active(this)", activity)
+        self.assertIn("MacDesktopPrefs.RotationStrategy.active(activity)", external)
+        self.assertIn("ExternalDisplay.pickMacSessionDisplay(c)", gpu)
+        self.assertIn('BootedSettings.last(c, "activeRotationTargetUniqueId")', source("MacDesktopPrefs.java"))
+
+    def test_target_clear_and_restart_policy_ignore_inactive_preferences(self):
+        page = source("DisplayActivity.kt")
+        policy = source("MacDesktop.java")
+        booted = source("BootedSettings.java")
+        self.assertIn("MacDesktop.selectedDisplayChoiceIndex(", page)
+        self.assertIn("if (!hasDisplayIdentity(savedIdentity) || connectedIdentities == null) return -1;", policy)
+        self.assertRegex(
+            booted,
+            re.compile(
+                r'now\.put\("rotationTargetUniqueId",\s*'
+                r'MacDesktop\.rotationTargetIdentity\(\s*strategy\.name\(\),\s*'
+                r'MacDesktopPrefs\.targetDisplayUniqueId\(c\)\)\);'
+            ),
+        )
+
+    def test_host_java_rotation_decisions_execute_without_android_sdk(self):
+        if not shutil.which("javac") or not shutil.which("java"):
+            self.skipTest("requires JDK")
+        with tempfile.TemporaryDirectory() as out:
+            subprocess.run(
+                ["javac", "--release", "8", "-encoding", "UTF-8", "-d", out,
+                 str(SRC / "MacDesktop.java"), str(ROOT / "tests/android/MacDesktopTest.java")],
+                check=True, cwd=ROOT, timeout=60,
+            )
+            subprocess.run(
+                ["java", "-cp", out, "dev.idroid.panel.MacDesktopTest"],
+                check=True, cwd=ROOT, timeout=30,
+            )
 
     def test_requested_simplified_chinese_help_text_is_exact(self):
         strings = (ROOT / "app/res/values-zh/strings.xml").read_text(encoding="utf-8")

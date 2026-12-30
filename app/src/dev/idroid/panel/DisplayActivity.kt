@@ -326,18 +326,23 @@ class DisplayActivity : ScreenActivity() {
         )
         val localResolutionCap = Device.MacResolutionCap.current(c)
         val capIndex = MacDesktop.selectedLocalResolutionIndex(caps, localResolutionCap.maxWidth, w, h, dpi)
+        val portrait = MacDesktop.rotationUsesLocalPortrait(
+            strategy.name, turned == Device.MacOrientation.PORTRAIT,
+        )
         val sizes = caps.map {
-            val (x, y) = MacDesktop.resolveLocalGeometry(it, w, h, dpi, turned == Device.MacOrientation.PORTRAIT)
+            val (x, y) = MacDesktop.resolveLocalGeometry(it, w, h, dpi, portrait)
             Option(if (it == 0) getString(R.string.settings_mac_resolution_auto_detail, "$x×$y") else "$x×$y")
         }
         val targetDisplays = ExternalDisplay.presentationDisplays(c)
         val savedTargetId = MacDesktopPrefs.targetDisplayId(c)
-        val target = targetDisplays.firstOrNull { it.displayId == savedTargetId }
+        val savedTargetIdentity = MacDesktopPrefs.targetDisplayUniqueId(c)
+        val hasSavedTarget = MacDesktop.hasSavedDisplayTarget(savedTargetId, savedTargetIdentity)
+        val target = targetDisplays.firstOrNull {
+            MacDesktop.matchesDisplayIdentity(savedTargetIdentity, it.uniqueId)
+        }
         val targetValue = target?.let { "${ExternalDisplay.formatLabel(it)} · #${it.displayId}" }
-            ?: if (savedTargetId < 0) getString(R.string.settings_mac_rotation_target_none)
+            ?: if (!hasSavedTarget) getString(R.string.settings_mac_rotation_target_none)
             else getString(R.string.settings_mac_rotation_target_unavailable)
-        val portrait = strategy == MacDesktopPrefs.RotationStrategy.MACOS
-            && turned == Device.MacOrientation.PORTRAIT
         val targetControlsResolution = strategy == MacDesktopPrefs.RotationStrategy.APPLE_TV && target != null
         val geometry = if (strategy == MacDesktopPrefs.RotationStrategy.MACOS)
             MacDesktop.resolveLocalGeometry(caps[capIndex], w, h, dpi, portrait)
@@ -386,7 +391,6 @@ class DisplayActivity : ScreenActivity() {
                     }
                 })
                 if (strategy == MacDesktopPrefs.RotationStrategy.APPLE_TV) {
-                    val selected = targetDisplays.indexOfFirst { it.displayId == savedTargetId }
                     add(ChoiceItem(
                         getString(R.string.settings_mac_rotation_target_display), targetValue,
                         {
@@ -398,14 +402,17 @@ class DisplayActivity : ScreenActivity() {
                                         }, "#${display.displayId}",
                                     )
                                 }
-                        }, (selected + 1).coerceAtLeast(0),
+                        }, MacDesktop.selectedDisplayChoiceIndex(
+                            savedTargetId, savedTargetIdentity, targetDisplays.map { it.uniqueId },
+                        ),
                     ) { index ->
-                        val displayId = targetDisplays.getOrNull(index - 1)?.displayId ?: -1
-                        MacDesktopPrefs.setTargetDisplayId(c, displayId)
+                        val display = targetDisplays.getOrNull(index - 1)
+                        if (display == null) MacDesktopPrefs.setTargetDisplay(c, -1, null)
+                        else MacDesktopPrefs.setTargetDisplay(c, display.displayId, display.uniqueId)
                         changed()
                     })
                 }
-                if (externalDisplayMode) add(RowItem(
+                if (MacDesktop.showRotationExternalWarning(compatibilityEnabled, externalDisplayMode)) add(RowItem(
                     getString(R.string.settings_mac_rotation_external_warning_title),
                     getString(R.string.settings_mac_rotation_external_warning), mark = Mark.WARNING,
                 ))

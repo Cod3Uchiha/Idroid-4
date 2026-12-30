@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import java.util.Collections;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.Set;
 
@@ -59,6 +60,38 @@ public final class MacDesktopTest {
         cfg.enabled = false;
         check(!MacDesktop.effectiveHideOverlay(cfg), "hideOverlay disabled again");
         check(!MacDesktop.effectiveNaturalScroll(cfg), "naturalScroll disabled again");
+
+        // Rotation compatibility: the running/boot policy is independent of pending preferences.
+        checkEq(MacDesktop.effectiveRotationStrategyName(false, "APPLE_TV"), "MACOS",
+                "compatibility off preserves Mac rotation");
+        checkEq(MacDesktop.effectiveRotationStrategyName(true, "VISION_PRO"), "VISION_PRO",
+                "enabled Vision Pro policy");
+        checkEq(MacDesktop.effectiveRotationStrategyName(true, "UNKNOWN"), "MACOS",
+                "unknown strategy falls back to Mac");
+        check(MacDesktop.rotationUsesSelectedDisplay("APPLE_TV"), "Apple TV uses explicit target");
+        check(!MacDesktop.rotationUsesSelectedDisplay("VISION_PRO"), "Vision Pro uses local display");
+        check(MacDesktop.rotationUsesLocalPortrait("MACOS", true), "Mac portrait preference is active");
+        check(!MacDesktop.rotationUsesLocalPortrait("VISION_PRO", true),
+                "compatibility strategy ignores stale portrait preference");
+        checkEq(MacDesktop.rotationTargetIdentity("MACOS", "monitor-a"), "",
+                "inactive target does not affect restart policy");
+        checkEq(MacDesktop.rotationTargetIdentity("APPLE_TV", "monitor-a"), "monitor-a",
+                "active Apple TV target is part of restart policy");
+        check(MacDesktop.showRotationExternalWarning(true, true), "combined-mode warning is visible");
+        check(!MacDesktop.showRotationExternalWarning(false, true), "warning hidden when compatibility is off");
+        check(!MacDesktop.showRotationExternalWarning(true, false), "warning hidden outside external mode");
+
+        // A reconnect with a reused Android display ID must not select a different monitor.
+        checkEq(MacDesktop.selectedDisplayChoiceIndex(-1, null, Arrays.asList("monitor-a")), 0,
+                "no target selects the clear option");
+        checkEq(MacDesktop.selectedDisplayChoiceIndex(7, "monitor-a", Arrays.asList("monitor-b")), -1,
+                "unavailable saved target stays unselected so it can be cleared");
+        checkEq(MacDesktop.selectedDisplayChoiceIndex(7, "monitor-a", Arrays.asList("monitor-b")), -1,
+                "reused logical ID with different identity is not selected");
+        checkEq(MacDesktop.selectedDisplayChoiceIndex(99, "monitor-a", Arrays.asList("monitor-a")), 1,
+                "stable identity survives a changed logical display ID");
+        check(!MacDesktop.matchesDisplayIdentity("monitor-a", "monitor-b"),
+                "different display identities never match");
 
         checkEq(MacDesktop.Preset.fromName(null), MacDesktop.Preset.AUTO, "fromName(null)");
         checkEq(MacDesktop.Preset.fromName("UNKNOWN"), MacDesktop.Preset.AUTO, "fromName(unknown)");

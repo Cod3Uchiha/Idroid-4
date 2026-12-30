@@ -233,6 +233,53 @@ final class MacDesktop {
         return cfg != null && cfg.enabled && cfg.naturalScroll;
     }
 
+    /** The selected rotation policy that affects a boot, with compatibility off preserving Mac behavior. */
+    static String effectiveRotationStrategyName(boolean compatibilityEnabled, String savedName) {
+        if (!compatibilityEnabled) return "MACOS";
+        if ("VISION_PRO".equals(savedName) || "APPLE_TV".equals(savedName)) return savedName;
+        return "MACOS";
+    }
+
+    static boolean rotationUsesSelectedDisplay(String strategyName) {
+        return "APPLE_TV".equals(strategyName);
+    }
+
+    static boolean rotationUsesLocalPortrait(String strategyName, boolean portraitPreference) {
+        return "MACOS".equals(strategyName) && portraitPreference;
+    }
+
+    static boolean hasDisplayIdentity(String identity) {
+        return identity != null && !identity.isEmpty();
+    }
+
+    static boolean matchesDisplayIdentity(String expected, String actual) {
+        return hasDisplayIdentity(expected) && hasDisplayIdentity(actual) && expected.equals(actual);
+    }
+
+    static boolean hasSavedDisplayTarget(int savedDisplayId, String savedIdentity) {
+        return savedDisplayId >= 0 || hasDisplayIdentity(savedIdentity);
+    }
+
+    /** 0 means no saved target, -1 means a saved target is unavailable or unverifiable. */
+    static int selectedDisplayChoiceIndex(int savedDisplayId, String savedIdentity,
+                                          List<String> connectedIdentities) {
+        if (!hasSavedDisplayTarget(savedDisplayId, savedIdentity)) return 0;
+        if (!hasDisplayIdentity(savedIdentity) || connectedIdentities == null) return -1;
+        for (int i = 0; i < connectedIdentities.size(); ++i)
+            if (matchesDisplayIdentity(savedIdentity, connectedIdentities.get(i))) return i + 1;
+        return -1;
+    }
+
+    /** Only an active Apple TV-style target can affect the next boot or its restart prompt. */
+    static String rotationTargetIdentity(String strategyName, String targetIdentity) {
+        return rotationUsesSelectedDisplay(strategyName) && hasDisplayIdentity(targetIdentity)
+                ? targetIdentity : "";
+    }
+
+    static boolean showRotationExternalWarning(boolean compatibilityEnabled, boolean externalDisplayMode) {
+        return compatibilityEnabled && externalDisplayMode;
+    }
+
     static int clampWidth(int w) {
         int clamped = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, w));
         return clamped & ~1;

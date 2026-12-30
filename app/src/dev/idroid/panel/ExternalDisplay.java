@@ -78,15 +78,29 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
      * presentation display, or null to fall back to DEFAULT_DISPLAY.
      */
     static Display pickBootDisplay(Context c) {
+        return pickMacDisplay(c, false);
+    }
+
+    /** The display geometry used by the currently running Mac guest, pinned to its boot policy. */
+    static Display pickMacSessionDisplay(Context c) {
+        return pickMacDisplay(c, true);
+    }
+
+    private static Display pickMacDisplay(Context c, boolean activeSession) {
         DisplayManager dm = c.getSystemService(DisplayManager.class);
         int id = launchDisplayId;
         if (Device.current(c) == Device.MAC) {
-            MacDesktopPrefs.RotationStrategy strategy = MacDesktopPrefs.RotationStrategy.current(c);
+            MacDesktopPrefs.RotationStrategy strategy = activeSession
+                    ? MacDesktopPrefs.RotationStrategy.active(c) : MacDesktopPrefs.RotationStrategy.current(c);
             if (strategy == MacDesktopPrefs.RotationStrategy.VISION_PRO) return null;
-            if (strategy == MacDesktopPrefs.RotationStrategy.APPLE_TV) {
-                Display target = pickMacTargetDisplay(c, Display.INVALID_DISPLAY);
+            if (MacDesktop.rotationUsesSelectedDisplay(strategy.name())) {
+                String targetIdentity = activeSession
+                        ? MacDesktopPrefs.activeTargetDisplayUniqueId(c) : MacDesktopPrefs.targetDisplayUniqueId(c);
+                Display target = pickMacTargetDisplay(c, Display.INVALID_DISPLAY, targetIdentity);
                 if (target != null) return target;
-                if (MacDesktopPrefs.targetDisplayId(c) >= 0 || id == Display.DEFAULT_DISPLAY)
+                boolean targetConfigured = activeSession
+                        ? MacDesktopPrefs.activeTargetConfigured(c) : MacDesktopPrefs.hasSavedTarget(c);
+                if (targetConfigured || id == Display.DEFAULT_DISPLAY)
                     return null;
             }
         }
@@ -139,7 +153,8 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
         if (dm == null) return out;
         for (Display d : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
             if (d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY
-                    && d.getState() != Display.STATE_OFF) out.add(d);
+                    && d.getState() != Display.STATE_OFF
+                    && MacDesktop.hasDisplayIdentity(d.getUniqueId())) out.add(d);
         }
         return out;
     }
@@ -149,10 +164,14 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
     }
 
     private static Display pickMacTargetDisplay(Context c, int excludeDisplayId) {
-        int targetDisplayId = MacDesktopPrefs.targetDisplayId(c);
-        if (targetDisplayId < 0) return null;
+        return pickMacTargetDisplay(c, excludeDisplayId, MacDesktopPrefs.targetDisplayUniqueId(c));
+    }
+
+    private static Display pickMacTargetDisplay(Context c, int excludeDisplayId, String targetIdentity) {
+        if (!MacDesktop.hasDisplayIdentity(targetIdentity)) return null;
         for (Display d : presentationDisplays(c)) {
-            if (d.getDisplayId() != excludeDisplayId && d.getDisplayId() == targetDisplayId) return d;
+            if (d.getDisplayId() != excludeDisplayId
+                    && MacDesktop.matchesDisplayIdentity(targetIdentity, d.getUniqueId())) return d;
         }
         return null;
     }
@@ -160,10 +179,11 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
     private Display pickDisplayForActivity() {
         int activityId = activityDisplayId(activity);
         if (Device.current(activity) == Device.MAC) {
-            MacDesktopPrefs.RotationStrategy strategy = MacDesktopPrefs.RotationStrategy.current(activity);
+            MacDesktopPrefs.RotationStrategy strategy = MacDesktopPrefs.RotationStrategy.active(activity);
             if (strategy == MacDesktopPrefs.RotationStrategy.VISION_PRO) return null;
-            if (strategy == MacDesktopPrefs.RotationStrategy.APPLE_TV)
-                return pickMacTargetDisplay(activity, activityId);
+            if (MacDesktop.rotationUsesSelectedDisplay(strategy.name()))
+                return pickMacTargetDisplay(activity, activityId,
+                        MacDesktopPrefs.activeTargetDisplayUniqueId(activity));
         }
         return pickDisplay(activity, activityId);
     }

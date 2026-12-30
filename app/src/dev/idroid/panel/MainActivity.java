@@ -348,7 +348,7 @@ public class MainActivity extends Activity {
         if (!mac) return;
         int displayId = ExternalDisplay.activityDisplayId(this);
         ExternalDisplay.setLaunchDisplayId(displayId);
-        MacDesktopPrefs.RotationStrategy strategy = MacDesktopPrefs.RotationStrategy.current(this);
+        MacDesktopPrefs.RotationStrategy strategy = MacDesktopPrefs.RotationStrategy.active(this);
         int requested = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
         if (strategy == MacDesktopPrefs.RotationStrategy.VISION_PRO) {
             requested = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR;

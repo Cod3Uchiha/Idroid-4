@@ -32,9 +32,10 @@ final class BootedSettings {
         } else if (device == Device.MAC) {
             now.put("orientation", Device.MacOrientation.current(c).name());
             now.put("resolution", Device.MacResolutionCap.current(c).name());
-            now.put("rotationCompatibility", "" + MacDesktopPrefs.rotationCompatibilityEnabled(c));
-            now.put("rotationStrategy", MacDesktopPrefs.RotationStrategy.current(c).name());
-            now.put("rotationTarget", "" + MacDesktopPrefs.targetDisplayId(c));
+            MacDesktopPrefs.RotationStrategy strategy = MacDesktopPrefs.RotationStrategy.current(c);
+            now.put("rotationStrategy", strategy.name());
+            now.put("rotationTargetUniqueId", MacDesktop.rotationTargetIdentity(
+                    strategy.name(), MacDesktopPrefs.targetDisplayUniqueId(c)));
         }
         now.put("refresh", Gpu.RefreshMode.current(c).name());
         now.put("driver", Gpu.DriverMode.current(c).name());
@@ -47,10 +48,20 @@ final class BootedSettings {
         return Device.current(c).model + "/" + name;
     }
 
+    static String last(Context c, String name) {
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(key(c, name), null);
+    }
+
     /** Called as a boot begins, before it reads any of them. */
     static void remember(Context c) {
         SharedPreferences.Editor e = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
-        now(c).forEach((name, value) -> e.putString(key(c, name), value));
+        Map<String, String> settings = now(c);
+        settings.forEach((name, value) -> e.putString(key(c, name), value));
+        if (Device.current(c) == Device.MAC) {
+            String identity = MacDesktopPrefs.targetDisplayUniqueId(c);
+            e.putString(key(c, "activeRotationTargetId"), "" + MacDesktopPrefs.targetDisplayId(c));
+            e.putString(key(c, "activeRotationTargetUniqueId"), identity == null ? "" : identity);
+        }
         e.apply();
     }
 

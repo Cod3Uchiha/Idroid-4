@@ -37,6 +37,7 @@ final class MacDesktopPrefs {
     private static final String KEY_ROTATION_STRATEGY = "rotation_strategy";
     private static final String KEY_ROTATION_COMPATIBILITY_ENABLED = "rotation_compatibility_enabled";
     private static final String KEY_TARGET_DISPLAY_ID = "target_display_id";
+    private static final String KEY_TARGET_DISPLAY_UNIQUE_ID = "target_display_unique_id";
 
     private static volatile Set<MacDesktop.VideoCodec> cachedCodecs;
 
@@ -113,17 +114,21 @@ final class MacDesktopPrefs {
         }
 
         static RotationStrategy saved(Context c) {
-            String saved = prefs(c).getString(KEY_ROTATION_STRATEGY, MACOS.name());
-            if (saved != null) {
-                try { return valueOf(saved); }
-                catch (IllegalArgumentException ignored) { }
-            }
-            return MACOS;
+            return fromName(prefs(c).getString(KEY_ROTATION_STRATEGY, MACOS.name()));
         }
 
         static RotationStrategy current(Context c) {
-            if (!rotationCompatibilityEnabled(c)) return MACOS;
-            return saved(c);
+            return fromName(MacDesktop.effectiveRotationStrategyName(
+                    rotationCompatibilityEnabled(c), prefs(c).getString(KEY_ROTATION_STRATEGY, MACOS.name())));
+        }
+
+        static RotationStrategy active(Context c) {
+            return Kernel.running(c) ? fromName(BootedSettings.last(c, "rotationStrategy")) : current(c);
+        }
+
+        private static RotationStrategy fromName(String name) {
+            try { return valueOf(MacDesktop.effectiveRotationStrategyName(true, name)); }
+            catch (IllegalArgumentException ignored) { return MACOS; }
         }
 
         void save(Context c) {
@@ -135,10 +140,38 @@ final class MacDesktopPrefs {
         return prefs(c).getInt(KEY_TARGET_DISPLAY_ID, -1);
     }
 
-    static void setTargetDisplayId(Context c, int displayId) {
+    static String targetDisplayUniqueId(Context c) {
+        return prefs(c).getString(KEY_TARGET_DISPLAY_UNIQUE_ID, null);
+    }
+
+    static boolean hasSavedTarget(Context c) {
+        return MacDesktop.hasSavedDisplayTarget(targetDisplayId(c), targetDisplayUniqueId(c));
+    }
+
+    static String activeTargetDisplayUniqueId(Context c) {
+        if (!Kernel.running(c)) return targetDisplayUniqueId(c);
+        String active = BootedSettings.last(c, "activeRotationTargetUniqueId");
+        return active == null ? "" : active;
+    }
+
+    static boolean activeTargetConfigured(Context c) {
+        if (!Kernel.running(c)) return hasSavedTarget(c);
+        String savedId = BootedSettings.last(c, "activeRotationTargetId");
+        if (savedId == null) savedId = BootedSettings.last(c, "rotationTarget");
+        try {
+            if (savedId != null && Integer.parseInt(savedId) >= 0) return true;
+        } catch (NumberFormatException ignored) {
+        }
+        return MacDesktop.hasDisplayIdentity(activeTargetDisplayUniqueId(c));
+    }
+
+    static void setTargetDisplay(Context c, int displayId, String uniqueId) {
         SharedPreferences.Editor edit = prefs(c).edit();
-        if (displayId < 0) edit.remove(KEY_TARGET_DISPLAY_ID);
-        else edit.putInt(KEY_TARGET_DISPLAY_ID, displayId);
+        if (displayId < 0 || !MacDesktop.hasDisplayIdentity(uniqueId)) {
+            edit.remove(KEY_TARGET_DISPLAY_ID).remove(KEY_TARGET_DISPLAY_UNIQUE_ID);
+        } else {
+            edit.putInt(KEY_TARGET_DISPLAY_ID, displayId).putString(KEY_TARGET_DISPLAY_UNIQUE_ID, uniqueId);
+        }
         edit.apply();
     }
 
