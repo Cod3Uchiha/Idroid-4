@@ -13,6 +13,7 @@
 
 namespace idroid {
 void logf(const char*, ...) {}
+namespace commpage { uint64_t host_frequency() { return 26000000; } }  // an Exynos 2100, whose CNTFRQ_EL0 differs
 }  // namespace idroid
 
 namespace cpu_topo = idroid::cpu_topo;
@@ -33,6 +34,7 @@ static void test_start_boost() {
   static uint32_t clamp;
   static long answer;
   now = 1000, calls = 0, clamp = 0, answer = 0;
+  check(sb::sys_ticks(sb::kForkNs) == 1300000, "start boost: a window is in ticks of the measured rate");
   sb::g_now = [] { return now; };
   sb::g_ticks = [](int64_t ns) { return ns; };
   sb::g_clamped = [] { return static_cast<long>(clamp); };
@@ -51,6 +53,10 @@ static void test_start_boost() {
   ++now;
   sb::tick();
   check(!sb::active() && clamp == 0, "start boost: the window ends");
+  sb::begin(100);
+  now += 100;
+  for (int i = 0; i < 4; ++i) sb::on_trap();
+  check(!sb::active() && clamp == 0, "start boost: at one of the next four traps");
   calls = 0;
   sb::tick();
   { sb::ThreadGuard guard; }

@@ -105,7 +105,7 @@ static void call(ucontext_t* uc) {
   if (c.th && (c.th->traps++ & 15) == 0) {
     commpage::quiescent_tick();
   }
-  if (__builtin_expect(start_boost::active(), 0)) start_boost::tick();
+  start_boost::on_trap();
   if (__builtin_expect(launch_boost::active(), 0)) launch_boost::tick();
   uint64_t* x = c.x();
   uint64_t num = x[16];

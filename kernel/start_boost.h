@@ -18,6 +18,9 @@
 #include <atomic>
 #include <cstdint>
 
+#include "commpage.h"
+#include "shm.h"
+
 namespace idroid::start_boost {
 
 constexpr int64_t kForkNs = 50 * 1000000LL;   // the parent, and its child until it execs
@@ -47,7 +50,7 @@ inline long sys_clamped() {
   return syscall(SYS_sched_getattr, 0, &a, sizeof a, 0) ? -1 : static_cast<long>(a.util_min);
 }
 
-// The counter itself, with nothing to order it: this is read at every trap of a window, and the
+// The counter itself, with nothing to order it: this is read at traps of a window, and the
 // host's clock_gettime costs a third of the shortest ones.
 inline int64_t sys_now() {
   uint64_t v;
@@ -56,9 +59,8 @@ inline int64_t sys_now() {
 }
 
 inline int64_t sys_ticks(int64_t ns) {
-  uint64_t f;
-  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
-  return static_cast<int64_t>(static_cast<uint64_t>(ns / 1000) * f / 1000000);
+  // The measured rate: CNTFRQ_EL0 is wrong on some hosts (counter.cpp).
+  return static_cast<int64_t>(shm::ns_to_ticks(static_cast<uint64_t>(ns), commpage::host_frequency()));
 }
 
 // (Replaced by the unit test.)
@@ -90,7 +92,8 @@ inline void end() {
   t_until = 0;
 }
 
-// Begins this thread's window, or makes it last at least this long from now and ask for this much. A fork's child inherits the clamp and the window both.
+// Begins this thread's window, or makes it last at least this long from now and ask for this much.
+// A fork's child inherits the clamp and the window both.
 inline void begin(int64_t ns, uint32_t level = kFastest) {
   if (g_refused.load(std::memory_order_relaxed)) return;
   if (active() && !still_ours()) t_until = 0;
@@ -111,6 +114,13 @@ inline void begin(int64_t ns, uint32_t level = kFastest) {
 
 inline void tick() {
   if (active() && g_now() >= t_until) end();
+}
+
+// At every trap. The counter is a fifth of the shortest one, so one in four reads it: few enough
+// that a thread with seconds of work between its traps does not keep the clamp for long.
+inline thread_local uint32_t t_traps = 0;
+inline void on_trap() {
+  if (__builtin_expect(active(), 0) && !(++t_traps % 4)) tick();
 }
 
 // Around pthread_create: a new thread would inherit the clamp and nothing would end it.
