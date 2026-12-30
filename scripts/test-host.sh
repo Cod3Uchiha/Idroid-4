@@ -70,6 +70,7 @@ PREBUILT_TESTS="
 "
 
 HOST_TESTS="
+  openbyidtest
   machotest
   loaderheadertest
   pathtest
@@ -309,6 +310,7 @@ if [ -x "$CXX" ]; then
   link_syscall_test writenofollowtest
   link_syscall_test disknodeopentest -Wl,--wrap=_ZN6idroid5iokit9disk_nodeEPKcPbPj
   link_test sysvmsgtest    tests/host/sysvmsgtest.cpp "$OBJ/sysv_msg.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
+  link_syscall_test openbyidtest
   link_test sysvsemtest    tests/host/sysvsemtest.cpp "$OBJ/sysv_sem.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test sysvshmtest    tests/host/sysvshmtest.cpp "$OBJ/sysv_shm.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test bsdproctest    tests/host/bsdproctest.cpp "$OBJ/bsd_proc.o"
