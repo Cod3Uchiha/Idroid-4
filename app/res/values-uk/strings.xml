@@ -145,7 +145,6 @@
 
     <string name="minutes">%1$d хв</string>
     <string name="hours_minutes">%1$d год %2$d хв</string>
-    <string name="seconds">менше хвилини</string>
 
     <string name="notification_channel">Завантаження прошивки</string>
     <string name="notification_title">Завантаження прошивки iOS</string>

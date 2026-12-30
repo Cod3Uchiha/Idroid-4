@@ -133,7 +133,6 @@
     <string name="first_boot_no_firmware">Прошивка ещё не установлена.</string>
     <string name="minutes">%1$d мин</string>
     <string name="hours_minutes">%1$d ч %2$d мин</string>
-    <string name="seconds">меньше минуты</string>
     <string name="notification_channel">Загрузка прошивки</string>
     <string name="notification_title">Загрузка прошивки iOS</string>
     <string name="ipa_pick">Установить IPA</string>

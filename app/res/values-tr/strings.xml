@@ -142,7 +142,6 @@
 
     <string name="minutes">%1$d dk</string>
     <string name="hours_minutes">%1$d sa %2$d dk</string>
-    <string name="seconds">bir dakikadan az</string>
 
     <string name="notification_channel">Aygıt yazılımı indirme</string>
     <string name="notification_title">iOS aygıt yazılımı indiriliyor</string>

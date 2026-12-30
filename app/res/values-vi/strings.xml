@@ -147,7 +147,6 @@
 
     <string name="minutes">%1$d phút</string>
     <string name="hours_minutes">%1$d giờ %2$d phút</string>
-    <string name="seconds">dưới một phút</string>
 
     <string name="notification_channel">Tải xuống firmware</string>
     <string name="notification_title">Đang tải firmware iOS</string>

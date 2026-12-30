@@ -144,7 +144,6 @@
 
     <string name="minutes">%1$d Min.</string>
     <string name="hours_minutes">%1$d Std. %2$d Min.</string>
-    <string name="seconds">unter einer Minute</string>
 
     <string name="notification_channel">Firmware-Download</string>
     <string name="notification_title">iOS-Firmware wird heruntergeladen</string>

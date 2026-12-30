@@ -145,7 +145,6 @@
 
     <string name="minutes">%1$d min</string>
     <string name="hours_minutes">%1$d j %2$d min</string>
-    <string name="seconds">kurang daripada seminit</string>
 
     <string name="notification_channel">Muat turun perisian tegar</string>
     <string name="notification_title">Memuat turun perisian tegar iOS</string>

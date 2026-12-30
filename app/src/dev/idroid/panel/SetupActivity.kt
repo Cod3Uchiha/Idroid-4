@@ -220,7 +220,9 @@ class SetupActivity : ScreenActivity() {
             installPhase = i.phase,
             installStep = i.step,
             permille = if (installing) (i.done * 1000 / FirmwareInstall.total()).toInt() else 0,
-            installDetail = if (installing) FirmwareInstall.progressDetail(c) else "",
+            // Written to follow other words in the notification; here it is a line of its own.
+            installDetail = if (installing) FirmwareInstall.progressDetail(c).replaceFirstChar { it.titlecase() }
+                else "",
             installError = i.error,
             cpuAllowed = Gpu.cpuAllowed(c, Kernel.home(c)),
             phantom = if (before == null || step == Step.BACKGROUND) Setup.phantom(c) else before.phantom,

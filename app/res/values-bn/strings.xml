@@ -142,7 +142,6 @@
 
     <string name="minutes">%1$d মি</string>
     <string name="hours_minutes">%1$d ঘ %2$d মি</string>
-    <string name="seconds">এক মিনিটের কম</string>
 
     <string name="notification_channel">ফার্মওয়্যার ডাউনলোড</string>
     <string name="notification_title">iOS ফার্মওয়্যার ডাউনলোড হচ্ছে</string>

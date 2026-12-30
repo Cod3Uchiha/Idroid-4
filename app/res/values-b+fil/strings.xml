@@ -142,7 +142,6 @@
 
     <string name="minutes">%1$d min</string>
     <string name="hours_minutes">%1$d h %2$d min</string>
-    <string name="seconds">wala pang isang minuto</string>
 
     <string name="notification_channel">Pag-download ng firmware</string>
     <string name="notification_title">Dina-download ang firmware ng iOS</string>

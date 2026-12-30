@@ -150,7 +150,6 @@
 
     <string name="minutes">%1$d mnt</string>
     <string name="hours_minutes">%1$d jam %2$d mnt</string>
-    <string name="seconds">kurang dari semenit</string>
 
     <string name="notification_channel">Unduhan firmware</string>
     <string name="notification_title">Mengunduh firmware iOS</string>

@@ -145,7 +145,6 @@
 
     <string name="minutes">%1$d मिनट</string>
     <string name="hours_minutes">%1$d घं %2$d मिनट</string>
-    <string name="seconds">एक मिनट से कम</string>
 
     <string name="notification_channel">फ़र्मवेयर डाउनलोड</string>
     <string name="notification_title">iOS फ़र्मवेयर डाउनलोड हो रहा है</string>

@@ -144,7 +144,6 @@
 
     <string name="minutes">%1$d min</string>
     <string name="hours_minutes">%1$d godz. %2$d min</string>
-    <string name="seconds">poniżej minuty</string>
 
     <string name="notification_channel">Pobieranie oprogramowania układowego</string>
     <string name="notification_title">Pobieranie oprogramowania układowego iOS</string>

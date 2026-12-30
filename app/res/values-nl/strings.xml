@@ -143,7 +143,6 @@
 
     <string name="minutes">%1$d min</string>
     <string name="hours_minutes">%1$d u %2$d min</string>
-    <string name="seconds">minder dan een minuut</string>
 
     <string name="notification_channel">Firmwaredownload</string>
     <string name="notification_title">iOS-firmware downloaden</string>

@@ -151,7 +151,6 @@
 
     <string name="minutes">%1$d 分钟</string>
     <string name="hours_minutes">%1$d 小时 %2$d 分钟</string>
-    <string name="seconds">不到一分钟</string>
 
     <string name="notification_channel">固件下载</string>
     <string name="notification_title">正在下载 iOS 固件</string>

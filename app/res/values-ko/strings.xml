@@ -114,7 +114,6 @@
 
     <string name="minutes">%1$d분</string>
     <string name="hours_minutes">%1$d시간 %2$d분</string>
-    <string name="seconds">1분 미만</string>
 
     <string name="notification_channel">펌웨어 내려받기</string>
     <string name="notification_title">iOS 펌웨어를 내려받는 중</string>

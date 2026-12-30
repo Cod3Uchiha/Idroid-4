@@ -145,7 +145,6 @@
 
     <string name="minutes">%1$d min</string>
     <string name="hours_minutes">%1$d h %2$d min</string>
-    <string name="seconds">méně než minuta</string>
 
     <string name="notification_channel">Stahování firmwaru</string>
     <string name="notification_title">Stahování firmwaru iOS</string>

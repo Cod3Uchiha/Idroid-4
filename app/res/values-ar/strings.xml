@@ -143,7 +143,6 @@
 
     <string name="minutes">%1$d د</string>
     <string name="hours_minutes">%1$d س %2$d د</string>
-    <string name="seconds">أقل من دقيقة</string>
 
     <string name="notification_channel">تنزيل البرامج الثابتة</string>
     <string name="notification_title">جارٍ تنزيل البرامج الثابتة لنظام iOS</string>

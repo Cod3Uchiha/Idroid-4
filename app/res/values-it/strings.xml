@@ -140,7 +140,6 @@
 
     <string name="minutes">%1$d min</string>
     <string name="hours_minutes">%1$d h %2$d min</string>
-    <string name="seconds">meno di un minuto</string>
 
     <string name="notification_channel">Download del firmware</string>
     <string name="notification_title">Scaricamento del firmware iOS</string>

@@ -143,7 +143,6 @@
 
     <string name="minutes">%1$d 分</string>
     <string name="hours_minutes">%1$d 時間 %2$d 分</string>
-    <string name="seconds">1 分未満</string>
 
     <string name="notification_channel">ファームウェアのダウンロード</string>
     <string name="notification_title">iOS ファームウェアをダウンロード中</string>
