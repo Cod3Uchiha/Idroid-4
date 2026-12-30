@@ -2084,7 +2084,12 @@ static void unix_path_policy() {
     a.sun_family = AF_UNIX;
     snprintf(a.sun_path, sizeof a.sun_path, "%s", probe.c_str());
     const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return false;
+    if (fd < 0) {
+      // Not a restriction of the pathname but this test's own setup: say so and let the
+      // assertions run, so a resource failure is a failure and not a skip.
+      printf("  unix policy: the native probe could not make a socket (%d)\n", errno);
+      return true;
+    }
     const int bound = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
     const int err = bound == 0 ? 0 : errno;  // before the cleanup below can change it
     close(fd);
