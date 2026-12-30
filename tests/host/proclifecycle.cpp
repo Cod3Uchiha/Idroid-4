@@ -32,9 +32,10 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }
 void necp_duplicated(int, int, bool, bool) {}
 bool test_files_close = true, test_mapped_lock = false;
-bool close_all_files() { return test_files_close; }
-void note_description_lock() {}
-void forget_description_locks() {}
+int open_file_list() { return test_files_close ? 0 : -1; }
+bool close_all_files(int) { return true; }
+void note_description_lock(int) {}
+void forget_mapped_files() {}
 bool may_hold_mapped_lock() { return test_mapped_lock; }
 void net_fd_closed(int) {}
 bool necp_has_route_watch() { return false; }
@@ -261,6 +262,16 @@ void host_ended(const Child& c) {
   do { r = waitid(P_PID, c.host, &si, WEXITED | WNOWAIT); } while (r < 0 && errno == EINTR);
   check(r == 0 && si.si_pid == c.host, "host exit without consuming status");
 }
+// waitid(P_PID): a poll, for an exit. The status it names, or -1: no child has one.
+int poll_exit(int32_t pid, bool keep) {
+  idroid::trap::Ctx ctx{};
+  int32_t info[26] = {};  // Darwin's siginfo_t: si_signo, si_errno, si_code, si_pid, si_uid, si_status
+  uint64_t args[4] = {1, static_cast<uint64_t>(pid), reinterpret_cast<uint64_t>(info),
+                      1u | 4u | (keep ? 0x20u : 0u)};  // WNOHANG | WEXITED | WNOWAIT
+  Sys r = p::wait_id(ctx, args);
+  check(!r.err, "waitid");
+  return info[3] == pid ? info[5] : -1;
+}
 void refs(int32_t expected) {
   ipc::IpcHold h;
   check(ipc::g->ports[retained_port].srights == expected, "another task's send rights preserved");
@@ -425,6 +436,61 @@ void early_status(bool specific) {
   printf("ok a leaving child's status is taken early by a %s wait\n", specific ? "specific" : "wildcard");
 }
 
+// What is told of a leaving child's exit (NOTE_EXIT) finds the status with a waitid that does not
+// wait, while the host still ends it: as many as there may be, and each one's SIGCHLD is its own.
+void early_exits_told() {
+  constexpr int kKids = 80;
+  Child kid[kKids];
+  int go[2], said[2];
+  check(!pipe(go) && !pipe(said), "early exits pipes");
+  for (Child& c : kid) {
+    c = reserve_child(false);
+    int start[2];
+    check(!pipe(start), "early exits start");
+    c.host = ::fork();
+    check(c.host >= 0, "fork leaving child");
+    if (!c.host) {
+      close(go[1]); close(said[0]); close(start[1]);
+      byte(start[0], false);
+      p::g_self = c.slot;
+      ipc::become_task(c.task);
+      p::on_exit((c.pid & 0x7f) << 8);
+      p::leave(c.pid);
+      byte(said[1], true);
+      char b;
+      while (::read(go[0], &b, 1) < 0) {}
+      _exit(c.pid & 0x7f);
+    }
+    close(start[0]);
+    {
+      shm::Hold h(p::g->lock);
+      p::g->procs[c.slot].host_pid = c.host;
+    }
+    byte(start[1], true); close(start[1]);
+  }
+  close(go[0]); close(said[1]);
+  for (int i = 0; i < kKids; ++i) byte(said[0], false);
+  p::poll_children();
+  for (Child& c : kid) {
+    uint32_t execs, forks;
+    bool exited;
+    int status;
+    check(p::event_state(c.pid, &execs, &forks, &exited, &status) && exited, "its exit is told");
+    check(poll_exit(c.pid, true) == (c.pid & 0x7f), "waitid has it, and leaves it");
+    check(poll_exit(c.pid, false) == (c.pid & 0x7f), "waitid takes it");
+    int none;
+    check(wait_guest(c.pid, WNOHANG, &none).err == d::ECHILD_, "once");
+  }
+  for (Child& c : kid) check(p::guest_pid_of_signal_safe(c.host) == c.pid, "each host child still has its name");
+  close(go[1]); close(said[0]);
+  for (Child& c : kid) host_ended(c);
+  for (int i = 0; i < kKids; ++i) p::poll_children();
+  siginfo_t si{};
+  for (Child& c : kid) check(waitid(P_PID, c.host, &si, WEXITED | WNOWAIT | WNOHANG) < 0, "and is collected");
+  refs(baseline_refs);
+  puts("ok an exit that is told is there for waitid, for more children than the last few");
+}
+
 // A process that cannot close its files early, or may hold a lock through a mapping, is the host's to
 // end: a wait for any child does not stay with it while another one ends. What it used is known.
 void late_status(bool mapped) {
@@ -434,6 +500,8 @@ void late_status(bool mapped) {
   c.host = ::fork();
   check(c.host >= 0, "fork stalled child");
   if (!c.host) {
+    close(go[1]); close(said[0]);
+    byte(go[0], false);  // the parent has published it: leave() is only for one that is
     p::g_self = c.slot;
     ipc::become_task(c.task);
     (mapped ? idroid::trap::test_mapped_lock : idroid::trap::test_files_close) = mapped;
@@ -449,6 +517,8 @@ void late_status(bool mapped) {
     shm::Hold h(p::g->lock);
     p::g->procs[c.slot].host_pid = c.host;
   }
+  close(go[0]); close(said[1]);
+  byte(go[1], true);
   byte(said[0], false);
   Child other = child(false, false);
   Waiter w{};
@@ -467,7 +537,7 @@ void late_status(bool mapped) {
   Sys got = p::wait_child(c.pid, 0, status, nullptr, &ru);
   check(!got.err && got.v0 == static_cast<uint64_t>(c.pid) && status == (9 << 8), "its status is the host's");
   check(ru.ru_nivcsw >= 1000000, "with its own children's use");
-  for (int fd : {go[0], go[1], said[0], said[1]}) close(fd);
+  close(go[1]); close(said[0]);
   refs(baseline_refs);
 }
 
@@ -2036,6 +2106,7 @@ int main(int argc, char** argv) {
     guest_abort();
     silent_termination();
     early_status(false); early_status(true);
+    early_exits_told();
     late_status(false); late_status(true);
     left_slot();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();

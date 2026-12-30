@@ -429,19 +429,33 @@ void retire(Proc& p) {
 
 // The last children leave_to_observer took, host pid and guest pid: the host's SIGCHLD for one comes
 // when its entry is gone from the table, and has to name it still.
-constexpr uint32_t kLeft = 64;
+constexpr uint32_t kLeft = kMaxProcs;
 std::atomic<uint64_t> g_left[kLeft];
 std::atomic<uint32_t> g_left_next{0};
+
+// Under the process lock: the place in g_left for one more, none that the host still ends; -1: none.
+int left_place() {
+  const uint32_t next = g_left_next.load(std::memory_order_relaxed);
+  for (uint32_t i = 0; i < kLeft; ++i) {
+    const uint32_t at = (next + i) % kLeft;
+    const pid_t host = static_cast<pid_t>(g_left[at].load(std::memory_order_relaxed) >> 32);
+    bool outstanding = false;
+    for (const Helper* h = host ? g->helpers : nullptr; h && !outstanding; h = h->next)
+      outstanding = h->leaving && h->owner_slot == g_self && h->owner == self().pid && h->host == host;
+    if (!outstanding) return static_cast<int>(at);
+  }
+  return -1;
+}
 
 // Under the process lock: the host's record of a child whose status was taken while the host
 // still ended it (Proc::leaving) is left to collect_left. Where this process ends first the host
 // hands the child to pid 1, which knows it by the same entry.
-void leave_to_observer(const Proc& p) {
+void leave_to_observer(const Proc& p, int place) {
   Helper* h = shm::make<Helper>();
   *h = {g->helpers, g_self, self().pid, p.host_pid, true};
   g->helpers = h;
-  const uint32_t at = g_left_next.fetch_add(1, std::memory_order_relaxed) % kLeft;
-  g_left[at].store(static_cast<uint64_t>(p.host_pid) << 32 | static_cast<uint32_t>(p.pid), std::memory_order_release);
+  g_left[place].store(static_cast<uint64_t>(p.host_pid) << 32 | static_cast<uint32_t>(p.pid), std::memory_order_release);
+  g_left_next.store(static_cast<uint32_t>(place) + 1, std::memory_order_relaxed);
 }
 
 // Collects those the host is done with, not under the process lock: it is where the host drops the
@@ -1664,7 +1678,7 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   record_exec_image(path_buf, resolved, sizeof resolved, argc, argv, own_responsibility);
   launch_boost::end();
   start_boost::begin(start_boost::kExecNs);
-  trap::forget_description_locks();
+  trap::forget_mapped_files();
   g_frame_thread_sent = false;
   start_order::end();
   exec_affinity(resolved);
@@ -2290,8 +2304,10 @@ void leave(int32_t pid) {
   // A mapping keeps a lock its file took later, past the last close, until the host drops it.
   if (trap::may_hold_mapped_lock()) return;
   // Its surfaces first, whose counts are in memory one of the files is.
+  const int dir = trap::open_file_list();
+  if (dir < 0) return;  // no descriptor to be had: the surfaces need one too, and are the reaper's
   iosurface::process_gone(pid);
-  if (!trap::close_all_files()) return;
+  if (!trap::close_all_files(dir)) return;
   shm::Hold h(g->lock);
   if (!ours()) return;
   Proc& p = self();
@@ -5441,8 +5457,10 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
           live = true;
           continue;
         }
-        // wait4 takes the status of a child that the host still ends (leave). waitid leaves it.
-        const bool left = p.leaving && !report;
+        // A child that the host still ends (leave) has its status already: an EVFILT_PROC knote may
+        // have told of it, and what waits next has to find it.
+        const int place = p.leaving && (!report || (events & WEXITED)) ? left_place() : -1;
+        const bool left = place >= 0;
         if (report && !events) {
           live = true;  // WNOHANG alone still checks for a matching child.
           continue;
@@ -5546,7 +5564,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
             // Eight bits of an exit code, as the host's: the rest is waitid's.
             st = WIFSIGNALED(p.status) ? p.status : p.status & 0xff00;
             if (ru) *ru = p.exit_ru;
-            leave_to_observer(p);
+            leave_to_observer(p, place);
             break;
           }
           host = ::wait4(p.host_pid, &st, WNOHANG | (options & WUNTRACED), ru);

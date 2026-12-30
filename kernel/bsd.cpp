@@ -1415,7 +1415,9 @@ Sys do_open_impl(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode
   }
   int fd = lock ? locked_open(th, open_name, lflags, create_mode, lock, creating, pinned)
                 : checked_write_open(open_name, lflags, create_mode, creating);
+  if (fd >= 0 && lock) note_description_lock(fd);
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
+    note_description_lock(fd);
     if (int error = download::lock_writer(fd, host_path)) {
       close(fd);
       return Sys::fail(d::err(error));
@@ -1572,6 +1574,44 @@ MappingLock mapped_flock(int fd) {
   return found;
 }
 
+// The files a lock of an open file description was ever taken of, by any process: a bit for each, by
+// inode. Two may share one, which only costs what a lock would.
+constexpr uint32_t kLockedBits = 1u << 15;
+std::atomic<uint32_t>* g_locked_files;
+
+// Those this process has mapped, by the same bit. More than fit, or one unknown: any.
+constexpr uint32_t kMappedFiles = 64;
+std::atomic<uint16_t> g_mapped_files[kMappedFiles];
+std::atomic<uint32_t> g_mapped_count{0};
+
+int locked_bit(int fd) {
+  struct stat st;
+  if (fstat(fd, &st)) return -1;
+  return static_cast<int>(((st.st_ino ^ st.st_dev * 0x9e3779b97f4a7c15ull) * 0x9e3779b97f4a7c15ull) >> 49);
+}
+
+bool ever_locked(uint32_t bit) {
+  return !g_locked_files || (g_locked_files[bit / 32].load() >> (bit % 32) & 1);
+}
+
+// Whether the file may have a lock that a mapping of this descriptor would keep.
+bool note_mapped_file(int fd) {
+  const int bit = locked_bit(fd);
+  if (bit < 0) {
+    g_mapped_count.store(kMappedFiles + 1);
+    return true;
+  }
+  const uint32_t n = std::min(g_mapped_count.load(), kMappedFiles);
+  bool known = false;
+  for (uint32_t i = 0; i < n && !known; ++i) known = g_mapped_files[i].load(std::memory_order_relaxed) == bit;
+  if (!known) {
+    const uint32_t at = g_mapped_count.fetch_add(1);
+    if (at < kMappedFiles) g_mapped_files[at].store(static_cast<uint16_t>(bit));
+    else g_mapped_count.store(kMappedFiles + 1);
+  }
+  return ever_locked(static_cast<uint32_t>(bit));
+}
+
 struct MapRequest {
   void* addr;
   size_t len;
@@ -1621,8 +1661,8 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off,
       meta->size = static_cast<int64_t>(st.st_size);
     }
   };
-  MappingLock ownership;
-  {
+  MappingLock ownership = MappingLock::None;
+  if (note_mapped_file(fd)) {
     // Protect the probe slot from guest close/dup2 and fork from allocation
     // through release. Never keep this guard across mmap or clone.
     Hold guard(g_open_lock);
@@ -3654,11 +3694,17 @@ void reconcile_exec_fds_after_fork() {
   if (failed) reconcile_exec_fds_fallback();
 }
 
-bool close_all_files() {
+int open_file_list() {
   int dir;
   do dir = open("/proc/self/fd", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
   while (dir < 0 && errno == EINTR);
-  if (dir < 0) return false;
+  if (dir < 0) return -1;
+  const int spare = fcntl(dir, F_DUPFD_CLOEXEC, 0);
+  close(spare < 0 ? dir : spare);
+  return spare < 0 ? -1 : dir;
+}
+
+bool close_all_files(int dir) {
   alignas(dirent) char entries[4096];
   long len;
   while ((len = syscall(SYS_getdents64, dir, entries, sizeof entries)) > 0 || (len < 0 && errno == EINTR)) {
@@ -3666,17 +3712,37 @@ bool close_all_files() {
       auto* e = reinterpret_cast<dirent*>(entries + pos);
       pos += e->d_reclen;
       const int fd = atoi(e->d_name);
-      if (e->d_name[0] != '.' && fd != dir) close(fd);
+      if (e->d_name[0] == '.' || fd == dir) continue;
+      // The host does not wait for a socket that lingers at a process's end, as it does in close.
+      struct linger l{};
+      socklen_t size = sizeof l;
+      if (!getsockopt(fd, SOL_SOCKET, SO_LINGER, &l, &size) && l.l_onoff && l.l_linger > 0) {
+        close(dir);
+        return false;
+      }
+      close(fd);
     }
   }
   close(dir);
   return len == 0;
 }
 
-static std::atomic<bool> g_locked_description{false};
-void note_description_lock() { g_locked_description.store(true, std::memory_order_relaxed); }
-void forget_description_locks() { g_locked_description.store(false, std::memory_order_relaxed); }
-bool may_hold_mapped_lock() { return g_locked_description.load(std::memory_order_relaxed); }
+void init_locked_files() { g_locked_files = shm::make<std::atomic<uint32_t>>(kLockedBits / 32); }
+
+void note_description_lock(int fd) {
+  const int bit = locked_bit(fd);
+  if (bit >= 0 && g_locked_files) g_locked_files[bit / 32].fetch_or(1u << (bit % 32));
+}
+
+void forget_mapped_files() { g_mapped_count.store(0); }
+
+bool may_hold_mapped_lock() {
+  const uint32_t n = g_mapped_count.load();
+  if (n > kMappedFiles) return true;
+  for (uint32_t i = 0; i < n; ++i)
+    if (ever_locked(g_mapped_files[i].load())) return true;
+  return false;
+}
 
 void close_exec_pipes() {
   // The only surviving guest thread, after spawn actions and queue reset.

@@ -57,6 +57,20 @@ int main(void) {
   int status;
   if (child < 0 || waitpid(child, &status, 0) != child || status) return 1;
   attempt("mapped, locked and exited", name, O_EXLOCK);
+  // The same, locked by another process through the descriptor both have.
+  int go[2];
+  fd = open(name, O_RDWR);
+  if (fd < 0 || pipe(go)) return 1;
+  child = fork();
+  if (child == 0) {
+    char c;
+    if (mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED) _exit(1);
+    _exit(read(go[0], &c, 1) != 1);
+  }
+  if (child < 0 || flock(fd, LOCK_EX | LOCK_NB) || write(go[1], "x", 1) != 1) return 1;
+  if (waitpid(child, &status, 0) != child || status) return 1;
+  close(fd);
+  attempt("mapped by one, locked by another", name, O_EXLOCK);
   fd = open(name, O_RDONLY | O_EXLOCK | O_NONBLOCK | O_TRUNC);
   if (fd < 0 || fstat(fd, &st)) return 1;
   REC("truncate after release", "length %lld readonly %d", (long long)st.st_size,
