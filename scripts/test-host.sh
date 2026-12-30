@@ -43,6 +43,7 @@ PREBUILT_TESTS="
   mutexslottest
   chroottest
   objectlisttest
+  openbyidtest
   pathtest
   protectedreadtest
   proclifecycle
