@@ -378,7 +378,7 @@ struct ShedLevels {
   long interactive_pct;  // below it, interactive extensions too (Share.appex, Folder.appex): 12%
   long severe_pct;       // below it, non-core daemons (tier 1) and then WebKit helpers (tier 2)
                          // (6%, 600 MB at least, but always under interactive_pct: 11% at most)
-  long critical_pct;     // below it, busy daemons too (DirtyState::busy): half of severe_pct
+  long critical_pct;     // below it, busy daemons too (tier 3, DirtyState::busy): half of severe_pct
 };
 ShedLevels shed_levels(long total_kb);
 // The tier a guest process at path is shed in with pct% of host memory available (0 first,

@@ -1178,12 +1178,17 @@ int main() {
       const proc::ShedLevels& levels;
       int want;
     } busy_cases[] = {
-        {akd, 8, small, -1}, {akd, 4, small, -1}, {akd, 3, small, 2},
-        {akd, 5, big, -1},   {akd, 3, big, -1},   {akd, 2, big, 2},
-        {akd, 5, tiny, -1},  {akd, 4, tiny, 2},   {daemon, 4, small, -1},
+        {akd, 8, small, -1}, {akd, 4, small, -1}, {akd, 3, small, 3},
+        {akd, 5, big, -1},   {akd, 3, big, -1},   {akd, 2, big, 3},
+        {akd, 5, tiny, -1},  {akd, 4, tiny, 3},   {daemon, 4, small, -1},
         {webkit, 8, small, 2}, {widget, 8, small, 0}, {share, 11, small, 0}, {app, 1, small, -1},
         {"/usr/libexec/securityd", 1, small, -1},
     };
+    if (!(proc::shed_tier(daemon, 2, small, false) < proc::shed_tier(webkit, 2, small, false) &&
+          proc::shed_tier(webkit, 2, small, false) < proc::shed_tier(akd, 2, small, true))) {
+      printf("shed_tier(critical order: idle daemon < webkit < busy daemon): FAILED\n");
+      failures++;
+    }
     for (const auto& c : busy_cases) {
       int got = proc::shed_tier(c.path, c.pct, c.levels, true);
       if (got != c.want) {
