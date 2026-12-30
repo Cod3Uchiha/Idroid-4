@@ -249,6 +249,13 @@ link = "torch"
 dir = "out"
 what = "a torch request"
 
+# The SMS link (kernel/sms.h).
+[[magic]]
+tag = "IDSM"
+link = "sms"
+dir = "both"
+what = "bidirectional MobileSMS-only SMS bridge frame"
+
 # The Wi-Fi link (kernel/wifi.h).
 [[magic]]
 tag = "IDWF"
