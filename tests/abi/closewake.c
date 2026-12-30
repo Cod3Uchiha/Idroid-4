@@ -69,6 +69,8 @@ static int connected(int* peer) {
   int l = listener(AF_INET), fd = socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in in;
   socklen_t n = sizeof in;
+  int size = 4096;  // a buffer that does not grow: what is sent beyond it stays unsent
+  setsockopt(l, SOL_SOCKET, SO_RCVBUF, &size, sizeof size);
   if (getsockname(l, (struct sockaddr*)&in, &n) || connect(fd, (struct sockaddr*)&in, n)) return -1;
   *peer = accept(l, NULL, NULL);
   close(l);
@@ -180,8 +182,10 @@ static void number_of_a_pipe(void) {
   else REC("a pipe, whose number a socket had", "still waiting");
 }
 
+static atomic_int closed_it;
 static void* close_it(void* arg) {
   close(*(int*)arg);
+  atomic_store(&closed_it, 1);
   return NULL;
 }
 
@@ -192,7 +196,7 @@ static void number_of_a_lingering_socket(void) {
   static int fd;
   int peer;
   fd = connected(&peer);
-  struct linger linger = {1, 300};
+  struct linger linger = {1, 1000};  // ten seconds, but for the peer's close below
   setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof linger);
   fcntl(fd, F_SETFL, O_NONBLOCK);  // XNU's send waits with MSG_DONTWAIT
   while (send(fd, data, sizeof data, 0) > 0) {}
@@ -202,16 +206,17 @@ static void number_of_a_lingering_socket(void) {
   close(low[lows]);
   pthread_t t;
   pthread_create(&t, NULL, close_it, &fd);
-  usleep(100000);
+  for (int i = 0; i < 5000 && fcntl(fd, F_GETFD) >= 0; ++i) usleep(1000);
   int next = socket(AF_INET, SOCK_DGRAM, 0);
   struct timespec from, to;
   clock_gettime(CLOCK_MONOTONIC, &from);
   long r = recv(next, data, sizeof data, MSG_DONTWAIT);
-  int err = errno;
+  int err = errno, waits = !atomic_load(&closed_it);
   clock_gettime(CLOCK_MONOTONIC, &to);
   REC("a socket lingers, its number is free", "%d", next == fd);
+  REC("the close still waits after a receive there", "%d", waits);
   REC("a receive there that is not to wait", "r=%ld errno=%d, %s", r, err,
-      to.tv_sec - from.tv_sec < 2 ? "at once" : "late");
+      to.tv_sec - from.tv_sec < 5 ? "at once" : "late");
   close(peer);
   pthread_join(t, NULL);
   close(next);
