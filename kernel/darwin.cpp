@@ -512,8 +512,30 @@ void (*g_set_symlink_mode)(uint64_t dev, uint64_t ino, uint16_t mode) = nullptr;
 bool (*g_get_symlink_mode)(uint64_t dev, uint64_t ino, uint16_t* mode) = nullptr;
 void (*g_forget_symlink_mode)(uint64_t dev, uint64_t ino) = nullptr;
 
+// The guest's own system tree: the firmware's /System, /usr, /bin and /sbin. A device mounts
+// the volume holding them read-only, and nothing in the guest writes there; the metadata the
+// kernel keeps for those paths is the host's for the same reason (is_immutable_system_path).
+// /usr/local is not part of it: on the Mac it is a firmlink into the Data volume, and installers
+// and package managers write there on both.
+static bool is_system_tree_host_path(const char* host_path) {
+  if (!host_path) return false;
+  const char* root = path::root();
+  const size_t rl = path::root_len();
+  if (!rl || strncmp(host_path, root, rl) != 0) return false;
+  const char* rel = host_path + rl;
+  if (rel[0] != '/') return false;
+  // The Mac's System volume is sealed where the firmware says it is, and its Data volume lives
+  // below /System too: is_macos_sealed_guest_path() is the list that tells them apart.
+  if (g_macos_ssv) return is_macos_sealed_guest_path(rel);
+  auto match = [&](const char* prefix, size_t n) {
+    return strncmp(rel, prefix, n) == 0 && (rel[n] == 0 || rel[n] == '/');
+  };
+  if (match("/usr/local", 10)) return false;
+  return match("/System", 7) || match("/usr", 4) || match("/bin", 4) || match("/sbin", 5);
+}
+
 bool is_read_only_host_path(const char* host_path) {
-  return host_path && (is_macos_sealed_host_path(host_path) ||
+  return host_path && (is_system_tree_host_path(host_path) || is_macos_sealed_host_path(host_path) ||
                        (g_on_attached_volume && g_on_attached_volume(host_path)));
 }
 
