@@ -68,7 +68,6 @@ EXPECTED_HOST_ORDER = [
     "mutexslottest",
     "chroottest",
     "sysvmsgtest",
-    "openbyidtest",
     "sysvsemtest",
     "sysvshmtest",
     "codesigntest",
@@ -166,6 +165,7 @@ EXPECTED_HOST_ORDER = [
     "stacklayouttest",
     "writenofollowtest",
     "disknodeopentest",
+    "openbyidtest",
     "workqtest",
     "locktest",
 ]
