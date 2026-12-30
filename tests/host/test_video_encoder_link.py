@@ -97,7 +97,7 @@ ENCODER = {
         public static final int BUFFER_FLAG_CODEC_CONFIG = 2, BUFFER_FLAG_KEY_FRAME = 1,
                 INFO_TRY_AGAIN_LATER = -1, CONFIGURE_FLAG_ENCODE = 1;
         public static final String PARAMETER_KEY_REQUEST_SYNC_FRAME = "", PARAMETER_KEY_VIDEO_BITRATE = "";
-        public static class BufferInfo { public int size, flags; public long presentationTimeUs; }
+        public static class BufferInfo { public int offset, size, flags; public long presentationTimeUs; }
         public static String attempts;
         public static int live;
         final String name;
@@ -209,6 +209,53 @@ class VideoEncoderLinkTest(unittest.TestCase):
             subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-d", tmp,
                             *root.rglob("*.java"), *sources], check=True, timeout=30)
             subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.Probe"], check=True, timeout=15)
+
+    def test_output_offset_and_bounds(self):
+        driver = """package dev.idroid.panel;
+import android.media.MediaCodec;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+
+public class OffsetProbe {
+    static void expectFail(ByteBuffer buf, int off, int size, String label) {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        info.offset = off;
+        info.size = size;
+        try {
+            VideoEncoderLink.copyOutput(buf, info, new byte[8]);
+            throw new AssertionError("expected IOException for " + label);
+        } catch (IOException expected) {}
+    }
+
+    public static void main(String[] args) throws Exception {
+        ByteBuffer raw = ByteBuffer.wrap(new byte[]{9, 8, 7, 0, 0, 0, 1, 0x65, 0x42, 7, 6});
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        info.offset = 3;
+        info.size = 6;
+        byte[] dst = VideoEncoderLink.copyOutput(raw, info, new byte[2]);
+        byte[] got = Arrays.copyOf(dst, info.size);
+        byte[] want = new byte[]{0, 0, 0, 1, 0x65, 0x42};
+        if (!Arrays.equals(got, want)) throw new AssertionError("wrong slice: " + Arrays.toString(got));
+        expectFail(null, 0, 1, "null buffer");
+        expectFail(raw, -1, 1, "negative offset");
+        expectFail(raw, 0, 0, "zero size");
+        expectFail(raw, 8, 4, "past capacity");
+        expectFail(raw, Integer.MAX_VALUE, 1, "offset overflow");
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, body in ENCODER.items():
+                write_stub(root, name, body)
+            (root / "Range.java").write_text("package android.util; public class Range<T> {"
+                                             "public T getLower(){return null;} public T getUpper(){return null;}}")
+            (root / "OffsetProbe.java").write_text(driver, encoding="utf-8")
+            sources = [PANEL / name for name in ("AvcProtocol.java", "LocalSocketInput.java", "VideoEncoderLink.java")]
+            subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-d", tmp,
+                            *root.rglob("*.java"), *sources], check=True, timeout=30)
+            subprocess.run(["java", "-cp", tmp, "dev.idroid.panel.OffsetProbe"], check=True, timeout=15)
 
 
 if __name__ == "__main__":
