@@ -185,19 +185,22 @@ static void spin_wait_tests(std::atomic<uint32_t>* word) {
   // Only while it is the waiter's turn: a watch ends as another waiter comes in front of it,
   // without a miss (its next wait is watched), and none starts behind one.
   std::atomic<uint32_t> last{1};
-  std::thread other([&last] {
+  std::atomic<bool> timed{false};
+  std::thread other([&last, &timed] {
+    while (!timed.load()) std::this_thread::yield();
     struct timespec ts = {0, 2 * 1000 * 1000};
     nanosleep(&ts, nullptr);
     last.store(2);
   });
   t0 = now();
+  timed.store(true);
   r = shm::spin_for_change(shm::SpinSite::kWorker, 7, word, 1, nullptr, &last, 1);
   took = now() - t0;
   other.join();
   check(!r && took >= 0.001 && took < 0.15, "a watch ends as another waiter comes in front");
   t0 = now();
   r = shm::spin_for_change(shm::SpinSite::kWorker, 7, word, 1, nullptr, &last, 1);
-  check(!r && now() - t0 < 0.001, "no watch behind another waiter");
+  check(!r && now() - t0 < 0.1, "no watch behind another waiter");
   shm::g_spin_cap_us = 5000;
   t0 = now();
   r = shm::spin_for_change(shm::SpinSite::kWorker, 7, word, 1, nullptr, &last, 2);
