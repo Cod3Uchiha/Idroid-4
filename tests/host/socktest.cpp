@@ -190,10 +190,13 @@ void logf(const char* fmt, ...) {
   va_end(ap);
   abort();
 }
-// This test exercises the socket calls, not the path policy: it answers the one question
-// read_local now asks. tests/host/sandboxtest.cpp and owncontainertest.cpp cover the policy.
+// This test exercises the socket calls, not the path policy itself (tests/host/sandboxtest.cpp
+// and owncontainertest.cpp do): it refuses the one name the test below binds to, so that a
+// Unix address is shown to reach the policy, and allows every other.
 namespace sandbox {
-bool host_path_denied(const char*, bool) { return false; }
+bool host_path_denied(const char* path, bool) {
+  return path && strstr(path, "denied-by-policy") != nullptr;
+}
 }  // namespace sandbox
 
 namespace path {
@@ -2022,9 +2025,56 @@ static void route_fallback() {
   check("route table fallback outside the Android app sandbox", route_opens > 0);
 }
 
+// A Unix socket's address is a path, and the policy every other path-taking call asks about it:
+// the one name it refuses answers EPERM on bind, and the name beside it is bound.
+static void unix_path_policy() {
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  char dir[4096];
+  snprintf(dir, sizeof dir, "%s/idroid-policy-XXXXXX", tmp);
+  if (!mkdtemp(dir)) {
+    check("policy temporary directory", false);
+    return;
+  }
+  const std::string saved = test_root;
+  test_root = std::string(dir) + "/root";
+  if (mkdir(test_root.c_str(), 0700) != 0 ||
+      mkdir((test_root + "/policy").c_str(), 0700) != 0) {
+    check("the policy root's folders", false);
+    test_root = saved;
+    return;
+  }
+  auto bind_at = [&](const char* leaf) {
+    char guest_path[108];
+    const int n = snprintf(guest_path, sizeof guest_path, "/policy/%s", leaf);
+    if (n < 0 || static_cast<size_t>(n) >= sizeof guest_path) return -ENAMETOOLONG;
+    // Darwin's sockaddr: sa_len, then sa_family (AF_UNIX), then the path.
+    uint8_t raw[2 + sizeof guest_path] = {};
+    raw[0] = static_cast<uint8_t>(2 + n + 1);
+    raw[1] = 1;
+    memcpy(raw + 2, guest_path, static_cast<size_t>(n) + 1);
+    memcpy(P<void>(kAddr), raw, sizeof raw);
+    const auto made = call(B_socket, {1 /* AF_UNIX */, SOCK_STREAM, 0});
+    if (made.err) return -made.err;
+    const int fd = static_cast<int>(made.v0);
+    const int err = call(B_bind, {uint64_t(fd), G(kAddr), uint64_t(2 + n + 1)}).err;
+    close(fd);
+    if (!err) unlink((test_root + guest_path).c_str());
+    return err;
+  };
+  const int refused = bind_at("denied-by-policy.sock");
+  const int allowed = bind_at("allowed.sock");
+  printf("  unix policy: refused %d, allowed %d\n", refused, allowed);
+  check("a Unix address the policy refuses", refused == darwin::EPERM_);
+  check("a Unix address the policy allows", allowed == 0);
+  test_root = saved;
+  rmdir(dir);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  unix_path_policy();
   route_fallback();
   loopback_handoff();
   check("numeric IPv6 DNS scope", trap::dns_scope_id("7") == 7 && trap::dns_scope_id("012") == 12);
