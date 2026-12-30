@@ -1053,6 +1053,38 @@ int main() {
                 elapsed >= 100 && elapsed < 1000,
             msg);
     }
+    // A zero retry deadline must return after the first refused Alloc even while Frees complete.
+    {
+      gpu::set_alloc_retry_timeout_for_test(0);
+      host.refused_allocs.store(0);
+      host.free_entered.store(false, std::memory_order_release);
+      host.region_full.store(true, std::memory_order_release);
+      host.keep_region_full.store(true, std::memory_order_release);
+      std::atomic<bool> stop_frees{false};
+      std::thread free_thread([&] {
+        const uint64_t win[] = {0x2000};
+        std::vector<uint64_t> fout;
+        std::vector<uint8_t> fbytes;
+        while (!stop_frees.load(std::memory_order_acquire)) {
+          (void)gpu::method(gpu::kBundleClient, 0x102, win, "", 0, fout, fbytes);
+        }
+      });
+      const auto free_deadline = now_ms() + 1000;
+      while (!host.free_entered.load(std::memory_order_acquire) && now_ms() < free_deadline)
+        usleep(1000);
+      const uint64_t win[] = {16384, 16384};
+      std::vector<uint64_t> aout(1, 0);
+      std::vector<uint8_t> abytes;
+      const int32_t alloc_r = gpu::method(gpu::kBundleClient, 0x101, win, "", 0, aout, abytes);
+      stop_frees.store(true, std::memory_order_release);
+      free_thread.join();
+      host.keep_region_full.store(false, std::memory_order_release);
+      host.region_full.store(false, std::memory_order_release);
+      gpu::set_alloc_retry_timeout_for_test(5000);
+      check(host.free_entered.load(std::memory_order_acquire) &&
+                alloc_r == static_cast<int32_t>(0xE00002BD) && host.refused_allocs.load() == 1,
+            "zero Alloc retry deadline refuses immediately without retrying despite live Frees");
+    }
   }
   gpu::close(gpu::kBundleClient);
 
