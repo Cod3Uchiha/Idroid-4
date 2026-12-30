@@ -2,4 +2,59 @@
 <resources>
     <!-- The app's own update: GitHub's rate limit on the checks of an address (UpdateCheck). -->
     <string name="update_rate_limited">GitHub has answered as many checks from this network as it gives in an hour (shared by many behind one address, as on a VPN). Try again later.</string>
+
+    <!-- In-app update download, verification, and PackageInstaller handoff. -->
+    <string name="update_channel">App updates</string>
+    <string name="update_notif_downloading">Downloading iDroid %1$s</string>
+    <string name="update_notif_verifying">Verifying iDroid %1$s</string>
+    <string name="update_notif_ready">iDroid %1$s is ready to install</string>
+    <string name="update_notif_ready_body">Tap to install over this version.</string>
+    <string name="update_notif_updated">iDroid updated to %1$s</string>
+    <string name="update_notif_updated_body">Tap to reopen iDroid.</string>
+    <string name="update_cancel">Cancel</string>
+    <string name="update_hide">Hide</string>
+    <string name="update_retry">Try again</string>
+    <string name="update_delete_download">Delete download</string>
+    <string name="update_install_reopen">Install and reopen</string>
+    <string name="update_continue">Continue</string>
+    <string name="update_close">Close</string>
+
+    <string name="update_downloading_title">Downloading iDroid %1$s</string>
+    <string name="update_resolving">Looking up release checksum…</string>
+    <string name="update_verifying">Verifying download…</string>
+    <string name="update_progress_known">%1$s of %2$s (%3$d%%)</string>
+    <string name="update_progress_unknown">%1$s downloaded</string>
+    <string name="update_progress_starting">Starting download…</string>
+
+    <string name="update_ready_title">Install iDroid %1$s?</string>
+    <string name="update_ready_body">iDroid will close and restart to install this update over %1$s. Any running guest system will be shut down first, so save your work before continuing. Your guest data stays in place.</string>
+    <string name="update_ready_row">iDroid %1$s downloaded — tap to install</string>
+    <string name="update_downloading_row">Downloading iDroid %1$s · %2$d%%</string>
+    <string name="update_downloading_row_unknown">Downloading iDroid %1$s…</string>
+
+    <string name="update_permission_title">Allow app installs</string>
+    <string name="update_permission_body">Android requires permission for iDroid to hand this update to the system installer. No running guest system is shut down until you return and confirm the install.</string>
+    <string name="update_permission_denied">Install permission was not granted. Nothing was changed.</string>
+
+    <string name="update_preparing_title">Preparing update…</string>
+    <string name="update_preparing_body">Shutting down any running guest system and handing iDroid %1$s to Android’s installer.</string>
+
+    <string name="update_failed_title">Update not installed</string>
+    <string name="update_failed_download">Could not download the update: %1$s</string>
+    <string name="update_failed_no_checksum">This release does not provide a verifiable SHA-256 checksum right now. You can download it from the release page instead.</string>
+    <string name="update_failed_checksum">The downloaded APK did not match the release SHA-256 checksum and was deleted.</string>
+    <string name="update_failed_wrong_package">The downloaded APK has a different package name and cannot update this app.</string>
+    <string name="update_failed_wrong_version">The downloaded APK does not match release %1$s.</string>
+    <string name="update_failed_not_newer">The downloaded APK is not newer than the installed build.</string>
+    <string name="update_failed_missing_signer">Could not read signing certificates from the app or update APK.</string>
+    <string name="update_failed_different_signer">This update is signed with a different key than the installed app, so Android cannot install it over this build.</string>
+    <string name="update_failed_invalid">The downloaded APK could not be read.</string>
+    <string name="update_failed_aborted">Installation was cancelled. The verified download is kept so you can try again.</string>
+    <string name="update_failed_install">Android could not install the update: %1$s</string>
+    <string name="update_failed_timeout">Android’s installer timed out before finishing. You can try again.</string>
+    <string name="update_failed_storage">Not enough storage space to install this update.</string>
+    <string name="update_failed_blocked">Installation was blocked by Android.</string>
+    <string name="update_failed_conflict">This update conflicts with the currently installed app.</string>
+    <string name="update_succeeded_title">iDroid updated</string>
+    <string name="update_succeeded_body">Reopening iDroid…</string>
 </resources>

@@ -63,16 +63,24 @@ final class UpdateCheck {
      * "0.3-2-gabc1234"), notes for this language, and where to get it.
      */
     static final class Release {
-        final String version, name, notes, download, page;
+        final String version, name, notes, download, page, sha256;
+        final long size;
         final boolean beta;
 
         Release(String version, String name, String notes, String download, String page, boolean beta) {
+            this(version, name, notes, download, page, beta, 0L, null);
+        }
+
+        Release(String version, String name, String notes, String download, String page, boolean beta,
+                long size, String sha256) {
             this.version = version;
             this.name = name;
             this.notes = notes;
             this.download = download;
             this.page = page;
             this.beta = beta;
+            this.size = size;
+            this.sha256 = sha256;
         }
     }
 
@@ -117,6 +125,7 @@ final class UpdateCheck {
 
     static void setBeta(Context c, boolean on) {
         prefs(c).edit().putBoolean(BETA, on).apply();
+        if (!on) UpdateService.clearIfBeta(c);
     }
 
     /** Asks GitHub on a thread of its own; the answer comes on the main thread. */
@@ -396,7 +405,7 @@ final class UpdateCheck {
             // Answered (a button, or back): not shown again in this process.
             b.setPositiveButton(R.string.update_download, (d, w) -> {
                 pending = null;
-                open(a, r.download);
+                startDownload(a, r);
             });
             b.setOnCancelListener(d -> pending = null);
             b.setNegativeButton(R.string.update_later, (d, w) -> {
@@ -415,11 +424,20 @@ final class UpdateCheck {
                 });
             }
         } else {
-            b.setPositiveButton(R.string.update_download, (d, w) -> open(a, r.download));
+            b.setPositiveButton(R.string.update_download, (d, w) -> startDownload(a, r));
             b.setNegativeButton(R.string.update_later, null);
             b.setNeutralButton(R.string.update_page, (d, w) -> open(a, r.page));
         }
         b.show().<TextView>findViewById(android.R.id.message).setTextIsSelectable(true);
+    }
+
+    private static void startDownload(Activity a, Release r) {
+        if (r.download != null && r.download.toLowerCase(Locale.ROOT).endsWith(".apk")) {
+            UpdateService.startDownload(a, r);
+            UpdateActivity.open(a);
+        } else {
+            open(a, r.download);
+        }
     }
 
     static String currentVersion(Context c) {
@@ -461,11 +479,15 @@ final class UpdateCheck {
             String tag = j.getString("tag_name");
             String page = j.optString("html_url", "https://github.com/" + REPO + "/releases/latest");
             String download = page;
+            long size = 0L;
+            String sha256 = null;
             JSONArray assets = j.optJSONArray("assets");
             for (int i = 0; assets != null && i < assets.length(); i++) {
                 JSONObject asset = assets.getJSONObject(i);
                 if (asset.optString("name").toLowerCase(Locale.ROOT).endsWith(".apk")) {
                     download = asset.optString("browser_download_url", page);
+                    size = asset.optLong("size", 0L);
+                    sha256 = UpdateApk.parseSha256(asset.optString("digest", null));
                     break;
                 }
             }
@@ -474,7 +496,7 @@ final class UpdateCheck {
             if (version.startsWith("v") || version.startsWith("V")) version = version.substring(1);
             if (beta && (version.isEmpty() || !Character.isDigit(version.charAt(0))))
                 throw new java.io.IOException("beta without a version: " + name);
-            return new Release(version, name, notes(j.optString("body", ""), chinese), download, page, beta);
+            return new Release(version, name, notes(j.optString("body", ""), chinese), download, page, beta, size, sha256);
         } finally {
             h.disconnect();
         }

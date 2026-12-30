@@ -219,7 +219,8 @@ public final class SettingsActivity extends Activity {
         // one-time result once on this resumed page.
         resumedInstance = new java.lang.ref.WeakReference<>(this);
         if (page == Page.ABOUT) {
-            if (updateDetail != null && (checking || updateFinished)) applyUpdateResult(updateDetail);
+            UpdateService.addListener(updateListener);
+            if (updateDetail != null) applyUpdateResult(updateDetail);
             deliverPendingUpdateOffer(this);
         }
         if (page == Page.SUPPORT) {
@@ -237,6 +238,7 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        UpdateService.removeListener(updateListener);
         if (resumedInstance.get() == this) {
             resumedInstance = new java.lang.ref.WeakReference<>(null);
         }
@@ -273,6 +275,11 @@ public final class SettingsActivity extends Activity {
     private static String updateFinishError;
     private static UpdateCheck.Release updateFinishRelease;
     private static boolean updateOfferPending;
+    private final UpdateService.Listener updateListener = () -> {
+        if (page == Page.ABOUT && updateDetail != null && !isFinishing() && !isDestroyed()) {
+            applyUpdateResult(updateDetail);
+        }
+    };
     // The originating device model and outcome of the last finished log collection, kept
     // for the same reason so a pending share or status never crosses to another device.
     private static int logsSeq;
@@ -3537,7 +3544,7 @@ public final class SettingsActivity extends Activity {
 
         LinearLayout g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
-        if (checking || updateFinished) applyUpdateResult(updateDetail);
+        applyUpdateResult(updateDetail);
         ui.switchRow(g, getString(R.string.settings_beta), getString(R.string.settings_beta_detail), UpdateCheck.beta(this),
                 (button, checked) -> {
                     UpdateCheck.setBeta(this, checked);
@@ -3619,6 +3626,18 @@ public final class SettingsActivity extends Activity {
     // ---- what the rows do ----
 
     private void checkUpdate() {
+        UpdateService.Snapshot snap = UpdateService.snapshot(this);
+        if (snap.state == UpdateInstaller.State.RESOLVING
+                || snap.state == UpdateInstaller.State.DOWNLOADING
+                || snap.state == UpdateInstaller.State.VERIFYING
+                || snap.state == UpdateInstaller.State.READY
+                || snap.state == UpdateInstaller.State.AWAITING_PERMISSION
+                || snap.state == UpdateInstaller.State.PREPARING_SHUTDOWN
+                || snap.state == UpdateInstaller.State.COMMITTED
+                || snap.state == UpdateInstaller.State.PENDING_USER_ACTION) {
+            UpdateActivity.open(this);
+            return;
+        }
         final boolean beta = UpdateCheck.beta(this);
         if (checking && checkingBeta == beta) return;
         final int seq = ++updateSeq;
@@ -3660,6 +3679,27 @@ public final class SettingsActivity extends Activity {
 
     /** Show the shared checking/result state on a row, whichever instance started the check. */
     private void applyUpdateResult(TextView detail) {
+        UpdateService.Snapshot snap = UpdateService.snapshot(this);
+        if (snap.release != null) {
+            if (snap.state == UpdateInstaller.State.READY
+                    || snap.state == UpdateInstaller.State.AWAITING_PERMISSION) {
+                detail.setText(getString(R.string.update_ready_row, snap.release.version));
+                detail.setTextColor(GREEN);
+                return;
+            }
+            if (snap.state == UpdateInstaller.State.RESOLVING
+                    || snap.state == UpdateInstaller.State.DOWNLOADING
+                    || snap.state == UpdateInstaller.State.VERIFYING) {
+                if (snap.state == UpdateInstaller.State.DOWNLOADING && snap.total > 0) {
+                    int pct = (int) Math.min(100L, (snap.done * 100L) / snap.total);
+                    detail.setText(getString(R.string.update_downloading_row, snap.release.version, pct));
+                } else {
+                    detail.setText(getString(R.string.update_downloading_row_unknown, snap.release.version));
+                }
+                detail.setTextColor(GREY);
+                return;
+            }
+        }
         boolean beta = UpdateCheck.beta(this);
         if (checking) {
             if (checkingBeta != beta) {
