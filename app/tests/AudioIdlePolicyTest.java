@@ -91,6 +91,55 @@ public final class AudioIdlePolicyTest {
         check(prevented == 5 && stopped == 1,
                 "expected 5 prevented / 1 stopped, got " + prevented + "/" + stopped);
 
+        // Non-low-latency tracks keep the 100 ms initial hold but can escalate to SLOW_START_MAX_HOLD_MS.
+        AudioIdlePolicy deep = new AudioIdlePolicy();
+        deep.configure(false);
+        check(deep.currentHoldMs() == AudioIdlePolicy.BASE_HOLD_MS, "deep initial hold");
+        for (int i = 0; i < 6; i++) {
+            deep.beginHold(1000L * i);
+            deep.onRealAudio(1000L * i + 20);
+        }
+        check(deep.currentHoldMs() == AudioIdlePolicy.SLOW_START_MAX_HOLD_MS,
+                "deep escalated to SLOW_START_MAX_HOLD_MS: " + deep.currentHoldMs());
+
+        // Fast AudioTrack.play() does not raise the hold floor; slow Binder start (>= SLOW_START_MS) does.
+        AudioIdlePolicy slow = new AudioIdlePolicy();
+        slow.configure(true);
+        slow.onTrackStarted(12);
+        check(slow.currentHoldMs() == AudioIdlePolicy.BASE_HOLD_MS, "fast start keeps base");
+        slow.onTrackStarted(297);
+        check(slow.currentHoldMs() == AudioIdlePolicy.SLOW_START_BASE_HOLD_MS,
+                "slow start raises hold floor: " + slow.currentHoldMs());
+        // Escalates to SLOW_START_MAX_HOLD_MS under bursty Safari pauses and decays only to the slow floor.
+        long[] slowGapsMs = { 180, 500, 900, 1700, 1850, 2500 };
+        long t = 0;
+        int slowPrevented = 0;
+        int slowStopped = 0;
+        for (long g : slowGapsMs) {
+            long deadline = slow.beginHold(t);
+            if (t + g < deadline) {
+                slowPrevented++;
+                slow.onRealAudio(t + g);
+            } else {
+                slowStopped++;
+                slow.onStopped(deadline);
+                slow.onRealAudio(t + g);
+            }
+            t += g + 500;
+        }
+        check(slowPrevented == 5 && slowStopped == 1,
+                "slow-start expected 5 prevented / 1 stopped, got " + slowPrevented + "/" + slowStopped);
+        // Sustained playback decays down to SLOW_START_BASE_HOLD_MS, never below it.
+        long decayNow = t;
+        for (int i = 0; i < 6; i++) {
+            decayNow += AudioIdlePolicy.STABLE_PLAY_MS;
+            slow.onRealAudio(decayNow);
+        }
+        check(slow.currentHoldMs() == AudioIdlePolicy.SLOW_START_BASE_HOLD_MS,
+                "slow-start decay floor: " + slow.currentHoldMs());
+        slow.reset();
+        check(slow.currentHoldMs() == AudioIdlePolicy.BASE_HOLD_MS, "reset restores base hold");
+
         System.out.println("AudioIdlePolicyTest: ok");
     }
 }
