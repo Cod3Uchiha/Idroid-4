@@ -75,6 +75,7 @@ static int wait_event(int kq, int fd, struct kevent* got) {
 static void interrupted_wait(const char* key, int kq, int fd, int alarm, int sig) {
   pthread_t helper;
   if (pthread_create(&helper, NULL, when_asleep, alarm ? (void*)1 : NULL)) {
+    if (!alarm) (void)write(go[1], "x", 1);  // the child exits all the same
     REC(key, "no thread");
     return;
   }
