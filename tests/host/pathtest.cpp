@@ -1115,6 +1115,208 @@ int main() {
     }
   }
 
+  // An app stages a completed file in its container's tmp/ and publishes it into a
+  // Shared/AppGroup container with a hard link (#4336, WhatsApp media). Android SELinux denies
+  // link on app_data_file; only that app-tmp -> AppGroup publication copies. Same-container,
+  // AppGroup, non-tmp, malformed-container, symlink, multi-linked, directory and existing-name
+  // links keep the original result.
+  {
+    static constexpr char kAppData[] = "/private/var/mobile/Containers/Data/Application";
+    static constexpr char kPlugins[] = "/private/var/mobile/Containers/Data/PluginKitPlugin";
+    static constexpr char kAppGroup[] = "/private/var/mobile/Containers/Shared/AppGroup";
+    const std::string mobile = std::string(root) + "/private/var/mobile";
+    const std::string app_a = mobile + "/Containers/Data/Application"
+        "/5B2C9F1E-1111-4A2B-9C3D-1A2B3C4D5E6F";
+    const std::string app_b = mobile + "/Containers/Data/Application"
+        "/7E4D0A2F-2222-4B3C-8D4E-2B3C4D5E6F70";
+    const std::string plugin_a = mobile + "/Containers/Data/PluginKitPlugin"
+        "/6C3D8A1F-3333-4C4D-9E5F-3C4D5E6F7081";
+    const std::string group_a = mobile + "/Containers/Shared/AppGroup"
+        "/3A1B2C3D-4444-4E5F-8A9B-0C1D2E3F4A5B";
+    auto make = [](const std::string& dir) {
+      return mkdir(dir.c_str(), 0755) == 0 || errno == EEXIST;
+    };
+    const std::string app_tmp = app_a + "/tmp";
+    const std::string send_dir = app_tmp + "/documents/ChatMediaSend";
+    const std::string plugin_tmp = plugin_a + "/tmp/documents";
+    const std::string group_media = group_a + "/Message/Media/6558666743878@lid/5/a";
+    const std::string app_lib = app_a + "/Library/Media";
+    const std::string app_docs = app_a + "/Documents";
+    const std::string app_b_lib = app_b + "/Library/Media";
+    const std::string group_tmp = group_a + "/tmp";
+    bool made = make(std::string(root) + "/private") &&
+                make(std::string(root) + "/private/var") && make(mobile) &&
+                make(mobile + "/Containers") && make(mobile + "/Containers/Data") &&
+                make(mobile + "/Containers/Shared") &&
+                make(std::string(root) + kAppData) &&
+                make(std::string(root) + kPlugins) &&
+                make(std::string(root) + kAppGroup) &&
+                make(app_a) && make(app_tmp) && make(app_tmp + "/documents") &&
+                make(send_dir) && make(app_a + "/Library") && make(app_lib) && make(app_docs) &&
+                make(app_b) && make(app_b + "/Library") && make(app_b_lib) &&
+                make(plugin_a) && make(plugin_a + "/tmp") && make(plugin_tmp) &&
+                make(group_a) && make(group_tmp) &&
+                make(group_a + "/Message") && make(group_a + "/Message/Media") &&
+                make(group_a + "/Message/Media/6558666743878@lid") &&
+                make(group_a + "/Message/Media/6558666743878@lid/5") &&
+                make(group_media);
+    auto write_at = [](const std::string& path, const char* data, size_t len) {
+      int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (fd < 0) return false;
+      bool ok = write(fd, data, len) == static_cast<ssize_t>(len);
+      return close(fd) == 0 && ok;
+    };
+    auto read_at = [](const std::string& path, std::string& out) {
+      int fd = open(path.c_str(), O_RDONLY);
+      if (fd < 0) return false;
+      char buf[64];
+      ssize_t n = read(fd, buf, sizeof buf);
+      close(fd);
+      if (n < 0) return false;
+      out.assign(buf, static_cast<size_t>(n));
+      return true;
+    };
+    // What WhatsApp does: a completed JPEG in the app container's tmp/documents/ChatMediaSend/
+    // is published into the AppGroup media library.
+    const std::string staged = send_dir +
+        "/5a147c63-27a2-4243-b813-bbb9b2667087-D3852DE8-3C71-41EE-81E3-0810B527C434.jpg";
+    const std::string published =
+        group_media + "/5a147c63-27a2-4243-b813-bbb9b2667087.jpg";
+    bool ok_app = made && write_at(staged, "jpeg-bytes", 10);
+    if (ok_app) (void)darwin::set_guest_mode(staged.c_str(), -1, 0640);
+    int r = ok_app ? path::link_fallback(staged.c_str(), published.c_str(), EACCES) : -1;
+    int r_dup = ok_app ? path::link_fallback(staged.c_str(), published.c_str(), EACCES) : -1;
+    struct stat src_st{}, dst_st{};
+    std::string body;
+    ok_app = ok_app && r == 0 && r_dup == EEXIST && lstat(staged.c_str(), &src_st) == 0 &&
+             src_st.st_nlink == 1 && stat(published.c_str(), &dst_st) == 0 &&
+             S_ISREG(dst_st.st_mode) && read_at(published, body) && body == "jpeg-bytes";
+    if (ok_app) {
+      darwin::apply_guest_mode(dst_st, published.c_str(), -1);
+      ok_app = (dst_st.st_mode & 07777) == 0640;
+    }
+    // A PluginKitPlugin (extension) app container's tmp/ publication into the same AppGroup.
+    const std::string plugin_staged = plugin_tmp + "/thumb.mmsthumb";
+    const std::string plugin_published = group_media + "/thumb.mmsthumb";
+    int r_plugin = write_at(plugin_staged, "thumb", 5)
+        ? path::link_fallback(plugin_staged.c_str(), plugin_published.c_str(), EACCES)
+        : -1;
+    // Same-container publication is not the demonstrated cross-container shape.
+    const std::string same_src = app_tmp + "/documents/same.jpg";
+    const std::string same_dst = app_lib + "/same.jpg";
+    int r_same = write_at(same_src, "same", 4)
+        ? path::link_fallback(same_src.c_str(), same_dst.c_str(), EACCES)
+        : -1;
+    // App to another app container, AppGroup to AppGroup, AppGroup to app, and outside Containers.
+    const std::string other_src = app_tmp + "/documents/other.jpg";
+    int r_other_app = write_at(other_src, "other", 5)
+        ? path::link_fallback(other_src.c_str(), (app_b_lib + "/other.jpg").c_str(), EACCES)
+        : -1;
+    const std::string group_src = group_tmp + "/group.jpg";
+    const std::string group_dst = group_media + "/group.jpg";
+    const bool group_src_ok = write_at(group_src, "group", 5);
+    int r_group = group_src_ok
+        ? path::link_fallback(group_src.c_str(), group_dst.c_str(), EACCES)
+        : -1;
+    int r_group_to_app = group_src_ok
+        ? path::link_fallback(group_src.c_str(), (app_lib + "/from-group.jpg").c_str(), EACCES)
+        : -1;
+    const std::string outside_src = app_tmp + "/documents/outside.jpg";
+    int r_outside = write_at(outside_src, "out", 3)
+        ? path::link_fallback(outside_src.c_str(),
+                              (mobile + "/Media/DCIM/outside.jpg").c_str(), EACCES)
+        : -1;
+    // A source outside tmp/ is an ordinary hard link, even to AppGroup.
+    const std::string doc_src = app_docs + "/photo.jpg";
+    const std::string doc_dst = group_media + "/photo.jpg";
+    int r_doc = write_at(doc_src, "doc", 3)
+        ? path::link_fallback(doc_src.c_str(), doc_dst.c_str(), EACCES)
+        : -1;
+    // Malformed container UUIDs and container roots / trailing slashes are not publications.
+    const std::string bad_app_src = std::string(root) + kAppData + "/not-a-uuid/tmp/a.jpg";
+    const std::string bad_group_dst =
+        std::string(root) + kAppGroup + "/not-a-uuid/Message/Media/a.jpg";
+    int r_bad_uuid = ok_app
+        ? path::link_fallback(staged.c_str(), bad_group_dst.c_str(), EACCES)
+        : -1;
+    int r_bad_src = ok_app
+        ? path::link_fallback(bad_app_src.c_str(), group_dst.c_str(), EACCES)
+        : -1;
+    int r_group_root = ok_app
+        ? path::link_fallback(staged.c_str(), group_a.c_str(), EACCES)
+        : -1;
+    int r_group_slash = ok_app
+        ? path::link_fallback(staged.c_str(), (group_a + "/").c_str(), EACCES)
+        : -1;
+    int r_tmp_root = ok_app
+        ? path::link_fallback((app_tmp + "/").c_str(),
+                              (group_media + "/tmp-root.jpg").c_str(), EACCES)
+        : -1;
+    // A symlink source, a multi-linked source and a directory inside tmp/ are refused.
+    const std::string sym_src = app_tmp + "/sym.jpg";
+    int r_sym = ok_app && symlink("documents/same.jpg", sym_src.c_str()) == 0
+        ? path::link_fallback(sym_src.c_str(), (group_media + "/sym.jpg").c_str(), EACCES)
+        : -1;
+    const std::string two_src = app_tmp + "/two.jpg";
+    const std::string two_alias = app_tmp + "/two-alias.jpg";
+    int r_two = -1;
+    if (write_at(two_src, "x", 1) && link(two_src.c_str(), two_alias.c_str()) == 0) {
+      r_two = path::link_fallback(two_src.c_str(), (group_media + "/two.jpg").c_str(), EACCES);
+    } else {
+      r_two = EACCES;  // A host that refuses hard links cannot set the case up.
+    }
+    const std::string dir_src = app_tmp + "/sub";
+    int r_dir = mkdir(dir_src.c_str(), 0755) == 0
+        ? path::link_fallback(dir_src.c_str(), (group_media + "/sub").c_str(), EACCES)
+        : -1;
+    // An existing destination keeps EEXIST and its content.
+    const std::string existing_src = app_tmp + "/documents/existing.jpg";
+    const std::string existing_dst = group_media + "/existing.jpg";
+    bool existing_ok = write_at(existing_src, "new", 3) && write_at(existing_dst, "old", 3);
+    int r_existing = existing_ok
+        ? path::link_fallback(existing_src.c_str(), existing_dst.c_str(), EACCES)
+        : -1;
+    std::string existing_body;
+    existing_ok = existing_ok && r_existing == EEXIST && read_at(existing_dst, existing_body) &&
+                  existing_body == "old";
+    ok_app = ok_app && r_plugin == 0 && r_same == EACCES && r_other_app == EACCES &&
+             r_group == EACCES && r_group_to_app == EACCES && r_outside == EACCES &&
+             r_doc == EACCES && r_bad_uuid == EACCES && r_bad_src == EACCES &&
+             r_group_root == EACCES && r_group_slash == EACCES && r_tmp_root == EACCES &&
+             r_sym == EACCES && r_two == EACCES && r_dir == EPERM && existing_ok;
+    unlink(staged.c_str()); unlink(published.c_str()); unlink(plugin_staged.c_str());
+    unlink(plugin_published.c_str()); unlink(same_src.c_str()); unlink(same_dst.c_str());
+    unlink(other_src.c_str()); unlink((app_b_lib + "/other.jpg").c_str());
+    unlink(group_src.c_str()); unlink(group_dst.c_str());
+    unlink((app_lib + "/from-group.jpg").c_str()); unlink(outside_src.c_str());
+    unlink(doc_src.c_str()); unlink(doc_dst.c_str()); unlink(sym_src.c_str());
+    unlink(two_src.c_str()); unlink(two_alias.c_str()); unlink(existing_src.c_str());
+    unlink(existing_dst.c_str());
+    rmdir(dir_src.c_str());
+    for (const std::string& d : {send_dir, app_tmp + "/documents", app_tmp, app_lib, app_docs, app_a,
+                                 app_b_lib, app_b + "/Library", app_b,
+                                 plugin_tmp, plugin_a + "/tmp", plugin_a,
+                                 group_media, group_a + "/Message/Media/6558666743878@lid/5",
+                                 group_a + "/Message/Media/6558666743878@lid",
+                                 group_a + "/Message/Media", group_a + "/Message", group_tmp, group_a,
+                                 mobile + "/Containers/Data", mobile + "/Containers/Shared",
+                                 mobile + "/Containers", mobile,
+                                 std::string(root) + "/private/var", std::string(root) + "/private"}) {
+      rmdir(d.c_str());
+    }
+    if (!ok_app) {
+      fprintf(stderr, "FAIL app tmp -> AppGroup link_fallback (r=%d r_dup=%d r_plugin=%d "
+              "r_same=%d r_other_app=%d r_group=%d r_group_to_app=%d r_outside=%d r_doc=%d "
+              "r_bad_uuid=%d r_bad_src=%d r_group_root=%d r_group_slash=%d r_tmp_root=%d "
+              "r_sym=%d r_two=%d r_dir=%d r_existing=%d existing_ok=%d made=%d)\n",
+              r, r_dup, r_plugin, r_same, r_other_app, r_group, r_group_to_app, r_outside,
+              r_doc, r_bad_uuid, r_bad_src, r_group_root, r_group_slash, r_tmp_root, r_sym,
+              r_two, r_dir, r_existing, static_cast<int>(existing_ok), static_cast<int>(made));
+      ++failures;
+    } else {
+      printf("ok app tmp -> AppGroup link_fallback\n");
+    }
+  }
   // macOS BOMCopier SELinux linkat(2) fallback: same-directory ".BC.*" staged symlinks and
   // single-link regular files only; arbitrary hard links, cross-directory links, and out-of-root
   // destinations still return the original error.
