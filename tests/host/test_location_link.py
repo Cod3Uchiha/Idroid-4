@@ -109,6 +109,7 @@ STUBS = {
         public final java.util.Map<String, Location> lastKnown = new java.util.HashMap<>();
         public LocationListener activeListener;
         public boolean locationEnabled = true, fusedEnabled = true;
+        public boolean enableFusedOnRegister;
         public boolean isLocationEnabled() { return locationEnabled; }
         public boolean isProviderEnabled(String p) {
             return locationEnabled && (!FUSED_PROVIDER.equals(p) || fusedEnabled);
@@ -125,6 +126,7 @@ STUBS = {
         }
         public void requestLocationUpdates(String p, LocationRequest req, java.util.concurrent.Executor ex, LocationListener l) {
             if (failSecurity.contains(p)) throw new SecurityException("denied: " + p);
+            if (FUSED_PROVIDER.equals(p) && enableFusedOnRegister) fusedEnabled = true;
             registered.add(p);
             qualities.add(req.getQuality());
             activeListener = l;
@@ -229,6 +231,19 @@ public class LocationFilterTest {
                 "system location off must not add direct providers");
         LocationLink.stop(app);
         app.lm.locationEnabled = true;
+
+        // 注册时已经恢复的定位源不会再单独通知新监听器。
+        app.lm.fusedEnabled = false;
+        app.lm.enableFusedOnRegister = true;
+        LocationLink.start(app);
+        check(app.lm.registered.equals(Arrays.asList(LocationManager.FUSED_PROVIDER)),
+                "FUSED recovered during registration but direct providers stayed active: " + app.lm.registered);
+        app.lm.enableFusedOnRegister = false;
+        app.lm.fusedEnabled = false;
+        app.lm.activeListener.onProviderDisabled(LocationManager.FUSED_PROVIDER);
+        check(app.lm.registered.contains(LocationManager.NETWORK_PROVIDER),
+                "listener must compare availability against the post-registration state");
+        LocationLink.stop(app);
 
         // 导航期间已有 GPS，融合定位不可用时只需补上网络定位。
         CarPlay.active = new CarPlay.Link();
