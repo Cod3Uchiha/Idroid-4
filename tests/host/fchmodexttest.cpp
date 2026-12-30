@@ -263,6 +263,27 @@ int main() {
   check(chmod_fd_or_path(link_path, -1, 0600, false) == 0 &&
             guest_state(other_fd, &mode, &uid, &gid) && uid == 4321 && gid == 502 && mode == 04755,
         "no-follow chmod on symlink leaves target owner and mode untouched");
+  {
+    struct stat lst{};
+    auto link_mode = [&](uint32_t* out_mode) {
+      if (lstat(link_path, &lst) != 0 || !S_ISLNK(lst.st_mode)) return false;
+      darwin::apply_guest_mode(lst, link_path, -1, false);
+      *out_mode = lst.st_mode & 07777;
+      return true;
+    };
+    uint32_t lmode = 0;
+    check(link_mode(&lmode) && lmode == 0600, "no-follow chmod updates symlink's own mode to 0600");
+    check(chmod_fd_or_path(link_path, -1, 0750, false) == 0 &&
+              link_mode(&lmode) && lmode == 0750 &&
+              guest_state(other_fd, &mode, &uid, &gid) && uid == 4321 && gid == 502 && mode == 04755,
+          "no-follow chmod updates symlink mode again without touching target");
+    int sym_fd = open(link_path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    check(sym_fd >= 0 && chmod_fd_or_path(nullptr, sym_fd, 0640, true) == 0 &&
+              link_mode(&lmode) && lmode == 0640 &&
+              guest_state(other_fd, &mode, &uid, &gid) && uid == 4321 && gid == 502 && mode == 04755,
+          "fchmod on O_PATH symlink descriptor updates symlink mode without touching target");
+    if (sym_fd >= 0) close(sym_fd);
+  }
   check(chown_fd_or_path(nullptr, -1, 501, 502, true) == EBADF, "chown invalid fd is EBADF");
   check(chmod_fd_or_path(nullptr, -1, 0600, true) == EBADF, "chmod invalid fd is EBADF");
   check(fchmod_extended(fd, owner_uid, owner_gid, 0600) == 0, "restore fd owner");

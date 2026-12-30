@@ -2987,16 +2987,13 @@ int chmod_fd_or_path(const char* hp, int fd, uint32_t mode, bool follow, bool as
     close(held);
     return e;
   }
-  if (S_ISLNK(st.st_mode)) {
-    close(held);
-    return 0;
-  }
   char proc_path[32];
-  path::format_proc_self_fd(proc_path, sizeof proc_path, held);
+  if (!S_ISLNK(st.st_mode)) path::format_proc_self_fd(proc_path, sizeof proc_path, held);
   int r;
   {
     AttrHold attr_hold(st);
-    r = d::set_guest_mode(proc_path, -1, mode, true);
+    r = S_ISLNK(st.st_mode) ? d::set_guest_mode(nullptr, held, mode, false)
+                            : d::set_guest_mode(proc_path, -1, mode, true);
   }
   close(held);
   return r;
