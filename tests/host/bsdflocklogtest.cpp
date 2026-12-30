@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "../../kernel/darwin.h"
@@ -56,10 +57,25 @@ static void take_written(const char* log_path) {
 }
 static bool named(const char* s) { return strstr(g_written, s) != nullptr; }
 
+// The host tests run on a desktop and inside Android, where /tmp is not there. Take TMPDIR when
+// it is set, then a writable /tmp, then Android's own writable directory, and stop at the first
+// that answers.
+static int make_temp(char* out, size_t len, const char* name) {
+  const char* dirs[3] = {getenv("TMPDIR"), "/tmp", "/data/local/tmp"};
+  for (const char* dir : dirs) {
+    if (!dir || !*dir) continue;
+    snprintf(out, len, "%s/%s.XXXXXX", dir, name);
+    const int fd = mkstemp(out);
+    if (fd >= 0) return fd;
+  }
+  out[0] = 0;
+  return -1;
+}
+
 int main() {
   g_report = dup(2);
-  char log_path[] = "/tmp/bsdflocklogtest-log-XXXXXX";
-  const int log_fd = mkstemp(log_path);
+  char log_path[512];
+  const int log_fd = make_temp(log_path, sizeof log_path, "bsdflocklogtest-log");
   if (log_fd < 0) { perror("mkstemp"); return 1; }
   // The kernel's writer keeps its own descriptor on stderr, and only does so when stderr is a
   // regular file: give it one, then let log_init() take it.
@@ -67,8 +83,8 @@ int main() {
   close(log_fd);
   log_init();
 
-  char path[] = "/tmp/bsdflocklogtest-XXXXXX";
-  const int holder = mkstemp(path);
+  char path[512];
+  const int holder = make_temp(path, sizeof path, "bsdflocklogtest");
   if (holder < 0) { perror("mkstemp"); return 1; }
   check(flock(holder, LOCK_EX) == 0, "the first descriptor holds the exclusive lock");
 
