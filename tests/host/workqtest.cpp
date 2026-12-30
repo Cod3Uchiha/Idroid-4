@@ -2274,6 +2274,9 @@ bool test_ulock_unfair_fast_paths() {
   uint64_t page = 0x170040000ull;
   if (vm::map_anon(&page, vm::kPage, 0, 1 /* ANYWHERE */, 3) != 0) return false;
 
+  // A holder that is a thread, as a lock with a waiter has it. A wait looks for it after a second.
+  const uint32_t held = ipc::kobject_port(mig::Kobj::kThread, 0) & ~1u;
+
   // Find two distinct 4-byte aligned addresses in the same page that collide on the 64-stripe hash.
   auto stripe_of = [](uint64_t a) { return (static_cast<uint32_t>(a >> 2) * 0x9e3779b1u) >> 26; };
   uint64_t a1 = page;
@@ -2317,7 +2320,7 @@ bool test_ulock_unfair_fast_paths() {
 
   // 3. Exact per-address count on stripe collision: a thread blocked on a1 must report
   //    left=1 for a1 mismatch and exact left=0 for colliding address a2 mismatch.
-  w1->store(0x102u, std::memory_order_release);
+  w1->store(held, std::memory_order_release);
   w2->store(0x203u, std::memory_order_release);
   std::atomic<bool> t1_started{false};
   std::atomic<int64_t> t1_ret{-999};
@@ -2325,7 +2328,7 @@ bool test_ulock_unfair_fast_paths() {
     ucontext_t tuc{};
     trap::Ctx tctx{&tuc, thread_prepare()};
     t1_started.store(true, std::memory_order_release);
-    uint64_t a[9] = {kUnfairNoErrno, a1, 0x102u, 0, 0, 0, 0, 0, 0};
+    uint64_t a[9] = {kUnfairNoErrno, a1, held, 0, 0, 0, 0, 0, 0};
     trap::Sys tr = trap::bsd(tctx, B_ulock_wait2, a);
     t1_ret.store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
   });
@@ -2414,16 +2417,16 @@ bool test_ulock_unfair_fast_paths() {
     return false;
   }
   for (uint64_t a : colliding)
-    reinterpret_cast<std::atomic<uint32_t>*>(a)->store(0x302u, std::memory_order_release);
+    reinterpret_cast<std::atomic<uint32_t>*>(a)->store(held, std::memory_order_release);
 
   std::vector<std::thread> fillers;
   fillers.reserve(16);
   for (size_t i = 0; i < 16; ++i) {
     uint64_t addr = colliding[i];
-    fillers.emplace_back([addr] {
+    fillers.emplace_back([addr, held] {
       ucontext_t fuc{};
       trap::Ctx fctx{&fuc, thread_prepare()};
-      uint64_t wa[9] = {kUnfairNoErrno, addr, 0x302u, 0, 0, 0, 0, 0, 0};
+      uint64_t wa[9] = {kUnfairNoErrno, addr, held, 0, 0, 0, 0, 0, 0};
       trap::bsd(fctx, B_ulock_wait2, wa);
     });
   }
@@ -2448,14 +2451,14 @@ bool test_ulock_unfair_fast_paths() {
   std::thread ov_t0([&] {
     ucontext_t ouc{};
     trap::Ctx octx{&ouc, thread_prepare()};
-    uint64_t wa[9] = {kUnfairNoErrno, ov_addr, 0x302u, 0, 0, 0, 0, 0, 0};
+    uint64_t wa[9] = {kUnfairNoErrno, ov_addr, held, 0, 0, 0, 0, 0, 0};
     trap::Sys tr = trap::bsd(octx, B_ulock_wait2, wa);
     ov_ret[0].store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
   });
   std::thread ov_t1([&] {
     ucontext_t ouc{};
     trap::Ctx octx{&ouc, thread_prepare()};
-    uint64_t wa[9] = {kUnfairNoErrno, ov_addr, 0x302u, 0, 0, 0, 0, 0, 0};
+    uint64_t wa[9] = {kUnfairNoErrno, ov_addr, held, 0, 0, 0, 0, 0, 0};
     trap::Sys tr = trap::bsd(octx, B_ulock_wait2, wa);
     ov_ret[1].store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
   });
@@ -2505,6 +2508,35 @@ bool test_ulock_unfair_fast_paths() {
     fprintf(stderr, "ulock overflow test failed: both=%d after_first=%llu r0=%lld r1=%lld\n",
             ov_both ? 1 : 0, static_cast<unsigned long long>(ov_after_first),
             static_cast<long long>(r0), static_cast<long long>(r1));
+    return false;
+  }
+  // 6. A word that names no thread: the wait ends with EOWNERDEAD, as XNU's does. One that names a
+  //    thread goes on waiting past the look, until it is woken.
+  w1->store(0xcb84597eu, std::memory_order_release);
+  uint64_t dead_args[9] = {kUnfairNoErrno, a1, 0xcb84597eu, 0, 0, 0, 0, 0, 0};
+  trap::Sys dead = trap::bsd(ctx, B_ulock_wait2, dead_args);
+  if (dead.err != 0 || static_cast<int64_t>(dead.v0) != -darwin::EOWNERDEAD_) {
+    fprintf(stderr, "ulock test: a lock held by no thread expected -EOWNERDEAD, got err=%d v0=%lld\n", dead.err,
+            static_cast<long long>(dead.v0));
+    return false;
+  }
+  w1->store(held, std::memory_order_release);
+  std::atomic<int64_t> long_ret{-999};
+  std::thread waiter([&] {
+    ucontext_t luc{};
+    trap::Ctx lctx{&luc, thread_prepare()};
+    uint64_t wa[9] = {kUnfairNoErrno, a1, held, 0, 0, 0, 0, 0, 0};
+    trap::Sys tr = trap::bsd(lctx, B_ulock_wait2, wa);
+    long_ret.store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
+  });
+  usleep(1500000);
+  const int64_t before_wake = long_ret.load(std::memory_order_acquire);
+  w1->store(0, std::memory_order_release);
+  trap::bsd(ctx, B_ulock_wake, wake_args);
+  waiter.join();
+  if (before_wake != -999 || long_ret.load() != 0) {
+    fprintf(stderr, "ulock test: a long wait on a held lock ended with %lld before its wake, %lld after\n",
+            static_cast<long long>(before_wake), static_cast<long long>(long_ret.load()));
     return false;
   }
   return true;
