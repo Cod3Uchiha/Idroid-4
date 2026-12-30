@@ -59,10 +59,12 @@ final class GuestSms {
     private static final AtomicBoolean CONFIRMING = new AtomicBoolean(false);
     private static final ConcurrentHashMap<String, Pending> IN_FLIGHT = new ConcurrentHashMap<>();
     private static GuestSms instance;
+    private static long epoch;  // guarded by GuestSms.class; fences shutdown against rapid re-enable
     private static ActiveConfirmation activeConfirm;  // main thread only
 
     private final Context context;
     private final File dir;
+    private final HandlerThread thread;
     private final Handler handler;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FileObserver watch;
@@ -144,9 +146,9 @@ final class GuestSms {
     private GuestSms(Context c, File dir) {
         context = c;
         this.dir = dir;
-        HandlerThread t = new HandlerThread("sms");
-        t.start();
-        handler = new Handler(t.getLooper());
+        thread = new HandlerThread("sms");
+        thread.start();
+        handler = new Handler(thread.getLooper());
     }
 
     private static File dirOf(Context c) {
@@ -182,20 +184,7 @@ final class GuestSms {
             start(app);
             return;
         }
-        cancelConfirmation(null);
-        GuestSms cur;
-        synchronized (GuestSms.class) {
-            cur = instance;
-        }
-        File dir = dirOf(app);
-        if (cur != null) {
-            cur.handler.post(() -> {
-                cur.unwatch();
-                syncState(app, dir, false);
-            });
-        } else {
-            syncState(app, dir, false);
-        }
+        scheduleShutdown(app, dirOf(app));
     }
 
     /** Dismisses and cancels an open confirmation when its owning activity leaves the foreground. */
@@ -210,29 +199,68 @@ final class GuestSms {
         else new Handler(Looper.getMainLooper()).post(task);
     }
 
+    /**
+     * Cancels any open confirmation on the main thread first (so its .cancelled reply is queued
+     * before shutdown), then unmounts the FileObserver, cleans up queued requests while preserving
+     * fresh replies, and quits the worker thread unless a newer start() supersedes this epoch.
+     */
+    private static void scheduleShutdown(Context app, File dir) {
+        Runnable task = () -> {
+            if (active(app)) return;
+            ActiveConfirmation open = activeConfirm;
+            if (open != null) open.finish(false, ".cancelled");
+            GuestSms cur;
+            long myEpoch;
+            synchronized (GuestSms.class) {
+                if (active(app)) return;
+                myEpoch = ++epoch;
+                cur = instance;
+                instance = null;
+            }
+            if (cur != null) {
+                cur.handler.post(() -> {
+                    cur.unwatch();
+                    synchronized (GuestSms.class) {
+                        if (epoch == myEpoch && !active(app)) {
+                            syncState(app, dir, false);
+                        }
+                    }
+                    cur.thread.quitSafely();
+                });
+            } else if (dir.isDirectory()) {
+                synchronized (GuestSms.class) {
+                    if (epoch == myEpoch && !active(app)) {
+                        syncState(app, dir, false);
+                    }
+                }
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) task.run();
+        else new Handler(Looper.getMainLooper()).post(task);
+    }
+
     /** Starts watching on every iPhone boot while enabled; keeps no thread when opted out. */
     static synchronized void start(Context c) {
         Context app = c.getApplicationContext();
         File dir = dirOf(app);
         if (!active(app)) {
-            cancelConfirmation(null);
-            if (instance != null) {
-                GuestSms cur = instance;
-                cur.handler.post(() -> {
-                    cur.unwatch();
-                    syncState(cur.context, cur.dir, false);
-                });
-            } else if (dir.isDirectory()) {
-                syncState(app, dir, false);
-            }
+            scheduleShutdown(app, dir);
             return;
         }
+        long myEpoch = ++epoch;
+        boolean created = false;
         if (instance == null) {
             instance = new GuestSms(app, dir);
-            instance.handler.post(() -> clearPending(instance.dir));
+            created = true;
         }
         GuestSms cur = instance;
+        if (created) {
+            cur.handler.post(() -> clearQueuedRequests(cur.dir, false));
+        }
         cur.handler.post(() -> {
+            synchronized (GuestSms.class) {
+                if (epoch != myEpoch || instance != cur) return;
+            }
             cur.watch();
             syncState(cur.context, cur.dir, active(cur.context));
             writeStrings(cur.context, cur.dir);
@@ -243,7 +271,7 @@ final class GuestSms {
         File flag = new File(dir, ENABLED_FILE);
         if (!enabled) {
             flag.delete();
-            clearPending(dir);
+            clearQueuedRequests(dir, true);
             return;
         }
         if (!dir.isDirectory() && !dir.mkdirs()) {
@@ -265,12 +293,33 @@ final class GuestSms {
         writeStrings(c, dir);
     }
 
-    private static void clearPending(File dir) {
+    /**
+     * Deletes partial and queued request files while preserving status replies (.sent, .dispatched,
+     * .failed, .cancelled) until the guest consumes them or pruneAnswers() expires them.
+     */
+    private static void clearQueuedRequests(File dir, boolean cancelOutstanding) {
         File[] files = dir.listFiles();
         if (files == null) return;
         for (File f : files) {
-            if (f.isFile() && f.getName().startsWith("send-")) f.delete();
+            if (!f.isFile()) continue;
+            String n = f.getName();
+            if (!n.startsWith("send-")) continue;
+            if (n.endsWith(".part")) {
+                f.delete();
+            } else if (GuestSmsPayload.isValidSendName(n)) {
+                f.delete();
+                if (cancelOutstanding && !hasStatusReply(dir, n)) {
+                    answerStatus(dir, n, ".cancelled");
+                }
+            }
         }
+    }
+
+    private static boolean hasStatusReply(File dir, String name) {
+        return new File(dir, name + ".sent").exists()
+                || new File(dir, name + ".dispatched").exists()
+                || new File(dir, name + ".failed").exists()
+                || new File(dir, name + ".cancelled").exists();
     }
 
     private static void writeStrings(Context c, File dir) {
@@ -366,9 +415,9 @@ final class GuestSms {
         pruneAnswers();
         boolean isAllowed = active(context);
         if (!isAllowed) {
-            syncState(context, dir, false);
             from.delete();
-            answer(dir, name, false);
+            answerStatus(dir, name, ".cancelled");
+            scheduleShutdown(context, dir);
             return;
         }
         if (Files.isSymbolicLink(from.toPath()) || from.length() > GuestSmsPayload.MAX_BYTES) {
@@ -376,6 +425,11 @@ final class GuestSms {
             answer(dir, name, false);
             return;
         }
+        long createdWallMs = GuestSmsPayload.requestCreatedMs(name, from.lastModified());
+        long nowWallMs = System.currentTimeMillis();
+        long nowElapsedMs = SystemClock.elapsedRealtime();
+        long deadlineMs = GuestSmsPayload.confirmationDeadlineElapsedMs(
+                nowElapsedMs, nowWallMs, createdWallMs);
         byte[] raw;
         try {
             raw = Files.readAllBytes(from.toPath());
@@ -390,6 +444,11 @@ final class GuestSms {
             answer(dir, name, false);
             return;
         }
+        if (GuestSmsPayload.isExpired(nowElapsedMs, deadlineMs)) {
+            Log.w(TAG, "SMS bridge rejected expired request");
+            answerStatus(dir, name, ".cancelled");
+            return;
+        }
         GuestSmsPayload payload = GuestSmsPayload.parse(raw);
         if (payload == null) {
             Log.w(TAG, "SMS bridge rejected invalid request");
@@ -401,18 +460,14 @@ final class GuestSms {
             answerStatus(dir, name, ".failed");
             return;
         }
-        long deadlineMs = SystemClock.elapsedRealtime() + GuestSmsPayload.CONFIRM_TIMEOUT_MS;
         ui.post(() -> promptAndSend(name, payload, deadlineMs));
     }
 
     private void promptAndSend(String name, GuestSmsPayload payload, long deadlineMs) {
         if (!active(context)) {
             CONFIRMING.set(false);
-            handler.post(() -> {
-                unwatch();
-                syncState(context, dir, false);
-                answerStatus(dir, name, ".cancelled");
-            });
+            handler.post(() -> answerStatus(dir, name, ".cancelled"));
+            scheduleShutdown(context, dir);
             return;
         }
         long remainingMs = deadlineMs - SystemClock.elapsedRealtime();
@@ -463,9 +518,8 @@ final class GuestSms {
 
     private void dispatchSms(String name, GuestSmsPayload payload, long deadlineMs) {
         if (!active(context)) {
-            unwatch();
-            syncState(context, dir, false);
             answerStatus(dir, name, ".cancelled");
+            scheduleShutdown(context, dir);
             return;
         }
         if (GuestSmsPayload.isExpired(SystemClock.elapsedRealtime(), deadlineMs)) {
@@ -530,9 +584,7 @@ final class GuestSms {
         long now = System.currentTimeMillis();
         for (File f : files) {
             String n = f.getName();
-            if (f.isFile() && n.startsWith("send-")
-                    && (n.endsWith(".sent") || n.endsWith(".dispatched")
-                            || n.endsWith(".failed") || n.endsWith(".cancelled"))
+            if (f.isFile() && GuestSmsPayload.isStatusReplyName(n)
                     && now - f.lastModified() > ANSWER_MS) {
                 f.delete();
             }

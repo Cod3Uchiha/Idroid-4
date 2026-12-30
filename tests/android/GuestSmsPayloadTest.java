@@ -17,6 +17,46 @@ public final class GuestSmsPayloadTest {
         check(!GuestSmsPayload.isExpired(999L, 1000L), "not yet expired");
         check(GuestSmsPayload.isExpired(1000L, 1000L), "expired at deadline");
         check(GuestSmsPayload.isExpired(1500L, 1000L), "expired past deadline");
+        check(GuestSmsPayload.isStatusReplyName("send-1.sent"), "sent is status reply");
+        check(GuestSmsPayload.isStatusReplyName("send-1.dispatched"), "dispatched is status reply");
+        check(GuestSmsPayload.isStatusReplyName("send-1.failed"), "failed is status reply");
+        check(GuestSmsPayload.isStatusReplyName("send-1.cancelled"), "cancelled is status reply");
+        check(!GuestSmsPayload.isStatusReplyName("send-1"), "queued request not status reply");
+        check(!GuestSmsPayload.isStatusReplyName("send-1.part"), "part not status reply");
+        check(!GuestSmsPayload.isStatusReplyName("other-1.sent"), "wrong prefix not status reply");
+        check(GuestSmsPayload.parseCreatedEpochMs("send-1700000000-42-1") == 1_700_000_000_000L,
+                "parses filename epoch");
+        check(GuestSmsPayload.parseCreatedEpochMs("send-1700000000") == 1_700_000_000_000L,
+                "parses bare filename epoch");
+        check(GuestSmsPayload.parseCreatedEpochMs("send-1") == -1L, "non-epoch sequence rejected");
+        check(GuestSmsPayload.parseCreatedEpochMs("send-abc-42-1") == -1L, "non-digit epoch rejected");
+        check(GuestSmsPayload.parseCreatedEpochMs("send-1700000000-42-1.cancelled") == -1L,
+                "status reply has no creation epoch");
+        check(GuestSmsPayload.parseCreatedEpochMs("send-99999999999999999999-1-1") == -1L,
+                "overflow epoch rejected");
+        check(GuestSmsPayload.requestCreatedMs("send-1700000000-42-1", 1_700_000_000_999L)
+                == 1_700_000_000_000L, "prefers filename epoch over mtime");
+        check(GuestSmsPayload.requestCreatedMs("send-1", 1_700_000_000_500L)
+                == 1_700_000_000_500L, "falls back to mtime");
+        check(GuestSmsPayload.requestCreatedMs("send-1", 0L) == -1L, "missing time rejected");
+        // Delayed processing (20 s lag) leaves 25 s of the 45 s budget; approval 42 s later expires.
+        long delayedDeadline = GuestSmsPayload.confirmationDeadlineElapsedMs(
+                500_000L, 1_700_000_020_500L, 1_700_000_000_000L);
+        check(delayedDeadline == 524_500L, "delayed deadline accounts for queue age");
+        check(GuestSmsPayload.isExpired(542_000L, delayedDeadline), "late approval after delay rejected");
+        // Already past 45 s budget on pickup: expired immediately.
+        long staleDeadline = GuestSmsPayload.confirmationDeadlineElapsedMs(
+                500_000L, 1_700_000_046_000L, 1_700_000_000_000L);
+        check(GuestSmsPayload.isExpired(500_000L, staleDeadline), "stale request expired on pickup");
+        // Future clock skew cannot grant more than CONFIRM_TIMEOUT_MS.
+        long futureDeadline = GuestSmsPayload.confirmationDeadlineElapsedMs(
+                500_000L, 1_700_000_000_000L, 1_700_000_090_000L);
+        check(futureDeadline == 500_000L + GuestSmsPayload.CONFIRM_TIMEOUT_MS,
+                "future timestamp clamped");
+        // Un-timestamped request expires immediately.
+        check(GuestSmsPayload.isExpired(500_000L,
+                GuestSmsPayload.confirmationDeadlineElapsedMs(500_000L, 1_700_000_000_000L, -1L)),
+                "missing timestamp expires immediately");
         check(!GuestSmsPayload.isValidSendName("../send-1"), "traversal");
         check(!GuestSmsPayload.isValidSendName("other-1"), "wrong prefix");
 
