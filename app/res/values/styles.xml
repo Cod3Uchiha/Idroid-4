@@ -13,6 +13,8 @@
     <style name="Idroid.Dialog.Transparent" parent="@android:style/Theme.Material.Dialog">
         <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:windowIsFloating">true</item>
+        <!-- Android blurs what is behind a window (the quick panel's) only if it has this. -->
+        <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:backgroundDimEnabled">false</item>
         <item name="android:windowAnimationStyle">@style/Animation.Idroid.Dialog</item>
