@@ -20,6 +20,12 @@
 #include "../../kernel/trap.h"
 #include "../../kernel/gen/trap_names.inc"
 
+namespace idroid {
+// main.cpp's, which the whole-kernel link the test takes does not compile.
+char g_exe_path[1024];
+bool g_carplay = false;
+}  // namespace idroid
+
 namespace idroid::trap {
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 }
