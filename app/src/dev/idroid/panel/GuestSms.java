@@ -69,6 +69,8 @@ final class GuestSms {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FileObserver watch;
     private Object watched;
+    private String awaitingName;  // guarded by GuestSms.class: request posted to UI, dialog not yet shown
+    private boolean retired;      // guarded by GuestSms.class: set only when unwatch() + quitSafely() run
 
     private static final class ActiveConfirmation {
         final GuestSms bridge;
@@ -103,7 +105,13 @@ final class GuestSms {
                 }
             }
             if (!approve && replySuffix != null) {
-                bridge.handler.post(() -> answerStatus(bridge.dir, name, replySuffix));
+                synchronized (GuestSms.class) {
+                    if (!bridge.retired) {
+                        bridge.handler.post(() -> answerStatus(bridge.dir, name, replySuffix));
+                    } else if (!hasStatusReply(bridge.dir, name)) {
+                        answerStatus(bridge.dir, name, replySuffix);
+                    }
+                }
             }
             return true;
         }
@@ -200,9 +208,11 @@ final class GuestSms {
     }
 
     /**
-     * Cancels any open confirmation on the main thread first (so its .cancelled reply is queued
-     * before shutdown), then unmounts the FileObserver, cleans up queued requests while preserving
-     * fresh replies, and quits the worker thread unless a newer start() supersedes this epoch.
+     * Cancels any open confirmation or queued UI prompt on the main thread first (so its
+     * .cancelled reply is queued before shutdown), then serializes unwatch() on the worker thread.
+     * The current instance stays registered until shutdown verifies its epoch, so a rapid
+     * re-enable reuses it instead of racing FileObserver.stopWatching() against a new watch on
+     * the same directory (Android shares one inotify instance across FileObservers).
      */
     private static void scheduleShutdown(Context app, File dir) {
         Runnable task = () -> {
@@ -215,21 +225,52 @@ final class GuestSms {
                 if (active(app)) return;
                 myEpoch = ++epoch;
                 cur = instance;
-                instance = null;
+                if (cur != null && cur.awaitingName != null) {
+                    String pending = cur.awaitingName;
+                    cur.awaitingName = null;
+                    CONFIRMING.set(false);
+                    if (!cur.retired) {
+                        cur.handler.post(() -> answerStatus(dir, pending, ".cancelled"));
+                    } else if (!hasStatusReply(dir, pending)) {
+                        answerStatus(dir, pending, ".cancelled");
+                    }
+                }
             }
             if (cur != null) {
-                cur.handler.post(() -> {
-                    cur.unwatch();
+                final GuestSms target = cur;
+                boolean posted;
+                synchronized (GuestSms.class) {
+                    posted = !target.retired && target.handler.post(() -> {
+                        synchronized (GuestSms.class) {
+                            if (epoch != myEpoch || active(app) || instance != target || target.retired) {
+                                return;
+                            }
+                            if (target.awaitingName != null) {
+                                String pending = target.awaitingName;
+                                target.awaitingName = null;
+                                CONFIRMING.set(false);
+                                if (!hasStatusReply(dir, pending)) {
+                                    answerStatus(dir, pending, ".cancelled");
+                                }
+                            }
+                            target.unwatch();
+                            syncState(app, dir, false);
+                            target.retired = true;
+                            instance = null;
+                        }
+                        target.thread.quitSafely();
+                    });
+                }
+                if (!posted && dir.isDirectory()) {
                     synchronized (GuestSms.class) {
-                        if (epoch == myEpoch && !active(app)) {
+                        if (epoch == myEpoch && !active(app) && instance == null) {
                             syncState(app, dir, false);
                         }
                     }
-                    cur.thread.quitSafely();
-                });
+                }
             } else if (dir.isDirectory()) {
                 synchronized (GuestSms.class) {
-                    if (epoch == myEpoch && !active(app)) {
+                    if (epoch == myEpoch && !active(app) && instance == null) {
                         syncState(app, dir, false);
                     }
                 }
@@ -249,7 +290,7 @@ final class GuestSms {
         }
         long myEpoch = ++epoch;
         boolean created = false;
-        if (instance == null) {
+        if (instance == null || instance.retired) {
             instance = new GuestSms(app, dir);
             created = true;
         }
@@ -259,7 +300,7 @@ final class GuestSms {
         }
         cur.handler.post(() -> {
             synchronized (GuestSms.class) {
-                if (epoch != myEpoch || instance != cur) return;
+                if (epoch != myEpoch || instance != cur || cur.retired) return;
             }
             cur.watch();
             syncState(cur.context, cur.dir, active(cur.context));
@@ -460,26 +501,37 @@ final class GuestSms {
             answerStatus(dir, name, ".failed");
             return;
         }
+        synchronized (GuestSms.class) {
+            if (retired || instance != this || !active(context)) {
+                CONFIRMING.set(false);
+                answerStatus(dir, name, ".cancelled");
+                return;
+            }
+            awaitingName = name;
+        }
         ui.post(() -> promptAndSend(name, payload, deadlineMs));
     }
 
     private void promptAndSend(String name, GuestSmsPayload payload, long deadlineMs) {
-        if (!active(context)) {
-            CONFIRMING.set(false);
-            handler.post(() -> answerStatus(dir, name, ".cancelled"));
-            scheduleShutdown(context, dir);
-            return;
-        }
+        boolean stillActive = active(context);
         long remainingMs = deadlineMs - SystemClock.elapsedRealtime();
-        if (remainingMs <= 0) {
-            CONFIRMING.set(false);
-            handler.post(() -> answerStatus(dir, name, ".cancelled"));
-            return;
-        }
         MainActivity panel = MainActivity.shown();
-        if (panel == null || !panel.onScreen() || panel.isFinishing() || panel.isDestroyed()) {
-            CONFIRMING.set(false);
-            handler.post(() -> answerStatus(dir, name, ".cancelled"));
+        boolean panelReady = panel != null && panel.onScreen()
+                && !panel.isFinishing() && !panel.isDestroyed();
+        boolean shouldShutdown = false;
+        synchronized (GuestSms.class) {
+            if (retired || instance != this || !name.equals(awaitingName)) {
+                return;
+            }
+            awaitingName = null;
+            if (!stillActive || remainingMs <= 0 || !panelReady) {
+                CONFIRMING.set(false);
+                handler.post(() -> answerStatus(dir, name, ".cancelled"));
+                shouldShutdown = !stillActive;
+            }
+        }
+        if (!stillActive || remainingMs <= 0 || !panelReady) {
+            if (shouldShutdown) scheduleShutdown(context, dir);
             return;
         }
         ActiveConfirmation confirm = new ActiveConfirmation(this, panel, name, deadlineMs);
@@ -500,7 +552,13 @@ final class GuestSms {
                             return;
                         }
                         if (confirm.finish(true, null)) {
-                            handler.post(() -> dispatchSms(name, payload, deadlineMs));
+                            synchronized (GuestSms.class) {
+                                if (!retired && instance == this) {
+                                    handler.post(() -> dispatchSms(name, payload, deadlineMs));
+                                } else if (!hasStatusReply(dir, name)) {
+                                    answerStatus(dir, name, ".cancelled");
+                                }
+                            }
                         }
                     })
                     .setNegativeButton(android.R.string.cancel, (d, which) -> confirm.finish(false, ".cancelled"))
