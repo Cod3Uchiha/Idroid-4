@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -154,20 +155,29 @@ static void test_mac_low_mapping(bool occupied) {
   identity::use_mac = true;
   constexpr uint64_t low = 0x7ffe0000;
   auto* word = reinterpret_cast<volatile uint32_t*>(low);
-  if (occupied) {
-    void* p = mmap(reinterpret_cast<void*>(low), vm::kPage, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (p != word) _exit(1);
-    *word = 99;
+  // fork inherits the host layout. Probe the full optional range independently,
+  // or keep one writable page in it for the deliberate collision.
+  void* want = reinterpret_cast<void*>(occupied ? low : vm::kMacLowBase);
+  const size_t len = occupied ? vm::kPage : vm::kGuestLo - vm::kMacLowBase;
+  void* p = mmap(want, len, occupied ? PROT_READ | PROT_WRITE : PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+  if (p == MAP_FAILED && errno != EEXIST) {
+    perror("probe low reservation");
+    _exit(1);
   }
+  // Older hosts may treat NOREPLACE as a hint and map elsewhere.
+  const bool inherited = p != want;
+  if (occupied && !inherited) *word = 99;
+  else if (p != MAP_FAILED && munmap(p, len)) _exit(1);
   vm::reserve_all();
   uint64_t at = low;
   check(vm::map_anon(&at, vm::kPage, 0, 0, PROT_NONE) == 1, "default guard excludes low addresses");
   vm::set_pagezero(0x10000);
-  if (occupied) {
+  if (occupied || inherited) {
     check(vm::reserved_lo() == vm::kGuestLo && vm::guest_lo() == vm::kGuestLo &&
-              vm::map_anon(&at, vm::kPage, 0, 0x4000, PROT_NONE) == 1 && *word == 99,
-          "a host mapping survives even an overwrite request");
+              vm::map_anon(&at, vm::kPage, 0, 0x4000, PROT_NONE) == 1 && (inherited || *word == 99),
+          "a host collision keeps the 4 GiB floor and rejects overwrite");
+    if (inherited && !failures) puts("skip low mapping: inherited host mapping in the requested range");
     _exit(failures != 0);
   }
   check(vm::guest_lo() == vm::kMacLowBase && !vm::in_guest(vm::kMacLowBase - 1),
