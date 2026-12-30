@@ -444,22 +444,37 @@ void leave_to_observer(const Proc& p) {
   g_left[at].store(static_cast<uint64_t>(p.host_pid) << 32 | static_cast<uint32_t>(p.pid), std::memory_order_release);
 }
 
-// Under the process lock: collects those the host is done with. Whether any is left.
+// Collects those the host is done with, not under the process lock: it is where the host drops the
+// child's /proc entries, 0.3 ms, for which a parent and its next child would both wait. The record
+// stays until then. (A process that ends in between leaves pid 1 the record of a child already
+// collected, which it finds gone.) Whether any is left.
 bool collect_left() {
+  pid_t done[16];
+  int n = 0;
   bool left = false;
-  for (auto** link = &g->helpers; *link;) {
-    Helper& h = **link;
-    if (h.leaving && h.owner_slot == g_self && h.owner == self().pid) {
-      const int r = waitpid(h.host, nullptr, WNOHANG);
-      if (r == h.host || (r < 0 && errno == ECHILD)) {
-        *link = h.next;
-        shm::free(&h);
-        continue;
+  const auto each = [](auto&& gone) {
+    shm::Hold h(g->lock);
+    for (auto** link = &g->helpers; *link;) {
+      Helper& helper = **link;
+      if (helper.leaving && helper.owner_slot == g_self && helper.owner == self().pid && gone(helper.host)) {
+        *link = helper.next;
+        shm::free(&helper);
+      } else {
+        link = &helper.next;
       }
-      left = true;
     }
-    link = &h.next;
-  }
+  };
+  each([&](pid_t host) {
+    siginfo_t info{};
+    const int r = waitid(P_PID, static_cast<id_t>(host), &info, WEXITED | WNOWAIT | WNOHANG);
+    if (r < 0 && errno == ECHILD) return true;
+    if (r == 0 && info.si_pid == host && n < 16) done[n++] = host;
+    else left = true;
+    return false;
+  });
+  if (!n) return left;
+  for (int i = 0; i < n; ++i) waitpid(done[i], nullptr, WNOHANG);
+  each([&](pid_t host) { return std::find(done, done + n, host) != done + n; });
   return left;
 }
 
@@ -3397,12 +3412,12 @@ static bool poll_children(bool* exiting = nullptr) {
   // that collected its child.
   static std::atomic<bool> collecting{false};
   const bool collect = g_self == 0 && !collecting.exchange(true, std::memory_order_acquire);
+  if (collect_left()) {
+    running = true;
+    if (exiting) *exiting = true;
+  }
   {
     shm::Hold h(g->lock);
-    if (collect_left()) {
-      running = true;
-      if (exiting) *exiting = true;
-    }
     if (g_self == 0) {
       for (auto** link = &g->helpers; *link;) {
         Helper& helper = **link;
