@@ -3,6 +3,7 @@
 #include "isa_compat.h"
 
 #include <asm/sigcontext.h>
+#include <sys/mman.h>
 #include <sys/auxv.h>
 #include <sys/random.h>
 #include <sys/uio.h>
@@ -155,6 +156,12 @@ Lock g_ranges_lock;
 plain_forms::Lacks lacks() {
   return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
 }
+
+// Between a fork and its exec a child seeds corecrypto's random numbers again, code its parent never
+// runs: every child of a shell would trap there and rewrite the same page. The last place one did, for
+// every process (the cache is at the same addresses in all of them).
+std::atomic<uint64_t>* g_child_site = nullptr;
+bool g_fresh_child = false;
 
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
 bool rewrite_page(uint64_t pc) {
@@ -397,6 +404,10 @@ void set_soft_pacga(bool on) { g_soft_pacga = on; }
 bool pacga_stubs() { return (g_generic_pac || g_soft_pacga) && g_pacga_stubs; }
 
 void init() {
+  if (!g_child_site) {
+    void* site = mmap(nullptr, sizeof *g_child_site, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (site != MAP_FAILED) g_child_site = static_cast<std::atomic<uint64_t>*>(site);
+  }
   const unsigned long hwcap = getauxval(AT_HWCAP);
   g_jscvt = !(hwcap & HWCAP_JSCVT);
   g_address_pac = !(hwcap & HWCAP_PACA);
@@ -465,10 +476,22 @@ void forget(uint64_t addr, uint64_t len) {
   g_ranges.forget(addr, addr + len);
 }
 
-void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
+void reset_after_fork() {
+  new (&g_ranges_lock) Lock();  // (it may be another thread's, not here)
+  g_fresh_child = true;
+}
+
+void before_fork() {
+  const uint64_t pc = g_child_site ? g_child_site->load(std::memory_order_relaxed) : 0;
+  uint32_t insn;
+  if (!pc || !trap::copy_in(&insn, pc, sizeof insn) || !plain_forms::plain_form(insn, lacks())) return;
+  loader::corecrypto_trap(pc);
+  rewrite_page(pc);
+}
 
 void forget_all() {
   reset_after_fork();
+  g_fresh_child = false;
   g_ranges.count = 0;
 }
 
@@ -520,7 +543,11 @@ bool emulate(ucontext_t* uc) {
     return frintts(m, insn);
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512) return false;
   if (g_address_pac) loader::corecrypto_trap(m.pc);
-  if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
+  if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) {
+    if (g_fresh_child && g_child_site && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
+      g_child_site->store(m.pc, std::memory_order_relaxed);
+    return true;
+  }
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if ((g_sha3 || g_sha512) && (insn & 0xff000000u) == 0xce000000u)

@@ -18,6 +18,7 @@
 #include <signal.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -96,7 +97,11 @@ void logf(const char* fmt, ...) {
 }
 
 namespace vm {
-bool write_code(uint64_t, const void*, size_t, bool) { return false; }
+static bool writes = false;
+bool write_code(uint64_t at, const void* bytes, size_t n, bool) {
+  if (writes) memcpy(reinterpret_cast<void*>(at), bytes, n);
+  return writes;
+}
 }  // namespace vm
 
 namespace loader {
@@ -569,6 +574,34 @@ static void test_ldapr(uint32_t* slot, uint8_t* guest) {
   check(!run_insn(slot, uc, enc_ldapr(3, 10, 11)), "ldapr: out-of-guest rejected");
 }
 
+// Code only a fork's child runs: the first child's trap has the parent rewrite it for the next.
+static void test_fork_site() {
+  auto* page = map_guest_region(vm::kPage);
+  auto* code = reinterpret_cast<uint32_t*>(page);
+  constexpr uint32_t kRetab = 0xd65f0fffu, kRet = 0xd65f03c0u;
+  *code = kRetab;
+  set_hwcaps(0, 0);
+  vm::writes = true;
+  isa_compat::note_code(reinterpret_cast<uint64_t>(page), reinterpret_cast<uint64_t>(page) + vm::kPage);
+  isa_compat::before_fork();
+  check(*code == kRetab, "fork: a page no child trapped in stays");
+  const pid_t child = fork();
+  if (!child) {
+    isa_compat::reset_after_fork();
+    ucontext_t uc;
+    attach_fp(uc);
+    _exit(!run_insn(code, uc, kRetab) || *code != kRet);
+  }
+  int status = 1;
+  waitpid(child, &status, 0);
+  check(!status && *code == kRetab, "fork: a child's trap rewrites its own page");
+  isa_compat::before_fork();
+  check(*code == kRet, "fork: and its parent's before the next fork");
+  vm::writes = false;
+  isa_compat::forget_all();
+  munmap(page, vm::kPage);
+}
+
 int main() {
   struct sigaction sa{};
   sa.sa_sigaction = fault_handler;
@@ -586,6 +619,7 @@ int main() {
   test_dit_sb_and_counters(slot);
   test_pacga(slot);
   test_ldapr(slot, guest);
+  test_fork_site();
 
   if (failures) {
     fprintf(stderr, "%d failure(s)\n", failures);

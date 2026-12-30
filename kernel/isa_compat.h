@@ -37,5 +37,7 @@ void forget(uint64_t addr, uint64_t len);
 // The address space starts anew (exec); and in a fork's child, whose images stay.
 void forget_all();
 void reset_after_fork();
+// Before a fork: rewrites here, once, what each child would find to rewrite.
+void before_fork();
 
 }  // namespace idroid::isa_compat
