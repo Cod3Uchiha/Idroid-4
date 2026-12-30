@@ -72,7 +72,7 @@ public final class SettingsActivity extends Activity {
     private String textAsset;  // the TEXT page's: an asset of the APK (the licenses)
     private boolean showDesktopSetup;
     private boolean resumedOnce;
-    private boolean micEnabled, cellularGranted, shownBattery;
+    private boolean micEnabled, cellularGranted, contactsGranted, shownBattery;
     private boolean restartingMac;
     private String bootstrapLiveModel;
     private boolean bootstrapLiveChecked;
@@ -191,6 +191,10 @@ public final class SettingsActivity extends Activity {
                 bootstrapLiveChecked = false;
                 render();
             }
+        }
+        if (resumedOnce && page == Page.APPS && Device.current(this).ios()
+                && contactsGranted != ContactsSync.granted(this)) {
+            render();
         }
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
                 && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) {
@@ -581,6 +585,10 @@ public final class SettingsActivity extends Activity {
             if (CellularLink.granted(this)) CellularLink.toggle(this, true);
             else permissionDenied(permissions, R.string.cellular_status, R.string.cellular_status_denied);
             render();
+        } else if (request == ContactsSync.REQUEST) {
+            if (ContactsSync.granted(this)) ContactsSync.toggle(this, true);
+            else permissionDenied(permissions, R.string.contacts_sync, R.string.contacts_sync_denied);
+            render();
         }
     }
 
@@ -914,6 +922,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.settings_mac_capture_keys)
             summaryRes = R.string.settings_mac_capture_keys_on;
         else if (titleRes == R.string.folder_title) summaryRes = R.string.folder_detail;
+        else if (titleRes == R.string.contacts_sync) summaryRes = R.string.contacts_sync_detail;
         else if (titleRes == R.string.share_install)
             summaryRes = Device.current(this) == Device.PAD
                     ? R.string.share_detail_pad : R.string.share_detail;
@@ -1313,6 +1322,9 @@ public final class SettingsActivity extends Activity {
                 }
                 indexSetting(R.string.folder_title,
                         "android folder files shared directory 文件 目录 共享", Page.APPS,
+                        R.drawable.ic_ui_home_apps, green);
+                indexSetting(R.string.contacts_sync,
+                        "android contacts address book sync people 联系人 通讯录 同步", Page.APPS,
                         R.drawable.ic_ui_home_apps, green);
             }
         }
@@ -2261,6 +2273,15 @@ public final class SettingsActivity extends Activity {
                 row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
             row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
                     v -> AndroidFolder.choose(this, current));
+            contactsGranted = ContactsSync.granted(this);
+            boolean contactsOn = ContactsSync.optedIn(this);
+            ui.switchRow(g, getString(R.string.contacts_sync),
+                    getString(contactsOn && !contactsGranted ? R.string.contacts_sync_revoked
+                            : R.string.contacts_sync_detail), contactsOn,
+                    (button, checked) -> {
+                        ContactsSync.toggle(this, checked);
+                        button.post(this::render);
+                    });
         }
     }
 

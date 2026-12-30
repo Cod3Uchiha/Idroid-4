@@ -1104,6 +1104,11 @@ Sys do_open_impl(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode
     if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
     return open_bridge(lflags, "folder.sock", 0);
   }
+  if (!strcmp(host_path, "/dev/idroid-contacts")) {
+    if ((lflags & O_ACCMODE) != O_RDWR || !is_idroid_host_daemon(g_exe_path)) return Sys::fail(d::EACCES_);
+    forced_cloexec = true;
+    return open_bridge(lflags | O_CLOEXEC, "contacts.sock", 0);
+  }
   if (bluetooth::socket_path &&
       (!strcmp(host_path, bluetooth::kCommands) || !strcmp(host_path, bluetooth::kEvents))) {
     bool commands = !strcmp(host_path, bluetooth::kCommands);

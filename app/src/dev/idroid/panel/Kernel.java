@@ -282,6 +282,7 @@ final class Kernel {
                 GuestFiles.install(c, root, camera, packages, islandFill, lockScreen);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
+            if (device.ios()) ContactsSync.start(c, device);
         };
         Gpu.Launch graphics;
         if (device == Device.VISION && !GuestFiles.prepareVision(c, root)) {
@@ -794,6 +795,7 @@ final class Kernel {
         GuestFiles.cancelAppCryptexBackfill(new File(home, "root"));
         trash.mkdirs();
         boolean moved = true;
+        boolean rootRemoved = !new File(home, "root").exists();
         for (String name : new String[] {"root", "root.new", "firmware", "pending-shares", SendActivity.PARTS,
                 "mac-apps.new"}) {
             if (d != Device.MAC && name.equals("mac-apps.new")) continue;
@@ -803,13 +805,17 @@ final class Kernel {
             if (!f.renameTo(to)) {
                 Log.w(TAG, "cannot move " + f + " aside");
                 moved = false;
-            } else if ((d == Device.PHONE || d == Device.WATCH) && name.equals("root")) {
-                c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
-                        .remove(WatchActivity.AUTO_FLOAT).remove(NativeAlarms.ENABLED).apply();
-            } else if (d == Device.MAC && name.equals("root")) {
-                IosFiles.rootsChanged(c);
+            } else if (name.equals("root")) {
+                rootRemoved = true;
+                if (d == Device.PHONE || d == Device.WATCH) {
+                    c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
+                            .remove(WatchActivity.AUTO_FLOAT).remove(NativeAlarms.ENABLED).apply();
+                } else if (d == Device.MAC) {
+                    IosFiles.rootsChanged(c);
+                }
             }
         }
+        if (!ContactsSync.deleteState(d, home, trash, rootRemoved)) moved = false;
         return moved;
     }
 

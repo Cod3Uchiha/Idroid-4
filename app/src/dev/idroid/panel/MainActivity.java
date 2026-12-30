@@ -1551,6 +1551,7 @@ public class MainActivity extends Activity {
             batteryDialog = null;
         }
         refreshPowerState();
+        ContactsSync.pokeIfNeeded(this);
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncGuestDisplay();
         syncDisplayRefreshRate();
@@ -1772,7 +1773,10 @@ public class MainActivity extends Activity {
         if (cur.ios() || cur == Device.MAC) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
         CellularLink.start(this);  // the same for the phone's SIM cards, where the user turned that on
         // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
-        if (Device.current(this).ios()) SendToAndroid.start(this);
+        if (Device.current(this).ios()) {
+            SendToAndroid.start(this);
+            ContactsSync.start(this, Device.current(this));
+        }
     }
 
     /**

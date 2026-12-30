@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="contacts_sync">Android contacts</string>
+    <string name="contacts_sync_detail">Syncs your Android contacts read-only into iOS Contacts without changing contacts created in iOS. Turning it off keeps existing iOS contacts.</string>
+    <string name="contacts_sync_revoked">On, permission missing. Tap to turn off.</string>
+    <string name="contacts_sync_denied">Allow Contacts permission for iDroid in Android settings, then return here and turn on Android contacts.</string>
+</resources>

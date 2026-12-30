@@ -367,6 +367,10 @@ inline bool is_protected_keychain_path(const char* canonical_guest_path) {
          path_within(canonical_guest_path, "/private/var/keybags");
 }
 
+inline bool is_protected_daemon_state_path(const char* canonical_guest_path) {
+  return path_within(canonical_guest_path, "/private/var/idroid/contacts-sync");
+}
+
 // An iOS app sandbox does not expose /Applications (installed app bundles) to a containerized
 // app. Only raw "file-test-existence" probes use this restriction; other file operations keep
 // their existing result-word policy semantics.
@@ -395,6 +399,7 @@ inline bool is_potentially_protected_path(const char* p, bool test_existence = f
   if (strncmp(p, "/Users/", 7) == 0) return true;
   if (strncmp(p, "/private/var/Keychains", 22) == 0) return true;
   if (strncmp(p, "/private/var/keybags", 20) == 0) return true;
+  if (strncmp(p, "/private/var/idroid/contacts-sync", 33) == 0) return true;
   if (strncmp(p, "/var/", 5) == 0) return true;
   if (test_existence && strncmp(p, "/Applications", 13) == 0 &&
       (p[13] == '\0' || p[13] == '/'))
@@ -517,7 +522,9 @@ class ExtensionTable {
 // macOS, where NotificationCenter's "/" lets it read the timelines widget extensions keep in their
 // containers' Data/SystemData), but not /private/var/{Keychains,keybags}.
 inline bool exception_grants_allow(const ExtensionTable* grants, const char* canonical_path, bool need_write) {
-  return grants && !is_protected_keychain_path(canonical_path) && grants->allows(canonical_path, need_write);
+  return grants && !is_protected_keychain_path(canonical_path) &&
+         !is_protected_daemon_state_path(canonical_path) &&
+         grants->allows(canonical_path, need_write);
 }
 
 struct PolicyContext {
@@ -547,6 +554,7 @@ inline bool target_requires_extension(const char* self_container, const char* gu
     return strcmp(target_root, self_root) != 0;
   }
   return is_protected_keychain_path(norm_out) ||
+         is_protected_daemon_state_path(norm_out) ||
          (test_existence && is_app_sandbox_probe_path(norm_out));
 }
 

@@ -504,6 +504,29 @@ static void test_approval_policy_query() {
         !sb::is_approval_policy_query(0x10000001ull, 0x1000, 0x2000, 4097));
 }
 
+static void test_protected_contacts_state() {
+  const char* self = "/private/var/mobile/Containers/Data/Application/APP-A";
+  const char* state = "/private/var/idroid/contacts-sync/map.json";
+  sb::ExtensionTable exts;
+  sb::ExtensionTable grants;
+  grants.add(sb::Access::kReadOnly, "/");
+  sb::PolicyContext ctx{};
+  ctx.euid = 501;
+  ctx.self_container = self;
+  ctx.extensions = &exts;
+  ctx.grants = &grants;
+
+  check("contacts-sync state prefilter matches", sb::is_potentially_protected_path(state));
+  check("containerized app denied contacts-sync state even with root exception grant",
+        sb::should_deny_path(ctx, state, false));
+  sb::PolicyContext daemon_ctx = ctx;
+  daemon_ctx.self_container = nullptr;
+  daemon_ctx.extensions = nullptr;
+  daemon_ctx.grants = nullptr;
+  check("uncontainerized daemon allowed contacts-sync state",
+        !sb::should_deny_path(daemon_ctx, state, false));
+}
+
 int main() {
   auto cls = [](const char* c) { return sb::sandbox_profile_class(c, strlen(c)); };
   check("Shortcuts profile vault class", cls("shortcuts_sandbox_profile"));
@@ -519,6 +542,7 @@ int main() {
   test_container_manager_auth();
   test_macos_sip_protected_paths();
   test_approval_policy_query();
+  test_protected_contacts_state();
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
 }

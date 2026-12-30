@@ -35,6 +35,7 @@
 // it reports the lock to /dev/idroid-orientation-lock and sets it on the app's 'R' and 'r'.
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#include <TargetConditionals.h>
 #include <crt_externs.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -127,6 +128,9 @@ static const char kSelf[] = "/usr/libexec/idroid-daemon";
 static const char kSelf[] = "/usr/libexec/idroid-installd";
 #endif
 static const char kOrientationHelper[] = "--orientation-lock";
+#if !TARGET_OS_TV
+#include "contacts_sync.h"
+#endif
 
 // The helper: `what` is "query", "lock" or "unlock". Exits 1 locked, 0 unlocked, 2 no answer.
 static int orientationLockHelper(const char *what) {
@@ -1072,6 +1076,14 @@ int idroid_orientation_helper_main(const char *what) {
   @autoreleasepool { return orientationLockHelper(what); }
 }
 
+int idroid_contacts_helper_main(void) {
+#if !TARGET_OS_TV
+  @autoreleasepool { return contactsSyncHelper(); }
+#else
+  return 0;
+#endif
+}
+
 void idroid_host_bridge_start(void) {
   (void)prepareBootstrap;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -1081,6 +1093,9 @@ void idroid_host_bridge_start(void) {
       watchControls();
       watchOrientationLock();
       watchHome();  // first: SpringBoard may finish while the inbox is scanned
+#if !TARGET_OS_TV
+      watchContactsSync();
+#endif
       dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
       [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];
       NSString* wake = [kInbox stringByAppendingPathComponent:@".wake"];
@@ -1111,6 +1126,10 @@ void idroid_host_bridge_start(void) {
               openClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
             } else if (buf[i] == 'c') {
               restoreClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
+#if !TARGET_OS_TV
+            } else if (buf[i] == 'K') {
+              triggerContactsSync();
+#endif
             }
           }
         }
@@ -1120,6 +1139,11 @@ void idroid_host_bridge_start(void) {
 }
 #else
 int main(int argc, char **argv) {
+#if !TARGET_OS_TV
+  if (argc == 2 && strcmp(argv[1], kContactsHelper) == 0) {
+    @autoreleasepool { return contactsSyncHelper(); }
+  }
+#endif
   if (argc == 3 && strcmp(argv[1], kOrientationHelper) == 0) {
     @autoreleasepool { return orientationLockHelper(argv[2]); }
   }
@@ -1133,6 +1157,9 @@ int main(int argc, char **argv) {
     watchControls();
     watchOrientationLock();
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
+#if !TARGET_OS_TV
+    watchContactsSync();
+#endif
     if (packagesEnabled) prepareBootstrap();
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
     [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];
@@ -1159,6 +1186,10 @@ int main(int argc, char **argv) {
             openClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
           } else if (buf[i] == 'c') {
             restoreClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
+#if !TARGET_OS_TV
+          } else if (buf[i] == 'K') {
+            triggerContactsSync();
+#endif
           }
         }
       }
