@@ -180,6 +180,11 @@ int main() {
     bool built = group[0] && adhoc_app_entitlements_with_group("IDROIDAPPS", "com.example.app",
                                                                /*group=*/NULL, group, &xml,
                                                                &xml_len, &der, &der_len);
+    // The set the installer hands over names no application group, so the one the file keeps can
+    // only have come from the installed copy: a set that named one would be the caller's to set.
+    const std::string installer_set(xml ? (const char*)xml : "", xml ? xml_len : 0);
+    check(!contains(installer_set, "application-groups"),
+          "the installer's own set names no application group");
     std::string updated;
     if (built) {
       updated = install(path, /*replace=*/true, (const char*)xml, xml_len, &r);

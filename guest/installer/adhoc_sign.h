@@ -1982,18 +1982,22 @@ static inline bool adhoc_file_read_at(int fd, uint64_t off, void* buf, size_t n)
 // here. The key is looked up in the XML entitlements and, when they lack it, in the DER ones.
 static inline int adhoc_fd_entitlement_strings(int fd, uint64_t file_size, const char* key,
                                                char* out, size_t cap) {
+  // A negative answer means the file carries a signature this reader could not read: the caller
+  // must not treat that as "no entitlements", because an update that reads nothing would give the
+  // app a new group and lock it out of the items its old group holds. Zero means the signature was
+  // read and does not name the key.
   uint8_t head[32];
-  if (file_size < 32u || !adhoc_file_read_at(fd, 0, head, 32)) return 0;
+  if (file_size < 32u || !adhoc_file_read_at(fd, 0, head, 32)) return -1;
   uint64_t slice_off = 0, slice_size = file_size;
   if (adhoc_le32(head) == ADHOC_MH_MAGIC_64) {
     // Thin: the file is the slice.
   } else if (adhoc_be32(head) == ADHOC_FAT_MAGIC_BE) {
     const uint32_t nfat = adhoc_be32(head + 4);
-    if (nfat == 0u || nfat > 32u) return 0;
+    if (nfat == 0u || nfat > 32u) return -1;
     bool found = false;
     uint8_t arch[20];
     for (uint32_t i = 0; i < nfat && !found; ++i) {
-      if (!adhoc_file_read_at(fd, 8u + (uint64_t)i * 20u, arch, 20)) return 0;
+      if (!adhoc_file_read_at(fd, 8u + (uint64_t)i * 20u, arch, 20)) return -1;
       if (adhoc_be32(arch + 0) != ADHOC_CPU_TYPE_ARM64) continue;
       const uint32_t off = adhoc_be32(arch + 8);
       const uint32_t size = adhoc_be32(arch + 12);
@@ -2002,50 +2006,71 @@ static inline int adhoc_fd_entitlement_strings(int fd, uint64_t file_size, const
       slice_size = size;
       found = true;
     }
-    if (!found) return 0;
+    if (!found) return -1;
   } else {
-    return 0;
+    return -1;
   }
   uint8_t mh[32];
-  if (slice_size < 32u || !adhoc_file_read_at(fd, slice_off, mh, 32)) return 0;
-  if (adhoc_le32(mh) != ADHOC_MH_MAGIC_64) return 0;
+  if (slice_size < 32u || !adhoc_file_read_at(fd, slice_off, mh, 32)) return -1;
+  if (adhoc_le32(mh) != ADHOC_MH_MAGIC_64) return -1;
   const uint32_t sizeofcmds = adhoc_le32(mh + 20);
   if (sizeofcmds == 0u || sizeofcmds > (1u << 20) || 32u + (uint64_t)sizeofcmds > slice_size)
-    return 0;
+    return -1;
   // The header and its load commands, so adhoc_slice_cs_range() reads them as it reads a slice.
   uint8_t* cmds = (uint8_t*)malloc(32u + (size_t)sizeofcmds);
-  if (!cmds) return 0;
-  int count = 0;
-  if (adhoc_file_read_at(fd, slice_off, cmds, 32u + (size_t)sizeofcmds)) {
-    uint32_t cs_off = 0, cs_size = 0;
-    if (adhoc_slice_cs_range(cmds, 32u + (size_t)sizeofcmds, &cs_off, &cs_size) &&
-        cs_size >= 12u && (uint64_t)cs_off + cs_size <= slice_size && cs_size <= (64u << 20)) {
-      uint8_t* blob = (uint8_t*)malloc(cs_size);
-      if (blob && adhoc_file_read_at(fd, slice_off + cs_off, blob, cs_size)) {
-        const uint8_t *xml_p = NULL, *der_p = NULL;
-        size_t xml_n = 0, der_n = 0;
-        if (adhoc_ents_payloads(blob, cs_size, 0, cs_size, &xml_p, &xml_n, &der_p, &der_n)) {
-          struct AdhocPlistVal* xml_dict = NULL;
-          if (xml_p) adhoc_plist_parse_xml(xml_p, xml_n, &xml_dict);
-          if (xml_dict) {
-            count = adhoc_plist_value_strings(adhoc_plist_dict_find(xml_dict, key), out, cap);
-            adhoc_plist_free(xml_dict);
-          }
-          // A key the XML slot does not carry can still be in the DER slot: both are read.
-          if (count == 0 && der_p) {
-            struct AdhocPlistVal* der_dict = NULL;
-            adhoc_plist_parse_der(der_p, der_n, &der_dict);
-            if (der_dict) {
-              count = adhoc_plist_value_strings(adhoc_plist_dict_find(der_dict, key), out, cap);
-              adhoc_plist_free(der_dict);
-            }
-          }
-        }
-      }
-      free(blob);
-    }
+  if (!cmds) return -1;
+  if (!adhoc_file_read_at(fd, slice_off, cmds, 32u + (size_t)sizeofcmds)) {
+    free(cmds);
+    return -1;
+  }
+  uint32_t cs_off = 0, cs_size = 0;
+  if (!adhoc_slice_cs_range(cmds, 32u + (size_t)sizeofcmds, &cs_off, &cs_size)) {
+    free(cmds);
+    return 0;  // no code signature at all: nothing is declared, and nothing is lost
   }
   free(cmds);
+  if (cs_size < 12u || (uint64_t)cs_off + cs_size > slice_size || cs_size > (64u << 20)) return -1;
+  uint8_t* blob = (uint8_t*)malloc(cs_size);
+  if (!blob) return -1;
+  if (!adhoc_file_read_at(fd, slice_off + cs_off, blob, cs_size)) {
+    free(blob);
+    return -1;
+  }
+  const uint8_t *xml_p = NULL, *der_p = NULL;
+  size_t xml_n = 0, der_n = 0;
+  int count = 0;
+  bool read_one = false;
+  if (!adhoc_ents_payloads(blob, cs_size, 0, cs_size, &xml_p, &xml_n, &der_p, &der_n)) {
+    // A signature in a form this reader does not know: what it declares cannot be told, so an
+    // update must stop rather than replace it with a group the app never had.
+    free(blob);
+    return -1;
+  }
+  if (xml_p) {
+    struct AdhocPlistVal* xml_dict = NULL;
+    adhoc_plist_parse_xml(xml_p, xml_n, &xml_dict);
+    if (!xml_dict) {
+      free(blob);
+      return -1;
+    }
+    count = adhoc_plist_value_strings(adhoc_plist_dict_find(xml_dict, key), out, cap);
+    adhoc_plist_free(xml_dict);
+    read_one = true;
+  }
+  // A key the XML slot does not carry can still be in the DER slot: both are read.
+  if (count == 0 && der_p) {
+    struct AdhocPlistVal* der_dict = NULL;
+    adhoc_plist_parse_der(der_p, der_n, &der_dict);
+    if (!der_dict) {
+      free(blob);
+      return -1;
+    }
+    count = adhoc_plist_value_strings(adhoc_plist_dict_find(der_dict, key), out, cap);
+    adhoc_plist_free(der_dict);
+    read_one = true;
+  }
+  free(blob);
+  if (!read_one) return 0;  // signed without entitlements
   return count;
 }
 
@@ -2079,12 +2104,14 @@ static inline bool adhoc_file_has_arm64(const char* path) {
 // its own executable before it re-signs an update.
 static inline int adhoc_file_entitlement_strings(const char* path, const char* key, char* out,
                                                  size_t cap) {
-  if (!path || !key || !out || cap == 0) return 0;
+  // -1 when the file could not be read at all, so a caller replacing an installed signature never
+  // mistakes an unreadable file for one that declares nothing.
+  if (!path || !key || !out || cap == 0) return -1;
   out[0] = 0;
   struct stat st;
-  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32) return 0;
+  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32) return -1;
   const int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return 0;
+  if (fd < 0) return -1;
   const int count = adhoc_fd_entitlement_strings(fd, (uint64_t)st.st_size, key, out, cap);
   close(fd);
   return count;

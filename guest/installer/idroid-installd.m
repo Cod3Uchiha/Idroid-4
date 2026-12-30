@@ -472,20 +472,30 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
   const BOOL replace = main && allowResign && adhoc_file_has_arm64(path.fileSystemRepresentation);
   NSString *installedExePath = nil;
   if (replace) {
-    NSString *bundle = [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:ident].bundleURL.path;
+    LSApplicationProxy *installed =
+        [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:ident];
+    NSString *bundle = installed.bundleURL.path;
     // An extension is registered under its containing application, so the lookup above answers
-    // nothing for it: it is found in the containing app's PlugIns by its identifier, and its own
-    // executable is the one read. Without this an update would sign it with a generated group
-    // instead of the one its saved items belong to.
-    if (!bundle.length && [ident containsString:@"."]) {
-      NSString *containerId = [ident substringToIndex:[ident rangeOfString:@"." options:NSBackwardsSearch].location];
-      NSString *plugins = [[NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:containerId].bundleURL.path
-          stringByAppendingPathComponent:@"PlugIns"];
-      NSFileManager *files = NSFileManager.defaultManager;
-      for (NSString *entry in [files contentsOfDirectoryAtPath:plugins error:NULL]) {
-        NSString *candidate = [plugins stringByAppendingPathComponent:entry];
-        NSDictionary *candidateInfo = bundleInfo(candidate, cache);
-        if ([candidateInfo[@"CFBundleIdentifier"] isEqual:ident]) { bundle = candidate; break; }
+    // nothing for it. The containing app is the one this payload belongs to, not a prefix of the
+    // extension's identifier: com.example.app.widgets.today belongs to com.example.app, and
+    // stripping the last component would look for com.example.app.widgets. The extension is then
+    // found in that app's PlugIns by its identifier, and its own executable is the one read.
+    // Without this an update would sign it with a generated group instead of the one its saved
+    // items belong to.
+    if (!bundle.length) {
+      NSDictionary *containerInfo = appDir.length ? bundleInfo(appDir, cache) : nil;
+      NSString *containerId = containerInfo[@"CFBundleIdentifier"];
+      if ([containerId isKindOfClass:NSString.class] && containerId.length) {
+        LSApplicationProxy *container =
+            [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:containerId];
+        NSString *containerPath = container.bundleURL.path;
+        NSString *plugins = [containerPath stringByAppendingPathComponent:@"PlugIns"];
+        NSFileManager *files = NSFileManager.defaultManager;
+        for (NSString *entry in [files contentsOfDirectoryAtPath:plugins error:NULL]) {
+          NSString *candidate = [plugins stringByAppendingPathComponent:entry];
+          NSDictionary *candidateInfo = bundleInfo(candidate, cache);
+          if ([candidateInfo[@"CFBundleIdentifier"] isEqual:ident]) { bundle = candidate; break; }
+        }
       }
     }
     NSDictionary *installedInfo = bundle.length ? bundleInfo(bundle, cache) : nil;
