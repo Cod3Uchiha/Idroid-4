@@ -1897,6 +1897,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (!segment_in_file(fileoff, filesize, limit)) { close(fd); return 8; }
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
+          vm::note_ro_cache_write(vmaddr, mapped);
           const bool sealed_dyld = filetype == 7 && (initprot & 4) && filesize <= UINT32_MAX &&
                                    (!darwin::g_macos_ssv || darwin::is_macos_sealed_guest_path(canonical));
           const bool whole_text = !fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr);
@@ -1978,6 +1979,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (fileoff == 0) mh = vmaddr;
         }
         if (vmsize > mapped) {
+          vm::note_ro_cache_write(vmaddr + mapped, vmsize - mapped);
           void* r = mmap(reinterpret_cast<void*>(vmaddr + mapped), vmsize - mapped,
                          to_host_prot(initprot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }

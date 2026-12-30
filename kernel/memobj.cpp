@@ -2602,6 +2602,8 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         // replacement, and publish the new records under the same lookup lock.
         // No guest bytes are read or written in this critical section.
         LocalGuard lg;
+        // Also where only some of the slices get mapped.
+        vm::note_ro_cache_write(addr, len);
         remove_overlap_locked(addr, addr + len);
         for (const auto& s : slices) {
           void* sr = mmap(reinterpret_cast<void*>(s.lo), s.hi - s.lo, s.prot,
@@ -2631,7 +2633,6 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         }
         return exec_denied(map_error) ? 2 : 1;
       }
-      vm::note_ro_cache_write(addr, len);
     }
   }
 
