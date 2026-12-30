@@ -24,6 +24,7 @@
 #include "../../kernel/kevent.h"
 #include "../../kernel/loader.h"
 #include "../../kernel/log.h"
+#include "../../kernel/open_guard.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
@@ -443,6 +444,21 @@ void test_fdinfo() {
   check(call_proc(3, 100, 6, pfd[0], pipe_info, sizeof pipe_info).err == d::EBADF_,
         "PIDFDINFO hides open internal fd");
   g_internal_fd = -1;
+
+  // Another process's file is held by a descriptor of ikernel's own, which is gone afterwards.
+  const int dir = open("/", O_RDONLY | O_DIRECTORY);
+  const int next = dup(dir);
+  close(next);
+  g_caller_cred = {0, 0, 0, 0, 0, 0};
+  uint8_t vnode_info[24 + 152] = {};
+  r = call_proc(3, 200, 1, dir, vnode_info, sizeof vnode_info);
+  int32_t dev = 0;
+  memcpy(&dev, vnode_info + 24, sizeof dev);
+  check(!r.err && r.v0 == sizeof vnode_info && dev == trap::kVolume, "vnode flavor of another process");
+  check(call_proc(3, 200, 1, pfd[0], nullptr, 0).err == d::EBADF_, "vnode flavor on another's pipe returns EBADF");
+  check(fcntl(next, F_GETFD) < 0 && trap::g_pending_opens.empty(), "vnode flavor leaves no descriptor open");
+  g_caller_cred = {501, 501, 501, 501, 501, 501};
+  close(dir);
 
   close(pfd[0]);
   close(pfd[1]);

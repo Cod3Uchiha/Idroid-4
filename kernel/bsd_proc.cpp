@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <optional>
 #include <vector>
 
 #include "commpage.h"
@@ -25,6 +26,7 @@
 #include "loader.h"
 #include "log.h"
 #include "maps_reader.h"
+#include "open_guard.h"
 #include "path.h"
 #include "proc_stat_parse.h"
 #include "trap.h"
@@ -151,6 +153,32 @@ void fill_vinfo_stat(uint8_t* dst, const struct stat& st, const char* host_path 
   memcpy(dst + 112, &s.gen, 4);
   memcpy(dst + 116, &s.rdev, 4);
 }
+
+// The file a path names, held open without opening it. The guest cannot close or replace the
+// descriptor, nor a fork's child keep it (open_guard.h).
+class HeldFile {
+ public:
+  explicit HeldFile(const char* host_path) {
+    Hold hold(g_open_lock);
+    fd_ = open(host_path, O_PATH | O_CLOEXEC);
+    if (fd_ >= 0) g_pending_opens.push_back(fd_);
+    else err_ = errno;
+  }
+  ~HeldFile() {
+    if (fd_ < 0) return;
+    Hold hold(g_open_lock);
+    std::erase(g_pending_opens, fd_);
+    close(fd_);
+  }
+  HeldFile(const HeldFile&) = delete;
+  HeldFile& operator=(const HeldFile&) = delete;
+  int fd() const { return fd_; }
+  int err() const { return err_; }  // where fd() is -1
+
+ private:
+  int fd_;
+  int err_ = 0;
+};
 
 int vnode_type_of(mode_t m) {
   if (S_ISREG(m)) return 1;
@@ -604,21 +632,18 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
         memcpy(b + 16, &actual_type, 4);
         // Another process's file is held here while it is read: the name it was opened by can
         // be another file's by now, or no file's.
-        int held = -1;
+        std::optional<HeldFile> held;
         if (t != caller) {
-          held = open(fpath, O_PATH | O_CLOEXEC);
-          if (held < 0 || fstat(held, &st) != 0) {
-            int e = errno;
-            if (held >= 0) close(held);
-            return Sys::fail(e == ENOENT ? d::EBADF_ : d::err(e));
-          }
-          path::format_proc_self_fd(fpath, sizeof fpath, held);
+          held.emplace(fpath);
+          if (held->fd() < 0) return Sys::fail(held->err() == ENOENT ? d::EBADF_ : d::err(held->err()));
+          // The number may have been given to something else since the stat above.
+          if (fstat(held->fd(), &st) != 0 || fd_type_of(st) != 1) return Sys::fail(d::EBADF_);
+          path::format_proc_self_fd(fpath, sizeof fpath, held->fd());
         }
         char link[path::kMax];
         ssize_t n = readlink(fpath, link, sizeof link - 1);
         link[n > 0 ? n : 0] = 0;
-        fill_vinfo_stat(b + 24, st, link, held >= 0 ? held : fd);
-        if (held >= 0) close(held);
+        fill_vinfo_stat(b + 24, st, link, held ? held->fd() : fd);
         int vtype = vnode_type_of(st.st_mode);
         memcpy(b + 24 + 136, &vtype, 4);
         if (flavor == 2 && n > 0) host_to_guest_path(link, reinterpret_cast<char*>(b + 24 + 152), 1024);
