@@ -141,6 +141,7 @@ EXPECTED_HOST_ORDER = [
     "diskimagetest",
     "dirstatstest",
     "methodreplytest",
+    "mmapfixedtest",
     "mmaptailtest",
     "workermasktest",
     "workqueue_pending",
