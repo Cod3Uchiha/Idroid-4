@@ -26,12 +26,15 @@ leaving all existing OCCUPANCY_*_WORD_BASE constants and the buffer size
 unchanged. Add Occupancy::set_raw() so tail offset 0 is not masked out as nil,
 update place_fetched()/vacate_fetched()/place_plane_fetch()/vacate_plane_fetch(),
 extend occupancy_live() and the SPIR-V interpreter's occupancy buffer helper,
-and update the API surface table and unit tests.
+bump SEMANTICS_VERSION and RUNTIME_VERSION for the new occupancy guard and
+runtime tracking, and update the API surface table and unit tests.
 
 Upstream-Status: Pending
 Signed-off-by: AS-096 <82575215+AS-096@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/arrays.rs     |  89 +++++++++++++--
+ crates/metal2vulkan/src/cache/mod.rs          |   4 +-
  crates/metal2vulkan/src/lower/texture/emit.rs |  54 +++++++---
  crates/metal2vulkan/src/pipeline/link.rs      |  17 +++
  crates/metal2vulkan/src/pipeline/mod.rs       |   4 +-
@@ -39,7 +42,7 @@ Signed-off-by: AS-096 <82575215+AS-096@users.noreply.github.com>
  .../metal2vulkan/src/tests/engine_identity.rs | 101 +++++++++++++++++-
  crates/metal2vulkan/tests/api_signatures.tsv  |   8 ++
  crates/metal2vulkan/tests/api_surface.rs      |   4 +
- 8 files changed, 270 insertions(+), 24 deletions(-)
+ 9 files changed, 272 insertions(+), 26 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
 index f4f7afd336ea238c8ee5f68bff090aa623d560dd..318715d6ac338fb39df88cf762ed2b066750b5c6 100644
@@ -208,6 +211,28 @@ index f4f7afd336ea238c8ee5f68bff090aa623d560dd..318715d6ac338fb39df88cf762ed2b06
 +        assert_eq!(occ.words[OCCUPANCY_SECOND_PLANE_WORD_BASE as usize], 0);
 +    }
 +}
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 48af5b504343d61ecbf93584de1183b2d3b9ca38..3a5b09363ed8f7ae2d1066edafffad654fad3a81 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -58,7 +58,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2728;
++pub const SEMANTICS_VERSION: u32 = 2729;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2747;
++pub const RUNTIME_VERSION: u32 = 2748;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
 diff --git a/crates/metal2vulkan/src/lower/texture/emit.rs b/crates/metal2vulkan/src/lower/texture/emit.rs
 index 18aa8bd1fbcb5cc89088ee658eddcc9d4c878b7b..7c80ab5bd537e54e1bd6a996f71661ae3dbca766 100644
 --- a/crates/metal2vulkan/src/lower/texture/emit.rs
