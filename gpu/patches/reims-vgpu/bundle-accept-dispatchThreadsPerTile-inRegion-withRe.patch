@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: XiaoChen8371 <125129900+XiaoChen8371@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:53:14 +0800
+Subject: [PATCH] bundle: accept
+ dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:
+
+CoreRE on visionOS sends the indexed tile-dispatch SPI selector
+-[RgfxRenderCommandEncoder dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:]
+during UI rendering, raising NSInvalidArgumentException in a backboardd
+crash loop immediately after display reveal.
+
+The bundle already refuses dispatchThreadsPerTile:inRegion: with
+RGFX_UNSUPPORTED because no tile pipeline is created and the Vulkan host
+runtime has no tile dispatch. Accept the indexed variant the same way,
+update protocol_members.txt, and cover it in protocol_tests.mm.
+
+Upstream-Status: Pending
+Signed-off-by: XiaoChen8371 <125129900+XiaoChen8371@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm  | 15 +++++++++++----
+ guest/bundle/tests/protocol_members.txt |  2 +-
+ guest/bundle/tests/protocol_tests.mm    |  6 ++++++
+ 3 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 501112f45663dda5e428566d1bc79a6bd913048e..3ddb2b5bada39bdec2564344e9aa152437afc5a9 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -6782,14 +6782,21 @@ - (void)setProvokingVertexMode:(NSUInteger)mode
+ 	_enc->put(RGFX_OP_RENDER_SET_PROVOKING_VERTEX_MODE, RgfxOpSetMode{.mode = mode});
+ }
+ 
+-// A tile dispatch over part of the tiles. The wire has its op
+-// (DISPATCH_THREADS_PER_TILE_IN_REGION), but the bundle makes no tile pipeline to run one (a tile
+-// pipeline create is refused: the wire has none), and the host's runtime has no tile dispatch, so
+-// the bundle refuses it and sends nothing.
++// A tile dispatch over part of the tiles. The wire has its ops
++// (DISPATCH_THREADS_PER_TILE_IN_REGION, DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX), but the
++// bundle makes no tile pipeline to run one (a tile pipeline create is refused: the wire has
++// none), and the host's runtime has no tile dispatch, so the bundle refuses it and sends
++// nothing. CoreRE on visionOS sends the indexed SPI variant during UI rendering.
+ - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile inRegion:(MTLRegion)region
+ {
+ 	RGFX_UNSUPPORTED("tile dispatches over a region");
+ }
++- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile
++                      inRegion:(MTLRegion)region
++    withRenderTargetArrayIndex:(NSUInteger)renderTargetArrayIndex
++{
++	RGFX_UNSUPPORTED("tile dispatches over a region");
++}
+ 
+ // Metal's render and compute encoders take a residency set and nil (measured: the M3 Max, macOS
+ // 27.0.1, tools/oracle/oracle_residency's render-use and compute-use cases). The arm64 device's
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 5e8ca6386946df088ee0c49042d3bfd87e85ee3b..38033939a147cc5719cb5d40ca446e508b4ba5d5 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -1749,7 +1749,7 @@ resetUsingDescriptor: implemented
+ [RgfxRenderCommandEncoder]
+ addSplitHandler: metal nothing to carry out: the device sends a pass to the host whole, so it reports no split and calls no handler
+ dispatchThreadsPerTile:inRegion: unsupported  tile dispatches over a region
+-dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex: absent %spi-neither
++dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex: unsupported  tile dispatches over a region
+ dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:withCondition: absent %spi-neither
+ dispatchThreadsPerTile:withCondition: absent %spi-neither
+ enableNullBufferBinds: absent %spi-neither
+diff --git a/guest/bundle/tests/protocol_tests.mm b/guest/bundle/tests/protocol_tests.mm
+index 699e835c34ed552168cdd02dad9709fabd97900c..958be55a6456b78485ce9131e169b58d9fd31709 100644
+--- a/guest/bundle/tests/protocol_tests.mm
++++ b/guest/bundle/tests/protocol_tests.mm
+@@ -3315,6 +3315,12 @@ void test_framework_members()
+ 	    MTLRegionMake2D(0, 0, 16, 16));
+ 	CHECK(RgfxUnsupportedWasLogged([RgfxRenderCommandEncoder class],
+ 	                               @selector(dispatchThreadsPerTile:inRegion:)));
++	((void (*)(id, SEL, MTLSize, MTLRegion, NSUInteger))objc_msgSend)(
++	    renc, @selector(dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:),
++	    MTLSizeMake(8, 8, 1), MTLRegionMake2D(0, 0, 16, 16), (NSUInteger)0);
++	CHECK(RgfxUnsupportedWasLogged(
++	    [RgfxRenderCommandEncoder class],
++	    @selector(dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:)));
+ 	[renc endEncoding];
+ 	// The compute encoder: no loop is ever open.
+ 	id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoder];
