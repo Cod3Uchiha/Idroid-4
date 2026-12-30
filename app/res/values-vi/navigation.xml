@@ -25,7 +25,7 @@
     <string name="nav_unpin">Bỏ ghim màn hình</string>
     <string name="nav_pin_unavailable">Trước tiên, hãy bật Ghim ứng dụng trong phần cài đặt Bảo mật của Android</string>
     <string name="companion_alarms">Đồng bộ báo thức Apple Watch mới</string>
-    <string name="companion_alarms_detail">Các báo thức dùng một lần mới được giữ khớp nhau khi cả hai đang kết nối. Sau khi khởi động lại, hãy mở danh sách báo thức trên từng thiết bị trước.</string>
+    <string name="companion_alarms_detail">Các báo thức dùng một lần mới được giữ khớp nhau khi cả hai đang kết nối. Sau khi khởi động lại, hãy mở danh sách báo thức trên từng thiết bị trước. Tắt trên một thiết bị trong phút đầu có thể tắt trên cả hai.</string>
     <string name="companion_auto_float">Mở Apple Watch cùng iPhone</string>
     <string name="companion_auto_float_detail">Hiển thị đồng hồ dạng cửa sổ nổi khi iPhone khởi động. Chạy đồng thời cả hai hệ thống sẽ tốn nhiều bộ nhớ và pin hơn.</string>
     <string name="companion_connecting">Đang kiểm tra màn hình…</string>

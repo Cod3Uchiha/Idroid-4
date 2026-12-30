@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.SharedPreferences
 import android.hardware.display.DisplayManager
+import android.icu.text.ListFormatter
 import android.net.Uri
 import android.os.Bundle
 import android.view.Display
@@ -134,7 +135,9 @@ class SettingsActivity : ScreenActivity() {
     @Composable
     override fun Content() {
         if (entry == Pages.MAIN) return Main()
-        val sections by rows()
+        // Read here and not only where they are drawn: what ends while the page is open changes
+        // them, and settle() below has to run then.
+        val sections = rows().value
         var waiting by remember { mutableIntStateOf(0) }
         LaunchedEffect(revision) {
             waiting = withContext(Dispatchers.IO) { BootedSettings.waiting(applicationContext) }
@@ -200,7 +203,7 @@ class SettingsActivity : ScreenActivity() {
             if (DownloadService.running() || Installer.busy()) overlay.alert(
                 question, getString(R.string.settings_device_busy), AlertButton(getString(android.R.string.ok)),
             ) else overlay.alert(
-                question, getString(R.string.settings_waiting_restart_detail, device.system),
+                question, getString(R.string.settings_waiting_restart_detail, ending(device)),
                 AlertButton(getString(R.string.update_later)),
                 AlertButton(getString(R.string.settings_waiting_restart), danger = true) {
                     val app = applicationContext
@@ -212,6 +215,11 @@ class SettingsActivity : ScreenActivity() {
             )
         }
     }
+
+    /** The systems that a restart of [device]'s ends: the watch beside the iPhone goes with it. */
+    private fun ending(device: Device): String =
+        if (!Kernel.companionRunning(this)) device.system
+        else ListFormatter.getInstance(resources.configuration.locales[0]).format(device.system, Device.WATCH.system)
 
     // ---- where rows lead ----
 

@@ -14,7 +14,6 @@ import java.util.TreeMap;
  */
 final class BootedSettings {
     private static final String PREFS = "booted-settings";
-    private static final String CELLULAR = "cellular";
 
     private BootedSettings() { }
 
@@ -32,8 +31,8 @@ final class BootedSettings {
             if (width != PhoneDisplay.IPHONE_14) now.put("immersive", "" + display.getBoolean(PhoneDisplay.IMMERSIVE, false));
             now.put("island", panel.getString(Kernel.DYNAMIC_ISLAND, "off"));
             now.put("lock", "" + panel.getBoolean(LockScreen.LOCK_PREF, false));
-            now.put("camera", "" + panel.getBoolean(CameraLink.ENABLED, true));
-            now.put(CELLULAR, "" + (CellularLink.optedIn(c) && CellularLink.granted(c)));
+            // iOS has the microphone at once, but its camera only as the boot describes it (GuestFiles).
+            now.put("camera", !panel.getBoolean(CameraLink.ENABLED, true) ? "off" : MicLink.enabled(c) ? "sound" : "silent");
             now.put("alarms", "" + panel.getBoolean(NativeAlarms.ENABLED, false));
         } else if (device == Device.MAC) {
             now.put("orientation", Device.MacOrientation.current(c).name());
@@ -76,11 +75,8 @@ final class BootedSettings {
                 .getBoolean(IconCache.REBUILD + Device.current(c).model, false);
         int waiting = icons && Kernel.rebuildsIcons(c) ? 1 : 0;
         for (Map.Entry<String, String> setting : now(c).entrySet()) {
-            String name = setting.getKey(), value = setting.getValue();
-            // Turned off it ends at once; only what shows it in iOS starts with a boot.
-            if (name.equals(CELLULAR) && value.equals("false")) continue;
-            String then = booted.getString(key(c, name), null);
-            if (then != null && !then.equals(value)) ++waiting;
+            String then = booted.getString(key(c, setting.getKey()), null);
+            if (then != null && !then.equals(setting.getValue())) ++waiting;
         }
         return waiting;
     }
