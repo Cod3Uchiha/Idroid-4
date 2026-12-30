@@ -655,8 +655,7 @@ public final class SettingsActivity extends Activity {
         ui.leadingRow(g, R.drawable.ic_ui_home_update, neutral,
                 getString(R.string.settings_cat_about), getString(R.string.settings_version, version()), null,
                 v -> go(Page.ABOUT));
-        if (!deleting && Kernel.trash(this).exists())
-            finishDeleting(null);  // what a deletion the app was ended in left
+        resumeDeleting(this);
         g = group(null);
         ui.leadingRow(g, R.drawable.ic_ui_home_vm, destructive,
                 getString(R.string.settings_shutdown_all),
@@ -2128,14 +2127,15 @@ public final class SettingsActivity extends Activity {
         LinearLayout g;
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
-            PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
-                    prefs.getInt(PhoneDisplay.SCALE, 3));
+            PhoneDisplay display = Device.phoneDisplay(this,
+                    prefs.getInt(PhoneDisplay.WIDTH, PhoneDisplay.DEFAULT_WIDTH),
+                    prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.DEFAULT_SCALE));
             phoneDisplay = display;
             LinearLayout screen = group(getString(R.string.phone_display));
             phoneZoomDetail = row(screen, getString(R.string.phone_zoom), pointsLabel(display.requestedWidth, display),
                     v -> chooseDisplay(prefs, display, true));
-            row(screen, getString(R.string.phone_quality), qualityLabel(display),
-                    v -> chooseDisplay(prefs, display, false));
+            ui.row(screen, getString(R.string.phone_quality), qualityLabel(display),
+                    R.string.phone_quality_auto, v -> chooseDisplay(prefs, display, false));
             ui.switchRow(screen, getString(R.string.phone_immersive),
                     getString(R.string.phone_immersive_detail),
                     prefs.getBoolean(PhoneDisplay.IMMERSIVE, false),
@@ -3027,7 +3027,7 @@ public final class SettingsActivity extends Activity {
     }
 
     /** Whether a system is being deleted (deleteSystem), on the main thread. */
-    private static boolean deleting;
+    static boolean deleting;
 
     /**
      * A device's system deleted, to free its storage (tiann/iDroid#1291): one of those
@@ -3099,20 +3099,24 @@ public final class SettingsActivity extends Activity {
                                 render();
                             }
                             deleting = false;
-                            finishDeleting(all ? null : app.getString(R.string.settings_delete_system_failed));
+                            finishDeleting(app, all ? null : app.getString(R.string.settings_delete_system_failed));
                         });
                     }, "delete system").start();
                 })
                 .show());
     }
 
+    /** Frees what a deletion the app was ended in left. In the main process, whose `deleting` it reads. */
+    static void resumeDeleting(android.content.Context c) {
+        if (!deleting && Kernel.trash(c).exists()) finishDeleting(c.getApplicationContext(), null);
+    }
+
     /**
      * Frees what Kernel.deleteSystem moved aside, in the background (some gigabytes of
      * files take a while), and says how much when it is done; `failed`, if not null, is said instead.
      */
-    private void finishDeleting(String failed) {
+    private static void finishDeleting(android.content.Context app, String failed) {
         deleting = true;
-        final android.content.Context app = getApplicationContext();
         final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
         new Thread(() -> {
             long before = Setup.freeStorage(app);
@@ -3150,11 +3154,12 @@ public final class SettingsActivity extends Activity {
                 ? R.string.phone_points_native : R.string.phone_points, requested);
     }
 
-    /** A backing scale and its pixels; at 2× iOS has no status-bar layout, so the clock is not shown. */
+    /** A backing scale and its pixels; Auto shows the resolved scale. */
     private String qualityLabel(PhoneDisplay mode) {
-        if (mode.quality == PhoneDisplay.AUTO) return getString(R.string.phone_quality_auto);
-        String label = mode.scale + "× · " + mode.mode();
-        return mode.scale == 2 ? label + " · " + getString(R.string.phone_quality_no_clock) : label;
+        if (mode.quality == PhoneDisplay.AUTO) {
+            return getString(R.string.phone_quality_auto_resolved, mode.scale, mode.mode());
+        }
+        return mode.scale + "× · " + mode.mode();
     }
 
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
@@ -3165,7 +3170,7 @@ public final class SettingsActivity extends Activity {
             choices[1] = PhoneDisplay.IPHONE_14;
             System.arraycopy(PhoneDisplay.WIDTHS, 0, choices, 2, PhoneDisplay.WIDTHS.length);
         } else {
-            choices = new int[]{2, 3, PhoneDisplay.AUTO};
+            choices = new int[]{PhoneDisplay.AUTO, 2, 3};
         }
         String[] labels = new String[choices.length];
         int checked = 0;
@@ -3189,7 +3194,7 @@ public final class SettingsActivity extends Activity {
     }
 
     @SuppressWarnings("deprecation")
-    private static String describeDisplay(Display d) {
+    private String describeDisplay(Display d) {
         if (d == null) return "";
         DisplayMetrics dm = new DisplayMetrics();
         d.getRealMetrics(dm);
@@ -3200,7 +3205,7 @@ public final class SettingsActivity extends Activity {
         if (name != null) name = name.trim();
         if (name != null && !name.isEmpty() && !res.isEmpty()) return name + " (" + res + ")";
         if (!res.isEmpty()) return res;
-        return name != null && !name.isEmpty() ? name : "External";
+        return name != null && !name.isEmpty() ? name : getString(R.string.mac_external_display);
     }
 
     private String desktopSummary() {

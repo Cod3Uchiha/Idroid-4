@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
-Date: Tue, 29 Dec 2026 11:22:52 +0800
+Date: Wed, 30 Dec 2026 17:31:37 +0800
 Subject: [PATCH] Ignore stencil state when the render pass has no stencil
  attachment
 
@@ -16,7 +16,7 @@ Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
  4 files changed, 19 insertions(+), 18 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 7dd84330b012d990ad33deb73544183e7cb1dcb4..2d5a416f3ddb045d0015859fd82a395c5c0e1889 100644
+index bf09c95c230a1d3b99117e64d8789661de164dfb..193750cdb36231d2495fe37ae5ff86fdafaed7ca 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -4228,7 +4228,7 @@ impl RenderCommandEncoder {
@@ -115,15 +115,15 @@ index 9c241105526d0d625bc89d71102e720ba9db3197..0eb88aa8fa72a2cf6d6cb91fe5796940
      }
  
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 48af5b504343d61ecbf93584de1183b2d3b9ca38..42aa3621f596c52d08c3d22d391b8729eb546c98 100644
+index 4ff0a2423aec66403fd9785687c9e6e036486387..6e3b07bec057f717780ca818a8b312907115cda9 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 669;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2747;
-+pub const RUNTIME_VERSION: u32 = 2748;
+-pub const RUNTIME_VERSION: u32 = 2750;
++pub const RUNTIME_VERSION: u32 = 2751;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
