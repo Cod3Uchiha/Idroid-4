@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "abi.h"
 
@@ -101,6 +103,36 @@ static void descriptor(const char* what, const char* path) {
   close(fd);
 }
 
+// A file with no name left, by a descriptor of this process and by a child's, while another
+// file has the name Linux gives it from then on.
+static void unlinked(const char* file) {
+  uint8_t b[FILEINFO_SIZE + VNODE_INFO_SIZE] = {0};
+  char other[96], c;
+  int ends[2];
+  struct stat st;
+  snprintf(other, sizeof other, "%s (deleted)", file);
+  int fd = open(file, O_RDONLY), ofd = open(other, O_CREAT | O_RDWR, 0600);
+  if (fd < 0 || ofd < 0 || chmod(other, 0640) || unlink(file) || fstat(fd, &st) || pipe(ends)) return;
+  close(ofd);
+  int n = proc_pidfdinfo(getpid(), fd, FDVNODEINFO, b, sizeof b);
+  REC("an unlinked file, size", "%d", n);
+  same("an unlinked file", b + FILEINFO_SIZE, &st);
+  pid_t child = fork();
+  if (child == 0) {
+    close(ends[1]);
+    _exit(read(ends[0], &c, 1) != 0);  // until the parent is done
+  }
+  memset(b, 0, sizeof b);
+  n = proc_pidfdinfo(child, fd, FDVNODEINFO, b, sizeof b);
+  REC("an unlinked file of a child, size", "%d", n);
+  same("an unlinked file of a child", b + FILEINFO_SIZE, &st);
+  close(ends[0]);
+  close(ends[1]);
+  waitpid(child, NULL, 0);
+  close(fd);
+  unlink(other);
+}
+
 int main(int argc, char** argv) {
   (void)argc, (void)argv;
   char dir[] = "/tmp/abi-procstat-XXXXXX", file[64];
@@ -119,6 +151,8 @@ int main(int argc, char** argv) {
   descriptor("a file of the system", "/usr/lib/dyld");
   descriptor("the directory / opened", "/");
   descriptor("/dev/null", "/dev/null");
+
+  unlinked(file);
 
   chflags(file, 0);
   unlink(file);

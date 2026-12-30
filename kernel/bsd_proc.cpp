@@ -602,10 +602,23 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
         if (actual_type != 1) return Sys::fail(d::EBADF_);
         uint8_t b[24 + 152 + 1024] = {};
         memcpy(b + 16, &actual_type, 4);
+        // Another process's file is held here while it is read: the name it was opened by can
+        // be another file's by now, or no file's.
+        int held = -1;
+        if (t != caller) {
+          held = open(fpath, O_PATH | O_CLOEXEC);
+          if (held < 0 || fstat(held, &st) != 0) {
+            int e = errno;
+            if (held >= 0) close(held);
+            return Sys::fail(e == ENOENT ? d::EBADF_ : d::err(e));
+          }
+          path::format_proc_self_fd(fpath, sizeof fpath, held);
+        }
         char link[path::kMax];
         ssize_t n = readlink(fpath, link, sizeof link - 1);
         link[n > 0 ? n : 0] = 0;
-        fill_vinfo_stat(b + 24, st, link, t == caller ? fd : -1);
+        fill_vinfo_stat(b + 24, st, link, held >= 0 ? held : fd);
+        if (held >= 0) close(held);
         int vtype = vnode_type_of(st.st_mode);
         memcpy(b + 24 + 136, &vtype, 4);
         if (flavor == 2 && n > 0) host_to_guest_path(link, reinterpret_cast<char*>(b + 24 + 152), 1024);

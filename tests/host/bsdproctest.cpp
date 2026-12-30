@@ -54,7 +54,7 @@ static uint32_t g_dirty_arg = 0;
 static uint64_t g_dyld_addr = 0;
 static uint32_t g_dyld_len = 0;
 static int g_dyld_calls = 0;
-static char g_root[128] = "/tmp";
+static char g_root[128] = "/";  // a directory every host has
 static char g_cwd[128] = "/var/mobile";
 
 namespace identity {
@@ -72,6 +72,7 @@ const char* cache_region_path(const char* name, uint64_t, uint64_t, uint64_t&) {
 
 namespace darwin {
 bool g_macos_ssv = false;
+int err(int linux_errno) { return linux_errno; }
 void stat_from_linux(const struct stat& in, stat64_* out) {
   *out = {};
   out->ino = in.st_ino;
