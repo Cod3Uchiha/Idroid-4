@@ -877,9 +877,10 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
-        // (Not by Back: before Android 13 it is the gesture itself, and backUnseen has yet to look.)
+        // (Not by a gesture's Back, which before Android 13 comes here too, and backUnseen has yet to
+        // look. A keyboard's, which Android makes of Command-Delete, has that key's scan code.)
         if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0
-                && e.getKeyCode() != KeyEvent.KEYCODE_BACK) touchTaken = false;
+                && (e.getKeyCode() != KeyEvent.KEYCODE_BACK || e.getScanCode() != 0)) touchTaken = false;
         if (tv) {
             int code = e.getKeyCode();
             // Apple TV outputs fixed-level HDMI; let Android handle volume/mute keys from both
