@@ -202,9 +202,9 @@ struct Proc {
   bool exit_ready;               // on_exit can hand off to a surviving process
   bool exit_reported;             // on_exit ran; host death is confirmed separately by the parent
   bool leaving;                   // leave(): nothing of it is left but its host memory
-  bool lingers;                   // leave(): only the host can tell when it is gone
+  bool exit_ru_known;             // leave() got to exit_ru
   int32_t waiter_tid;             // the parent's thread in the host's waitid for it (wait_child), or 0
-  struct rusage exit_ru;          // what it used, its collected children's too, where `leaving`
+  struct rusage exit_ru;          // what it used, its collected children's too, where exit_ru_known
   int32_t killed_by;              // who sent the SIGKILL ending it: a guest pid, kKilledByJetsam, 0 none
   int32_t pid;
   int32_t ppid;
@@ -427,6 +427,12 @@ void retire(Proc& p) {
   p.used = false;
 }
 
+// The last children leave_to_observer took, host pid and guest pid: the host's SIGCHLD for one comes
+// when its entry is gone from the table, and has to name it still.
+constexpr uint32_t kLeft = 64;
+std::atomic<uint64_t> g_left[kLeft];
+std::atomic<uint32_t> g_left_next{0};
+
 // Under the process lock: the host's record of a child whose status was taken while the host
 // still ended it (Proc::leaving) is left to collect_left. Where this process ends first the host
 // hands the child to pid 1, which knows it by the same entry.
@@ -434,6 +440,8 @@ void leave_to_observer(const Proc& p) {
   Helper* h = shm::make<Helper>();
   *h = {g->helpers, g_self, self().pid, p.host_pid, true};
   g->helpers = h;
+  const uint32_t at = g_left_next.fetch_add(1, std::memory_order_relaxed) % kLeft;
+  g_left[at].store(static_cast<uint64_t>(p.host_pid) << 32 | static_cast<uint32_t>(p.pid), std::memory_order_release);
 }
 
 // Under the process lock: collects those the host is done with. Whether any is left.
@@ -1641,6 +1649,7 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   record_exec_image(path_buf, resolved, sizeof resolved, argc, argv, own_responsibility);
   launch_boost::end();
   start_boost::begin(start_boost::kExecNs);
+  trap::forget_description_locks();
   g_frame_thread_sent = false;
   start_order::end();
   exec_affinity(resolved);
@@ -2244,24 +2253,33 @@ static void add_usage(struct rusage& t, const struct rusage& ru) {
 // 5 ms for a shell on a Snapdragon 888, and only at the end closes its files and lets the parent
 // have the status. Nothing of the guest is in that: with no other thread left to run its code,
 // the files are closed here, and the parent need not wait for the rest.
-void leave() {
+void leave(int32_t pid) {
   if (!g || g_self == 0) return;
-  struct stat threads;
-  if (::stat("/proc/self/task", &threads) || threads.st_nlink != 3) {  // "." and "..", and one
-    shm::Hold h(g->lock);
-    self().lingers = true;
-    wake_parent(self());
-    return;
-  }
+  // Once pid 1 is gone, on_exit may have given the slot back already, to another process by now.
+  const auto ours = [&] {
+    return !g->procs[0].exited && self().used && self().pid == pid && self().host_pid == getpid();
+  };
   struct rusage used{};
   getrusage(RUSAGE_SELF, &used);
-  trap::close_all_files();
-  // Its surfaces too: the parent gives back those of a process the host is done with.
-  iosurface::process_gone(self_pid());
+  {
+    // The host may not know yet of a child whose status was taken early (leave_to_observer), and
+    // would leave it out of what this process used.
+    shm::Hold h(g->lock);
+    if (!ours()) return;
+    add_usage(used, self().children_ru);
+    self().exit_ru = used;
+    self().exit_ru_known = true;
+  }
+  struct stat threads;
+  if (::stat("/proc/self/task", &threads) || threads.st_nlink != 3) return;  // "." and "..", and one
+  // A mapping keeps a lock its file took later, past the last close, until the host drops it.
+  if (trap::may_hold_mapped_lock()) return;
+  // Its surfaces first, whose counts are in memory one of the files is.
+  iosurface::process_gone(pid);
+  if (!trap::close_all_files()) return;
   shm::Hold h(g->lock);
+  if (!ours()) return;
   Proc& p = self();
-  add_usage(used, p.children_ru);
-  p.exit_ru = used;
   p.leaving = true;
   wake_parent(p);
   // A thread that waits for this very process is in the host's waitid, not at the parent's word.
@@ -5344,6 +5362,11 @@ int32_t guest_pid_of_signal_safe(int32_t host_pid) {
         return pid;
     }
   }
+  const uint32_t next = g_left_next.load(std::memory_order_relaxed);
+  for (uint32_t i = 1; i <= kLeft; ++i) {  // the latest first: the host uses its pids again
+    const uint64_t v = g_left[(next - i) % kLeft].load(std::memory_order_acquire);
+    if (static_cast<int32_t>(v >> 32) == host_pid) return static_cast<int32_t>(v);
+  }
   return -1;
 }
 
@@ -5432,7 +5455,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
           if (!info.si_pid) {
             live = true;
             exiting |= p.exit_reported;
-            if (selector > 0 || (p.lingers && (events & WEXITED))) wait_directly(p);
+            if (selector > 0) wait_directly(p);
             continue;
           }
           if (report) {
@@ -5505,12 +5528,14 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
         do {
           if (left) {
             host = p.host_pid;
-            st = p.status;
+            // Eight bits of an exit code, as the host's: the rest is waitid's.
+            st = WIFSIGNALED(p.status) ? p.status : p.status & 0xff00;
             if (ru) *ru = p.exit_ru;
             leave_to_observer(p);
             break;
           }
           host = ::wait4(p.host_pid, &st, WNOHANG | (options & WUNTRACED), ru);
+          if (host > 0 && ru && p.exit_ru_known && (WIFEXITED(st) || WIFSIGNALED(st))) *ru = p.exit_ru;
           if (host < 0 && errno == EINTR && guest_signal_has_pending(thread))
             return trap::Sys::fail(d::EINTR_);
         } while (host < 0 && errno == EINTR);
@@ -5521,7 +5546,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
         if (!host) {
           live = true;
           exiting |= p.exit_reported;
-          if (selector > 0 || p.lingers) wait_directly(p);
+          if (selector > 0) wait_directly(p);
           continue;
         }
         pid = p.pid;
@@ -5564,8 +5589,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
     };
     if (wait_interrupted()) return trap::Sys::fail(d::EINTR_);
     if (wait_host) {
-      // A published, specific child can be waited for directly, and so can one that said it
-      // ends: no other is worth a look in the time that takes the host. Do not
+      // A published, specific child can be waited for directly. Do not
       // consume its status here. A competing waiter may win, so recheck
       // the guest PID and collect only under the process lock above.
       siginfo_t info{};

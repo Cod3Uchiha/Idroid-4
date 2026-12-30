@@ -3654,11 +3654,14 @@ void reconcile_exec_fds_after_fork() {
   if (failed) reconcile_exec_fds_fallback();
 }
 
-void close_all_files() {
-  const int dir = open("/proc/self/fd", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
-  if (dir < 0) return;  // the host's exit closes them, later
+bool close_all_files() {
+  int dir;
+  do dir = open("/proc/self/fd", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  while (dir < 0 && errno == EINTR);
+  if (dir < 0) return false;
   alignas(dirent) char entries[4096];
-  for (long len; (len = syscall(SYS_getdents64, dir, entries, sizeof entries)) > 0;) {
+  long len;
+  while ((len = syscall(SYS_getdents64, dir, entries, sizeof entries)) > 0 || (len < 0 && errno == EINTR)) {
     for (long pos = 0; pos < len;) {
       auto* e = reinterpret_cast<dirent*>(entries + pos);
       pos += e->d_reclen;
@@ -3667,7 +3670,13 @@ void close_all_files() {
     }
   }
   close(dir);
+  return len == 0;
 }
+
+static std::atomic<bool> g_locked_description{false};
+void note_description_lock() { g_locked_description.store(true, std::memory_order_relaxed); }
+void forget_description_locks() { g_locked_description.store(false, std::memory_order_relaxed); }
+bool may_hold_mapped_lock() { return g_locked_description.load(std::memory_order_relaxed); }
 
 void close_exec_pipes() {
   // The only surviving guest thread, after spawn actions and queue reset.
@@ -3940,8 +3949,9 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
 
 [[noreturn]] void do_exit(int status) {
   ILOG(kTrap, "exit(%d)", status);
+  const int32_t pid = proc::self_pid();
   proc::on_exit(status << 8);
-  proc::leave();
+  proc::leave(pid);
   _exit(status);
 }
 

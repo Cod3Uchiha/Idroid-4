@@ -5,6 +5,8 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "abi.h"
 
@@ -45,6 +47,16 @@ int main(void) {
   attempt("writer still open", name, O_EXLOCK);
   close(alias);
   attempt("last close", name, O_EXLOCK);
+  // A lock taken after the file was mapped, by a process that is gone.
+  pid_t child = fork();
+  if (child == 0) {
+    fd = open(name, O_RDWR);
+    if (fd < 0 || mmap(NULL, getpagesize(), PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED) _exit(1);
+    _exit(flock(fd, LOCK_EX | LOCK_NB) ? 1 : 0);
+  }
+  int status;
+  if (child < 0 || waitpid(child, &status, 0) != child || status) return 1;
+  attempt("mapped, locked and exited", name, O_EXLOCK);
   fd = open(name, O_RDONLY | O_EXLOCK | O_NONBLOCK | O_TRUNC);
   if (fd < 0 || fstat(fd, &st)) return 1;
   REC("truncate after release", "length %lld readonly %d", (long long)st.st_size,

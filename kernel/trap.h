@@ -131,8 +131,14 @@ void open_after_fork(bool child);
 
 // Serialize close and replacement against file range operations.
 void reset_fd_slots_after_fork();
-// Every descriptor of the process, the kernel's own too: only right before its end.
-void close_all_files();
+// Every descriptor of the process, the kernel's own too: only right before its end. False: some
+// may still be open.
+bool close_all_files();
+// A lock of an open file description (flock, F_OFD_SETLK) outlives the last close where the file is
+// mapped. Whether this image, or the one it was forked from, may have such a one.
+void note_description_lock();
+void forget_description_locks();  // exec: the mappings are gone
+bool may_hold_mapped_lock();
 int close_guest_slot(int fd);
 int replace_guest_slot(int from, int to, int flags);
 

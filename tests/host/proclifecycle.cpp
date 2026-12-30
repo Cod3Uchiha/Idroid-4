@@ -31,7 +31,11 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
   return true;
 }
 void necp_duplicated(int, int, bool, bool) {}
-void close_all_files() {}
+bool test_files_close = true, test_mapped_lock = false;
+bool close_all_files() { return test_files_close; }
+void note_description_lock() {}
+void forget_description_locks() {}
+bool may_hold_mapped_lock() { return test_mapped_lock; }
 void net_fd_closed(int) {}
 bool necp_has_route_watch() { return false; }
 void necp_route_tick() {}
@@ -382,8 +386,8 @@ void early_status(bool specific) {
     p::g_self = c.slot;
     ipc::become_task(c.task);
     byte(go[0], false);
-    p::on_exit(23 << 8);
-    p::leave();
+    p::on_exit(0x117 << 8);  // exit(0x117): wait4 has the low eight bits
+    p::leave(c.pid);
 #ifndef IDROID_REAL_IOSURFACE
     check(idroid::iosurface::gave_back == c.pid && p::g->procs[c.slot].leaving, "its surfaces go back first");
 #endif
@@ -407,6 +411,8 @@ void early_status(bool specific) {
         "the status is there before the host's");
   siginfo_t si{};
   check(!waitid(P_PID, c.host, &si, WEXITED | WNOWAIT | WNOHANG) && !si.si_pid, "the host's process still is");
+  check(p::guest_pid_of_signal_safe(c.host) == c.pid, "the host's SIGCHLD for it still names it");
+  check(p::guest_pid_of_signal_safe(0) == -1, "and no other");
   int status = 0;
   check(wait_guest(-1, WNOHANG, &status).err == d::ECHILD_, "its status is taken once");
   byte(go[1], true); close(go[1]);
@@ -417,6 +423,68 @@ void early_status(bool specific) {
   refs(baseline_refs);
   sigaction(idroid::kTerminateSignal, &old, nullptr);
   printf("ok a leaving child's status is taken early by a %s wait\n", specific ? "specific" : "wildcard");
+}
+
+// A process that cannot close its files early, or may hold a lock through a mapping, is the host's to
+// end: a wait for any child does not stay with it while another one ends. What it used is known.
+void late_status(bool mapped) {
+  Child c = reserve_child(false);
+  int go[2], said[2];
+  check(!pipe(go) && !pipe(said), "late status pipes");
+  c.host = ::fork();
+  check(c.host >= 0, "fork stalled child");
+  if (!c.host) {
+    p::g_self = c.slot;
+    ipc::become_task(c.task);
+    (mapped ? idroid::trap::test_mapped_lock : idroid::trap::test_files_close) = mapped;
+    p::self().children_ru.ru_nivcsw = 1000000;
+    p::on_exit(9 << 8);
+    p::leave(c.pid);
+    check(!p::self().leaving && p::self().exit_ru_known, "its files are the host's to close");
+    byte(said[1], true);
+    byte(go[0], false);
+    _exit(9);
+  }
+  {
+    shm::Hold h(p::g->lock);
+    p::g->procs[c.slot].host_pid = c.host;
+  }
+  byte(said[0], false);
+  Child other = child(false, false);
+  Waiter w{};
+  w.pid = -1;
+  pthread_t th;
+  check(!pthread_create(&th, nullptr, wait_thread, &w), "late status waiter");
+  while (!w.entered.load(std::memory_order_acquire)) sched_yield();
+  usleep(50000);
+  byte(other.go, true); close(other.go);
+  check(!pthread_join(th, nullptr) && !w.result.err && w.result.v0 == static_cast<uint64_t>(other.pid),
+        "a stalled child does not keep another's status back");
+  byte(go[1], true);
+  host_ended(c);
+  int status = 0;
+  struct rusage ru{};
+  Sys got = p::wait_child(c.pid, 0, status, nullptr, &ru);
+  check(!got.err && got.v0 == static_cast<uint64_t>(c.pid) && status == (9 << 8), "its status is the host's");
+  check(ru.ru_nivcsw >= 1000000, "with its own children's use");
+  for (int fd : {go[0], go[1], said[0], said[1]}) close(fd);
+  refs(baseline_refs);
+}
+
+// The slot may be another process's by the time leave() looks.
+void left_slot() {
+  Child c = child(false, false);
+  const int own = p::g_self;
+  p::g_self = c.slot;
+  p::leave(c.pid);  // another host process's
+  p::leave(c.pid + 1000);
+  p::g_self = own;
+  check(!p::g->procs[c.slot].leaving && !p::g->procs[c.slot].exit_ru_known, "a slot of another process stays");
+  byte(c.go, true); close(c.go);
+  int status = 0;
+  check(!wait_guest(c.pid, 0, &status).err && status == (17 << 8), "and so does its status");
+  refs(baseline_refs);
+  puts("ok only its own process leaves a slot");
 }
 
 void silent_termination() {
@@ -1968,6 +2036,8 @@ int main(int argc, char** argv) {
     guest_abort();
     silent_termination();
     early_status(false); early_status(true);
+    late_status(false); late_status(true);
+    left_slot();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
   }
   if (!strcmp(group, "all") || !strcmp(group, "dyld")) {
