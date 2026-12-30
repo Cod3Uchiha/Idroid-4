@@ -62,9 +62,10 @@ import dev.idroid.panel.ui.Toggle
 import dev.idroid.panel.ui.Type
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.concurrent.thread
@@ -235,12 +236,18 @@ class SetupActivity : ScreenActivity() {
 
     private var looking: Job? = null
 
+    /**
+     * Held while the state is read and while the app becomes another device: what is read belongs
+     * to one device. A reading that was cancelled still goes on to its end, so [looking] does not tell.
+     */
+    private val reading = Mutex()
+
     /** Reads it all again: now and then, and at once after something was done. */
     private fun look() {
-        if (switching != null) return  // what is read belongs to one device: [choose] reads it after
+        if (switching != null) return  // [choose] reads it after
         looking?.cancel()
         looking = lifecycleScope.launch {
-            lastSeen = withContext(Dispatchers.IO) { read(seen) }
+            lastSeen = withContext(Dispatchers.IO) { reading.withLock { read(seen) } }
             settle()
         }
     }
@@ -379,13 +386,15 @@ class SetupActivity : ScreenActivity() {
         switching = d
         val app = applicationContext
         lifecycleScope.launch {
-            looking?.cancelAndJoin()  // a reading that has begun goes on to its end
-            val needed = withContext(Dispatchers.IO) {
-                Kernel.switchTo(app, d)
-                Setup.needed(app)
+            looking?.cancel()  // what it has read is the device's before
+            val fresh = withContext(Dispatchers.IO) {
+                reading.withLock {
+                    Kernel.switchTo(app, d)
+                    if (Setup.needed(app)) read(seen) else null
+                }
             }
-            if (needed) {
-                lastSeen = read(seen)
+            if (fresh != null) {
+                lastSeen = fresh
                 switching = null
             } else {  // set up already: the app opens as it
                 startActivity(
