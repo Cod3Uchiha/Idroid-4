@@ -7,6 +7,7 @@
     <string name="update_save_work_note">Save your work and shut down any running guest system before installing an update.</string>
     <string name="update_running_title">Shut down running system before updating?</string>
     <string name="update_running_body">A guest system is still running. Save your work first, then shut it down before installing the update over this app. Your guest data stays in place.</string>
+    <string name="update_running_body_companion">Shutting down stops both iPhone and Apple Watch. Save your work on both devices first, then install the update over this app. Your guest data stays in place.</string>
     <string name="update_shutdown_download">Shut down and download</string>
     <string name="update_download_only">Download only</string>
 </resources>

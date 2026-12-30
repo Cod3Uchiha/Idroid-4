@@ -85,6 +85,7 @@ final class UpdateCheck {
 
     /** At a start of the app (an activity's onCreate): a newer release the user has not put off is offered. */
     static void onLaunch(Activity a) {
+        if (WatchActivity.companion) return;
         showOn = new java.lang.ref.WeakReference<>(a);
         if (launched) {
             showPending();
@@ -390,7 +391,7 @@ final class UpdateCheck {
      */
     static void offer(Activity a, Release r, boolean atLaunch) {
         String notes = r.notes.isEmpty() ? a.getString(R.string.update_no_notes) : r.notes;
-        String message = notes + "\n\n" + a.getString(R.string.update_save_work_note);
+        String message = a.getString(R.string.update_save_work_note) + "\n\n" + notes;
         Dialogs.Builder b = Dialogs.sheet(a)
                 .setTitle(a.getString(r.beta ? R.string.update_title_beta : R.string.update_title, r.version, currentVersion(a)))
                 .setMessage(message);
@@ -431,18 +432,25 @@ final class UpdateCheck {
      */
     private static void download(Activity a, String url) {
         final Context app = a.getApplicationContext();
+        // In the :watch process, Kernel.shutdown only stops the watch and leaves the phone running.
+        if (WatchActivity.companion) {
+            open(app, url);
+            return;
+        }
         final Handler main = new Handler(Looper.getMainLooper());
         new Thread(() -> {
-            boolean running = Kernel.running(app) || Kernel.companionRunning(app);
+            boolean companionRunning = Kernel.companionRunning(app);
+            boolean running = Kernel.running(app) || companionRunning;
             main.post(() -> {
                 if (!running) {
                     open(app, url);
                     return;
                 }
                 if (a.isFinishing() || a.isDestroyed()) return;
+                int body = companionRunning ? R.string.update_running_body_companion : R.string.update_running_body;
                 Dialogs.danger(Dialogs.builder(a)
                         .setTitle(R.string.update_running_title)
-                        .setMessage(R.string.update_running_body)
+                        .setMessage(body)
                         .setNegativeButton(android.R.string.cancel, null)
                         .setNeutralButton(R.string.update_download_only, (d, w) -> open(app, url))
                         .setPositiveButton(R.string.update_shutdown_download, (d, w) -> {
@@ -456,7 +464,10 @@ final class UpdateCheck {
                                 // Use Kernel.shutdown rather than shutdownAll so the user can
                                 // boot again in this process if they choose not to install yet.
                                 Kernel.shutdown(app);
-                                main.post(() -> open(app, url));
+                                main.post(() -> {
+                                    MainActivity.closeTask();
+                                    open(app, url);
+                                });
                             }, "update-shutdown").start();
                         })
                         .show());
