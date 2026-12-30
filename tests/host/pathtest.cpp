@@ -1310,6 +1310,155 @@ int main() {
     at("/jail", p); rmdir(p);
   }
 
+  // Runtime --host-dcim mapping validation, boundaries, and strip_root round-tripping.
+  {
+    path::clear_host_dcim_mounts();
+    std::string host_a = std::string(root) + "/host_cam";
+    std::string host_b = std::string(root) + "/host_pics";
+    mkdir(host_a.c_str(), 0755);
+    mkdir(host_b.c_str(), 0755);
+    char spec_a[path::kMax], spec_b[path::kMax], spec_dup_slot[path::kMax], spec_dup_host[path::kMax];
+    snprintf(spec_a, sizeof spec_a, "500APPLE=%s", host_a.c_str());
+    snprintf(spec_b, sizeof spec_b, "501APPLE=%s/", host_b.c_str());
+    snprintf(spec_dup_slot, sizeof spec_dup_slot, "500APPLE=%s/other", root);
+    snprintf(spec_dup_host, sizeof spec_dup_host, "502APPLE=%s", host_a.c_str());
+
+    bool ok_dcim = path::host_dcim_mount_count() == 0 && !path::host_dcim_active();
+    ok_dcim = ok_dcim && !path::add_host_dcim_mount("001APPLE=/tmp/x");
+    ok_dcim = ok_dcim && !path::add_host_dcim_mount("50APPLE=/tmp/x");
+    ok_dcim = ok_dcim && !path::add_host_dcim_mount("500APPLE=relative/path");
+    ok_dcim = ok_dcim && !path::add_host_dcim_mount("500APPLE=/tmp/../etc");
+    ok_dcim = ok_dcim && !path::add_host_dcim_mount("500APPLE=/");
+    ok_dcim = ok_dcim && path::add_host_dcim_mount(spec_a);
+    ok_dcim = ok_dcim && path::add_host_dcim_mount(spec_b);
+    ok_dcim = ok_dcim && !path::add_host_dcim_mount(spec_dup_slot);
+    ok_dcim = ok_dcim && !path::add_host_dcim_mount(spec_dup_host);
+    ok_dcim = ok_dcim && path::host_dcim_mount_count() == 2 && path::host_dcim_active();
+    ok_dcim = ok_dcim && path::find_host_dcim_guest("/private/var/mobile/Media/DCIM/500APPLE") == 0;
+    ok_dcim = ok_dcim && path::find_host_dcim_guest("/private/var/mobile/Media/DCIM/501APPLE/a.jpg") == 1;
+    ok_dcim = ok_dcim && path::find_host_dcim_guest("/private/var/mobile/Media/DCIM/500APPLEx") == -1;
+    ok_dcim = ok_dcim && path::find_host_dcim_host(host_a.c_str()) == 0;
+    std::string host_a_file = host_a + "/IMG_0001.JPG";
+    std::string host_a_prefix = host_a + "2/IMG_0001.JPG";
+    ok_dcim = ok_dcim && path::find_host_dcim_host(host_a_file.c_str()) == 0;
+    ok_dcim = ok_dcim && path::find_host_dcim_host(host_a_prefix.c_str()) == -1;
+    char stripped[path::kMax] = {};
+    ok_dcim = ok_dcim && path::strip_root(host_a_file.c_str(), stripped) &&
+              strcmp(stripped, "/private/var/mobile/Media/DCIM/500APPLE/IMG_0001.JPG") == 0;
+
+    // Populated-mount bulk enumeration regression: exact mount roots substitute entry_host
+    // without modifying the shared parent buffer ch, while descendants inside a mount keep
+    // their own resolved backing file path (real type, inode and size).
+    {
+      std::string dcim_dir = std::string(root) + "/private/var/mobile/Media/DCIM";
+      std::string guest_500 = dcim_dir + "/500APPLE";
+      std::string guest_100 = dcim_dir + "/100APPLE";
+      std::string guest_100_photo = guest_100 + "/IMG_0002.JPG";
+      std::string host_a_photo = host_a + "/IMG_0001.JPG";
+      mkdir((std::string(root) + "/private").c_str(), 0755);
+      mkdir((std::string(root) + "/private/var").c_str(), 0755);
+      mkdir((std::string(root) + "/private/var/mobile").c_str(), 0755);
+      mkdir((std::string(root) + "/private/var/mobile/Media").c_str(), 0755);
+      mkdir(dcim_dir.c_str(), 0755);
+      mkdir(guest_500.c_str(), 0755);
+      mkdir(guest_100.c_str(), 0755);
+      if (FILE* f = fopen(host_a_photo.c_str(), "wb")) {
+        fputs("jpeg-payload-1", f);
+        fclose(f);
+      } else {
+        ok_dcim = false;
+      }
+      if (FILE* f = fopen(guest_100_photo.c_str(), "wb")) {
+        fputs("jpeg-payload-22", f);
+        fclose(f);
+      } else {
+        ok_dcim = false;
+      }
+
+      struct stat st_dir{}, st_photo{}, st_got{};
+      ok_dcim = ok_dcim && lstat(host_a.c_str(), &st_dir) == 0 && S_ISDIR(st_dir.st_mode);
+      ok_dcim = ok_dcim && lstat(host_a_photo.c_str(), &st_photo) == 0 && S_ISREG(st_photo.st_mode) &&
+                st_photo.st_size == 14;
+
+      // Exact mount root returns backing dir; descendant returns nullptr.
+      const char* exact_root = path::host_dcim_exact_mount_host("/private/var/mobile/Media/DCIM/500APPLE");
+      const char* exact_child = path::host_dcim_exact_mount_host("/private/var/mobile/Media/DCIM/500APPLE/IMG_0001.JPG");
+      ok_dcim = ok_dcim && exact_root && strcmp(exact_root, host_a.c_str()) == 0;
+      ok_dcim = ok_dcim && exact_child == nullptr;
+
+      // Simulate getattrlistbulk inside DCIM with mounted 500APPLE before ordinary guest 100APPLE.
+      char ch[path::kMax], cg[path::kMax];
+      const size_t hlen = dcim_dir.size();
+      const char* dcim_guest = "/private/var/mobile/Media/DCIM";
+      const size_t glen = strlen(dcim_guest);
+      memcpy(ch, dcim_dir.c_str(), hlen);
+      ch[hlen] = '/';
+      memcpy(cg, dcim_guest, glen);
+      cg[glen] = '/';
+      const size_t hbase = hlen + 1, gbase = glen + 1;
+
+      const char* names[2] = {"500APPLE", "100APPLE"};
+      for (int idx = 0; idx < 2; ++idx) {
+        const size_t bytes = strlen(names[idx]) + 1;
+        memcpy(ch + hbase, names[idx], bytes);
+        memcpy(cg + gbase, names[idx], bytes);
+        const char* entry_host = ch;
+        if (const char* mount_host = path::host_dcim_exact_mount_host(cg)) {
+          entry_host = mount_host;
+        }
+        if (idx == 0) {
+          ok_dcim = ok_dcim && lstat(entry_host, &st_got) == 0 && S_ISDIR(st_got.st_mode) &&
+                    st_got.st_ino == st_dir.st_ino;
+        } else {
+          ok_dcim = ok_dcim && strcmp(entry_host, guest_100.c_str()) == 0 &&
+                    lstat(entry_host, &st_got) == 0 && S_ISDIR(st_got.st_mode);
+        }
+      }
+
+      // Simulate getattrlistbulk inside 500APPLE: child IMG_0001.JPG keeps its backing file path.
+      char child_h[path::kMax], child_g[path::kMax];
+      const char* mount_guest = "/private/var/mobile/Media/DCIM/500APPLE";
+      snprintf(child_h, sizeof child_h, "%s/IMG_0001.JPG", host_a.c_str());
+      snprintf(child_g, sizeof child_g, "%s/IMG_0001.JPG", mount_guest);
+      const char* child_entry_host = child_h;
+      if (const char* mount_host = path::host_dcim_exact_mount_host(child_g)) {
+        child_entry_host = mount_host;
+      }
+      ok_dcim = ok_dcim && lstat(child_entry_host, &st_got) == 0 && S_ISREG(st_got.st_mode) &&
+                st_got.st_ino == st_photo.st_ino && st_got.st_size == st_photo.st_size;
+
+      // Also verify ordinary path::resolve on descendant matches the regular file.
+      char resolved[path::kMax] = {};
+      ok_dcim = ok_dcim && path::resolve(child_g, true, resolved) == 0 &&
+                strcmp(resolved, host_a_photo.c_str()) == 0;
+      char resolved_100[path::kMax] = {};
+      ok_dcim = ok_dcim && path::resolve("/private/var/mobile/Media/DCIM/100APPLE/IMG_0002.JPG", true, resolved_100) == 0 &&
+                strcmp(resolved_100, guest_100_photo.c_str()) == 0;
+
+      unlink(guest_100_photo.c_str());
+      unlink(host_a_photo.c_str());
+      rmdir(guest_100.c_str());
+      rmdir(guest_500.c_str());
+      rmdir(dcim_dir.c_str());
+      rmdir((std::string(root) + "/private/var/mobile/Media").c_str());
+      rmdir((std::string(root) + "/private/var/mobile").c_str());
+      rmdir((std::string(root) + "/private/var").c_str());
+      rmdir((std::string(root) + "/private").c_str());
+    }
+
+    path::clear_host_dcim_mounts();
+    ok_dcim = ok_dcim && path::host_dcim_mount_count() == 0 && !path::host_dcim_active();
+    ok_dcim = ok_dcim && path::find_host_dcim_host(host_a_file.c_str()) == -1;
+    rmdir(host_a.c_str());
+    rmdir(host_b.c_str());
+    if (!ok_dcim) {
+      fprintf(stderr, "FAIL host-dcim runtime mount helpers check\n");
+      ++failures;
+    } else {
+      printf("ok host-dcim runtime mount helpers check\n");
+    }
+  }
+
   // Clean up.
   at("/dir/file", p); unlink(p);
   at("/dir/sub", p); rmdir(p);

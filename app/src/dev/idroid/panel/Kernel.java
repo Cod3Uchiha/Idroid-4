@@ -271,6 +271,8 @@ final class Kernel {
                 ? BootStats.resolveDynamicIslandMode(panelPrefs.getString(DYNAMIC_ISLAND, "off"), extra)
                 : "off";
         boolean islandFill = "always".equals(islandMode);
+        java.util.concurrent.atomic.AtomicReference<java.util.List<String>> hostPhotosSpecs =
+                new java.util.concurrent.atomic.AtomicReference<>(java.util.Collections.emptyList());
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
         // startup; overlap them on a worker thread and join before reading camera/package state.
         Runnable guestPrep = () -> {
@@ -282,6 +284,7 @@ final class Kernel {
                 GuestFiles.install(c, root, camera, packages, islandFill, lockScreen);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
+            if (device.ios()) hostPhotosSpecs.set(HostPhotos.prepareAndArgs(c, device, home, root));
         };
         Gpu.Launch graphics;
         if (device == Device.VISION && !GuestFiles.prepareVision(c, root)) {
@@ -307,6 +310,12 @@ final class Kernel {
         // The worker can disable the display if the APK lacks the encoder.
         boolean displayReady = CarPlay.enabled(c);
         boolean enableIap = regularPhone && (carPlay == BootStats.CarPlayMode.BLUETOOTH || displayReady);
+        if (device.ios() && !extra.contains("--host-dcim")) {
+            for (String spec : hostPhotosSpecs.get()) {
+                cmd.add("--host-dcim");
+                cmd.add(spec);
+            }
+        }
         if (enableIap) cmd.add(displayReady ? "--carplay" : "--carplay-bluetooth");
         // Preserve the old per-phone package opt-in independently of the tweak switch.
         if (packages && device == Device.PHONE

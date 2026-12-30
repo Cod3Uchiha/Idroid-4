@@ -69,7 +69,7 @@ namespace {
 
 void usage() {
   fprintf(stderr,
-          "usage: ikernel --root DIR [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
+          "usage: ikernel --root DIR [--direct-lookup] [--host-dcim SLOT=HOST_PATH]... [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--device-model MODEL] [--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--packages] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] [--carplay-bluetooth] [--carplay] [--casefold-volume PATH] "
           "[--scratch DIR] [--pacga-trap] [--rcv-spin US] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
@@ -138,6 +138,12 @@ int main(int argc, char** argv) {
   for (; i < argc && argv[i][0] == '-'; ++i) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--direct-lookup")) path::g_direct_lookup = true;
+    else if (!strcmp(argv[i], "--host-dcim") && i + 1 < argc) {
+      const char* spec = argv[++i];
+      if (!path::add_host_dcim_mount(spec)) {
+        fprintf(stderr, "ikernel: ignoring invalid --host-dcim spec: %s\n", spec);
+      }
+    }
     else if (!strcmp(argv[i], "--avc-decoder")) avc::requested |= avc::kAvc;
     else if (!strcmp(argv[i], "--hevc-decoder")) avc::requested |= avc::kHevc;
     else if (!strcmp(argv[i], "--vp9-decoder")) avc::requested |= avc::kVp9;
@@ -280,6 +286,11 @@ int main(int argc, char** argv) {
   threads::qos_nice_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (path::host_dcim_mount_count() > 0) {
+    darwin::g_host_dcim_active = path::host_dcim_active;
+    darwin::g_on_host_dcim = path::is_host_dcim_host;
+    sandbox::set_protected_media_hook(path::is_host_dcim_guest);
+  }
   if (bluetooth::socket_path) {
     // Keep the idle VM fallback for other roots or a developer's own transport.
     const auto& model = identity::get();

@@ -2450,7 +2450,26 @@ Sys do_getdirentries64(const uint64_t* a) {
   } else {
     const off_t saved_off = lseek(fd, 0, SEEK_CUR);
     int e = 0;
-    n = bsd_fd::getdirentries64(fd, stage, cap, a[3] ? &base : nullptr, &e);
+    const bool skip_hidden = have_guest_path && path::is_host_dcim_guest(dev_dir);
+    bsd_fd::InoOverride ino_override = nullptr;
+    if (have_guest_path && path::host_dcim_active() &&
+        strcmp(dev_dir, "/private/var/mobile/Media/DCIM") == 0) {
+      ino_override = [](const char* name, void*, uint64_t* ino_out) -> bool {
+        if (!name || !name[0] || !strcmp(name, ".") || !strcmp(name, "..")) return false;
+        char guest[128];
+        const int gn = snprintf(guest, sizeof guest, "/private/var/mobile/Media/DCIM/%s", name);
+        if (gn <= 0 || static_cast<size_t>(gn) >= sizeof guest) return false;
+        const int dcim = path::find_host_dcim_guest(guest);
+        if (dcim < 0 || !path::host_dcim_mount_active(dcim)) return false;
+        const path::HostDcimMount* m = path::host_dcim_mount(dcim);
+        struct stat mst{};
+        if (!m || stat(m->host, &mst) != 0) return false;
+        *ino_out = mst.st_ino;
+        return true;
+      };
+    }
+    n = bsd_fd::getdirentries64(fd, stage, cap, a[3] ? &base : nullptr, &e, skip_hidden,
+                                ino_override, nullptr);
     if (n < 0) return Sys::fail(e);
     if (!write_reply(n, base)) {
       if (saved_off >= 0) lseek(fd, saved_off, SEEK_SET);

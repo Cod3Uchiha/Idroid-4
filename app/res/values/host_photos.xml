@@ -1,0 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="host_photos">Android photos</string>
+    <string name="host_photos_detail">Shows your Android photos and videos read-only in iOS Photos without copying files. Turning it on takes effect the next time iOS starts.</string>
+    <string name="host_photos_revoked">On, permission missing. Tap to turn off.</string>
+    <string name="host_photos_denied">Allow Photos and videos permission for iDroid in Android settings, then return here and turn on Android photos.</string>
+    <string name="host_photos_partial">Android photos needs access to all photos and videos, not selected items only. Allow full access for iDroid in Android settings, then return here and turn on Android photos.</string>
+</resources>

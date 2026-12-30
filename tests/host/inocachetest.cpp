@@ -898,6 +898,95 @@ int main() {
     darwin::g_macos_ssv = false;
   }
   rm_rf(root3_s);
+  // Regression: after a mounted photo's inode is evicted from the inode caches, find_inode_path
+  // must descend into the mounted host directory (via host_dcim_exact_mount_host) instead of the
+  // empty guest stub.
+  {
+    char dcim_root_tpl[path::kMax], dcim_host_tpl[path::kMax];
+    snprintf(dcim_root_tpl, sizeof dcim_root_tpl, "%s/idroid-ino-dcim-XXXXXX", tmp);
+    snprintf(dcim_host_tpl, sizeof dcim_host_tpl, "%s/idroid-ino-host-XXXXXX", tmp);
+    const char* dcim_root = mkdtemp(dcim_root_tpl);
+    const char* dcim_host = mkdtemp(dcim_host_tpl);
+    check(dcim_root && dcim_host, "create host-dcim inode fallback fixtures");
+    if (dcim_root && dcim_host) {
+      std::string stub_dir = std::string(dcim_root) + "/private/var/mobile/Media/DCIM/500APPLE";
+      std::string deep_guest_dir = std::string(dcim_root) + "/private/var/tmp/a/b";
+      std::string deep_guest_file = deep_guest_dir + "/deep_guest.txt";
+      std::string photo_file = std::string(dcim_host) + "/IMG_0001.JPG";
+      std::string hidden_file = std::string(dcim_host) + "/.trashed";
+      check(mkdir_p(stub_dir) && mkdir_p(deep_guest_dir), "create empty DCIM stub and deep guest dir");
+      // Populate >4096 distinct entries in the Android mount so a shared budget would starve guest lookups.
+      int created = 0;
+      for (int i = 0; i < 4200; ++i) {
+        char name[32];
+        snprintf(name, sizeof name, "f_%04d.jpg", i);
+        std::string fname = std::string(dcim_host) + "/" + name;
+        if (FILE* f = fopen(fname.c_str(), "wb")) {
+          fclose(f);
+          ++created;
+        }
+      }
+      check(created == 4200, "create 4200 distinct mounted media files");
+      if (FILE* f = fopen(deep_guest_file.c_str(), "wb")) {
+        fputs("guest-data", f);
+        fclose(f);
+      }
+      if (FILE* f = fopen(photo_file.c_str(), "wb")) {
+        fputs("jpeg-bytes", f);
+        fclose(f);
+      }
+      if (FILE* f = fopen(hidden_file.c_str(), "wb")) {
+        fputs("hidden", f);
+        fclose(f);
+      }
+      path::set_root(dcim_root);
+      path::clear_host_dcim_mounts();
+      char spec[path::kMax];
+      snprintf(spec, sizeof spec, "500APPLE=%s", dcim_host);
+      check(path::add_host_dcim_mount(spec), "register host-dcim mount");
+
+      struct stat st_photo{}, st_hidden{}, st_deep{};
+      check(lstat(photo_file.c_str(), &st_photo) == 0 && lstat(hidden_file.c_str(), &st_hidden) == 0 &&
+                lstat(deep_guest_file.c_str(), &st_deep) == 0,
+            "stat mounted photo, hidden file, and deep guest file");
+
+      const char* guest_photo = "/private/var/mobile/Media/DCIM/500APPLE/IMG_0001.JPG";
+      const char* guest_deep = "/private/var/tmp/a/b/deep_guest.txt";
+      const uint64_t photo_ino = static_cast<uint64_t>(st_photo.st_ino);
+      const uint64_t deep_ino = static_cast<uint64_t>(st_deep.st_ino);
+      trap::record_inode_path(kVarFsid, photo_ino, guest_photo);
+      trap::record_inode_path(kVarFsid, deep_ino, guest_deep);
+      check(trap::lookup_inode_path(kVarFsid, photo_ino, out, sizeof out) &&
+                strcmp(out, guest_photo) == 0,
+            "mounted photo hits inode cache before eviction");
+
+      // Evict the cached entries by filling both object and listed caches with unrelated entries.
+      for (uint64_t i = 0; i < 4096; ++i) {
+        trap::record_inode_path(kVarFsid, 9000000ull + i, "/private/var/mobile/evict");
+      }
+      check(!trap::lookup_inode_path(kVarFsid, photo_ino, out, sizeof out) &&
+                !trap::lookup_inode_path(kVarFsid, deep_ino, out, sizeof out),
+            "mounted photo and deep guest file evicted from inode cache");
+
+      // A >4096-entry Android mount must not exhaust the ordinary guest inode search budget.
+      check(trap::find_inode_path(kVarFsid, deep_ino, out, sizeof out) &&
+                strcmp(out, guest_deep) == 0,
+            "find_inode_path still finds deep guest file despite >4096-entry mount");
+
+      // Cold find_inode_path must rediscover the photo inside the host mount, not the empty stub.
+      check(trap::find_inode_path(kVarFsid, photo_ino, out, sizeof out) &&
+                strcmp(out, guest_photo) == 0,
+            "find_inode_path resolves evicted mounted photo via dedicated mount budget");
+
+      // Hidden entries inside a mounted Android folder stay skipped.
+      check(!trap::find_inode_path(kVarFsid, static_cast<uint64_t>(st_hidden.st_ino), out, sizeof out),
+            "find_inode_path skips hidden files inside mounted folder");
+
+      path::clear_host_dcim_mounts();
+      rm_rf(dcim_root);
+      rm_rf(dcim_host);
+    }
+  }
   if (failures) {
     fprintf(stderr, "%d failure(s)\n", failures);
     return 1;

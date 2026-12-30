@@ -363,6 +363,23 @@ int main() {
     }
     check(pad_zero, "trailing alignment padding bytes in packed dirents are zeroed");
 
+    // Inode override rewrites a mounted child directory's d_ino consistently with stat().
+    lseek(dfd, 0, SEEK_SET);
+    int64_t ob = -1;
+    int oe = 0;
+    auto override_fn = [](const char* name, void*, uint64_t* ino_out) -> bool {
+      if (strcmp(name, "dddd") == 0) { *ino_out = 0x123456789abcdef0ull; return true; }
+      return false;
+    };
+    int64_t on = bsd_fd::getdirentries64(dfd, buf, sizeof buf, &ob, &oe, false, override_fn, nullptr);
+    bool saw_override = false;
+    for (int64_t k = 0; k < on && oe == 0;) {
+      Entry en = entry(buf + k);
+      if (strcmp(en.name, "dddd") == 0) saw_override = (en.ino == 0x123456789abcdef0ull);
+      k += en.reclen;
+    }
+    check(saw_override, "getdirentries64 applies ino_override for mounted DCIM child");
+
     close(dfd);
     unlink(dp);
     rmdir(short_dir);

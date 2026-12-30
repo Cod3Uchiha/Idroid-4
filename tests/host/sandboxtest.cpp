@@ -504,6 +504,44 @@ static void test_approval_policy_query() {
         !sb::is_approval_policy_query(0x10000001ull, 0x1000, 0x2000, 4097));
 }
 
+static bool test_dcim_hook(const char* guest_path) {
+  return guest_path &&
+         strncmp(guest_path, "/private/var/mobile/Media/DCIM/500APPLE", 39) == 0 &&
+         (guest_path[39] == '\0' || guest_path[39] == '/');
+}
+
+static void test_protected_host_media() {
+  const char* self = "/private/var/mobile/Containers/Data/Application/APP-A";
+  const char* photo = "/private/var/mobile/Media/DCIM/500APPLE/IMG_0001.JPG";
+  const char* other_dcim = "/private/var/mobile/Media/DCIM/101APPLE/IMG_0001.JPG";
+  sb::ExtensionTable exts;
+  sb::PolicyContext ctx{};
+  ctx.euid = 501;
+  ctx.self_container = self;
+  ctx.extensions = &exts;
+  ctx.protected_media = test_dcim_hook;
+
+  check("dcim prefilter matches mounted DCIM path", sb::is_potentially_protected_path(photo));
+  check("containerized app denied mounted host DCIM read without grant",
+        sb::should_deny_path(ctx, photo, false));
+  check("containerized app denied mounted host DCIM write without grant",
+        sb::should_deny_path(ctx, photo, true));
+  check("unmounted guest DCIM path stays unaffected by host media hook",
+        !sb::should_deny_path(ctx, other_dcim, false));
+
+  int64_t h = exts.add(sb::Access::kReadOnly, "/private/var/mobile/Media/DCIM/500APPLE");
+  check("containerized app allowed mounted host DCIM read with extension",
+        h > 0 && !sb::should_deny_path(ctx, photo, false));
+  check("containerized app still denied mounted host DCIM write with read-only extension",
+        sb::should_deny_path(ctx, photo, true));
+
+  sb::PolicyContext daemon_ctx = ctx;
+  daemon_ctx.self_container = nullptr;
+  daemon_ctx.extensions = nullptr;
+  check("uncontainerized Photos daemon allowed mounted host DCIM",
+        !sb::should_deny_path(daemon_ctx, photo, false));
+}
+
 int main() {
   auto cls = [](const char* c) { return sb::sandbox_profile_class(c, strlen(c)); };
   check("Shortcuts profile vault class", cls("shortcuts_sandbox_profile"));
@@ -519,6 +557,7 @@ int main() {
   test_container_manager_auth();
   test_macos_sip_protected_paths();
   test_approval_policy_query();
+  test_protected_host_media();
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
 }

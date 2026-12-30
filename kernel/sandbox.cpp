@@ -41,6 +41,7 @@ bool g_bypass_entitlement = false;
 bool g_container_manager_entitlement = false;
 RootlessInstall g_rootless_install;  // this process's; a spawned one starts with its parent's
 char g_exe_path[path::kMax] = {};
+bool (*g_protected_media)(const char*) = nullptr;
 
 bool fill_random_key(uint8_t out[kKeyLen]) {
   size_t got = 0;
@@ -109,7 +110,8 @@ bool evaluate_guest_path_denied(const char* guest_path, bool need_write,
   if (!current_self_container(self_container, sizeof self_container)) return false;
 
   char norm[kMaxSubjectLen];
-  if (!target_requires_extension(self_container, guest_path, norm, sizeof norm, test_existence))
+  if (!target_requires_extension(self_container, guest_path, norm, sizeof norm, test_existence,
+                                 g_protected_media))
     return false;
 
   std::lock_guard<std::mutex> lock(g_ext_mu);
@@ -133,6 +135,10 @@ void init() {
   g_shared = shm::make<SharedKey>();
   if (!fill_random_key(g_shared->key)) fatal("sandbox: cannot generate per-boot HMAC key");
   g_shared->ready = true;
+}
+
+void set_protected_media_hook(bool (*fn)(const char*)) {
+  g_protected_media = fn;
 }
 
 void before_fork() { g_ext_mu.lock(); }
@@ -199,6 +205,10 @@ bool profile_vault_denied(const char* host_path, int fd) {
 
 bool host_path_denied(const char* host_path, bool need_write) {
   const char* guest = guest_path_from_host(host_path);
+  char guest_buf[path::kMax];
+  if (!guest && path::is_host_dcim_host(host_path) && path::strip_root(host_path, guest_buf)) {
+    guest = guest_buf;
+  }
   if (!guest) return false;
   if (should_deny_macos_sip_write(sip_guards_self(), guest, need_write)) return true;
   if (!g_shared || !g_shared->ready) return false;
@@ -251,7 +261,7 @@ CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool 
 
   char norm[kMaxSubjectLen];
   if (!target_requires_extension(target_container, guest_path, norm, sizeof norm,
-                                 test_existence)) {
+                                 test_existence, g_protected_media)) {
     return CheckResult::kAllow;
   }
 

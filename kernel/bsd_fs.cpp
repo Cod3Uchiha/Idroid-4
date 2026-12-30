@@ -2657,6 +2657,7 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
   const size_t hlen = strlen(host_dir);
   const size_t glen = (guest_dir[0] == '/' && guest_dir[1] == '\0') ? 0 : strlen(guest_dir);
   if (hlen + 2 < sizeof h && glen + 2 < sizeof g) {
+    const bool is_host_dcim = path::is_host_dcim_guest(guest_dir);
     memcpy(h, host_dir, hlen);
     h[hlen] = '/';
     const size_t hbase = hlen + 1;
@@ -2668,6 +2669,7 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
       // entries: taken once per folder it was counting folders, and a wide one went past it.
       if (--*budget <= 0) break;
       if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+      if (is_host_dcim && de->d_name[0] == '.') continue;
       // readdir already supplied the id of this non-directory. Still lstat
       // every candidate, unknown type and directory before using its path.
       if (de->d_ino && de->d_ino != ino && de->d_type != DT_DIR && de->d_type != DT_UNKNOWN) continue;
@@ -2675,12 +2677,14 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
       if (hbase + nlen >= sizeof h || gbase + nlen >= sizeof g) continue;
       memcpy(h + hbase, de->d_name, nlen + 1);
       memcpy(g + gbase, de->d_name, nlen + 1);
+      const char* mount_host = path::host_dcim_exact_mount_host(g);
+      const char* entry_host = mount_host ? mount_host : h;
       struct stat st;
-      if (lstat(h, &st) != 0) continue;
-      if (static_cast<uint64_t>(st.st_ino) == ino && identity_matches(fsid, h)) {
+      if (lstat(entry_host, &st) != 0) continue;
+      if (static_cast<uint64_t>(st.st_ino) == ino && identity_matches(fsid, entry_host)) {
         // A single miss can visit thousands of entries and evict cached paths,
         // including the rest of a bookmark's path. Keep only the hit.
-        record_inode_path(volume_dev(h), st.st_ino, g);  // under the device it reports
+        record_inode_path(volume_dev(entry_host), st.st_ino, g);  // under the device it reports
         const size_t out_len = gbase + nlen;
         if (out_len > 0 && out_len < cap) {
           memcpy(out, g, out_len + 1);
@@ -2715,7 +2719,10 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
             break;
           }
         }
-        if (!skipped && find_inode_at(h, g, fsid, ino, out, cap, depth + 1, budget, skip_roots, n_skip, next)) {
+        // Mounted Android media folders are searched in a dedicated bounded pass in
+        // find_inode_path so large libraries cannot exhaust the ordinary guest budget.
+        if (!mount_host && !skipped &&
+            find_inode_at(entry_host, g, fsid, ino, out, cap, depth + 1, budget, skip_roots, n_skip, next)) {
           found = true;
           break;
         }
@@ -2888,6 +2895,21 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
     if (try_root(r, 0, &budget, completed, n_completed)) return true;
     if (budget <= 0) break;
   }
+
+  // Search mounted Android media folders with dedicated per-mount budgets so large
+  // libraries never exhaust the ordinary guest search budget or starve sibling mounts.
+  if (const int n_dcim = path::host_dcim_mount_count(); n_dcim > 0) {
+    constexpr int kDcimMountBudget = 16384;
+    for (int i = 0; i < n_dcim; ++i) {
+      if (!path::host_dcim_mount_active(i)) continue;
+      const path::HostDcimMount* m = path::host_dcim_mount(i);
+      if (!m || !identity_matches(fsid, m->host)) continue;
+      int mbudget = kDcimMountBudget;
+      if (find_inode_at(m->host, m->guest, fsid, ino, out, cap, 0, &mbudget, nullptr, 0)) {
+        return true;
+      }
+    }
+  }
   return false;
 }
 
@@ -2994,6 +3016,9 @@ int32_t volume_dev(const char* host_path, uint64_t* root_id, bool real) {
     return mount_of(guest).fsid;
   }
   if (strncmp(host_path, "/dev", 4) == 0 && (host_path[4] == '/' || !host_path[4])) return mount_of("/dev").fsid;
+  if (const int dcim = path::find_host_dcim_host(host_path); dcim >= 0 && path::host_dcim_mount_active(dcim)) {
+    return identity_mount(path::host_dcim_mount(dcim)->guest).fsid;
+  }
   return -1;
 }
 
@@ -4092,6 +4117,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         cg[glen] = '/';
       }
       const size_t hbase = hlen + 1, gbase = glen + 1;
+      const bool is_host_dcim = path::is_host_dcim_guest(dir_guest);
       uint64_t used = 0, count = 0;
       uint8_t dbuf[4096];
       while (true) {
@@ -4103,6 +4129,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
+          if (is_host_dcim && de->d_name[0] == '.') { pos = de->d_off; continue; }
           const size_t bytes = strlen(de->d_name) + 1;
           if (hbase + bytes > sizeof ch || gbase + bytes > sizeof cg) {
             pos = de->d_off;  // Never use a truncated name to look up another entry.
@@ -4117,6 +4144,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           const char* entry_host = ch;
           // A firmlink of the Data volume is the folder it names (path::resolve).
           const char* entry_guest = cg;
+          if (const char* mount_host = path::host_dcim_exact_mount_host(cg)) {
+            entry_host = mount_host;
+          }
           char vh[path::kMax], vg[path::kMax];
           if (de->d_type == DT_LNK && path::is_data_firmlink(cg) && path::resolve(cg, false, vh, vg) == 0) {
             entry_host = vh;

@@ -132,8 +132,39 @@ void invalidate_sys_cache();
 // Invalidates the system path cache when a host-side guest mutation touches a cached iOS prefix.
 void maybe_invalidate_sys_cache_host(const char* host_path);
 
+// Optional runtime-configured read-only Android media mounts (--host-dcim SLOT=HOST_PATH).
+inline constexpr int kMaxHostDcimMounts = 16;
+struct HostDcimMount {
+  char guest[64];
+  size_t guest_len;
+  char host[kMax];
+  size_t host_len;
+};
+
+bool add_host_dcim_mount(const char* spec);
+void clear_host_dcim_mounts();
+int host_dcim_mount_count();
+const HostDcimMount* host_dcim_mount(int idx);
+int find_host_dcim_guest(const char* guest);
+const char* host_dcim_exact_mount_host(const char* guest);
+int find_host_dcim_host(const char* host);
+bool host_dcim_mount_active(int idx);
+bool host_dcim_active();
+bool is_host_dcim_guest(const char* guest);
+bool is_host_dcim_host(const char* host);
+
 // Strips root() from host_path when host_path is root() itself or a descendant under root()/.
 inline bool strip_root(const char* host_path, char* guest_out) {
+  const int dcim = find_host_dcim_host(host_path);
+  if (dcim >= 0 && host_dcim_mount_active(dcim)) {
+    const HostDcimMount* m = host_dcim_mount(dcim);
+    const char* tail = host_path + m->host_len;
+    const size_t tlen = strlen(tail);
+    if (m->guest_len + tlen + 1 > kMax) return false;
+    memcpy(guest_out, m->guest, m->guest_len);
+    memcpy(guest_out + m->guest_len, tail, tlen + 1);
+    return true;
+  }
   const size_t rl = root_len();
   if (!rl || !host_path || strncmp(host_path, root(), rl) != 0) return false;
   if (rl == 1 && root()[0] == '/') {

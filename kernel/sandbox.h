@@ -385,13 +385,15 @@ inline bool sandbox_profile_class(const char* storage_class, size_t len) {
 }
 
 // Lock-free pre-filter for the syscall hot path: returns false only when `guest_path`
-// cannot normalize to any app Data container, /private/var/{Keychains,keybags}, or
+// cannot normalize to any app Data container, /private/var/{Keychains,keybags},
+// protected host DCIM mounts (/private/var/mobile/Media/DCIM), or
 // /Applications (the last only for "file-test-existence" probes).
 inline bool is_potentially_protected_path(const char* p, bool test_existence = false) {
   if (!p || p[0] != '/') return false;
   if (p[1] == '/' || strstr(p, "/..") != nullptr) return true;
   if (strncmp(p, "/private/var/mobile/Containers/Data/Application/", 48) == 0) return true;
   if (strncmp(p, "/private/var/containers/Data/Application/", 41) == 0) return true;
+  if (strncmp(p, "/private/var/mobile/Media/DCIM", 30) == 0) return true;
   if (strncmp(p, "/Users/", 7) == 0) return true;
   if (strncmp(p, "/private/var/Keychains", 22) == 0) return true;
   if (strncmp(p, "/private/var/keybags", 20) == 0) return true;
@@ -528,16 +530,19 @@ struct PolicyContext {
   // The paths its executable's App Sandbox temporary-exception entitlements give it
   // (com.apple.security.temporary-exception.files.absolute-path.read-only/read-write), until exec.
   const ExtensionTable* grants = nullptr;
+  // Optional hook identifying guest paths backed by host Android media mounts (--host-dcim).
+  bool (*protected_media)(const char*) = nullptr;
 };
 
 // Returns true when `guest_path` is a protected target (another app's Data container,
-// /private/var/{Keychains,keybags}, or /Applications for "file-test-existence" probes)
-// relative to `self_container`, writing the normalized target path into `norm_out`.
-// Returns false when the path is unrestricted (including own container, AppGroups,
-// SystemGroups, and system paths).
+// /private/var/{Keychains,keybags}, a mounted host DCIM folder, or /Applications for
+// "file-test-existence" probes) relative to `self_container`, writing the normalized target
+// path into `norm_out`. Returns false when the path is unrestricted (including own container,
+// AppGroups, SystemGroups, and system paths).
 inline bool target_requires_extension(const char* self_container, const char* guest_path,
                                       char* norm_out, size_t norm_cap,
-                                      bool test_existence = false) {
+                                      bool test_existence = false,
+                                      bool (*protected_media)(const char*) = nullptr) {
   char self_root[kMaxPathLen];
   if (!extract_app_container_root(self_container, self_root, sizeof self_root)) return false;
   if (!normalize_guest_path(guest_path, norm_out, norm_cap)) return false;
@@ -547,21 +552,22 @@ inline bool target_requires_extension(const char* self_container, const char* gu
     return strcmp(target_root, self_root) != 0;
   }
   return is_protected_keychain_path(norm_out) ||
+         (protected_media && protected_media(norm_out)) ||
          (test_existence && is_app_sandbox_probe_path(norm_out));
 }
 
 // Evaluates whether a containerized non-root process should be denied access to `guest_path`.
 // Root, uncontainerized daemons/tools, and processes with container-bypass entitlements are
 // never denied here. Containerized apps may freely access their own container, AppGroups,
-// SystemGroups, and system paths, but are denied direct access to another app's Data container
-// or /private/var/{Keychains,keybags} unless covered by a consumed sandbox extension.
-// "file-test-existence" probes additionally treat /Applications as restricted.
+// SystemGroups, and system paths, but are denied direct access to another app's Data container,
+// /private/var/{Keychains,keybags}, or mounted host DCIM folders unless covered by a consumed
+// sandbox extension. "file-test-existence" probes additionally treat /Applications as restricted.
 inline bool should_deny_path(const PolicyContext& ctx, const char* guest_path, bool need_write,
                              bool test_existence = false) {
   if (ctx.euid == 0 || ctx.bypass_entitlement) return false;
   char norm[kMaxSubjectLen];
   if (!target_requires_extension(ctx.self_container, guest_path, norm, sizeof norm,
-                                 test_existence))
+                                 test_existence, ctx.protected_media))
     return false;
   if (ctx.extensions && ctx.extensions->allows(norm, need_write)) return false;
   return !exception_grants_allow(ctx.grants, norm, need_write);
@@ -586,6 +592,7 @@ inline bool may_manage_containers(uint32_t euid, bool container_manager_entitlem
 
 // Kernel runtime entry points (implemented in kernel/sandbox.cpp).
 void init();
+void set_protected_media_hook(bool (*fn)(const char*));
 void before_fork();
 void after_fork(bool is_child);
 void on_exec(const char* canonical_exe_path);

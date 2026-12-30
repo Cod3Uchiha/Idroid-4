@@ -61,6 +61,16 @@ void pop(char* p, size_t* len) {
 }
 
 bool to_host(const char* guest, char* host) {
+  const int dcim = find_host_dcim_guest(guest);
+  if (dcim >= 0 && host_dcim_mount_active(dcim)) {
+    const HostDcimMount* m = host_dcim_mount(dcim);
+    const char* tail = guest + m->guest_len;
+    const size_t tlen = strlen(tail);
+    if (m->host_len + tlen + 1 > kMax) return false;
+    memcpy(host, m->host, m->host_len);
+    memcpy(host + m->host_len, tail, tlen + 1);
+    return true;
+  }
   size_t n = strlen(guest);
   if (g_root_len + n + 1 > kMax) return false;
   memcpy(host, g_root, g_root_len);
@@ -262,6 +272,147 @@ void maybe_invalidate_sys_cache_host(const char* host_path) {
 
 const char* root() { return g_root; }
 size_t root_len() { return g_root_len; }
+
+namespace {
+HostDcimMount g_host_dcim_mounts[kMaxHostDcimMounts]{};
+std::atomic<int> g_host_dcim_count{0};
+std::atomic<int> g_host_dcim_states[kMaxHostDcimMounts]{};
+
+bool valid_dcim_slot(const char* s, size_t n) {
+  if (n != 8) return false;
+  if (s[0] < '1' || s[0] > '9') return false;
+  if (s[1] < '0' || s[1] > '9' || s[2] < '0' || s[2] > '9') return false;
+  return memcmp(s + 3, "APPLE", 5) == 0;
+}
+
+bool has_dotdot_segment(const char* p) {
+  const char* cur = p;
+  while (*cur) {
+    while (*cur == '/') ++cur;
+    const char* start = cur;
+    while (*cur && *cur != '/') ++cur;
+    if (cur - start == 2 && start[0] == '.' && start[1] == '.') return true;
+  }
+  return false;
+}
+}  // namespace
+
+bool add_host_dcim_mount(const char* spec) {
+  if (!spec || !*spec) return false;
+  const int count = g_host_dcim_count.load(std::memory_order_acquire);
+  if (count >= kMaxHostDcimMounts) return false;
+  const char* eq = strchr(spec, '=');
+  if (!eq) return false;
+  const size_t slot_len = static_cast<size_t>(eq - spec);
+  if (!valid_dcim_slot(spec, slot_len)) return false;
+  const char* host = eq + 1;
+  if (host[0] != '/') return false;
+  size_t hlen = strlen(host);
+  while (hlen > 1 && host[hlen - 1] == '/') --hlen;
+  if (hlen <= 1 || hlen >= kMax) return false;
+  if (has_dotdot_segment(host)) return false;
+  // Reject host paths containing '..' even without trailing slash (already checked above).
+  char guest[64];
+  const int gn = snprintf(guest, sizeof guest, "/private/var/mobile/Media/DCIM/%.*s",
+                          static_cast<int>(slot_len), spec);
+  if (gn <= 0 || static_cast<size_t>(gn) >= sizeof guest) return false;
+  for (int i = 0; i < count; ++i) {
+    if (strcmp(g_host_dcim_mounts[i].guest, guest) == 0) return false;
+    if (g_host_dcim_mounts[i].host_len == hlen &&
+        memcmp(g_host_dcim_mounts[i].host, host, hlen) == 0) {
+      return false;
+    }
+  }
+  HostDcimMount& m = g_host_dcim_mounts[count];
+  memcpy(m.guest, guest, static_cast<size_t>(gn) + 1);
+  m.guest_len = static_cast<size_t>(gn);
+  memcpy(m.host, host, hlen);
+  m.host[hlen] = '\0';
+  m.host_len = hlen;
+  g_host_dcim_states[count].store(0, std::memory_order_release);
+  g_host_dcim_count.store(count + 1, std::memory_order_release);
+  return true;
+}
+
+void clear_host_dcim_mounts() {
+  g_host_dcim_count.store(0, std::memory_order_release);
+  for (int i = 0; i < kMaxHostDcimMounts; ++i) {
+    g_host_dcim_states[i].store(0, std::memory_order_release);
+  }
+}
+
+int host_dcim_mount_count() {
+  return g_host_dcim_count.load(std::memory_order_acquire);
+}
+
+const HostDcimMount* host_dcim_mount(int idx) {
+  const int count = g_host_dcim_count.load(std::memory_order_acquire);
+  if (idx < 0 || idx >= count) return nullptr;
+  return &g_host_dcim_mounts[idx];
+}
+
+int find_host_dcim_guest(const char* guest) {
+  if (!guest) return -1;
+  const int count = g_host_dcim_count.load(std::memory_order_acquire);
+  if (count == 0) return -1;
+  for (int i = 0; i < count; ++i) {
+    const HostDcimMount& m = g_host_dcim_mounts[i];
+    if (strncmp(guest, m.guest, m.guest_len) == 0 &&
+        (guest[m.guest_len] == '\0' || guest[m.guest_len] == '/')) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+const char* host_dcim_exact_mount_host(const char* guest) {
+  const int idx = find_host_dcim_guest(guest);
+  if (idx < 0 || !host_dcim_mount_active(idx)) return nullptr;
+  const HostDcimMount* m = host_dcim_mount(idx);
+  return (m && strcmp(guest, m->guest) == 0) ? m->host : nullptr;
+}
+
+int find_host_dcim_host(const char* host) {
+  if (!host) return -1;
+  const int count = g_host_dcim_count.load(std::memory_order_acquire);
+  if (count == 0) return -1;
+  for (int i = 0; i < count; ++i) {
+    const HostDcimMount& m = g_host_dcim_mounts[i];
+    if (strncmp(host, m.host, m.host_len) == 0 &&
+        (host[m.host_len] == '\0' || host[m.host_len] == '/')) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+bool host_dcim_mount_active(int idx) {
+  const int count = g_host_dcim_count.load(std::memory_order_acquire);
+  if (idx < 0 || idx >= count) return false;
+  int v = g_host_dcim_states[idx].load(std::memory_order_acquire);
+  if (v != 0) return v > 0;
+  v = access(g_host_dcim_mounts[idx].host, R_OK | X_OK) == 0 ? 1 : -1;
+  g_host_dcim_states[idx].store(v, std::memory_order_release);
+  return v > 0;
+}
+
+bool host_dcim_active() {
+  const int count = g_host_dcim_count.load(std::memory_order_acquire);
+  for (int i = 0; i < count; ++i) {
+    if (host_dcim_mount_active(i)) return true;
+  }
+  return false;
+}
+
+bool is_host_dcim_guest(const char* guest) {
+  const int idx = find_host_dcim_guest(guest);
+  return idx >= 0 && host_dcim_mount_active(idx);
+}
+
+bool is_host_dcim_host(const char* host) {
+  const int idx = find_host_dcim_host(host);
+  return idx >= 0 && host_dcim_mount_active(idx);
+}
 
 void set_shm_parent(const char* dir) {
   char abs[kMax];
@@ -498,6 +649,9 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
       }
       continue;
     }
+    if (const int dcim = find_host_dcim_guest(out); dcim >= 0 && host_dcim_mount_active(dcim)) {
+      return darwin::ENOENT_;
+    }
     // A lookup that may not pass through a link at all stops at the first one it meets in
     // the middle of the path, the way XNU's namei answers FSOPT_NOFOLLOW_ANY. A path
     // under "/.nofollow/" (that prefix taken off above) passes through none: that is
@@ -526,6 +680,15 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     }
   }
   if (guest_out) memcpy(guest_out, out, olen + 1);
+  if (const int dcim = find_host_dcim_guest(out); dcim >= 0 && host_dcim_mount_active(dcim)) {
+    const HostDcimMount* m = host_dcim_mount(dcim);
+    for (const char* p = out + m->guest_len; *p; ++p) {
+      if (p[0] == '/' && p[1] == '.') {
+        if (have_st) *have_st = false;
+        return darwin::ENOENT_;
+      }
+    }
+  }
   // Device nodes are the host's (null, zero, random, urandom, tty, ...).
   if (strncmp(out, "/dev/", 5) == 0 && olen < kMax) {
     if (have_st) *have_st = false;

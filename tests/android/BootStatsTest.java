@@ -239,6 +239,10 @@ public class BootStatsTest {
                 || BootStats.dynamicIslandOverride(java.util.Arrays.asList("--only", "--dynamic-island")) != null
                 || !"always".equals(BootStats.dynamicIslandOverride(java.util.Arrays.asList("--dynamic-island", "always"))))
             throw new AssertionError("dynamic island mode resolution");
+        if (BootStats.optionWidth("--host-dcim") != 2)
+            throw new AssertionError("--host-dcim takes one SLOT=HOST_PATH argument");
+        carPlay(BootStats.CarPlayMode.DISPLAY, "--host-dcim 500APPLE=/sdcard/DCIM/Camera --packages",
+                "--host-dcim 500APPLE=/sdcard/DCIM/Camera --packages");
         System.out.println("BootStats OK");
     }
 }
