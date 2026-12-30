@@ -873,6 +873,9 @@ var macCoreAgents = map[string]bool{
 	"com.apple.MenuBarAgent":                               true,
 	"com.apple.controlcenter":                              true,
 	"com.apple.controlcenter.PreloginSystemBannerRenderer": true,
+	// Publish device availability at login and after HID changes so System Settings
+	// can offer its Trackpad and Mouse panes.
+	"com.apple.systemsettingsagent": true,
 	// Wi-Fi status UI; its KeepAlive PathState fires when airportd creates /private/var/run/wifi.
 	"com.apple.wifi.WiFiAgent":                 true,
 	"com.apple.notificationcenterui":           true,
@@ -1002,7 +1005,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-21\n"
+const macLaunchdPruneVersion = "mac-22\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
