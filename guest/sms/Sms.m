@@ -67,8 +67,6 @@ static const uint32_t kStatusFailed = 3;
 - (id)imHandleWithID:(NSString *)handleID alreadyCanonical:(BOOL)canonical;
 - (id)chatForIMHandle:(id)handle;
 - (id)messageItem;
-- (void)_insertMessage:(id)message;
-- (void)_handleIncomingMessage:(id)message;
 @end
 
 static BOOL (*gOrigCanSendToRecipients)(id, SEL, id, BOOL);
@@ -364,8 +362,8 @@ static id buildIMMessage(NSString *body, NSDate *date, BOOL fromMe, id chat) {
   if (!msgCls) return nil;
   NSAttributedString *text = [[NSAttributedString alloc] initWithString:body];
   NSString *guid = [[NSUUID UUID] UUIDString];
-  // IMMessageFlags: 0x01 finished, 0x04 fromMe, 0x8000 delivered (standard IMCore flag bits).
-  unsigned long long flags = fromMe ? (0x01ULL | 0x04ULL | 0x8000ULL) : (0x01ULL | 0x8000ULL);
+  // IMMessageFlags: 0x01 finished, 0x04 fromMe, 0x1000 delivered, 0x8000 sent (standard IMCore bits).
+  unsigned long long flags = fromMe ? (0x01ULL | 0x04ULL | 0x8000ULL) : (0x01ULL | 0x1000ULL);
   SEL initWithSender = sel_registerName("initWithSender:time:text:fileTransferGUIDs:flags:error:guid:subject:");
   if ([msgCls instancesRespondToSelector:initWithSender]) {
     id sender = nil;
@@ -385,6 +383,73 @@ static id buildIMMessage(NSString *body, NSDate *date, BOOL fromMe, id chat) {
   return nil;
 }
 
+static void populateItemMetadata(id item, id chat, NSString *address) {
+  if (!item) return;
+  SEL setHandle = sel_registerName("setHandle:");
+  SEL setService = sel_registerName("setService:");
+  SEL setAccount = sel_registerName("setAccount:");
+  SEL setAccountID = sel_registerName("setAccountID:");
+  if (address.length && [item respondsToSelector:setHandle]) {
+    ((void (*)(id, SEL, id))objc_msgSend)(item, setHandle, address);
+  }
+  if ([item respondsToSelector:setService]) {
+    ((void (*)(id, SEL, id))objc_msgSend)(item, setService, @"SMS");
+  }
+  if (chat && [chat respondsToSelector:sel_registerName("account")]) {
+    id acct = ((id (*)(id, SEL))objc_msgSend)(chat, sel_registerName("account"));
+    if (acct) {
+      if ([acct respondsToSelector:sel_registerName("login")] &&
+          [item respondsToSelector:setAccount]) {
+        id login = ((id (*)(id, SEL))objc_msgSend)(acct, sel_registerName("login"));
+        if (login) ((void (*)(id, SEL, id))objc_msgSend)(item, setAccount, login);
+      }
+      if ([acct respondsToSelector:sel_registerName("uniqueID")] &&
+          [item respondsToSelector:setAccountID]) {
+        id uid = ((id (*)(id, SEL))objc_msgSend)(acct, sel_registerName("uniqueID"));
+        if (uid) ((void (*)(id, SEL, id))objc_msgSend)(item, setAccountID, uid);
+      }
+    }
+  }
+}
+
+static id buildIMMessageItem(NSString *address, NSString *body, NSDate *date, BOOL fromMe,
+                             id chat, id msg) {
+  if (msg) {
+    SEL toItem = sel_registerName("_imMessageItem");
+    if ([msg respondsToSelector:toItem]) {
+      @try {
+        id item = ((id (*)(id, SEL))objc_msgSend)(msg, toItem);
+        if (item) {
+          populateItemMetadata(item, chat, address);
+          return item;
+        }
+      } @catch (NSException *e) {
+        NSLog(@"idroid-sms: _imMessageItem exception: %@", e);
+      }
+    }
+  }
+  Class itemCls = NSClassFromString(@"IMMessageItem");
+  if (!itemCls) return nil;
+  NSAttributedString *text = [[NSAttributedString alloc] initWithString:body];
+  NSString *guid = [[NSUUID UUID] UUIDString];
+  unsigned long long flags = fromMe ? (0x01ULL | 0x04ULL | 0x8000ULL) : (0x01ULL | 0x1000ULL);
+  SEL initItem = sel_registerName(
+      "initWithSender:time:body:attributes:fileTransferGUIDs:flags:error:guid:threadIdentifier:");
+  if ([itemCls instancesRespondToSelector:initItem]) {
+    @try {
+      void *rawSelf = (__bridge_retained void *)[itemCls alloc];
+      void *rawItem = ((void *(*)(void *, SEL, id, id, id, id, id, unsigned long long, id, id, id))objc_msgSend)(
+          rawSelf, initItem, fromMe ? nil : address, date ?: [NSDate date], text, nil, nil, flags, nil, guid, nil);
+      id item = (__bridge_transfer id)rawItem;
+      populateItemMetadata(item, chat, address);
+      return item;
+    } @catch (NSException *e) {
+      NSLog(@"idroid-sms: IMMessageItem init exception: %@", e);
+    }
+  }
+  return nil;
+}
+
 static void insertChatBubble(id source, NSString *address, NSString *body, NSDate *date, BOOL fromMe) {
   if (!address.length || !body.length) return;
   __weak id weakSource = source;
@@ -395,39 +460,61 @@ static void insertChatBubble(id source, NSString *address, NSString *body, NSDat
       return;
     }
     id msg = buildIMMessage(body, date, fromMe, chat);
-    if (!msg) {
-      NSLog(@"idroid-sms: could not build IMMessage (fromMe=%d)", fromMe);
+    id item = buildIMMessageItem(address, body, date, fromMe, chat, msg);
+    if (!item && !msg) {
+      NSLog(@"idroid-sms: could not build IMMessage or IMMessageItem (fromMe=%d)", fromMe);
       return;
     }
-    if (!fromMe && [chat respondsToSelector:@selector(_handleIncomingMessage:)]) {
+
+    SEL incomingItemSel = sel_registerName("_handleIncomingItem:");
+    SEL incomingItemUpdSel = sel_registerName("_handleIncomingItem:updateRecipient:");
+    SEL handleItemSel = sel_registerName("_handleItem:");
+    SEL insertHistSel = sel_registerName("insertHistoricalMessages:queryID:isRefresh:isHistoryQuery:");
+
+    if (item && [chat respondsToSelector:incomingItemSel]) {
       @try {
-        [chat _handleIncomingMessage:msg];
+        ((void (*)(id, SEL, id))objc_msgSend)(chat, incomingItemSel, item);
+        NSLog(@"idroid-sms: inserted via _handleIncomingItem: (fromMe=%d)", fromMe);
         return;
       } @catch (NSException *e) {
-        NSLog(@"idroid-sms: _handleIncomingMessage: failed: %@", e);
+        NSLog(@"idroid-sms: _handleIncomingItem: failed: %@", e);
       }
     }
-    if ([chat respondsToSelector:@selector(_insertMessage:)]) {
+    if (item && [chat respondsToSelector:incomingItemUpdSel]) {
       @try {
-        [chat _insertMessage:msg];
+        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(chat, incomingItemUpdSel, item, NO);
+        NSLog(@"idroid-sms: inserted via _handleIncomingItem:updateRecipient: (fromMe=%d)", fromMe);
         return;
       } @catch (NSException *e) {
-        NSLog(@"idroid-sms: _insertMessage: failed: %@", e);
+        NSLog(@"idroid-sms: _handleIncomingItem:updateRecipient: failed: %@", e);
       }
     }
-    SEL appendSel = sel_registerName("_appendMessage:");
-    if ([chat respondsToSelector:appendSel]) {
+    if (item && [chat respondsToSelector:handleItemSel]) {
       @try {
-        ((void (*)(id, SEL, id))objc_msgSend)(chat, appendSel, msg);
+        ((void (*)(id, SEL, id))objc_msgSend)(chat, handleItemSel, item);
+        NSLog(@"idroid-sms: inserted via _handleItem: (fromMe=%d)", fromMe);
         return;
       } @catch (NSException *e) {
-        NSLog(@"idroid-sms: _appendMessage: failed: %@", e);
+        NSLog(@"idroid-sms: _handleItem: failed: %@", e);
       }
     }
-    NSLog(@"idroid-sms: IMChat %@ lacks insert selector (hasIncoming=%d hasInsert=%d)",
+    if (msg && [chat respondsToSelector:insertHistSel]) {
+      @try {
+        ((void (*)(id, SEL, id, id, BOOL, BOOL))objc_msgSend)(
+            chat, insertHistSel, @[ msg ], [[NSUUID UUID] UUIDString], YES, NO);
+        NSLog(@"idroid-sms: inserted via insertHistoricalMessages: (fromMe=%d)", fromMe);
+        return;
+      } @catch (NSException *e) {
+        NSLog(@"idroid-sms: insertHistoricalMessages: failed: %@", e);
+      }
+    }
+    NSLog(@"idroid-sms: IMChat %@ lacks insert selector (item=%d inItem=%d inItemUpd=%d hItem=%d hist=%d)",
           NSStringFromClass([chat class]),
-          [chat respondsToSelector:@selector(_handleIncomingMessage:)],
-          [chat respondsToSelector:@selector(_insertMessage:)]);
+          item != nil,
+          [chat respondsToSelector:incomingItemSel],
+          [chat respondsToSelector:incomingItemUpdSel],
+          [chat respondsToSelector:handleItemSel],
+          [chat respondsToSelector:insertHistSel]);
   });
 }
 
