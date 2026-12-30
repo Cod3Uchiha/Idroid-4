@@ -159,6 +159,44 @@ void test_system_tree_read_only() {
   snprintf(g_root, sizeof g_root, "%s", saved);
 }
 
+// A descriptor answers to the rules its path does: the guest's system tree is read-only through
+// one as well, so a mode change cannot reach it by opening the file first.
+void test_system_tree_read_only_fd() {
+  char saved[256];
+  snprintf(saved, sizeof saved, "%s", g_root);
+  const char* tmp = getenv("TMPDIR");
+  char dir[512];
+  snprintf(dir, sizeof dir, "%s/idroid-readonly-XXXXXX", (tmp && *tmp) ? tmp : "/tmp");
+  if (!mkdtemp(dir)) {
+    check(false, "a temporary root for the descriptor checks");
+    return;
+  }
+  snprintf(g_root, sizeof g_root, "%s", dir);
+  char p[600];
+  const char* const dirs[] = {"/System", "/System/Library", "/private", "/private/var",
+                              "/private/var/tmp"};
+  for (const char* rel : dirs) {
+    snprintf(p, sizeof p, "%s%s", dir, rel);
+    mkdir(p, 0755);
+  }
+  char sealed[700], data[700];
+  snprintf(sealed, sizeof sealed, "%s/System/Library/CoreServices", dir);
+  snprintf(data, sizeof data, "%s/private/var/tmp/scratch", dir);
+  const int sealed_fd = open(sealed, O_CREAT | O_RDWR, 0644);
+  const int data_fd = open(data, O_CREAT | O_RDWR, 0644);
+  check(sealed_fd >= 0 && data_fd >= 0, "a file in the tree and one on the Data volume");
+  check(d::is_read_only_fd(sealed_fd), "a descriptor on the system tree is read-only");
+  check(d::set_guest_mode(nullptr, sealed_fd, 0644) == d::EROFS_,
+        "and a mode change through it is EROFS");
+  check(!d::is_read_only_fd(data_fd), "a descriptor on the Data volume is writable");
+  check(d::set_guest_mode(nullptr, data_fd, 0600) == 0, "and its mode changes");
+  if (sealed_fd >= 0) close(sealed_fd);
+  if (data_fd >= 0) close(data_fd);
+  unlink(sealed);
+  unlink(data);
+  snprintf(g_root, sizeof g_root, "%s", saved);
+}
+
 void test_filesec_and_dev() {
   check(d::filesec_size(0, 0) == 0, "filesec_size rejects wrong magic");
   check(d::filesec_size(d::kFilesecMagic, d::kFilesecNoAcl) == d::kFilesecHeader,
@@ -298,6 +336,7 @@ int main() {
   test_err_mapping();
   test_open_flags();
   test_system_tree_read_only();
+  test_system_tree_read_only_fd();
   test_filesec_and_dev();
   test_stat_and_rusage();
   test_sealed_volume_and_times();
