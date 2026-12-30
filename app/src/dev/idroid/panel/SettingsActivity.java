@@ -72,7 +72,7 @@ public final class SettingsActivity extends Activity {
     private String textAsset;  // the TEXT page's: an asset of the APK (the licenses)
     private boolean showDesktopSetup;
     private boolean resumedOnce;
-    private boolean micEnabled, cellularGranted, shownBattery;
+    private boolean micEnabled, cellularGranted, smsGranted, shownBattery;
     private boolean restartingMac;
     private String bootstrapLiveModel;
     private boolean bootstrapLiveChecked;
@@ -193,7 +193,8 @@ public final class SettingsActivity extends Activity {
             }
         }
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
-                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) {
+                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this)
+                        || smsGranted != GuestSms.granted(this))) {
             if (micEnabled != MicLink.enabled(this)) MicLink.prepare(this, getFilesDir());
             render();
         }
@@ -580,6 +581,10 @@ public final class SettingsActivity extends Activity {
         } else if (request == CellularLink.REQUEST) {
             if (CellularLink.granted(this)) CellularLink.toggle(this, true);
             else permissionDenied(permissions, R.string.cellular_status, R.string.cellular_status_denied);
+            render();
+        } else if (request == GuestSms.REQUEST) {
+            if (GuestSms.granted(this)) GuestSms.toggle(this, true);
+            else permissionDenied(permissions, R.string.sms_bridge, R.string.sms_bridge_denied);
             render();
         }
     }
@@ -1352,6 +1357,11 @@ public final class SettingsActivity extends Activity {
             if (CellularLink.supported(this)) {
                 indexSetting(R.string.cellular_status,
                         "cellular signal sim carrier phone permission 蜂窝 信号 双卡 运营商 电话 权限", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+            }
+            if (GuestSms.supported(this)) {
+                indexSetting(R.string.sms_bridge,
+                        "sms messages text sim send permission 短信 信息 发送 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
             if (Build.VERSION.SDK_INT >= 37) {
@@ -2319,6 +2329,17 @@ public final class SettingsActivity extends Activity {
                             : R.string.cellular_status_detail), optedIn,
                     (button, checked) -> {
                         CellularLink.toggle(this, checked);
+                        button.post(this::render);
+                    });
+        }
+        smsGranted = GuestSms.granted(this);
+        if (GuestSms.supported(this)) {
+            boolean smsOptedIn = GuestSms.optedIn(this);
+            ui.switchRow(g, getString(R.string.sms_bridge),
+                    getString(smsOptedIn && !smsGranted ? R.string.sms_bridge_revoked
+                            : R.string.sms_bridge_detail), smsOptedIn,
+                    (button, checked) -> {
+                        GuestSms.toggle(this, checked);
                         button.post(this::render);
                     });
         }

@@ -27,6 +27,12 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-ar
   -framework CoreGraphics -framework UniformTypeIdentifiers guest/airdrop/AirDrop.m -o "$O/idroid-airdrop.dylib"
 codesign -f -s - "$O/idroid-airdrop.dylib"
 
+# The Messages SMS bridge adapter, which hands outbound SMS to Android's SmsManager when enabled.
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-arc -Wall -Wextra \
+  -dynamiclib -install_name /usr/libexec/idroid-sms.dylib -framework Foundation -framework UIKit \
+  guest/sms/Sms.m -o "$O/idroid-sms.dylib"
+codesign -f -s - "$O/idroid-sms.dylib"
+
 app="$O/share/Payload/Install.app"
 ext="$app/PlugIns/Share.appex"
 mkdir -p "$ext"

@@ -41,6 +41,10 @@
     <!-- The phone's signal, carrier and network type, for iOS's status bar (CellularLink): asked
          when the user turns it on. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- Optional SMS sending from iOS's Messages app through the phone's SIM (GuestSms): asked
+         when the user turns it on. -->
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <queries>
@@ -95,6 +99,9 @@
             android:taskAffinity="dev.idroid.panel.reshape"
             android:excludeFromRecents="true"
             android:noHistory="true" />
+        <receiver
+            android:name=".GuestSms$SentReceiver"
+            android:exported="false" />
         <!-- The settings, in a task of their own: opening them from the launcher's shortcut
              (which clears the task it starts in) leaves iOS's task as it is. -->
         <activity
