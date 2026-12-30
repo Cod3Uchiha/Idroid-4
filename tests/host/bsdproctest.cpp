@@ -446,19 +446,20 @@ void test_fdinfo() {
   g_internal_fd = -1;
 
   // Another process's file is held by a descriptor of ikernel's own, which is gone afterwards.
-  const int dir = open("/", O_RDONLY | O_DIRECTORY);
-  const int next = dup(dir);
+  const int file = open("/dev/null", O_RDONLY);  // an app may not read "/"
+  const int next = dup(file);
+  check(file >= 0 && next >= 0, "open() and dup() succeed for PIDFDINFO tests");
   close(next);
   g_caller_cred = {0, 0, 0, 0, 0, 0};
   uint8_t vnode_info[24 + 152] = {};
-  r = call_proc(3, 200, 1, dir, vnode_info, sizeof vnode_info);
+  r = call_proc(3, 200, 1, file, vnode_info, sizeof vnode_info);
   int32_t dev = 0;
   memcpy(&dev, vnode_info + 24, sizeof dev);
   check(!r.err && r.v0 == sizeof vnode_info && dev == trap::kVolume, "vnode flavor of another process");
   check(call_proc(3, 200, 1, pfd[0], nullptr, 0).err == d::EBADF_, "vnode flavor on another's pipe returns EBADF");
   check(fcntl(next, F_GETFD) < 0 && trap::g_pending_opens.empty(), "vnode flavor leaves no descriptor open");
   g_caller_cred = {501, 501, 501, 501, 501, 501};
-  close(dir);
+  close(file);
 
   close(pfd[0]);
   close(pfd[1]);
