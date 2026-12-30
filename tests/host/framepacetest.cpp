@@ -283,6 +283,28 @@ int main() {
           "expired GPU-window miss does not inflate gpu_lead on later step-up");
   }
   {
+    // An unreported (glass == 0) swap leaves last_ behind by a refresh, so the
+    // following cascaded miss must not bypass the cascade filter and inflate gpu_lead.
+    Stream s(k120);
+    for (int i = 0; i < 8; ++i) s.frame(k120 / 2, 2 * kMs);
+    s.frame(k120 / 2, 18 * kMs, 1);  // miss 1: GPU finished past target (not GPU-window)
+    s.issue();                       // swap with missing / glass == 0 feedback
+    s.pace.shown(s.swap, 0, 0, 0);
+    s.frame(k120 / 2, 7 * kMs, 1);   // miss 2: cascaded behind unreported swap, GPU inside window
+    s.frame(k120 / 2, 2 * kMs, 1);   // miss 3: triggers step-up
+    check(s.pace.later() == 1 && !s.pace.gpu_lead_ns(),
+          "unreported swap before a cascaded miss does not inflate gpu_lead");
+  }
+  {
+    // A miss sent only ~1 ms before SurfaceFlinger's latch can miss latch due to
+    // socket/Binder IPC jitter rather than GPU readiness, so it must not inflate gpu_lead.
+    Stream s(k120);
+    for (int i = 0; i < 8; ++i) s.frame(k120 / 2, 2 * kMs);
+    for (int i = 0; i < 3; ++i) s.frame(kMs, 5 * kMs, 1);
+    check(s.pace.later() == 1 && !s.pace.gpu_lead_ns(),
+          "near-latch CPU/IPC miss does not inflate gpu_lead");
+  }
+  {
     // 120 Hz direct-AHB (latch-unsignaled) stream like Twitter/X: 10 ms latch lead,
     // 11 ms GPU transit, CPU submits 2.5 ms after SwapEnd. Keep transit < age on
     // every frame so samples populate budget_, verify back-to-back beats hold depth
