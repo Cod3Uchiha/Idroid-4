@@ -181,8 +181,14 @@ final class CellularLink {
     }
 
     static void start(Context c) {
+        if (!optedIn(c)) {
+            // Not for this window's system (an iPad or Mac switched to from the iPhone, whose
+            // window may still be listening: DesktopWindow.openAs), nor turned on.
+            stop();
+            return;
+        }
         owner = new java.lang.ref.WeakReference<>(c);
-        if (running != null || !optedIn(c)) return;
+        if (running != null) return;
         if (!granted(c)) {
             clear(c);  // the permission was taken back
             return;
