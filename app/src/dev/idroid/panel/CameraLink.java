@@ -56,7 +56,8 @@ final class CameraLink implements Closeable {
     static final String HAS_WIDE = "camera_has_ultra_wide";
     static final String PREFER_WIDE = "iphone_prefer_ultra_wide";
     static final int REQUEST = 71;
-    private final Activity activity;
+    private final File path;
+    private volatile Activity activity;  // adopt() changes it
     private final HandlerThread thread = new HandlerThread("camera-frames");
     private final Handler handler;
     private final HandlerThread socketThread = new HandlerThread("camera-socket");
@@ -219,7 +220,7 @@ final class CameraLink implements Closeable {
 
     CameraLink(Activity activity) throws IOException {
         this.activity = activity;
-        File path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
+        path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
         path.delete();  // only here: as this link closes, the next one's may be there
         LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
         LocalServerSocket server = null;
@@ -1884,6 +1885,17 @@ final class CameraLink implements Closeable {
         Client client = current;
         Log.i("iDroidCamera", "resumed, " + (client != null ? "iOS connected" : "no stream"));
         if (client != null) startWhenAllowed(client);
+    }
+
+    /**
+     * MainActivity was made again (dark mode, a font size, a language, iOS restarted) and this
+     * link, paused by onStop, goes on in the new one: iOS does not reconnect a stream that is cut.
+     * False if it serves another system or its listener has ended: the caller makes a new one.
+     */
+    synchronized boolean adopt(Activity next) {
+        if (bound == null || !path.equals(new File(Kernel.home(next), "camera.sock"))) return false;
+        activity = next;
+        return true;
     }
 
     private void releaseNow() {

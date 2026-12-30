@@ -410,6 +410,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        adoptCameraLink();  // before any finish(): onDestroy then closes it
         pinAttemptedThisVisit = savedInstanceState != null && savedInstanceState.getBoolean("pin_attempted");
         if (WatchActivity.companion && (!WatchActivity.available(this) || Setup.needed(this))) {
             finish();
@@ -1380,6 +1381,21 @@ public class MainActivity extends Activity {
                 || isInPictureInPictureMode() || !hasPip(this) || !wantsPip()) return;
         try { enterPictureInPictureMode(pipParams()); }
         catch (IllegalStateException | IllegalArgumentException e) { android.util.Log.w("iDroid", "PiP unavailable", e); }
+    }
+
+    /** The camera link goes to the activity that replaces this one: onDestroy would cut iOS's stream. */
+    @Override
+    public Object onRetainNonConfigurationInstance() {
+        CameraLink kept = camera;
+        camera = null;
+        return kept;
+    }
+
+    private void adoptCameraLink() {
+        CameraLink kept = (CameraLink) getLastNonConfigurationInstance();
+        if (kept == null) return;
+        if (kept.adopt(this)) camera = kept;
+        else kept.close();
     }
 
     private void openCameraLink() {
