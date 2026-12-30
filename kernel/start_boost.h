@@ -13,7 +13,6 @@
 #pragma once
 
 #include <sys/syscall.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -42,25 +41,47 @@ inline long sys_clamp(uint32_t util_min) {
   return syscall(SYS_sched_setattr, 0, &a, 0);
 }
 
+// This thread's own, or -1.
+inline long sys_clamped() {
+  SchedAttr a{};
+  return syscall(SYS_sched_getattr, 0, &a, sizeof a, 0) ? -1 : static_cast<long>(a.util_min);
+}
+
+// The counter itself, with nothing to order it: this is read at every trap of a window, and the
+// host's clock_gettime costs a third of the shortest ones.
 inline int64_t sys_now() {
-  timespec ts{};
-  clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
-  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  uint64_t v;
+  asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+  return static_cast<int64_t>(v);
+}
+
+inline int64_t sys_ticks(int64_t ns) {
+  uint64_t f;
+  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return static_cast<int64_t>(static_cast<uint64_t>(ns / 1000) * f / 1000000);
 }
 
 // (Replaced by the unit test.)
 inline long (*g_clamp)(uint32_t) = sys_clamp;
+inline long (*g_clamped)() = sys_clamped;
 inline int64_t (*g_now)() = sys_now;
+inline int64_t (*g_ticks)(int64_t) = sys_ticks;
+
+constexpr uint32_t kFast = 1024;
 
 // A host without utilization clamps refuses the first one: no other is tried.
 inline std::atomic<bool> g_refused{false};
-inline thread_local int64_t t_until = 0;  // 0: this thread has no clamp
+inline thread_local int64_t t_until = 0;   // 0: this thread has no clamp of ours
+inline thread_local uint32_t t_before = 0;  // what it had, from the app or the host
 
 inline bool active() { return t_until != 0; }
 
+// Whoever set another one meanwhile keeps it.
+inline bool still_ours() { return g_clamped() == static_cast<long>(kFast); }
+
 inline void end() {
   if (!active()) return;
-  g_clamp(0);
+  if (still_ours()) g_clamp(t_before);
   t_until = 0;
 }
 
@@ -68,11 +89,15 @@ inline void end() {
 // inherits the clamp and the window both.
 inline void begin(int64_t ns) {
   if (g_refused.load(std::memory_order_relaxed)) return;
-  if (!active() && g_clamp(1024) != 0) {
-    g_refused.store(true, std::memory_order_relaxed);
-    return;
+  if (!active()) {
+    const long before = g_clamped();
+    if (before < 0 || g_clamp(kFast) != 0) {
+      g_refused.store(true, std::memory_order_relaxed);
+      return;
+    }
+    t_before = static_cast<uint32_t>(before);
   }
-  const int64_t until = g_now() + ns;
+  const int64_t until = g_now() + g_ticks(ns);
   if (until > t_until) t_until = until;
 }
 
@@ -83,11 +108,12 @@ inline void tick() {
 // Around pthread_create: a new thread would inherit the clamp and nothing would end it.
 class ThreadGuard {
  public:
-  ThreadGuard() : dropped_(active()) {
-    if (dropped_) g_clamp(0);
+  ThreadGuard() : dropped_(active() && still_ours()) {
+    if (dropped_) g_clamp(t_before);
+    else t_until = 0;
   }
   ~ThreadGuard() {
-    if (dropped_ && g_clamp(1024) != 0) t_until = 0;
+    if (dropped_ && (g_clamped() != static_cast<long>(t_before) || g_clamp(kFast) != 0)) t_until = 0;
   }
   ThreadGuard(const ThreadGuard&) = delete;
   ThreadGuard& operator=(const ThreadGuard&) = delete;

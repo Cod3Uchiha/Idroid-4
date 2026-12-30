@@ -34,6 +34,8 @@ static void test_start_boost() {
   static long answer;
   now = 1000, calls = 0, clamp = 0, answer = 0;
   sb::g_now = [] { return now; };
+  sb::g_ticks = [](int64_t ns) { return ns; };
+  sb::g_clamped = [] { return static_cast<long>(clamp); };
   sb::g_clamp = [](uint32_t v) { ++calls; if (!answer) clamp = v; return answer; };
   sb::begin(100);
   sb::begin(50);
@@ -53,6 +55,25 @@ static void test_start_boost() {
   sb::tick();
   { sb::ThreadGuard guard; }
   check(calls == 0, "start boost: nothing is asked outside a window");
+  clamp = 300;
+  sb::begin(100);
+  {
+    sb::ThreadGuard guard;
+    check(clamp == 300, "start boost: a new thread inherits the clamp there was");
+  }
+  check(clamp == 1024, "start boost: over another clamp");
+  sb::end();
+  check(clamp == 300, "start boost: which is put back");
+  sb::begin(100);
+  clamp = 512;
+  sb::end();
+  check(!sb::active() && clamp == 512, "start boost: one set meanwhile stays");
+  sb::begin(100);
+  clamp = 700;
+  calls = 0;
+  { sb::ThreadGuard guard; }
+  check(!sb::active() && clamp == 700 && !calls, "start boost: and ends the window at a new thread");
+  calls = 0;
   answer = -1;
   sb::begin(100);
   sb::begin(100);

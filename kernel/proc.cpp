@@ -1950,6 +1950,7 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   // hdiutil's output supplies the shell arguments. Neither the spawn deadline nor
   // the suspended interval should include extracting or ejecting an image.
   if (hdiutil) {
+    start_boost::end();  // the host program it runs would inherit the clamp for good
     char** reply = diskimage::run_exec(request);
     for (int i = 0; i < argc; ++i) free(argv[i]);
     free(argv);
