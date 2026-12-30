@@ -22,6 +22,18 @@ static void make_dirs(const std::string& path) {
   }
 }
 
+
+// Every check prints, passing or failing, so a green log shows what was checked; a setup step
+// that cannot run says so and exits non-zero instead of leaving a silent zero behind.
+static void report(const char* what, bool ok) {
+  printf("%s %s\n", ok ? "ok" : "FAIL", what);
+  if (!ok) ++g_failures;
+}
+
+static void cannot(const char* what) {
+  printf("FAIL %s: %s\n", what, strerror(errno));
+  exit(1);
+}
 int main() {
   start("openbyidtest");
 
@@ -33,8 +45,7 @@ int main() {
   {
     FILE* f = fopen(file.c_str(), "w");
     if (!f) {
-      perror(file.c_str());
-      return 1;
+      cannot(file.c_str());
     }
     fwrite(payload, 1, sizeof payload, f);
     fclose(f);
@@ -44,8 +55,7 @@ int main() {
 
   struct stat st;
   if (stat(file.c_str(), &st) != 0) {
-    perror("stat");
-    return 1;
+    cannot("stat");
   }
   const uint64_t ino = static_cast<uint64_t>(st.st_ino);
   const char* guest = "/a/b/c/d/e/f/g/h/i/j/target";
@@ -53,8 +63,7 @@ int main() {
   // the host's st_dev.
   char guest_host[path::kMax];
   if (path::resolve(guest, true, guest_host) != 0) {
-    perror("resolve");
-    return 1;
+    cannot("resolve");
   }
   const int32_t fsid = trap::volume_dev(guest_host);
   printf("volume dev %#x for %s\n", fsid, guest);
@@ -71,12 +80,10 @@ int main() {
   // directory, and the old name is a link by the time the inode is opened again.
   const std::string renamed = dir + "/renamed";
   if (rename(file.c_str(), renamed.c_str()) != 0) {
-    perror("rename");
-    return 1;
+    cannot("rename");
   }
   if (symlink("/etc", file.c_str()) != 0) {
-    perror("symlink");
-    return 1;
+    cannot("symlink");
   }
 
   const uint64_t at = guest_pages(4096);
@@ -84,12 +91,12 @@ int main() {
   memcpy(reinterpret_cast<void*>(at), pair, sizeof pair);
   memcpy(reinterpret_cast<void*>(at + 8), &ino, sizeof ino);
   const trap::Sys r = call(B_openbyid_np, at, at + 8, O_RDONLY | O_NOFOLLOW | darwin::O_NOFOLLOW_ANY_);
-  expect("openbyid_np finds the file renamed in the cached directory", result(r) >= 0, 1);
+  report("openbyid_np finds the file renamed in the cached directory", result(r) >= 0);
   if (!r.err) {
     char got[sizeof payload] = {0};
     const ssize_t n = pread(static_cast<int>(r.v0), got, sizeof got, 0);
-    expect("the descriptor is the file the inode names",
-           n == static_cast<ssize_t>(sizeof payload) && memcmp(got, payload, sizeof payload) == 0, 1);
+    report("the descriptor is the file the inode names",
+           n == static_cast<ssize_t>(sizeof payload) && memcmp(got, payload, sizeof payload) == 0);
     close(static_cast<int>(r.v0));
   }
 
@@ -101,20 +108,17 @@ int main() {
   {
     FILE* f = fopen(deep.c_str(), "w");
     if (!f) {
-      perror(deep.c_str());
-      return 1;
+      cannot(deep.c_str());
     }
     fwrite(payload, 1, sizeof payload, f);
     fclose(f);
   }
   if (stat(deep.c_str(), &st) != 0) {
-    perror("stat deep");
-    return 1;
+    cannot("stat deep");
   }
   char deep_host[path::kMax];
   if (path::resolve("/k/l/m/n/o/p/q/r/s/t/leaf", true, deep_host) != 0) {
-    perror("resolve deep");
-    return 1;
+    cannot("resolve deep");
   }
   const int32_t fsid2 = trap::volume_dev(deep_host);
   const uint64_t ino2 = static_cast<uint64_t>(st.st_ino);
@@ -124,15 +128,32 @@ int main() {
   make_dirs(elsewhere);
   if (rename(deep.c_str(), (elsewhere + "/leaf").c_str()) != 0 ||
       rmdir(dir2.c_str()) != 0 || symlink(elsewhere.c_str(), dir2.c_str()) != 0) {
-    perror("move the directory aside");
-    return 1;
+    cannot("move the directory aside");
   }
   int32_t pair2[2] = {fsid2, 0};
   memcpy(reinterpret_cast<void*>(at), pair2, sizeof pair2);
   memcpy(reinterpret_cast<void*>(at + 8), &ino2, sizeof ino2);
   const trap::Sys r2 = call(B_openbyid_np, at, at + 8, O_RDONLY | O_NOFOLLOW | darwin::O_NOFOLLOW_ANY_);
-  expect("a link where the directory was is not followed to find the file", result(r2) < 0, 1);
+  report("a link where the directory was is not followed to find the file", result(r2) < 0);
   if (!r2.err) close(static_cast<int>(r2.v0));
+
+  // O_NOFOLLOW_ANY refuses a link in an intermediate component, which plain O_NOFOLLOW leaves to
+  // the resolver: the same path opens when the flag is absent.
+  const std::string base3 = std::string(path::root()) + "/aa";
+  make_dirs(base3 + "/real");
+  {
+    FILE* f = fopen((base3 + "/real/file").c_str(), "w");
+    if (!f) cannot("fopen aa/real/file");
+    fwrite(payload, 1, sizeof payload, f);
+    fclose(f);
+  }
+  if (symlink("real", (base3 + "/link").c_str()) != 0) cannot("symlink aa/link");
+  const uint64_t g3 = guest_pages(4096);
+  report("open with O_NOFOLLOW_ANY refuses a link in an intermediate component",
+         result(call(B_open, put_text(g3, "/aa/link/file"), O_RDONLY | darwin::O_NOFOLLOW_ANY_, 0)) < 0);
+  const long long plain = result(call(B_open, put_text(g3, "/aa/link/file"), O_RDONLY, 0));
+  report("open without it follows the same link", plain >= 0);
+  if (plain >= 0) close(static_cast<int>(plain));
 
   return finish();
 }
