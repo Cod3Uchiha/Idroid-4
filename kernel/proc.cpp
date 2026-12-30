@@ -1266,7 +1266,7 @@ static int validate_exec_image_impl(const char* path_in, const char* base) {
     if (access(host_path, X_OK) != 0) return d::err(errno);
     int sfd = open(host_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (sfd < 0) {
-      if (errno == EMFILE || errno == ENFILE) return 0;
+      if (errno == EMFILE || errno == ENFILE) return d::EMFILE_;
       return d::err(errno);
     }
     struct stat st;
@@ -1319,6 +1319,10 @@ static int validate_exec_image_impl(const char* path_in, const char* base) {
 }
 
 static int validate_exec_image(const char* path_in, const char* base = nullptr) {
+  // Nobody can write to a Mac's sealed volume, so no record lock there matters, and what its scripts
+  // name is on it too: no private table, unless this one is full.
+  if (darwin::g_macos_ssv && darwin::is_macos_sealed_guest_path(path_in))
+    if (const int e = validate_exec_image_impl(path_in, base); e != d::EMFILE_) return e;
   struct Request {
     const char* path;
     const char* base;
@@ -1345,7 +1349,7 @@ static int validate_exec_image(const char* path_in, const char* base = nullptr) 
   munmap(stack, kStack);
   shm::clear_tid_cache();
   if (result < 0) return d::err(wait_error);
-  return request.error;
+  return request.error == d::EMFILE_ ? 0 : request.error;
 }
 
 static void* resume_warm_main(void*) {
