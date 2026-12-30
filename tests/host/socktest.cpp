@@ -190,6 +190,12 @@ void logf(const char* fmt, ...) {
   va_end(ap);
   abort();
 }
+// This test exercises the socket calls, not the path policy: it answers the one question
+// read_local now asks. tests/host/sandboxtest.cpp and owncontainertest.cpp cover the policy.
+namespace sandbox {
+bool host_path_denied(const char*, bool) { return false; }
+}  // namespace sandbox
+
 namespace path {
 const char* root() { return test_root.c_str(); }
 const char* shm_dir() { return test_root == "/" ? "/unused" : test_root.c_str(); }
