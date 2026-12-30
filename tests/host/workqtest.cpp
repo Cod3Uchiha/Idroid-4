@@ -2601,6 +2601,45 @@ bool test_ulock_renamed_holder() {
   return true;
 }
 
+// A thread whose TSD pointer leads out of the program's memory holds nothing by what is there: the wait
+// on a lock that no thread holds ends, though the name in the lock's word is found there.
+bool test_ulock_name_outside_guest() {
+  using namespace idroid;
+  using namespace idroid::gen;
+  constexpr uint32_t kUnfairNoErrno = 2u | 0x01000000u;  // UL_UNFAIR_LOCK | ULF_NO_ERRNO
+  constexpr uint32_t kName = 0xcb84597fu, kWord = kName & ~1u;  // no thread's
+  static uint32_t outside[4] = {0, 0, kName, 0};  // the thread's name at 8
+  threads::g_reg = {0, 0, 16384, 0, 16, 8};
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, thread_prepare()};
+  uint64_t page = 0x170040000ull;
+  if (vm::map_anon(&page, vm::kPage, 0, 1 /* ANYWHERE */, 3) != 0) return false;
+  auto* const word = reinterpret_cast<uint32_t*>(page);
+  *word = kWord;
+  __atomic_store_n(&ctx.th->tsd, reinterpret_cast<uint64_t>(outside), __ATOMIC_RELEASE);
+  std::atomic<int64_t> ret{-999};
+  std::thread waiter([&] {
+    ucontext_t wuc{};
+    trap::Ctx wctx{&wuc, thread_prepare()};
+    uint64_t wa[9] = {kUnfairNoErrno, page, kWord, 0, 0, 0, 0, 0, 0};
+    trap::Sys tr = trap::bsd(wctx, B_ulock_wait2, wa);
+    ret.store(tr.err ? -1000 - tr.err : static_cast<int64_t>(tr.v0), std::memory_order_release);
+  });
+  for (int i = 0; i < 5000 && ret.load(std::memory_order_acquire) == -999; ++i) usleep(1000);
+  const int64_t ended = ret.load(std::memory_order_acquire);
+  // One that goes on waiting is let go, so that this fails and does not hang.
+  __atomic_store_n(word, 0, __ATOMIC_RELEASE);
+  uint64_t wake[9] = {kUnfairNoErrno, page, 0, 0, 0, 0, 0, 0, 0};
+  trap::bsd(ctx, B_ulock_wake, wake);
+  waiter.join();
+  if (vm::in_guest(reinterpret_cast<uint64_t>(outside)) || ended != -darwin::EOWNERDEAD_) {
+    fprintf(stderr, "ulock test: a name outside the program's memory: the wait ended with %lld\n",
+            static_cast<long long>(ended));
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2634,6 +2673,7 @@ int main() {
   if (!run_in_fork(test_task_hold_startup_suspend_and_get_state)) return 1;
   if (!run_in_fork(test_ulock_unfair_fast_paths)) return 1;
   if (!run_in_fork(test_ulock_renamed_holder)) return 1;
+  if (!run_in_fork(test_ulock_name_outside_guest)) return 1;
   if (!run_in_fork(test_stop_signal_burst<idroid::thread_suspend_port>)) return 1;
   if (!run_in_fork(test_stop_signal_burst<idroid::thread_terminate_port>)) return 1;
   threads::g_reg = {0, reinterpret_cast<uint64_t>(manager), 16384, 0, 16, 8};

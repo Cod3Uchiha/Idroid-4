@@ -1475,11 +1475,12 @@ bool live_thread_named(uint32_t port) {
       if (__atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port) return true;
       tsd = __atomic_load_n(&th->tsd, __ATOMIC_RELAXED);
     }
-    // The program's own memory, gone where the thread has ended since.
+    // The program's own memory, gone where the thread has ended since. The program gave both numbers:
+    // only its memory counts, and a sum that wraps is below that.
+    const uint64_t at = tsd + threads::g_reg.mach_thread_self_offset;
     uint64_t name = 0;
-    if (tsd &&
-        !idroid_guest_load_acq(reinterpret_cast<const void*>(tsd + threads::g_reg.mach_thread_self_offset), &name, 4) &&
-        name == port)
+    if (vm::range_in_guest(at, sizeof port) &&
+        !idroid_guest_load_acq(reinterpret_cast<const void*>(at), &name, sizeof port) && name == port)
       return true;
   }
   return false;
