@@ -2101,7 +2101,6 @@ public class MainActivity extends Activity {
             passwordWarning = null;
             passwordAnswer.complete(false);  // (nothing where it was answered)
         }
-        GuestSms.cancelConfirmation(this);
         lockEntryPending = true;  // coming back from here is an entry
         if (panel != null) {
             // Leaving for another app locks iOS, where its Lock Screen is asked for.
@@ -2175,7 +2174,6 @@ public class MainActivity extends Activity {
         if (camera != null) { camera.close(); camera = null; }
         if (keyCapture != null) { keyCapture.stop(); keyCapture = null; }
         if (batteryDialog != null) { batteryDialog.dismiss(); batteryDialog = null; }
-        GuestSms.cancelConfirmation(this);
         if (mac && isFinishing()) ExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();
     }

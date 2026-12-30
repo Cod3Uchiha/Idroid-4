@@ -36,6 +36,7 @@
 
 #include "battery.h"
 #include "cellular.h"
+#include "sms.h"
 #include "identity.h"
 #include "sensors.h"
 #include "log.h"
@@ -2118,6 +2119,219 @@ void torch_after_fork(bool child) {
     g_torch_watcher_valid = false;
   }
   g_torch_fds_lock.unlock();
+}
+
+// ---- Bidirectional SMS bridge (kernel/sms.h) ----
+
+std::mutex g_sms_fds_lock;
+int g_sms_listener = -1;
+int g_sms_client = -1;
+int g_sms_wake = -1;
+pthread_t g_sms_watcher{};
+bool g_sms_watcher_valid = false;
+std::atomic<bool> g_sms_stop{false};
+
+bool sms_send_all(int fd, const void* data, size_t len) {
+  const uint8_t* p = static_cast<const uint8_t*>(data);
+  size_t left = len;
+  while (left > 0) {
+    ssize_t w = send(fd, p, left, MSG_NOSIGNAL);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) return false;
+    p += w;
+    left -= static_cast<size_t>(w);
+  }
+  return true;
+}
+
+bool sms_recv_all(int fd, void* data, size_t len) {
+  uint8_t* p = static_cast<uint8_t*>(data);
+  size_t left = len;
+  while (left > 0) {
+    ssize_t r = recv(fd, p, left, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    p += r;
+    left -= static_cast<size_t>(r);
+  }
+  return true;
+}
+
+void* sms_cmd_watch(void* arg) {
+  const int wake = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  auto* gen = sms::outbound_generation();
+  if (!gen) return nullptr;
+  uint32_t seen = gen->load(std::memory_order_acquire);
+  while (!g_sms_stop.load(std::memory_order_acquire)) {
+    const uint32_t now = gen->load(std::memory_order_acquire);
+    if (now != seen) {
+      seen = now;
+      const uint64_t one = 1;
+      ssize_t w = write(wake, &one, sizeof one);
+      if (w < 0 && errno == EBADF) break;
+      continue;
+    }
+    shm::wait(gen, seen, -1);
+  }
+  return nullptr;
+}
+
+bool sms_drain_outbound(int client_fd, uint64_t* last_sent_id) {
+  sms::Outbound msg{};
+  while (sms::pop_outbound(last_sent_id, &msg)) {
+    sms::FrameHeader h{};
+    h.magic = sms::kMagic;
+    h.op = sms::kOpOutbound;
+    h.id = msg.id;
+    h.a_len = msg.recipient_len;
+    h.b_len = msg.body_len;
+    if (!sms_send_all(client_fd, &h, sizeof h) ||
+        !sms_send_all(client_fd, msg.recipient, msg.recipient_len) ||
+        !sms_send_all(client_fd, msg.body, msg.body_len)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void* sms_main(void*) {
+  const int ls = g_sms_listener;
+  const int wake = g_sms_wake;
+  const uid_t uid = getuid();
+  uint64_t last_sent_id = 0;
+
+  while (!g_sms_stop.load(std::memory_order_acquire)) {
+    pollfd ready{ls, POLLIN, 0};
+    if (poll(&ready, 1, -1) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    int fd;
+    {
+      std::lock_guard<std::mutex> hold(g_sms_fds_lock);
+      fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd < 0) {
+        if (errno == EINTR || errno == EAGAIN) continue;
+        break;
+      }
+      g_sms_client = fd;
+    }
+    ucred peer{};
+    socklen_t plen = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &plen) == 0 && peer.uid == uid) {
+      sms::set_host_connected(true);
+      uint64_t drain = 0;
+      (void)read(wake, &drain, sizeof drain);
+      bool alive = sms_drain_outbound(fd, &last_sent_id);
+      while (alive && !g_sms_stop.load(std::memory_order_acquire)) {
+        pollfd fds[2] = {{wake, POLLIN, 0}, {fd, POLLIN, 0}};
+        if (poll(fds, 2, -1) < 0) {
+          if (errno == EINTR) continue;
+          break;
+        }
+        if (fds[0].revents & POLLIN) {
+          uint64_t v = 0;
+          (void)read(wake, &v, sizeof v);
+          if (!sms_drain_outbound(fd, &last_sent_id)) break;
+        }
+        if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+        if (fds[1].revents & POLLIN) {
+          sms::FrameHeader h{};
+          if (!sms_recv_all(fd, &h, sizeof h)) break;
+          if (h.magic != sms::kMagic || h.a_len > sms::kMaxAddress || h.b_len > sms::kMaxBody) {
+            break;
+          }
+          char a[sms::kMaxAddress];
+          char b[sms::kMaxBody];
+          if (h.a_len && !sms_recv_all(fd, a, h.a_len)) break;
+          if (h.b_len && !sms_recv_all(fd, b, h.b_len)) break;
+          if (h.op == sms::kOpFlags) {
+            sms::set_flags(static_cast<uint32_t>(h.id));
+          } else if (h.op == sms::kOpStatus) {
+            sms::report_status(h.id, static_cast<uint32_t>(h.value));
+          } else if (h.op == sms::kOpInbound) {
+            sms::push_inbound(h.value, a, h.a_len, b, h.b_len);
+          } else {
+            break;
+          }
+        }
+      }
+      sms::set_host_connected(false);
+    }
+    std::lock_guard<std::mutex> hold(g_sms_fds_lock);
+    close(fd);
+    g_sms_client = -1;
+  }
+  g_sms_stop.store(true, std::memory_order_release);
+  sms::wake_outbound_watchers();
+  if (g_sms_watcher_valid) {
+    g_sms_watcher_valid = false;
+    pthread_join(g_sms_watcher, nullptr);
+  }
+  std::lock_guard<std::mutex> hold(g_sms_fds_lock);
+  close(ls);
+  close(wake);
+  g_sms_listener = g_sms_wake = -1;
+  return nullptr;
+}
+
+bool serve_sms(const char* path) {
+  int fd = listen_unix(path, "sms");
+  if (fd < 0) return false;
+  int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (wake < 0) {
+    logf("ikernel: sms link: cannot create eventfd: errno %d", errno);
+    close(fd);
+    unlink(path);
+    return false;
+  }
+  g_sms_stop.store(false, std::memory_order_release);
+  g_sms_listener = fd;
+  g_sms_wake = wake;
+  pthread_t wt;
+  int err = create_host_thread(&wt, nullptr, sms_cmd_watch, reinterpret_cast<void*>(static_cast<intptr_t>(wake)));
+  if (err != 0) {
+    logf("ikernel: sms link: cannot start watcher: errno %d", err);
+    close(wake);
+    close(fd);
+    g_sms_listener = g_sms_wake = -1;
+    unlink(path);
+    return false;
+  }
+  g_sms_watcher = wt;
+  g_sms_watcher_valid = true;
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  err = create_host_thread(&t, &attr, sms_main, nullptr);
+  pthread_attr_destroy(&attr);
+  if (err != 0) {
+    logf("ikernel: sms link: cannot start listener: errno %d", err);
+    g_sms_stop.store(true, std::memory_order_release);
+    sms::wake_outbound_watchers();
+    g_sms_watcher_valid = false;
+    pthread_join(wt, nullptr);
+    close(wake);
+    close(fd);
+    g_sms_listener = g_sms_wake = -1;
+    unlink(path);
+    return false;
+  }
+  return true;
+}
+
+void sms_before_fork() { g_sms_fds_lock.lock(); }
+
+void sms_after_fork(bool child) {
+  if (child) {
+    if (g_sms_client >= 0) close(g_sms_client);
+    if (g_sms_listener >= 0) close(g_sms_listener);
+    if (g_sms_wake >= 0) close(g_sms_wake);
+    g_sms_client = g_sms_listener = g_sms_wake = -1;
+    g_sms_watcher_valid = false;
+  }
+  g_sms_fds_lock.unlock();
 }
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }

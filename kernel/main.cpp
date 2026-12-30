@@ -23,6 +23,7 @@
 #include "bluetooth_audio.h"
 #include "calendar.h"
 #include "cellular.h"
+#include "sms.h"
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "device_id.h"
@@ -125,6 +126,7 @@ int main(int argc, char** argv) {
   const char* fold_volume = nullptr;
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
+  const char* sms_socket = nullptr;
   const char* wifi_socket = nullptr;
   int first_pid = -1;
   bool packages_enabled = false;
@@ -202,6 +204,7 @@ int main(int argc, char** argv) {
       if (deg == 0 || deg == 90 || deg == 180 || deg == 270) iokit::g_touch_rotate = deg;
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
+    else if (!strcmp(argv[i], "--sms-socket") && i + 1 < argc) sms_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
     else if ((!strcmp(argv[i], "--keyboard") || !strcmp(argv[i], "--mouse") || !strcmp(argv[i], "--gamepad")) &&
              i + 6 < argc) {
@@ -386,6 +389,7 @@ int main(int argc, char** argv) {
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   cellular::init();  // the same for the phone's SIM cards
+  sms::init();       // bidirectional MobileSMS-only SMS bridge
   sensors::init();  // the same for location fixes
   wifi::init();
   torch::init();  // before the first fork: shared torch state and requests
@@ -396,6 +400,7 @@ int main(int argc, char** argv) {
   if (wait_battery) battery::enable();
   const bool wait_wifi = wifi_socket && hostlink::serve_wifi(wifi_socket);
   if (torch_socket) hostlink::serve_torch(torch_socket);
+  if (sms_socket) hostlink::serve_sms(sms_socket);
   iokit::init();
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.

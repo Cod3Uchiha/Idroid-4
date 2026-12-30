@@ -1,12 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="sms_bridge">Send SMS from Messages</string>
-    <string name="sms_bridge_detail">Asks for confirmation in iDroid before sending a single-recipient text message from iOS’s Messages app through this phone’s SIM card. Receiving SMS is not supported yet.</string>
+    <string name="sms_bridge_detail">Sends single-recipient text messages from iOS’s Messages app through this phone’s SIM card over a MobileSMS-only kernel link.</string>
     <string name="sms_bridge_revoked">On, permission missing. Tap to turn off.</string>
     <string name="sms_bridge_denied">Allow the SMS permission for iDroid in Android settings, then return here and turn on Send SMS from Messages.</string>
-    <string name="sms_bridge_confirm_title">Send SMS?</string>
-    <string name="sms_bridge_confirm_body">To: %1$s\n\n%2$s</string>
-    <string name="sms_bridge_confirm_send">Send</string>
+    <string name="sms_recv">Receive SMS in Messages</string>
+    <string name="sms_recv_detail">Forwards incoming Android text messages live to iOS’s Messages app over a MobileSMS-only kernel link.</string>
+    <string name="sms_recv_revoked">On, permission missing. Tap to turn off.</string>
+    <string name="sms_recv_denied">Allow the SMS permission for iDroid in Android settings, then return here and turn on Receive SMS in Messages.</string>
     <string name="sms_bridge_alert_title">SMS</string>
     <string name="sms_bridge_not_sent">Could not send SMS.</string>
     <string name="sms_bridge_status_unknown">SMS status is unknown. Check your Android Messages app before sending again.</string>

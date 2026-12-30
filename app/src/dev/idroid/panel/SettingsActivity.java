@@ -72,7 +72,7 @@ public final class SettingsActivity extends Activity {
     private String textAsset;  // the TEXT page's: an asset of the APK (the licenses)
     private boolean showDesktopSetup;
     private boolean resumedOnce;
-    private boolean micEnabled, cellularGranted, smsGranted, shownBattery;
+    private boolean micEnabled, cellularGranted, smsGranted, smsRecvGranted, shownBattery;
     private boolean restartingMac;
     private String bootstrapLiveModel;
     private boolean bootstrapLiveChecked;
@@ -194,7 +194,8 @@ public final class SettingsActivity extends Activity {
         }
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
                 && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this)
-                        || smsGranted != GuestSms.granted(this))) {
+                        || smsGranted != GuestSms.granted(this)
+                        || smsRecvGranted != GuestSms.recvGranted(this))) {
             if (micEnabled != MicLink.enabled(this)) MicLink.prepare(this, getFilesDir());
             render();
         }
@@ -585,6 +586,10 @@ public final class SettingsActivity extends Activity {
         } else if (request == GuestSms.REQUEST) {
             if (GuestSms.granted(this)) GuestSms.toggle(this, true);
             else permissionDenied(permissions, R.string.sms_bridge, R.string.sms_bridge_denied);
+            render();
+        } else if (request == GuestSms.REQUEST_RECV) {
+            if (GuestSms.recvGranted(this)) GuestSms.toggleRecv(this, true);
+            else permissionDenied(permissions, R.string.sms_recv, R.string.sms_recv_denied);
             render();
         }
     }
@@ -1362,6 +1367,9 @@ public final class SettingsActivity extends Activity {
             if (GuestSms.supported(this)) {
                 indexSetting(R.string.sms_bridge,
                         "sms messages text sim send permission 短信 信息 发送 权限", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+                indexSetting(R.string.sms_recv,
+                        "sms messages text receive incoming permission 短信 信息 接收 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
             if (Build.VERSION.SDK_INT >= 37) {
@@ -2333,6 +2341,7 @@ public final class SettingsActivity extends Activity {
                     });
         }
         smsGranted = GuestSms.granted(this);
+        smsRecvGranted = GuestSms.recvGranted(this);
         if (GuestSms.supported(this)) {
             boolean smsOptedIn = GuestSms.optedIn(this);
             ui.switchRow(g, getString(R.string.sms_bridge),
@@ -2340,6 +2349,14 @@ public final class SettingsActivity extends Activity {
                             : R.string.sms_bridge_detail), smsOptedIn,
                     (button, checked) -> {
                         GuestSms.toggle(this, checked);
+                        button.post(this::render);
+                    });
+            boolean smsRecvOptedIn = GuestSms.recvOptedIn(this);
+            ui.switchRow(g, getString(R.string.sms_recv),
+                    getString(smsRecvOptedIn && !smsRecvGranted ? R.string.sms_recv_revoked
+                            : R.string.sms_recv_detail), smsRecvOptedIn,
+                    (button, checked) -> {
+                        GuestSms.toggleRecv(this, checked);
                         button.post(this::render);
                     });
         }

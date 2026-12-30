@@ -10,112 +10,61 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.os.Build;
-import android.os.FileObserver;
-import android.os.Handler;
-import android.os.HandlerThread;
-import android.os.Looper;
-import android.os.SystemClock;
 import android.telephony.SmsManager;
 import android.telephony.SubscriptionManager;
 import android.util.Log;
 
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Sends SMS from iOS's Messages app through the Android phone's SIM card. iOS's side
- * (guest/sms/Sms.m) writes each request to "send-….part" as "<number>\n<utf8 body>" and renames
- * it to "send-…". Because that cache directory is writable by other guest processes, Android
- * always asks for foreground confirmation showing the recipient and full message before calling
- * SmsManager. It deletes each request before showing the prompt (so a message is never sent
- * twice) and answers beside it with "send-….sent", "send-….dispatched", "send-….cancelled", or
- * "send-….failed".
+ * Bidirectional SMS bridge over ikernel's private Unix socket (--sms-socket, kernel/sms.h).
  *
- * Off until the user turns it on in Settings and grants Android's SEND_SMS permission. The watcher
- * thread runs only while the bridge is enabled. Writes ".enabled" only while opted in with
- * permission granted, and clears any leftover requests when iDroid starts.
+ * Outbound requests arrive directly from ikernel after it verifies the caller is the Apple
+ * platform binary com.apple.MobileSMS, so no foreground confirmation dialog is required and no
+ * other guest app can initiate a send. Incoming Android SMS (from SmsReceiveReceiver, behind
+ * a separate opt-in RECEIVE_SMS setting) are pushed straight to ikernel's MobileSMS-only ring.
+ *
+ * Both directions are off until opted in from Settings with the corresponding Android permission.
  */
 final class GuestSms {
-    static final int REQUEST = 43;  // Activity.requestPermissions' code
+    static final int REQUEST = 43;       // SEND_SMS request code
+    static final int REQUEST_RECV = 46;  // RECEIVE_SMS request code
     private static final String TAG = "iDroid";
-    private static final String KEY = "sms-bridge";  // the "panel" preferences' key
-    private static final String ENABLED_FILE = ".enabled";
+    private static final String KEY_SEND = "sms-bridge";
+    private static final String KEY_RECV = "sms-recv";
     private static final String STRINGS_FILE = ".strings";
+    private static final String SOCKET_NAME = "sms.sock";
     private static final String ACTION_SENT = "dev.idroid.panel.SMS_SENT";
-    private static final String EXTRA_NAME = "name";
-    private static final long ANSWER_MS = 180_000L;
+    private static final String EXTRA_ID = "id";
+    private static final int RECONNECT_MS = 1000;
+    private static final int MAX_PENDING_INBOUND = 32;
 
     private static final AtomicInteger NEXT_REQ = new AtomicInteger(1);
-    private static final AtomicBoolean CONFIRMING = new AtomicBoolean(false);
-    private static final ConcurrentHashMap<String, Pending> IN_FLIGHT = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, Pending> IN_FLIGHT = new ConcurrentHashMap<>();
+    private static final Object LOCK = new Object();
     private static GuestSms instance;
-    private static long epoch;  // guarded by GuestSms.class; fences shutdown against rapid re-enable
-    private static ActiveConfirmation activeConfirm;  // main thread only
 
     private final Context context;
-    private final File dir;
-    private final HandlerThread thread;
-    private final Handler handler;
-    private final Handler ui = new Handler(Looper.getMainLooper());
-    private FileObserver watch;
-    private Object watched;
-    private String awaitingName;  // guarded by GuestSms.class: request posted to UI, dialog not yet shown
-    private boolean retired;      // guarded by GuestSms.class: set only when unwatch() + quitSafely() run
-
-    private static final class ActiveConfirmation {
-        final GuestSms bridge;
-        final MainActivity owner;
-        final String name;
-        final long deadlineMs;
-        final AtomicBoolean decided = new AtomicBoolean(false);
-        Dialogs.Modal dialog;
-        Runnable expire;
-
-        ActiveConfirmation(GuestSms bridge, MainActivity owner, String name, long deadlineMs) {
-            this.bridge = bridge;
-            this.owner = owner;
-            this.name = name;
-            this.deadlineMs = deadlineMs;
-        }
-
-        boolean finish(boolean approve, String replySuffix) {
-            if (!decided.compareAndSet(false, true)) return false;
-            if (expire != null) {
-                bridge.ui.removeCallbacks(expire);
-                expire = null;
-            }
-            if (activeConfirm == this) activeConfirm = null;
-            CONFIRMING.set(false);
-            if (dialog != null) {
-                Dialogs.Modal d = dialog;
-                dialog = null;
-                try {
-                    if (d.isShowing()) d.dismiss();
-                } catch (RuntimeException ignored) {
-                }
-            }
-            if (!approve && replySuffix != null) {
-                synchronized (GuestSms.class) {
-                    if (!bridge.retired) {
-                        bridge.handler.post(() -> answerStatus(bridge.dir, name, replySuffix));
-                    } else if (!hasStatusReply(bridge.dir, name)) {
-                        answerStatus(bridge.dir, name, replySuffix);
-                    }
-                }
-            }
-            return true;
-        }
-    }
+    private final File socketFile;
+    private final Deque<byte[]> writeQueue = new ArrayDeque<>();
+    private boolean started;
+    private volatile OutputStream currentOut;
+    private Thread readerThread;
+    private Thread writerThread;
 
     private static final class Pending {
         int remaining;
@@ -126,14 +75,14 @@ final class GuestSms {
         }
     }
 
-    /** Receives SmsManager's per-part result and writes .sent/.failed once all parts finish. */
+    /** Receives SmsManager's per-part result and reports SENT/FAILED back to ikernel. */
     public static final class SentReceiver extends BroadcastReceiver {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (intent == null || !ACTION_SENT.equals(intent.getAction())) return;
-            String name = intent.getStringExtra(EXTRA_NAME);
-            if (!GuestSmsPayload.isValidSendName(name)) return;
-            Pending p = IN_FLIGHT.get(name);
+            long id = intent.getLongExtra(EXTRA_ID, 0L);
+            if (id <= 0L) return;
+            Pending p = IN_FLIGHT.get(id);
             if (p == null) return;
             boolean ok = getResultCode() == Activity.RESULT_OK;
             boolean done;
@@ -145,18 +94,19 @@ final class GuestSms {
                 sent = !p.failed;
             }
             if (done) {
-                IN_FLIGHT.remove(name);
-                answer(dirOf(context), name, sent);
+                IN_FLIGHT.remove(id);
+                sendStatus(context, id, sent ? SmsProtocol.STATUS_SENT : SmsProtocol.STATUS_FAILED);
             }
         }
     }
 
-    private GuestSms(Context c, File dir) {
-        context = c;
-        this.dir = dir;
-        thread = new HandlerThread("sms");
-        thread.start();
-        handler = new Handler(thread.getLooper());
+    private GuestSms(Context c) {
+        this.context = c.getApplicationContext();
+        this.socketFile = socketPath(this.context);
+    }
+
+    static File socketPath(Context c) {
+        return new File(c.getFilesDir(), SOCKET_NAME);
     }
 
     private static File dirOf(Context c) {
@@ -169,7 +119,7 @@ final class GuestSms {
     }
 
     static boolean optedIn(Context c) {
-        return supported(c) && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(KEY, false);
+        return supported(c) && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(KEY_SEND, false);
     }
 
     static boolean granted(Context c) {
@@ -180,441 +130,245 @@ final class GuestSms {
         return optedIn(c) && granted(c);
     }
 
-    /** Changes the setting; asks for SEND_SMS first when turning on without permission. */
+    static boolean recvOptedIn(Context c) {
+        return supported(c) && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(KEY_RECV, false);
+    }
+
+    static boolean recvGranted(Context c) {
+        return c.checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    static boolean recvActive(Context c) {
+        return recvOptedIn(c) && recvGranted(c);
+    }
+
+    private static int currentFlags(Context c) {
+        int flags = 0;
+        if (active(c)) flags |= SmsProtocol.FLAG_SEND_ENABLED;
+        if (recvActive(c)) flags |= SmsProtocol.FLAG_RECV_ENABLED;
+        return flags;
+    }
+
     static void toggle(Activity a, boolean on) {
         if (on && !granted(a)) {
             a.requestPermissions(new String[] {Manifest.permission.SEND_SMS}, REQUEST);
             return;
         }
-        a.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(KEY, on).apply();
+        a.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(KEY_SEND, on).apply();
         Context app = a.getApplicationContext();
-        if (on && granted(app)) {
-            start(app);
+        sync(app);
+    }
+
+    static void toggleRecv(Activity a, boolean on) {
+        if (on && !recvGranted(a)) {
+            a.requestPermissions(new String[] {Manifest.permission.RECEIVE_SMS}, REQUEST_RECV);
             return;
         }
-        scheduleShutdown(app, dirOf(app));
+        a.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(KEY_RECV, on).apply();
+        Context app = a.getApplicationContext();
+        sync(app);
     }
 
-    /** Dismisses and cancels an open confirmation when its owning activity leaves the foreground. */
-    static void cancelConfirmation(Activity owner) {
-        Runnable task = () -> {
-            ActiveConfirmation cur = activeConfirm;
-            if (cur == null) return;
-            if (owner != null && cur.owner != owner) return;
-            cur.finish(false, ".cancelled");
-        };
-        if (Looper.myLooper() == Looper.getMainLooper()) task.run();
-        else new Handler(Looper.getMainLooper()).post(task);
+    static void start(Context c) {
+        sync(c.getApplicationContext());
     }
 
-    /**
-     * Cancels any open confirmation or queued UI prompt on the main thread first (so its
-     * .cancelled reply is queued before shutdown), then serializes unwatch() on the worker thread.
-     * The current instance stays registered until shutdown verifies its epoch, so a rapid
-     * re-enable reuses it instead of racing FileObserver.stopWatching() against a new watch on
-     * the same directory (Android shares one inotify instance across FileObservers).
-     */
-    private static void scheduleShutdown(Context app, File dir) {
-        Runnable task = () -> {
-            if (active(app)) return;
-            ActiveConfirmation open = activeConfirm;
-            if (open != null) open.finish(false, ".cancelled");
-            GuestSms cur;
-            long myEpoch;
-            synchronized (GuestSms.class) {
-                if (active(app)) return;
-                myEpoch = ++epoch;
-                cur = instance;
-                if (cur != null && cur.awaitingName != null) {
-                    String pending = cur.awaitingName;
-                    cur.awaitingName = null;
-                    CONFIRMING.set(false);
-                    if (!cur.retired) {
-                        cur.handler.post(() -> answerStatus(dir, pending, ".cancelled"));
-                    } else if (!hasStatusReply(dir, pending)) {
-                        answerStatus(dir, pending, ".cancelled");
-                    }
-                }
-            }
-            if (cur != null) {
-                final GuestSms target = cur;
-                boolean posted;
-                synchronized (GuestSms.class) {
-                    posted = !target.retired && target.handler.post(() -> {
-                        synchronized (GuestSms.class) {
-                            if (epoch != myEpoch || active(app) || instance != target || target.retired) {
-                                return;
-                            }
-                            if (target.awaitingName != null) {
-                                String pending = target.awaitingName;
-                                target.awaitingName = null;
-                                CONFIRMING.set(false);
-                                if (!hasStatusReply(dir, pending)) {
-                                    answerStatus(dir, pending, ".cancelled");
-                                }
-                            }
-                            target.unwatch();
-                            syncState(app, dir, false);
-                            target.retired = true;
-                            instance = null;
-                        }
-                        target.thread.quitSafely();
-                    });
-                }
-                if (!posted && dir.isDirectory()) {
-                    synchronized (GuestSms.class) {
-                        if (epoch == myEpoch && !active(app) && instance == null) {
-                            syncState(app, dir, false);
-                        }
-                    }
-                }
-            } else if (dir.isDirectory()) {
-                synchronized (GuestSms.class) {
-                    if (epoch == myEpoch && !active(app) && instance == null) {
-                        syncState(app, dir, false);
-                    }
-                }
-            }
-        };
-        if (Looper.myLooper() == Looper.getMainLooper()) task.run();
-        else new Handler(Looper.getMainLooper()).post(task);
+    static void poke(Context c) {
+        sync(c.getApplicationContext());
     }
 
-    /** Starts watching on every iPhone boot while enabled; keeps no thread when opted out. */
-    static synchronized void start(Context c) {
+    static void onIncomingSms(Context c, String sender, long dateMs, String body) {
         Context app = c.getApplicationContext();
-        File dir = dirOf(app);
-        if (!active(app)) {
-            scheduleShutdown(app, dir);
+        if (!recvActive(app)) return;
+        byte[] sBytes = SmsProtocol.truncateUtf8(sender, SmsProtocol.MAX_ADDRESS);
+        byte[] bBytes = SmsProtocol.truncateUtf8(body, SmsProtocol.MAX_BODY);
+        if (sBytes.length == 0 || bBytes.length == 0) return;
+        byte[] frame = SmsProtocol.encode(SmsProtocol.OP_INBOUND, 0L, dateMs, sBytes, bBytes);
+        GuestSms cur = ensure(app);
+        cur.enqueueFrame(frame, true);
+    }
+
+    private static void sendStatus(Context c, long id, int status) {
+        byte[] frame = SmsProtocol.encode(SmsProtocol.OP_STATUS, id, status, null, null);
+        GuestSms cur;
+        synchronized (LOCK) {
+            cur = instance;
+        }
+        if (cur != null) cur.enqueueFrame(frame, false);
+    }
+
+    private static GuestSms ensure(Context app) {
+        synchronized (LOCK) {
+            if (instance == null) instance = new GuestSms(app);
+            instance.ensureThreadsLocked();
+            return instance;
+        }
+    }
+
+    private static void sync(Context app) {
+        int flags = currentFlags(app);
+        if (flags != 0) {
+            writeStrings(app, dirOf(app));
+            GuestSms cur = ensure(app);
+            cur.enqueueFrame(SmsProtocol.encode(SmsProtocol.OP_FLAGS, flags, 0L, null, null), false);
             return;
         }
-        long myEpoch = ++epoch;
-        boolean created = false;
-        if (instance == null || instance.retired) {
-            instance = new GuestSms(app, dir);
-            created = true;
+        GuestSms cur;
+        synchronized (LOCK) {
+            cur = instance;
         }
-        GuestSms cur = instance;
-        if (created) {
-            cur.handler.post(() -> clearQueuedRequests(cur.dir, false));
+        if (cur != null) {
+            cur.enqueueFrame(SmsProtocol.encode(SmsProtocol.OP_FLAGS, 0L, 0L, null, null), false);
         }
-        cur.handler.post(() -> {
-            synchronized (GuestSms.class) {
-                if (epoch != myEpoch || instance != cur || cur.retired) return;
+    }
+
+    private void ensureThreadsLocked() {
+        if (started) return;
+        started = true;
+        readerThread = new Thread(this::runLoop, "sms-link");
+        readerThread.setDaemon(true);
+        readerThread.start();
+    }
+
+    private void enqueueFrame(byte[] frame, boolean bounded) {
+        synchronized (writeQueue) {
+            if (bounded && writeQueue.size() >= MAX_PENDING_INBOUND) {
+                writeQueue.pollFirst();
             }
-            cur.watch();
-            syncState(cur.context, cur.dir, active(cur.context));
-            writeStrings(cur.context, cur.dir);
-        });
+            writeQueue.addLast(frame);
+            writeQueue.notifyAll();
+        }
     }
 
-    private static void syncState(Context c, File dir, boolean enabled) {
-        File flag = new File(dir, ENABLED_FILE);
-        if (!enabled) {
-            flag.delete();
-            clearQueuedRequests(dir, true);
-            return;
-        }
-        if (!dir.isDirectory() && !dir.mkdirs()) {
-            Log.w(TAG, "cannot create SMS bridge directory");
-            return;
-        }
-        File tmp = new File(dir, ENABLED_FILE + ".new");
-        try (OutputStream out = new FileOutputStream(tmp)) {
-            out.write("1\n".getBytes(StandardCharsets.UTF_8));
-        } catch (IOException e) {
-            Log.w(TAG, "cannot write SMS bridge flag: " + e);
-            return;
-        }
-        if (!tmp.renameTo(flag)) {
-            tmp.delete();
-            Log.w(TAG, "cannot replace SMS bridge flag");
-            return;
-        }
-        writeStrings(c, dir);
-    }
+    private void runLoop() {
+        while (true) {
+            try (LocalSocket sock = new LocalSocket()) {
+                sock.connect(new LocalSocketAddress(socketFile.getPath(),
+                        LocalSocketAddress.Namespace.FILESYSTEM));
+                OutputStream out = sock.getOutputStream();
+                InputStream in = sock.getInputStream();
+                currentOut = out;
+                // Push current flags immediately on every (re)connect.
+                int flags = currentFlags(context);
+                out.write(SmsProtocol.encode(SmsProtocol.OP_FLAGS, flags, 0L, null, null));
+                out.flush();
 
-    /**
-     * Deletes partial and queued request files while preserving status replies (.sent, .dispatched,
-     * .failed, .cancelled) until the guest consumes them or pruneAnswers() expires them.
-     */
-    private static void clearQueuedRequests(File dir, boolean cancelOutstanding) {
-        File[] files = dir.listFiles();
-        if (files == null) return;
-        for (File f : files) {
-            if (!f.isFile()) continue;
-            String n = f.getName();
-            if (!n.startsWith("send-")) continue;
-            if (n.endsWith(".part")) {
-                f.delete();
-            } else if (GuestSmsPayload.isValidSendName(n)) {
-                f.delete();
-                if (cancelOutstanding && !hasStatusReply(dir, n)) {
-                    answerStatus(dir, n, ".cancelled");
+                Thread writer = new Thread(() -> runWriter(out), "sms-link-tx");
+                writer.setDaemon(true);
+                writerThread = writer;
+                writer.start();
+
+                readFrames(in);
+            } catch (IOException ignored) {
+            } finally {
+                currentOut = null;
+                synchronized (writeQueue) {
+                    writeQueue.notifyAll();
+                }
+                Thread w = writerThread;
+                writerThread = null;
+                if (w != null) {
+                    w.interrupt();
                 }
             }
-        }
-    }
-
-    private static boolean hasStatusReply(File dir, String name) {
-        return new File(dir, name + ".sent").exists()
-                || new File(dir, name + ".dispatched").exists()
-                || new File(dir, name + ".failed").exists()
-                || new File(dir, name + ".cancelled").exists();
-    }
-
-    private static void writeStrings(Context c, File dir) {
-        try {
-            Context guest = guestContext(c);
-            writeStrings(dir,
-                    guest.getString(R.string.sms_bridge_alert_title),
-                    guest.getString(android.R.string.ok),
-                    guest.getString(R.string.sms_bridge_not_sent),
-                    guest.getString(R.string.sms_bridge_status_unknown),
-                    guest.getString(R.string.sms_bridge_invalid_number),
-                    guest.getString(R.string.sms_bridge_single_recipient));
-        } catch (IOException | RuntimeException e) {
-            Log.w(TAG, "cannot write SMS bridge strings: " + e);
-        }
-    }
-
-    private static Context guestContext(Context c) {
-        Configuration config = new Configuration(c.getResources().getConfiguration());
-        config.setLocales(AppLanguage.guestLocales(c));
-        return c.createConfigurationContext(config);
-    }
-
-    private static void writeStrings(File dir, String title, String ok, String notSent,
-                                     String statusUnknown, String invalidNumber,
-                                     String singleRecipient) throws IOException {
-        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no directory: " + dir);
-        String body = "alert_title=" + oneLine(title) + "\n"
-                + "ok=" + oneLine(ok) + "\n"
-                + "not_sent=" + oneLine(notSent) + "\n"
-                + "status_unknown=" + oneLine(statusUnknown) + "\n"
-                + "invalid_number=" + oneLine(invalidNumber) + "\n"
-                + "single_recipient=" + oneLine(singleRecipient) + "\n";
-        File target = new File(dir, STRINGS_FILE);
-        File tmp = new File(dir, STRINGS_FILE + ".new");
-        try (OutputStream out = new FileOutputStream(tmp)) {
-            out.write(body.getBytes(StandardCharsets.UTF_8));
-        }
-        if (!tmp.renameTo(target)) {
-            tmp.delete();
-            throw new IOException("cannot replace " + target);
-        }
-    }
-
-    private static String oneLine(String s) {
-        if (s == null) return "";
-        return s.replace('\r', ' ').replace('\n', ' ');
-    }
-
-    @SuppressWarnings("deprecation")  // FileObserver(File, int) is Android 10's
-    private void watch() {
-        if (watch != null && watched != null && watched.equals(key())) return;
-        unwatch();
-        if (!dir.isDirectory() && !dir.mkdirs()) {
-            Log.w(TAG, "no directory for SMS bridge");
-            return;
-        }
-        watch = new FileObserver(dir.getPath(),
-                FileObserver.MOVED_TO | FileObserver.DELETE_SELF | FileObserver.MOVE_SELF) {
-            @Override
-            public void onEvent(int event, String path) {
-                if ((event & (FileObserver.DELETE_SELF | FileObserver.MOVE_SELF)) != 0)
-                    handler.post(() -> gone(this));
-                else if (GuestSmsPayload.isValidSendName(path))
-                    handler.post(() -> send(path));
-            }
-        };
-        watch.startWatching();
-        watched = key();
-    }
-
-    private void gone(FileObserver of) {
-        if (watch == of) unwatch();
-    }
-
-    private void unwatch() {
-        if (watch != null) watch.stopWatching();
-        watch = null;
-        watched = null;
-    }
-
-    private Object key() {
-        try {
-            return Files.readAttributes(dir.toPath(), BasicFileAttributes.class).fileKey();
-        } catch (IOException e) {
-            return null;
-        }
-    }
-
-    private void send(String name) {
-        File from = new File(dir, name);
-        if (!from.isFile()) return;
-        pruneAnswers();
-        boolean isAllowed = active(context);
-        if (!isAllowed) {
-            from.delete();
-            answerStatus(dir, name, ".cancelled");
-            scheduleShutdown(context, dir);
-            return;
-        }
-        if (Files.isSymbolicLink(from.toPath()) || from.length() > GuestSmsPayload.MAX_BYTES) {
-            from.delete();
-            answer(dir, name, false);
-            return;
-        }
-        long createdWallMs = GuestSmsPayload.requestCreatedMs(name, from.lastModified());
-        long nowWallMs = System.currentTimeMillis();
-        long nowElapsedMs = SystemClock.elapsedRealtime();
-        long deadlineMs = GuestSmsPayload.confirmationDeadlineElapsedMs(
-                nowElapsedMs, nowWallMs, createdWallMs);
-        byte[] raw;
-        try {
-            raw = Files.readAllBytes(from.toPath());
-        } catch (IOException e) {
-            from.delete();
-            answer(dir, name, false);
-            return;
-        }
-        // Delete before handing to Android so a crash can never send the same SMS twice.
-        if (!from.delete()) {
-            Log.w(TAG, "SMS bridge could not remove request before sending");
-            answer(dir, name, false);
-            return;
-        }
-        if (GuestSmsPayload.isExpired(nowElapsedMs, deadlineMs)) {
-            Log.w(TAG, "SMS bridge rejected expired request");
-            answerStatus(dir, name, ".cancelled");
-            return;
-        }
-        GuestSmsPayload payload = GuestSmsPayload.parse(raw);
-        if (payload == null) {
-            Log.w(TAG, "SMS bridge rejected invalid request");
-            answer(dir, name, false);
-            return;
-        }
-        if (!CONFIRMING.compareAndSet(false, true)) {
-            Log.w(TAG, "SMS bridge refused concurrent confirmation request");
-            answerStatus(dir, name, ".failed");
-            return;
-        }
-        synchronized (GuestSms.class) {
-            if (retired || instance != this || !active(context)) {
-                CONFIRMING.set(false);
-                answerStatus(dir, name, ".cancelled");
+            try {
+                Thread.sleep(RECONNECT_MS);
+            } catch (InterruptedException e) {
                 return;
             }
-            awaitingName = name;
         }
-        ui.post(() -> promptAndSend(name, payload, deadlineMs));
     }
 
-    private void promptAndSend(String name, GuestSmsPayload payload, long deadlineMs) {
-        boolean stillActive = active(context);
-        long remainingMs = deadlineMs - SystemClock.elapsedRealtime();
-        MainActivity panel = MainActivity.shown();
-        boolean panelReady = panel != null && panel.onScreen()
-                && !panel.isFinishing() && !panel.isDestroyed();
-        boolean shouldShutdown = false;
-        synchronized (GuestSms.class) {
-            if (retired || instance != this || !name.equals(awaitingName)) {
+    private void runWriter(OutputStream out) {
+        while (currentOut == out) {
+            byte[] frame;
+            synchronized (writeQueue) {
+                while (writeQueue.isEmpty() && currentOut == out) {
+                    try {
+                        writeQueue.wait();
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+                if (currentOut != out) return;
+                frame = writeQueue.pollFirst();
+            }
+            if (frame == null) continue;
+            try {
+                out.write(frame);
+                out.flush();
+            } catch (IOException e) {
                 return;
             }
-            awaitingName = null;
-            if (!stillActive || remainingMs <= 0 || !panelReady) {
-                CONFIRMING.set(false);
-                handler.post(() -> answerStatus(dir, name, ".cancelled"));
-                shouldShutdown = !stillActive;
-            }
-        }
-        if (!stillActive || remainingMs <= 0 || !panelReady) {
-            if (shouldShutdown) scheduleShutdown(context, dir);
-            return;
-        }
-        ActiveConfirmation confirm = new ActiveConfirmation(this, panel, name, deadlineMs);
-        activeConfirm = confirm;
-        confirm.expire = () -> confirm.finish(false, ".cancelled");
-        String message = panel.getString(R.string.sms_bridge_confirm_body, payload.recipient, payload.body);
-        try {
-            Dialogs.Modal dialog = Dialogs.builder(panel)
-                    .setTitle(R.string.sms_bridge_confirm_title)
-                    .setMessage(message)
-                    .setPositiveButton(R.string.sms_bridge_confirm_send, (d, which) -> {
-                        boolean stillValid = activeConfirm == confirm
-                                && !GuestSmsPayload.isExpired(SystemClock.elapsedRealtime(), deadlineMs)
-                                && active(context)
-                                && panel.onScreen() && !panel.isFinishing() && !panel.isDestroyed();
-                        if (!stillValid) {
-                            confirm.finish(false, ".cancelled");
-                            return;
-                        }
-                        if (confirm.finish(true, null)) {
-                            synchronized (GuestSms.class) {
-                                if (!retired && instance == this) {
-                                    handler.post(() -> dispatchSms(name, payload, deadlineMs));
-                                } else if (!hasStatusReply(dir, name)) {
-                                    answerStatus(dir, name, ".cancelled");
-                                }
-                            }
-                        }
-                    })
-                    .setNegativeButton(android.R.string.cancel, (d, which) -> confirm.finish(false, ".cancelled"))
-                    .setOnCancelListener(d -> confirm.finish(false, ".cancelled"))
-                    .create();
-            confirm.dialog = dialog;
-            dialog.setOnDismissListener(d -> confirm.finish(false, ".cancelled"));
-            ui.postDelayed(confirm.expire, remainingMs);
-            dialog.show();
-        } catch (RuntimeException e) {
-            Log.w(TAG, "SMS bridge confirmation dialog failed: " + e.getClass().getSimpleName());
-            confirm.finish(false, ".failed");
         }
     }
 
-    private void dispatchSms(String name, GuestSmsPayload payload, long deadlineMs) {
+    private void readFrames(InputStream in) throws IOException {
+        byte[] hdr = new byte[SmsProtocol.HEADER_BYTES];
+        while (true) {
+            readFully(in, hdr);
+            SmsProtocol.Frame f = SmsProtocol.decodeHeader(hdr);
+            if (f == null) return;
+            byte[] a = f.aLen > 0 ? new byte[f.aLen] : null;
+            byte[] b = f.bLen > 0 ? new byte[f.bLen] : null;
+            if (a != null) readFully(in, a);
+            if (b != null) readFully(in, b);
+            if (f.op == SmsProtocol.OP_OUTBOUND && f.id > 0 && a != null && b != null) {
+                String recipient = new String(a, StandardCharsets.UTF_8);
+                String body = new String(b, StandardCharsets.UTF_8);
+                handleOutbound(f.id, recipient, body);
+            }
+        }
+    }
+
+    private static void readFully(InputStream in, byte[] buf) throws IOException {
+        int off = 0;
+        while (off < buf.length) {
+            int n = in.read(buf, off, buf.length - off);
+            if (n < 0) throw new EOFException();
+            off += n;
+        }
+    }
+
+    private void handleOutbound(long id, String rawRecipient, String body) {
         if (!active(context)) {
-            answerStatus(dir, name, ".cancelled");
-            scheduleShutdown(context, dir);
+            sendStatus(context, id, SmsProtocol.STATUS_FAILED);
             return;
         }
-        if (GuestSmsPayload.isExpired(SystemClock.elapsedRealtime(), deadlineMs)) {
-            answerStatus(dir, name, ".cancelled");
+        String recipient = GuestSmsPayload.normalizeNumber(rawRecipient);
+        if (recipient == null || body.trim().isEmpty()) {
+            sendStatus(context, id, SmsProtocol.STATUS_FAILED);
             return;
         }
         SmsManager sms = smsManager(context);
         if (sms == null) {
             Log.w(TAG, "SMS bridge has no SmsManager");
-            answer(dir, name, false);
+            sendStatus(context, id, SmsProtocol.STATUS_FAILED);
             return;
         }
         try {
-            ArrayList<String> parts = sms.divideMessage(payload.body);
+            ArrayList<String> parts = sms.divideMessage(body);
             if (parts == null || parts.isEmpty()) {
-                answer(dir, name, false);
+                sendStatus(context, id, SmsProtocol.STATUS_FAILED);
                 return;
             }
-            IN_FLIGHT.put(name, new Pending(parts.size()));
+            IN_FLIGHT.put(id, new Pending(parts.size()));
             if (parts.size() == 1) {
-                sms.sendTextMessage(payload.recipient, null, parts.get(0),
-                        sentIntent(context, name), null);
+                sms.sendTextMessage(recipient, null, parts.get(0), sentIntent(context, id), null);
             } else {
                 ArrayList<PendingIntent> intents = new ArrayList<>(parts.size());
-                for (int i = 0; i < parts.size(); i++) intents.add(sentIntent(context, name));
-                sms.sendMultipartTextMessage(payload.recipient, null, parts, intents, null);
+                for (int i = 0; i < parts.size(); i++) intents.add(sentIntent(context, id));
+                sms.sendMultipartTextMessage(recipient, null, parts, intents, null);
             }
-            // Mark dispatch as started so Messages does not report definite failure if the carrier callback is slow.
-            answerStatus(dir, name, ".dispatched");
+            sendStatus(context, id, SmsProtocol.STATUS_DISPATCHED);
         } catch (RuntimeException e) {
-            IN_FLIGHT.remove(name);
+            IN_FLIGHT.remove(id);
             Log.w(TAG, "SMS bridge failed to send: " + e.getClass().getSimpleName());
-            answer(dir, name, false);
+            sendStatus(context, id, SmsProtocol.STATUS_FAILED);
         }
     }
 
-    @SuppressWarnings("deprecation")  // SmsManager.getDefault/getSmsManagerForSubscriptionId on API < 31
+    @SuppressWarnings("deprecation")
     private static SmsManager smsManager(Context c) {
         int subId = SubscriptionManager.getDefaultSmsSubscriptionId();
         if (Build.VERSION.SDK_INT >= 31) {
@@ -628,36 +382,42 @@ final class GuestSms {
                 : SmsManager.getDefault();
     }
 
-    private static PendingIntent sentIntent(Context c, String name) {
+    private static PendingIntent sentIntent(Context c, long id) {
         Intent i = new Intent(c, SentReceiver.class)
                 .setAction(ACTION_SENT)
-                .putExtra(EXTRA_NAME, name);
+                .putExtra(EXTRA_ID, id);
         return PendingIntent.getBroadcast(c, NEXT_REQ.getAndIncrement(), i,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
     }
 
-    private void pruneAnswers() {
-        File[] files = dir.listFiles();
-        if (files == null) return;
-        long now = System.currentTimeMillis();
-        for (File f : files) {
-            String n = f.getName();
-            if (f.isFile() && GuestSmsPayload.isStatusReplyName(n)
-                    && now - f.lastModified() > ANSWER_MS) {
-                f.delete();
-            }
-        }
-    }
-
-    private static void answer(File dir, String name, boolean sent) {
-        answerStatus(dir, name, sent ? ".sent" : ".failed");
-    }
-
-    private static void answerStatus(File dir, String name, String suffix) {
+    private static void writeStrings(Context c, File dir) {
         try {
-            new File(dir, name + suffix).createNewFile();
-        } catch (IOException e) {
-            Log.w(TAG, "cannot answer SMS bridge: " + e);
+            if (!dir.isDirectory() && !dir.mkdirs()) return;
+            Context guest = guestContext(c);
+            String body = "alert_title=" + oneLine(guest.getString(R.string.sms_bridge_alert_title)) + "\n"
+                    + "ok=" + oneLine(guest.getString(android.R.string.ok)) + "\n"
+                    + "not_sent=" + oneLine(guest.getString(R.string.sms_bridge_not_sent)) + "\n"
+                    + "status_unknown=" + oneLine(guest.getString(R.string.sms_bridge_status_unknown)) + "\n"
+                    + "invalid_number=" + oneLine(guest.getString(R.string.sms_bridge_invalid_number)) + "\n"
+                    + "single_recipient=" + oneLine(guest.getString(R.string.sms_bridge_single_recipient)) + "\n";
+            File target = new File(dir, STRINGS_FILE);
+            File tmp = new File(dir, STRINGS_FILE + ".new");
+            try (OutputStream out = new FileOutputStream(tmp)) {
+                out.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+            if (!tmp.renameTo(target)) tmp.delete();
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "cannot write SMS bridge strings: " + e);
         }
+    }
+
+    private static Context guestContext(Context c) {
+        Configuration config = new Configuration(c.getResources().getConfiguration());
+        config.setLocales(AppLanguage.guestLocales(c));
+        return c.createConfigurationContext(config);
+    }
+
+    private static String oneLine(String s) {
+        return s == null ? "" : s.replace('\r', ' ').replace('\n', ' ');
     }
 }

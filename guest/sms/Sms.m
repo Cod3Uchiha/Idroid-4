@@ -1,40 +1,45 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Sends SMS from iOS's Messages app through the Android phone's SIM card. iOS has no baseband
-// here, so Messages normally disables its send button and cannot hand an SMS to a carrier. This
-// library is loaded into MobileSMS only (kernel/proc.cpp). When Android's SMS bridge setting is
-// enabled (GuestSms.java writes kEnabledFile), it enables the send button, queues single-recipient
-// text messages atomically into kSmsDir as "<number>\n<utf8 body>", and surfaces send failures
-// with localized messages read from kStringsFile. When kEnabledFile is absent, every hook passes
-// straight through to stock Messages.
+// Bridges SMS between iOS's Messages app and the Android phone's SIM card over ikernel's
+// MobileSMS-only sysctl link (net.idroid.sms.*, kernel/sms.h). iOS has no baseband here, so
+// Messages normally disables its send button and cannot hand an SMS to a carrier. This library
+// is loaded into MobileSMS only (kernel/proc.cpp). When enabled in Android Settings
+// (GuestSms.java), it enables the send button, sends single-recipient SMS without a confirmation
+// dialog (ikernel verifies com.apple.MobileSMS as platform binary), clears the draft on sent, and
+// best-effort inserts sent/incoming bubbles into IMChat.
 //
-// The ChatKit classes and selectors named here were observed on iOS 27.2.1 (24B156); if a class
-// or selector is absent on another build, that hook is skipped and Messages behaves normally.
+// The ChatKit/IMCore classes and selectors named here are looked up dynamically; if a class or
+// selector is absent on another build, that hook is skipped and Messages behaves normally.
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
-static NSString *const kSmsDir = @"/private/var/mobile/Library/Caches/dev.idroid.sms";
-static NSString *const kEnabledFile = @"/private/var/mobile/Library/Caches/dev.idroid.sms/.enabled";
 static NSString *const kStringsFile = @"/private/var/mobile/Library/Caches/dev.idroid.sms/.strings";
 static const NSInteger kMaxDigits = 20;
-static const NSUInteger kMaxFileBytes = 16 * 1024;
+static const NSUInteger kMaxAddressBytes = 64;
+static const NSUInteger kMaxBodyBytes = 2048;
 static const double kDedupeWindowSec = 1.0;
-static const NSTimeInterval kPollIntervalSec = 0.25;
-// Android expires confirmation prompts at 45 s; wait 60 s here for scheduling margin.
-static const int kConfirmPollTries = 240;
-// After Android hands the SMS to SmsManager (.dispatched), wait up to 60 s more for the carrier callback.
-static const int kDispatchPollTries = 240;
+
+static const uint32_t kFlagSendEnabled = 1u << 0;
+static const uint32_t kFlagRecvEnabled = 1u << 1;
+
+static const uint32_t kStatusNone = 0;
+static const uint32_t kStatusDispatched = 1;
+static const uint32_t kStatusSent = 2;
+static const uint32_t kStatusFailed = 3;
 
 @interface NSObject (iDroidSmsPrivate)
 - (NSArray *)recipients;
@@ -55,6 +60,15 @@ static const int kDispatchPollTries = 240;
 - (void)setSendButtonEnabled:(BOOL)enabled;
 - (BOOL)hasText;
 - (void)sms_noop;
++ (id)sharedInstance;
+- (id)existingChatWithChatIdentifier:(NSString *)ident;
+- (id)activeSMSAccount;
+- (id)__ck_defaultAccountForService:(id)service;
+- (id)imHandleWithID:(NSString *)handleID alreadyCanonical:(BOOL)canonical;
+- (id)chatForIMHandle:(id)handle;
+- (id)messageItem;
+- (void)_insertMessage:(id)message;
+- (void)_handleIncomingMessage:(id)message;
 @end
 
 static BOOL (*gOrigCanSendToRecipients)(id, SEL, id, BOOL);
@@ -73,13 +87,25 @@ static BOOL (*gOrigSendEnabled)(id, SEL);
 static BOOL (*gOrigAllowDisabledSend)(id, SEL);
 
 static pthread_mutex_t gStateLock = PTHREAD_MUTEX_INITIALIZER;
-static NSString *gPendingRequestName;
+static uint64_t gPendingRequestId;
 static NSString *gLastKey;
 static CFAbsoluteTime gLastTime;
-static unsigned int gSequence;
+
+static uint32_t smsStateFlags(void) {
+  uint32_t flags = 0;
+  size_t len = sizeof(flags);
+  if (sysctlbyname("net.idroid.sms.state", &flags, &len, NULL, 0) != 0 || len != sizeof(flags)) {
+    return 0;
+  }
+  return flags;
+}
 
 static BOOL smsEnabled(void) {
-  return access(kEnabledFile.fileSystemRepresentation, F_OK) == 0;
+  return (smsStateFlags() & kFlagSendEnabled) != 0;
+}
+
+static BOOL smsRecvEnabled(void) {
+  return (smsStateFlags() & kFlagRecvEnabled) != 0;
 }
 
 static NSDictionary<NSString *, NSString *> *loadStrings(void) {
@@ -266,10 +292,10 @@ static void clearEntryView(id entry) {
   }
 }
 
-static void finishPendingRequest(NSString *name, BOOL clearDedupe) {
+static void finishPendingRequest(uint64_t reqId, BOOL clearDedupe) {
   pthread_mutex_lock(&gStateLock);
-  if ([gPendingRequestName isEqualToString:name]) {
-    gPendingRequestName = nil;
+  if (gPendingRequestId == reqId) {
+    gPendingRequestId = 0;
   }
   if (clearDedupe) {
     gLastKey = nil;
@@ -292,77 +318,216 @@ static void clearDraftIfUnchanged(id source, id entry, NSString *expectedNumber,
   });
 }
 
-static void watchAnswer(NSString *name, id source, id entry, NSString *expectedNumber,
+static id resolveIMChat(id source, NSString *address) {
+  if (source) {
+    if ([source respondsToSelector:@selector(chat)]) {
+      id c = [source chat];
+      if (c) return c;
+    }
+    if ([source respondsToSelector:@selector(conversation)]) {
+      id conv = [source conversation];
+      if (conv && [conv respondsToSelector:@selector(chat)]) {
+        id c = [conv chat];
+        if (c) return c;
+      }
+    }
+  }
+  Class regCls = NSClassFromString(@"IMChatRegistry");
+  if (!regCls || ![regCls respondsToSelector:@selector(sharedInstance)]) return nil;
+  id reg = [regCls sharedInstance];
+  if (!reg) return nil;
+  if (address.length && [reg respondsToSelector:@selector(existingChatWithChatIdentifier:)]) {
+    id c = [reg existingChatWithChatIdentifier:address];
+    if (c) return c;
+  }
+  Class acctCls = NSClassFromString(@"IMAccountController");
+  id acct = nil;
+  if (acctCls && [acctCls respondsToSelector:@selector(sharedInstance)]) {
+    id ac = [acctCls sharedInstance];
+    if (ac && [ac respondsToSelector:@selector(activeSMSAccount)]) {
+      acct = [ac activeSMSAccount];
+    }
+  }
+  if (acct && address.length && [acct respondsToSelector:@selector(imHandleWithID:alreadyCanonical:)] &&
+      [reg respondsToSelector:@selector(chatForIMHandle:)]) {
+    id handle = [acct imHandleWithID:address alreadyCanonical:NO];
+    if (handle) {
+      id c = [reg chatForIMHandle:handle];
+      if (c) return c;
+    }
+  }
+  return nil;
+}
+
+static id buildIMMessage(NSString *body, NSDate *date, BOOL fromMe, id chat) {
+  Class msgCls = NSClassFromString(@"IMMessage");
+  if (!msgCls) return nil;
+  NSAttributedString *text = [[NSAttributedString alloc] initWithString:body];
+  NSString *guid = [[NSUUID UUID] UUIDString];
+  // IMMessageFlags: 0x01 finished, 0x04 fromMe, 0x8000 delivered (standard IMCore flag bits).
+  unsigned long long flags = fromMe ? (0x01ULL | 0x04ULL | 0x8000ULL) : (0x01ULL | 0x8000ULL);
+  SEL initWithSender = sel_registerName("initWithSender:time:text:fileTransferGUIDs:flags:error:guid:subject:");
+  if ([msgCls instancesRespondToSelector:initWithSender]) {
+    id sender = nil;
+    if (!fromMe && chat && [chat respondsToSelector:sel_registerName("recipient")]) {
+      sender = ((id (*)(id, SEL))objc_msgSend)(chat, sel_registerName("recipient"));
+    }
+    @try {
+      // init* consumes self (+1) and returns a retained (+1) object; bridge explicitly under ARC.
+      void *rawSelf = (__bridge_retained void *)[msgCls alloc];
+      void *rawMsg = ((void *(*)(void *, SEL, id, id, id, id, unsigned long long, id, id, id))objc_msgSend)(
+          rawSelf, initWithSender, sender, date ?: [NSDate date], text, nil, flags, nil, guid, nil);
+      return (__bridge_transfer id)rawMsg;
+    } @catch (NSException *e) {
+      NSLog(@"idroid-sms: IMMessage init exception: %@", e);
+    }
+  }
+  return nil;
+}
+
+static void insertChatBubble(id source, NSString *address, NSString *body, NSDate *date, BOOL fromMe) {
+  if (!address.length || !body.length) return;
+  __weak id weakSource = source;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    id chat = resolveIMChat(weakSource, address);
+    if (!chat) {
+      NSLog(@"idroid-sms: no IMChat found for %@ (fromMe=%d)", address, fromMe);
+      return;
+    }
+    id msg = buildIMMessage(body, date, fromMe, chat);
+    if (!msg) {
+      NSLog(@"idroid-sms: could not build IMMessage (fromMe=%d)", fromMe);
+      return;
+    }
+    if (!fromMe && [chat respondsToSelector:@selector(_handleIncomingMessage:)]) {
+      @try {
+        [chat _handleIncomingMessage:msg];
+        return;
+      } @catch (NSException *e) {
+        NSLog(@"idroid-sms: _handleIncomingMessage: failed: %@", e);
+      }
+    }
+    if ([chat respondsToSelector:@selector(_insertMessage:)]) {
+      @try {
+        [chat _insertMessage:msg];
+        return;
+      } @catch (NSException *e) {
+        NSLog(@"idroid-sms: _insertMessage: failed: %@", e);
+      }
+    }
+    SEL appendSel = sel_registerName("_appendMessage:");
+    if ([chat respondsToSelector:appendSel]) {
+      @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(chat, appendSel, msg);
+        return;
+      } @catch (NSException *e) {
+        NSLog(@"idroid-sms: _appendMessage: failed: %@", e);
+      }
+    }
+    NSLog(@"idroid-sms: IMChat %@ lacks insert selector (hasIncoming=%d hasInsert=%d)",
+          NSStringFromClass([chat class]),
+          [chat respondsToSelector:@selector(_handleIncomingMessage:)],
+          [chat respondsToSelector:@selector(_insertMessage:)]);
+  });
+}
+
+static void watchAnswer(uint64_t reqId, id source, id entry, NSString *expectedNumber,
                         NSString *expectedBody) {
   __weak id weakSource = source;
   __weak id weakEntry = entry;
-  NSString *sentPath = [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".sent"]];
-  NSString *dispatchedPath =
-      [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".dispatched"]];
-  NSString *cancelledPath =
-      [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".cancelled"]];
-  NSString *failedPath =
-      [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".failed"]];
   dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
   dispatch_async(q, ^{
-    BOOL dispatched = NO;
-    for (int i = 0; i < kConfirmPollTries; i++) {
-      if (access(sentPath.fileSystemRepresentation, F_OK) == 0) {
-        unlink(sentPath.fileSystemRepresentation);
-        unlink(dispatchedPath.fileSystemRepresentation);
-        finishPendingRequest(name, NO);
+    struct {
+      uint64_t id;
+      uint32_t seen;
+    } req = {reqId, kStatusNone};
+    for (int step = 0; step < 3; step++) {
+      uint32_t st = kStatusNone;
+      size_t outLen = sizeof(st);
+      if (sysctlbyname("net.idroid.sms.status", &st, &outLen, &req, sizeof(req)) != 0) {
+        if (req.seen >= kStatusDispatched) {
+          finishPendingRequest(reqId, NO);
+          showAlert(localizedString(
+              @"status_unknown",
+              @"SMS status is unknown. Check your Android Messages app before sending again."));
+        } else {
+          finishPendingRequest(reqId, YES);
+          showAlert(localizedString(@"not_sent", @"Could not send SMS."));
+        }
+        return;
+      }
+      if (st == kStatusSent) {
+        finishPendingRequest(reqId, NO);
         clearDraftIfUnchanged(weakSource, weakEntry, expectedNumber, expectedBody);
+        insertChatBubble(weakSource, expectedNumber, expectedBody, [NSDate date], YES);
         return;
       }
-      if (access(cancelledPath.fileSystemRepresentation, F_OK) == 0) {
-        unlink(cancelledPath.fileSystemRepresentation);
-        finishPendingRequest(name, YES);
-        return;
-      }
-      if (access(failedPath.fileSystemRepresentation, F_OK) == 0) {
-        unlink(failedPath.fileSystemRepresentation);
-        unlink(dispatchedPath.fileSystemRepresentation);
-        finishPendingRequest(name, YES);
+      if (st == kStatusFailed) {
+        finishPendingRequest(reqId, YES);
         showAlert(localizedString(@"not_sent", @"Could not send SMS."));
         return;
       }
-      if (access(dispatchedPath.fileSystemRepresentation, F_OK) == 0) {
-        unlink(dispatchedPath.fileSystemRepresentation);
-        dispatched = YES;
-        break;
+      if (st == kStatusDispatched) {
+        req.seen = kStatusDispatched;
       }
-      [NSThread sleepForTimeInterval:kPollIntervalSec];
     }
-    if (!dispatched) {
-      finishPendingRequest(name, YES);
-      showAlert(localizedString(@"not_sent", @"Could not send SMS."));
-      return;
-    }
-    for (int i = 0; i < kDispatchPollTries; i++) {
-      if (access(sentPath.fileSystemRepresentation, F_OK) == 0) {
-        unlink(sentPath.fileSystemRepresentation);
-        finishPendingRequest(name, NO);
-        clearDraftIfUnchanged(weakSource, weakEntry, expectedNumber, expectedBody);
-        return;
-      }
-      if (access(failedPath.fileSystemRepresentation, F_OK) == 0) {
-        unlink(failedPath.fileSystemRepresentation);
-        finishPendingRequest(name, YES);
-        showAlert(localizedString(@"not_sent", @"Could not send SMS."));
-        return;
-      }
-      [NSThread sleepForTimeInterval:kPollIntervalSec];
-    }
-    finishPendingRequest(name, NO);
+    finishPendingRequest(reqId, NO);
     showAlert(localizedString(
         @"status_unknown",
         @"SMS status is unknown. Check your Android Messages app before sending again."));
   });
 }
 
+static void *inboundLoop(void *arg) {
+  (void)arg;
+  uint64_t seenSeq = 0;
+  uint8_t buf[20 + kMaxAddressBytes + kMaxBodyBytes];
+  for (;;) {
+    @autoreleasepool {
+      if (!smsRecvEnabled()) {
+        sleep(2);
+        continue;
+      }
+      size_t outLen = sizeof(buf);
+      if (sysctlbyname("net.idroid.sms.recv", buf, &outLen, &seenSeq, sizeof(seenSeq)) != 0) {
+        if (errno != EAGAIN && errno != EINTR) {
+          sleep(2);
+        }
+        continue;
+      }
+      if (outLen < 20) continue;
+      uint64_t seq = 0;
+      int64_t dateMs = 0;
+      uint16_t sLen = 0, bLen = 0;
+      memcpy(&seq, buf + 0, 8);
+      memcpy(&dateMs, buf + 8, 8);
+      memcpy(&sLen, buf + 16, 2);
+      memcpy(&bLen, buf + 18, 2);
+      if (sLen == 0 || bLen == 0 || sLen > kMaxAddressBytes || bLen > kMaxBodyBytes ||
+          20u + sLen + bLen > outLen) {
+        seenSeq = seq;
+        continue;
+      }
+      seenSeq = seq;
+      NSString *sender = [[NSString alloc] initWithBytes:buf + 20
+                                                  length:sLen
+                                                encoding:NSUTF8StringEncoding];
+      NSString *body = [[NSString alloc] initWithBytes:buf + 20 + sLen
+                                                length:bLen
+                                              encoding:NSUTF8StringEncoding];
+      NSDate *date = dateMs > 0 ? [NSDate dateWithTimeIntervalSince1970:((double)dateMs / 1000.0)]
+                                : [NSDate date];
+      if (sender.length && body.length) {
+        insertChatBubble(nil, sender, body, date, NO);
+      }
+    }
+  }
+  return NULL;
+}
+
 static BOOL queueMessage(id source, id composition, id entry) {
   pthread_mutex_lock(&gStateLock);
-  BOOL alreadyPending = gPendingRequestName != nil;
+  BOOL alreadyPending = gPendingRequestId != 0;
   pthread_mutex_unlock(&gStateLock);
   if (alreadyPending) {
     return YES;
@@ -391,6 +556,14 @@ static BOOL queueMessage(id source, id composition, id entry) {
     return YES;
   }
 
+  NSData *numData = [number dataUsingEncoding:NSUTF8StringEncoding];
+  NSData *bodyData = [body dataUsingEncoding:NSUTF8StringEncoding];
+  if (!numData.length || !bodyData.length || numData.length > kMaxAddressBytes ||
+      bodyData.length > kMaxBodyBytes) {
+    showAlert(localizedString(@"not_sent", @"Could not send SMS."));
+    return YES;
+  }
+
   NSString *dedupeKey = [NSString stringWithFormat:@"%@\n%@", number, body];
   CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
   pthread_mutex_lock(&gStateLock);
@@ -398,52 +571,35 @@ static BOOL queueMessage(id source, id composition, id entry) {
     pthread_mutex_unlock(&gStateLock);
     return YES;
   }
-  unsigned int seq = ++gSequence;
-  NSString *name = [NSString stringWithFormat:@"send-%ld-%d-%u", (long)time(NULL), getpid(), seq];
-  gPendingRequestName = name;
   gLastKey = dedupeKey;
   gLastTime = now;
   pthread_mutex_unlock(&gStateLock);
 
-  NSData *payload = [dedupeKey dataUsingEncoding:NSUTF8StringEncoding];
-  if (!payload.length || payload.length > kMaxFileBytes) {
-    finishPendingRequest(name, YES);
+  uint8_t reqBuf[4 + kMaxAddressBytes + kMaxBodyBytes];
+  uint16_t rLen = (uint16_t)numData.length;
+  uint16_t bLen = (uint16_t)bodyData.length;
+  memcpy(reqBuf + 0, &rLen, 2);
+  memcpy(reqBuf + 2, &bLen, 2);
+  memcpy(reqBuf + 4, numData.bytes, rLen);
+  memcpy(reqBuf + 4 + rLen, bodyData.bytes, bLen);
+
+  uint64_t reqId = 0;
+  size_t outLen = sizeof(reqId);
+  if (sysctlbyname("net.idroid.sms.send", &reqId, &outLen, reqBuf, 4u + rLen + bLen) != 0 ||
+      reqId == 0) {
+    pthread_mutex_lock(&gStateLock);
+    gLastKey = nil;
+    gLastTime = 0;
+    pthread_mutex_unlock(&gStateLock);
     showAlert(localizedString(@"not_sent", @"Could not send SMS."));
     return YES;
   }
 
-  mkdir(kSmsDir.fileSystemRepresentation, 0700);
-  NSString *partPath = [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".part"]];
-  NSString *donePath = [kSmsDir stringByAppendingPathComponent:name];
+  pthread_mutex_lock(&gStateLock);
+  gPendingRequestId = reqId;
+  pthread_mutex_unlock(&gStateLock);
 
-  int fd = open(partPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-  if (fd < 0) {
-    finishPendingRequest(name, YES);
-    showAlert(localizedString(@"not_sent", @"Could not send SMS."));
-    return YES;
-  }
-  const uint8_t *bytes = (const uint8_t *)payload.bytes;
-  size_t left = payload.length;
-  BOOL ok = YES;
-  while (left > 0) {
-    ssize_t written = write(fd, bytes, left);
-    if (written <= 0) {
-      ok = NO;
-      break;
-    }
-    bytes += written;
-    left -= (size_t)written;
-  }
-  if (close(fd) != 0) ok = NO;
-  if (!ok || rename(partPath.fileSystemRepresentation, donePath.fileSystemRepresentation) != 0) {
-    unlink(partPath.fileSystemRepresentation);
-    finishPendingRequest(name, YES);
-    showAlert(localizedString(@"not_sent", @"Could not send SMS."));
-    return YES;
-  }
-
-  // Keep the draft until Android confirms .sent so cancel/failure never discards user text.
-  watchAnswer(name, source, targetEntry, [number copy], [body copy]);
+  watchAnswer(reqId, source, targetEntry, [number copy], [body copy]);
   return YES;
 }
 
@@ -612,5 +768,12 @@ __attribute__((constructor)) static void start(void) {
         entry, "sendButtonEnabled", (IMP)hookSendEnabled);
     gOrigAllowDisabledSend = (BOOL (*)(id, SEL))replaceMethod(
         entry, "shouldAllowSendWhenSendButtonDisabled", (IMP)hookAllowDisabledSend);
+
+    pthread_t rt;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&rt, &attr, inboundLoop, NULL);
+    pthread_attr_destroy(&attr);
   }
 }

@@ -222,6 +222,10 @@ bool serve_torch(const char* path);
 void torch_before_fork();
 void torch_after_fork(bool child);
 
+bool serve_sms(const char* path);
+void sms_before_fork();
+void sms_after_fork(bool child);
+
 // Serves the Wi-Fi link from the first process. Live Wi-Fi state goes to kernel/wifi.h.
 bool serve_wifi(const char* path);
 void serve_wifi_client(int fd);

@@ -215,6 +215,10 @@ final class Kernel {
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
+        if (device == Device.PHONE) {
+            cmd.add("--sms-socket");
+            cmd.add(GuestSms.socketPath(c).getPath());
+        }
         // Let iOS own its Bluetooth switch even before Android grants radio access.
         boolean bluetooth = device == Device.PHONE && !safe && BluetoothLink.supported(c);
         boolean regularPhone = bluetooth && android.os.Build.VERSION.SDK_INT >= 36 && program.isEmpty();
@@ -472,6 +476,7 @@ final class Kernel {
             Log.i(TAG, "booted: " + ikernel);
             BatteryLink.poke();
             TorchLink.poke();
+            if (device == Device.PHONE) GuestSms.poke(c);
             if (device.wifiBridge()) {
                 WifiLink.start(c);
                 WifiLink.poke();

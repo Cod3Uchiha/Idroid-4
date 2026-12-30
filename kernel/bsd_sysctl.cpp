@@ -19,6 +19,7 @@
 #include "amfi.h"
 #include "bluetooth.h"
 #include "cellular.h"
+#include "sms.h"
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "darwin.h"
@@ -430,6 +431,14 @@ constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
 constexpr int kLocationDemandOid = 0x1ff7;  // net.idroid.location.demand (bypassing g_dyn)
 constexpr int kCellularOid = 0x1ff8;      // net.idroid.cellular (bypassing g_dyn)
+constexpr int kSmsStateOid = 0x1ff6;      // net.idroid.sms.state (MobileSMS only)
+constexpr int kSmsSendOid = 0x1ff5;       // net.idroid.sms.send (MobileSMS only)
+constexpr int kSmsStatusOid = 0x1ff4;     // net.idroid.sms.status (MobileSMS only)
+constexpr int kSmsRecvOid = 0x1ff3;       // net.idroid.sms.recv (MobileSMS only)
+constexpr char kSmsStateName[] = "net.idroid.sms.state";
+constexpr char kSmsSendName[] = "net.idroid.sms.send";
+constexpr char kSmsStatusName[] = "net.idroid.sms.status";
+constexpr char kSmsRecvName[] = "net.idroid.sms.recv";
 constexpr int kLocationWaitOid = 0x1ff9;  // net.idroid.location.wait (futex wait, bypassing g_dyn)
 constexpr int kLocationOid = 0x1ffd;      // net.idroid.location (bypassing g_dyn)
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
@@ -546,6 +555,101 @@ Sys cellular_value(const uint64_t* a) {
   if (size != sizeof v) return Sys::fail(d::EINVAL_);
   if (!cellular::wait(seen, 60000, &v.report, &v.generation)) return Sys::fail(d::EAGAIN_);
   return copy_out(a[2], &v, sizeof v) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
+// Kernel-enforced authorization boundary for net.idroid.sms.*: only the Apple platform binary
+// com.apple.MobileSMS may enqueue outbound SMS or read live incoming SMS.
+bool caller_is_mobilesms() {
+  if (!identity::phone()) return false;
+  trap::ResponsibilityCodeInfo info{};
+  return trap::responsibility_code_info(proc::self_pid(), &info) &&
+         info.is_platform && strcmp(info.ident, "com.apple.MobileSMS") == 0;
+}
+
+Sys sms_state_value(const uint64_t* a) {
+  if (!identity::phone()) return Sys::fail(d::ENOENT_);
+  if (!caller_is_mobilesms()) return Sys::fail(d::EPERM_);
+  uint32_t v = sms::flags();
+  uint64_t size = 0;
+  if (!a[3] || !copy_in(&size, a[3], sizeof size)) return Sys::fail(d::EFAULT_);
+  if (size < sizeof v) return Sys::fail(d::ENOMEM_);
+  size = sizeof v;
+  if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
+  if (a[2] && !copy_out(a[2], &v, sizeof v)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
+// newp: u16 recipient_len, u16 body_len, recipient UTF-8, body UTF-8. oldp: u64 id.
+Sys sms_send_value(const uint64_t* a) {
+  if (!identity::phone()) return Sys::fail(d::ENOENT_);
+  if (!caller_is_mobilesms()) return Sys::fail(d::EPERM_);
+  if (!a[4] || a[5] < 4 || a[5] > 4 + sms::kMaxAddress + sms::kMaxBody) return Sys::fail(d::EINVAL_);
+  uint8_t buf[4 + sms::kMaxAddress + sms::kMaxBody];
+  const size_t n = static_cast<size_t>(a[5]);
+  if (!copy_in(buf, a[4], n)) return Sys::fail(d::EFAULT_);
+  uint16_t rlen = 0, blen = 0;
+  memcpy(&rlen, buf, 2);
+  memcpy(&blen, buf + 2, 2);
+  if (rlen == 0 || blen == 0 || rlen > sms::kMaxAddress || blen > sms::kMaxBody ||
+      4u + rlen + blen != n)
+    return Sys::fail(d::EINVAL_);
+  uint64_t id = 0;
+  if (!sms::enqueue_outbound(reinterpret_cast<const char*>(buf + 4), rlen,
+                             reinterpret_cast<const char*>(buf + 4 + rlen), blen, &id))
+    return Sys::fail(d::ENXIO_);
+  uint64_t size = 0;
+  if (!a[3] || !copy_in(&size, a[3], sizeof size)) return Sys::fail(d::EFAULT_);
+  if (size < sizeof id) return Sys::fail(d::ENOMEM_);
+  size = sizeof id;
+  if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
+  if (a[2] && !copy_out(a[2], &id, sizeof id)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
+// newp: {u64 id, u32 seen_status}. oldp: u32 status (waits up to 60 s, EAGAIN on timeout).
+Sys sms_status_value(const uint64_t* a) {
+  if (!identity::phone()) return Sys::fail(d::ENOENT_);
+  if (!caller_is_mobilesms()) return Sys::fail(d::EPERM_);
+  struct Req {
+    uint64_t id;
+    uint32_t seen;
+  } req{};
+  if (!a[4] || a[5] != sizeof req) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&req, a[4], sizeof req)) return Sys::fail(d::EFAULT_);
+  uint32_t st = 0;
+  if (!sms::wait_status(req.id, req.seen, 60000, &st)) return Sys::fail(d::EAGAIN_);
+  uint64_t size = 0;
+  if (!a[3] || !copy_in(&size, a[3], sizeof size)) return Sys::fail(d::EFAULT_);
+  if (size < sizeof st) return Sys::fail(d::ENOMEM_);
+  size = sizeof st;
+  if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
+  if (a[2] && !copy_out(a[2], &st, sizeof st)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
+// newp: u64 seen_seq. oldp: {u64 seq, i64 date_ms, u16 sender_len, u16 body_len, sender, body}.
+Sys sms_recv_value(const uint64_t* a) {
+  if (!identity::phone()) return Sys::fail(d::ENOENT_);
+  if (!caller_is_mobilesms()) return Sys::fail(d::EPERM_);
+  uint64_t seen = 0;
+  if (!a[4] || a[5] != sizeof seen) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&seen, a[4], sizeof seen)) return Sys::fail(d::EFAULT_);
+  sms::Inbound in{};
+  if (!sms::wait_inbound(seen, 60000, &in)) return Sys::fail(d::EAGAIN_);
+  uint8_t out[20 + sms::kMaxAddress + sms::kMaxBody];
+  memcpy(out + 0, &in.seq, 8);
+  memcpy(out + 8, &in.date_ms, 8);
+  memcpy(out + 16, &in.sender_len, 2);
+  memcpy(out + 18, &in.body_len, 2);
+  memcpy(out + 20, in.sender, in.sender_len);
+  memcpy(out + 20 + in.sender_len, in.body, in.body_len);
+  const uint64_t need = 20u + in.sender_len + in.body_len;
+  uint64_t size = 0;
+  if (!a[3] || !copy_in(&size, a[3], sizeof size)) return Sys::fail(d::EFAULT_);
+  if (size < need) return Sys::fail(d::ENOMEM_);
+  if (!copy_out(a[3], &need, sizeof need)) return Sys::fail(d::EFAULT_);
+  if (a[2] && !copy_out(a[2], out, static_cast<size_t>(need))) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
 }
 
 constexpr char kLocationName[] = "net.idroid.location";
@@ -997,6 +1101,10 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
   if (n == 1 && name[0] == kMotionOid) return motion_value(a);
   if (n == 1 && name[0] == kCellularOid) return cellular_value(a);
+  if (n == 1 && name[0] == kSmsStateOid) return sms_state_value(a);
+  if (n == 1 && name[0] == kSmsSendOid) return sms_send_value(a);
+  if (n == 1 && name[0] == kSmsStatusOid) return sms_status_value(a);
+  if (n == 1 && name[0] == kSmsRecvOid) return sms_recv_value(a);
   if (n == 1 && name[0] == kLocationOid) return location_value(a, false, c.th);
   if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, true, c.th);
   if (n == 1 && name[0] == kLocationDemandOid) return location_demand(a);
@@ -1053,6 +1161,10 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);
   if (a[1] == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, a[1])) return cellular_value(a);
+  if (a[1] == sizeof(kSmsStateName) - 1 && !memcmp(nm, kSmsStateName, a[1])) return sms_state_value(a);
+  if (a[1] == sizeof(kSmsSendName) - 1 && !memcmp(nm, kSmsSendName, a[1])) return sms_send_value(a);
+  if (a[1] == sizeof(kSmsStatusName) - 1 && !memcmp(nm, kSmsStatusName, a[1])) return sms_status_value(a);
+  if (a[1] == sizeof(kSmsRecvName) - 1 && !memcmp(nm, kSmsRecvName, a[1])) return sms_recv_value(a);
   if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1]))
     return location_value(a, false, c.th);
   if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))

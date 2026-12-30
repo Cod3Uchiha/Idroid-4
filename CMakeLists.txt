@@ -65,6 +65,7 @@ add_executable(ikernel
   kernel/battery.cpp
   kernel/calendar.cpp
   kernel/cellular.cpp
+  kernel/sms.cpp
   kernel/bluetooth.cpp
   kernel/bluetooth_audio.cpp
   kernel/sensors.cpp

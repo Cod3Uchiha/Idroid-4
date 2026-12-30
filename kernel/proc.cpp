@@ -100,6 +100,7 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
+  hostlink::sms_before_fork();
   // Closing a file port's descriptor takes wifi's lock under fileport's.
   fileport::before_fork();
   wifi::before_fork();
@@ -115,6 +116,7 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
     hostlink::wifi_after_fork(false);
     wifi::after_fork(false);
     fileport::after_fork(false);
+    hostlink::sms_after_fork(false);
     hostlink::torch_after_fork(false);
     torch::after_fork(false);
     hostlink::volume_after_fork(false);
@@ -167,6 +169,7 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   hostlink::wifi_after_fork(child == 0);
   wifi::after_fork(child == 0);
   fileport::after_fork(child == 0);
+  hostlink::sms_after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
