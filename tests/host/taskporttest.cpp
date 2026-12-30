@@ -196,7 +196,10 @@ static uint64_t guest_word() {
 // What M_task_for_pid answered, and the name it wrote.
 static uint64_t task_for_pid(uint32_t pid, uint32_t* name) {
   const uint64_t out = guest_word();
-  *name = 0xffffffffu;
+  if (!out) { *name = 0xdeadbeefu; return ~uint64_t{0}; }
+  // The trap writes the name into this word, so it starts at a value no port has: a denial that
+  // returns without writing is then visible, instead of reading a page that was already zero.
+  *reinterpret_cast<uint32_t*>(out) = 0xffffffffu;
   uint64_t a[3] = {0, pid, out};
   Ctx c{nullptr, nullptr};
   const uint64_t kr = mach(c, gen::M_task_for_pid, a);

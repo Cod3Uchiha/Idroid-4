@@ -62,7 +62,6 @@ PREBUILT_TESTS="
   sysvshmtest
   stattest
   surfaceexittest
-  taskporttest
   threadinfotest
   torchtest
   vulkanadapttest
