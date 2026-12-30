@@ -1137,10 +1137,14 @@ int main() {
     auto make = [](const std::string& dir) {
       return mkdir(dir.c_str(), 0755) == 0 || errno == EEXIST;
     };
+    const std::string recipient = "000000000000000@lid";
     const std::string app_tmp = app_a + "/tmp";
+    const std::string app_cache = app_tmp + "/NetworkCache";
+    const std::string app_cache_blobs = app_cache + "/Blobs";
     const std::string send_dir = app_tmp + "/documents/ChatMediaSend";
     const std::string plugin_tmp = plugin_a + "/tmp/documents";
-    const std::string group_media = group_a + "/Message/Media/000000000000000@lid/5/a";
+    const std::string group_media = group_a + "/Message/Media/" + recipient + "/5/a";
+    const std::string group_cache = group_media + "/NetworkCache";
     const std::string app_lib = app_a + "/Library/Media";
     const std::string app_docs = app_a + "/Documents";
     const std::string app_b_lib = app_b + "/Library/Media";
@@ -1152,15 +1156,16 @@ int main() {
                 make(std::string(root) + kAppData) &&
                 make(std::string(root) + kPlugins) &&
                 make(std::string(root) + kAppGroup) &&
-                make(app_a) && make(app_tmp) && make(app_tmp + "/documents") &&
+                make(app_a) && make(app_tmp) && make(app_cache) && make(app_cache_blobs) &&
+                make(app_tmp + "/documents") &&
                 make(send_dir) && make(app_a + "/Library") && make(app_lib) && make(app_docs) &&
                 make(app_b) && make(app_b + "/Library") && make(app_b_lib) &&
                 make(plugin_a) && make(plugin_a + "/tmp") && make(plugin_tmp) &&
                 make(group_a) && make(group_tmp) &&
                 make(group_a + "/Message") && make(group_a + "/Message/Media") &&
-                make(group_a + "/Message/Media/000000000000000@lid") &&
-                make(group_a + "/Message/Media/000000000000000@lid/5") &&
-                make(group_media);
+                make(group_a + "/Message/Media/" + recipient) &&
+                make(group_a + "/Message/Media/" + recipient + "/5") &&
+                make(group_media) && make(group_cache);
     auto write_at = [](const std::string& path, const char* data, size_t len) {
       int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
       if (fd < 0) return false;
@@ -1201,6 +1206,26 @@ int main() {
     const std::string plugin_published = group_media + "/thumb.mmsthumb";
     int r_plugin = write_at(plugin_staged, "thumb", 5)
         ? path::link_fallback(plugin_staged.c_str(), plugin_published.c_str(), EACCES)
+        : -1;
+    // WebKit cache files nested beneath app tmp stay excluded from both copy matchers.
+    const std::string cache_src = app_cache_blobs + "/hash.1.tmp";
+    const std::string cache_normal_src = app_tmp + "/documents/cache-normal.jpg";
+    const std::string cache_same_dst = app_cache_blobs + "/hash";
+    const std::string cache_same_plain_dst = app_tmp + "/documents/cache-same-out.jpg";
+    const std::string cache_group_plain_dst = group_media + "/from-cache.jpg";
+    const std::string cache_group_dst = group_cache + "/from-normal.jpg";
+    bool cache_ok = write_at(cache_src, "cache", 5) && write_at(cache_normal_src, "normal", 6);
+    int r_cache_same_src = cache_ok
+        ? path::link_fallback(cache_src.c_str(), cache_same_plain_dst.c_str(), EACCES)
+        : -1;
+    int r_cache_same_dst = cache_ok
+        ? path::link_fallback(cache_normal_src.c_str(), cache_same_dst.c_str(), EACCES)
+        : -1;
+    int r_cache_group_src = cache_ok
+        ? path::link_fallback(cache_src.c_str(), cache_group_plain_dst.c_str(), EACCES)
+        : -1;
+    int r_cache_group_dst = cache_ok
+        ? path::link_fallback(cache_normal_src.c_str(), cache_group_dst.c_str(), EACCES)
         : -1;
     // Same-container publication is not the demonstrated cross-container shape.
     const std::string same_src = app_tmp + "/documents/same.jpg";
@@ -1311,6 +1336,8 @@ int main() {
     existing_ok = existing_ok && r_existing == EEXIST && read_at(existing_dst, existing_body) &&
                   existing_body == "old";
     ok_app = ok_app && r_plugin == 0 && stage_ok && r_was == 0 && was_ok &&
+             r_cache_same_src == EACCES && r_cache_same_dst == EACCES &&
+             r_cache_group_src == EACCES && r_cache_group_dst == EACCES &&
              r_cross_tmp == EACCES && r_same == EACCES && r_other_app == EACCES &&
              r_group == EACCES && r_group_to_app == EACCES && r_outside == EACCES &&
              r_doc == EACCES && r_bad_uuid == EACCES && r_bad_src == EACCES &&
@@ -1320,6 +1347,9 @@ int main() {
     unlink(plugin_published.c_str()); unlink(same_src.c_str()); unlink(same_dst.c_str());
     unlink(stage_src.c_str()); unlink(stage_dst.c_str()); unlink(was_src.c_str());
     unlink(was_dst.c_str()); unlink(cross_tmp_src.c_str());
+    unlink(cache_src.c_str()); unlink(cache_normal_src.c_str());
+    unlink(cache_same_plain_dst.c_str()); unlink(cache_same_dst.c_str());
+    unlink(cache_group_plain_dst.c_str()); unlink(cache_group_dst.c_str());
     unlink((plugin_tmp + "/cross.jpg").c_str());
     unlink(other_src.c_str()); unlink((app_b_lib + "/other.jpg").c_str());
     unlink(group_src.c_str()); unlink(group_dst.c_str());
@@ -1329,12 +1359,14 @@ int main() {
     unlink(existing_dst.c_str());
     rmdir(dir_src.c_str());
     bool cleaned = true;
-    for (const std::string& d : {send_dir, app_tmp + "/documents", app_tmp, app_lib, app_docs,
+    for (const std::string& d : {send_dir, app_cache_blobs, app_cache,
+                                 app_tmp + "/documents", app_tmp, app_lib, app_docs,
                                  app_a + "/Library", app_a,
                                  app_b_lib, app_b + "/Library", app_b,
                                  plugin_tmp, plugin_a + "/tmp", plugin_a,
-                                 group_media, group_a + "/Message/Media/000000000000000@lid/5",
-                                 group_a + "/Message/Media/000000000000000@lid",
+                                 group_cache, group_media,
+                                 group_a + "/Message/Media/" + recipient + "/5",
+                                 group_a + "/Message/Media/" + recipient,
                                  group_a + "/Message/Media", group_a + "/Message", group_tmp, group_a,
                                  mobile + "/Containers/Data/Application",
                                  mobile + "/Containers/Data/PluginKitPlugin",
@@ -1347,12 +1379,15 @@ int main() {
     ok_app = ok_app && cleaned;
     if (!ok_app) {
       fprintf(stderr, "FAIL app tmp link_fallback (r=%d r_dup=%d r_plugin=%d stage_ok=%d "
-              "r_stage=%d r_stage_dup=%d r_was=%d was_ok=%d r_cross_tmp=%d r_same=%d "
+              "r_stage=%d r_stage_dup=%d r_was=%d was_ok=%d "
+              "r_cache_same_src=%d r_cache_same_dst=%d r_cache_group_src=%d "
+              "r_cache_group_dst=%d r_cross_tmp=%d r_same=%d "
               "r_other_app=%d r_group=%d r_group_to_app=%d r_outside=%d r_doc=%d "
               "r_bad_uuid=%d r_bad_src=%d r_group_root=%d r_group_slash=%d r_tmp_root=%d "
               "r_sym=%d r_two=%d r_dir=%d r_existing=%d existing_ok=%d made=%d cleaned=%d)\n",
               r, r_dup, r_plugin, static_cast<int>(stage_ok), r_stage, r_stage_dup, r_was,
-              static_cast<int>(was_ok), r_cross_tmp, r_same, r_other_app, r_group,
+              static_cast<int>(was_ok), r_cache_same_src, r_cache_same_dst, r_cache_group_src,
+              r_cache_group_dst, r_cross_tmp, r_same, r_other_app, r_group,
               r_group_to_app, r_outside, r_doc, r_bad_uuid, r_bad_src, r_group_root,
               r_group_slash, r_tmp_root, r_sym, r_two, r_dir, r_existing,
               static_cast<int>(existing_ok), static_cast<int>(made), static_cast<int>(cleaned));

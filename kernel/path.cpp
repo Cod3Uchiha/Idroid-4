@@ -854,6 +854,7 @@ bool app_tmp_appgroup_publish_link(const char* src, const char* dst) {
   const char* src_rest = app_data_container_rest(src);
   const char* dst_rest = container_rest(dst, "Shared/AppGroup/");
   if (!src_rest || !dst_rest) return false;
+  if (webkit_cache_dir(src + g_root_len) || webkit_cache_dir(dst + g_root_len)) return false;
   if (strncmp(src_rest, "/tmp/", 5) != 0 || src_rest[5] == '\0') return false;
   if (dst_rest[1] == '\0' || dst[strlen(dst) - 1] == '/') return false;
   return true;
@@ -868,6 +869,7 @@ bool app_tmp_same_container_publish_link(const char* src, const char* dst) {
   const char* src_rest = app_data_container_rest(src);
   const char* dst_rest = app_data_container_rest(dst);
   if (!src_rest || !dst_rest) return false;
+  if (webkit_cache_dir(src + g_root_len) || webkit_cache_dir(dst + g_root_len)) return false;
   const size_t src_prefix = static_cast<size_t>(src_rest - src);
   if (src_prefix != static_cast<size_t>(dst_rest - dst) || memcmp(src, dst, src_prefix) != 0)
     return false;
