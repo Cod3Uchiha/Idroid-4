@@ -107,6 +107,58 @@ void test_open_flags() {
         "O_EVTONLY opens as O_RDONLY does");
 }
 
+// The guest's own system tree, /System, /usr, /bin and /sbin below the root, is read-only;
+// /usr/local is not part of it (on a Mac it is a firmlink into the Data volume, where
+// installers and package managers write), and neither is anything else below the root.
+void test_system_tree_read_only() {
+  char saved[256];
+  snprintf(saved, sizeof saved, "%s", g_root);
+  snprintf(g_root, sizeof g_root, "/idroid-root");
+  char p[256];
+  auto under = [&](const char* rel) {
+    snprintf(p, sizeof p, "/idroid-root%s", rel);
+    return p;
+  };
+
+  check(d::is_read_only_host_path(under("/System")), "the system tree's /System");
+  check(d::is_read_only_host_path(under("/System/Library/CoreServices/Finder.app")),
+        "a path below /System");
+  check(d::is_read_only_host_path(under("/usr")), "/usr itself");
+  check(d::is_read_only_host_path(under("/usr/lib/libSystem.B.dylib")), "a path below /usr");
+  check(d::is_read_only_host_path(under("/bin/sh")), "a path below /bin");
+  check(d::is_read_only_host_path(under("/sbin/launchd")), "a path below /sbin");
+
+  check(!d::is_read_only_host_path(under("/usr/local")), "/usr/local itself is writable");
+  check(!d::is_read_only_host_path(under("/usr/local/bin/brew")), "a path below /usr/local is writable");
+  check(!d::is_read_only_host_path(under("/private/var")), "/private/var is writable");
+  check(!d::is_read_only_host_path(under("/private/var/mobile/Library")),
+        "a path below /private/var is writable");
+  check(!d::is_read_only_host_path(under("/Systems")), "a name that only begins with /System");
+  check(!d::is_read_only_host_path(under("/usrlocality")), "a name that only begins with /usr");
+  check(!d::is_read_only_host_path(under("")), "the root itself");
+  check(!d::is_read_only_host_path("/System/Library/CoreServices"),
+        "a host path outside the root is not the guest's tree");
+  check(!d::is_read_only_host_path(nullptr), "no path at all");
+
+  // On a Mac the firmware's list of the sealed volume decides, and it keeps /usr/local out.
+  d::g_macos_ssv = true;
+  check(d::is_read_only_host_path(under("/System/Library/Frameworks")), "sealed /System/Library");
+  check(!d::is_read_only_host_path(under("/usr/local/bin/brew")), "/usr/local stays writable");
+  check(!d::is_read_only_host_path(under("/private/var/tmp")), "the Data volume stays writable");
+  d::g_macos_ssv = false;
+
+  // A volume attached to the guest is read-only on its own, whatever the tree says.
+  d::g_on_attached_volume = [](const char* host) { return strstr(host, "/Volumes/") != nullptr; };
+  check(d::is_read_only_host_path(under("/Volumes/USB/file")), "a path on an attached volume");
+  check(d::is_read_only_host_path(under("/usr/lib/libSystem.B.dylib")),
+        "the tree is still read-only with a volume check in place");
+  check(!d::is_read_only_host_path(under("/private/var/mobile")),
+        "and the Data volume is still writable");
+  d::g_on_attached_volume = nullptr;
+
+  snprintf(g_root, sizeof g_root, "%s", saved);
+}
+
 void test_filesec_and_dev() {
   check(d::filesec_size(0, 0) == 0, "filesec_size rejects wrong magic");
   check(d::filesec_size(d::kFilesecMagic, d::kFilesecNoAcl) == d::kFilesecHeader,
@@ -245,6 +297,7 @@ void test_guest_xattr_metadata() {
 int main() {
   test_err_mapping();
   test_open_flags();
+  test_system_tree_read_only();
   test_filesec_and_dev();
   test_stat_and_rusage();
   test_sealed_volume_and_times();
