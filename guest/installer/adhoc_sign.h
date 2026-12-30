@@ -1938,6 +1938,10 @@ static inline int adhoc_slice_cs_state(const uint8_t* slice, size_t len, uint32_
     }
     p += cmdsize;
   }
+  // The count and sizeofcmds must agree: a header that describes more commands than it counts can
+  // hold an LC_CODE_SIGNATURE the loop never reaches, and answering 0 would let a reader take the
+  // file for one that declares no entitlements.
+  if (p != end) return -1;
   return 0;
 }
 
@@ -2080,6 +2084,9 @@ static inline int adhoc_fd_entitlement_strings(int fd, uint64_t file_size, const
     }
   }
   free(blob);
+  // A list the caller's buffer cannot hold is not a missing key: answering 0 would name no group
+  // at all, and an update would sign with one the app never had.
+  if (count < 0) return -1;
   if (count > 0) return count;
   // Nothing named the key. That is an answer only if every representation present was read.
   if (unreadable) return -1;

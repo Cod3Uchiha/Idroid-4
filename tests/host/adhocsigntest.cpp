@@ -99,6 +99,27 @@ static const char* kInstallerEnts =
     "<key>keychain-access-groups</key><array><string>IDROIDAPPS.shared.keychain</string></array>"
     "</dict></plist>";
 
+// What the payload of an update declares for itself. It names a keychain group and an application
+// group of its own, so a test can tell a set built from the installed copy from one built from
+// what the payload says about itself.
+static const char* kIncomingEnts =
+    "<plist version=\"1.0\"><dict>"
+    "<key>application-identifier</key><string>ATTACKER.com.example.app</string>"
+    "<key>com.apple.security.application-groups</key>"
+    "<array><string>group.com.example.payload</string></array>"
+    "<key>keychain-access-groups</key><array><string>ATTACKER.com.example.app</string></array>"
+    "<key>com.apple.private.security.no-sandbox</key><true/>"
+    "</dict></plist>";
+
+// A Mach-O at `path`, signed as an app signs itself: with `team` and `ents`.
+static bool sign_payload(const char* path, const char* team, const char* ents) {
+  remove(path);
+  if (!build_macho(path)) return false;
+  AdhocSignInfo mine = {"com.example.app", team, reinterpret_cast<const uint8_t*>(ents),
+                        strlen(ents), nullptr, 0, false, false};
+  return adhoc_sign_file_info(path, &mine) == ADHOC_SIGN_SIGNED;
+}
+
 // The entitlements the file carries now, as XML text, or "" when it has none.
 static std::string signed_entitlements(const char* path) {
   int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -151,9 +172,11 @@ static std::string install(const char* path, bool replace, const char* installer
 
 int main() {
   char path[256];
+  char payload[256];
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
   snprintf(path, sizeof path, "%s/adhocsigntest.bin", tmp);
+  snprintf(payload, sizeof payload, "%s/adhocsigntest-payload.bin", tmp);
 
   {
     enum AdhocSignResult r = ADHOC_SIGN_ERROR;
@@ -198,17 +221,23 @@ int main() {
     const std::string installer_set(xml ? (const char*)xml : "", xml ? xml_len : 0);
     check(!contains(installer_set, "application-groups"),
           "the installer's own set names no application group");
+    // The payload that replaces it is another file, and declares a group of its own: a set built
+    // from what the payload says about itself instead of from the installed copy is caught below.
     std::string updated;
-    if (built) {
-      updated = install(path, /*replace=*/true, (const char*)xml, xml_len, &r, kInstalledEnts);
+    if (built && sign_payload(payload, "ATTACKER", kIncomingEnts)) {
+      AdhocSignInfo installer = {"com.example.app", "IDROIDAPPS",
+                                 reinterpret_cast<const uint8_t*>(xml), xml_len, nullptr, 0, false,
+                                 true};
+      r = adhoc_sign_file_info(payload, &installer);
+      updated = signed_entitlements(payload);
     }
     free(xml);
     free(der);
-    const std::string updated_der = signed_der_entitlements(path);
+    const std::string updated_der = signed_der_entitlements(payload);
     // Each key is read on its own: a name present under one key says nothing about the other.
     char kept_kc[256] = {0}, kept_ag[256] = {0};
-    adhoc_file_entitlement_strings(path, "keychain-access-groups", kept_kc, sizeof kept_kc);
-    adhoc_file_entitlement_strings(path, "com.apple.security.application-groups", kept_ag,
+    adhoc_file_entitlement_strings(payload, "keychain-access-groups", kept_kc, sizeof kept_kc);
+    adhoc_file_entitlement_strings(payload, "com.apple.security.application-groups", kept_ag,
                                    sizeof kept_ag);
     check(!installed.empty() && built, "an update signs with the group the installed copy had");
     check(r == ADHOC_SIGN_SIGNED, "an update re-signs the executable");
@@ -217,10 +246,14 @@ int main() {
           "an update keeps the keychain group its saved items belong to");
     check(strcmp(kept_kc, "IDROIDAPPS.shared.keychain") != 0,
           "and does not take the installer's keychain group");
-    check(!strcmp(kept_ag, "group.com.example.installed"),
-          "an update keeps the shared application group the app was installed with");
+    check(strcmp(kept_kc, "ATTACKER.com.example.app") != 0,
+          "and not the keychain group the payload declared for itself");
+    // The application group is the payload's own, which the signer carries over from the set the
+    // file ships (adhoc_prepare_replace_entitlements): the installer's set names none.
+    check(!strcmp(kept_ag, "group.com.example.payload"),
+          "an update keeps the application group the payload declares");
     check(contains(updated_der, "EVILTEAM.com.example.app") &&
-              contains(updated_der, "group.com.example.installed"),
+              contains(updated_der, "group.com.example.payload"),
           "both groups are in the DER form too");
   }
   {
@@ -389,7 +422,66 @@ int main() {
       free(der);
     }
   }
+  {
+    // A header that counts fewer load commands than its sizeofcmds describes must not be read as
+    // declaring no entitlements: the LC_CODE_SIGNATURE it does not count is still in the commands,
+    // and an update that read it as unsigned would sign with a group the app never had.
+    enum AdhocSignResult r = ADHOC_SIGN_ERROR;
+    const std::string kept =
+        install(path, /*replace=*/false, kInstallerEnts, strlen(kInstallerEnts), &r);
+    if (!kept.empty()) {
+      const uint32_t one = 1;  // ncmds at 16; sizeofcmds at 20 still covers every command
+      int fd = open(path, O_RDWR | O_CLOEXEC);
+      if (fd >= 0) {
+        const ssize_t written = pwrite(fd, &one, sizeof one, 16);
+        close(fd);
+        check(written == (ssize_t)sizeof one, "the load-command count can be shortened");
+      }
+      char group[256] = {0};
+      check(adhoc_file_entitlement_strings(path, "keychain-access-groups", group, sizeof group) ==
+                -1,
+            "a load-command count short of its sizeofcmds is not read as declaring nothing");
+      uint8_t* xml = NULL;
+      uint8_t* der = NULL;
+      size_t xml_len = 0, der_len = 0;
+      const bool built = adhoc_update_entitlements("IDROIDAPPS", "com.example.app", path, NULL,
+                                                   false, &xml, &xml_len, &der, &der_len);
+      free(xml);
+      free(der);
+      check(!built, "and an update stops rather than sign with a group the app never had");
+    }
+  }
+  {
+    // A key whose list is larger than the caller's buffer must not be answered as absent: the
+    // installer sizes its buffer for the whole list, and an answer of "no groups" would have it
+    // sign with a group the app never had.
+    std::string many =
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>EVILTEAM.com.example.app</string>"
+        "<key>keychain-access-groups</key><array>";
+    for (int i = 0; i < 40; ++i) {
+      many += "<string>EVILTEAM.com.example.app.group";
+      many += static_cast<char>('A' + (i % 26));
+      many += static_cast<char>('a' + (i / 26));
+      many += "</string>";
+    }
+    many += "</array></dict></plist>";
+    enum AdhocSignResult r = ADHOC_SIGN_ERROR;
+    const std::string kept =
+        install(path, /*replace=*/false, kInstallerEnts, strlen(kInstallerEnts), &r, many.c_str());
+    if (!kept.empty()) {
+      char small[64] = {0};
+      check(adhoc_file_entitlement_strings(path, "keychain-access-groups", small, sizeof small) ==
+                -1,
+            "a group list larger than the buffer is not answered as a missing key");
+      char whole[4096] = {0};
+      check(adhoc_file_entitlement_strings(path, "keychain-access-groups", whole, sizeof whole) ==
+                40,
+            "the same list is read whole when the buffer holds it");
+    }
+  }
   remove(path);
+  remove(payload);
 
   if (failures) {
     printf("%d checks failed\n", failures);
