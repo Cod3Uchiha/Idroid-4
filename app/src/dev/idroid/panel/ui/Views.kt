@@ -9,7 +9,6 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.text.Layout
-import android.text.TextUtils
 import android.util.TypedValue
 import android.view.View
 import android.widget.TextView
@@ -48,7 +47,8 @@ internal fun label(context: Context, text: CharSequence?, size: Float, line: Flo
 
 /**
  * A button's name, where there is only so much room for one: large text makes it larger by a quarter
- * at most, and a word that is too long for a line is hyphenated.
+ * at most, and a word that is too long for a line is hyphenated. It takes the lines it needs: what a
+ * button does can be at the end of its name.
  */
 internal fun name(context: Context, text: CharSequence, size: Float, line: Float, weight: Int, color: Color) =
     label(context, text, size, line, weight, color).apply {
@@ -58,7 +58,6 @@ internal fun name(context: Context, text: CharSequence, size: Float, line: Float
             if (Build.VERSION.SDK_INT >= 28) lineHeight = (line * most).toInt()
         }
         hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NORMAL
-        ellipsize = TextUtils.TruncateAt.END
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO  // the button says it
     }
 

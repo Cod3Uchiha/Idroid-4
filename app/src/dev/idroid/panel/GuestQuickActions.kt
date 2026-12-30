@@ -267,7 +267,6 @@ internal class GuestQuickActions(private val activity: MainActivity, private val
                 addView(name(activity, activity.getString(name), 12f, 15f, 400, palette.ink).apply {
                     gravity = Gravity.CENTER_HORIZONTAL
                     textAlignment = TEXT_ALIGNMENT_CENTER
-                    maxLines = 2
                 }, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
             }
 
@@ -285,9 +284,8 @@ internal class GuestQuickActions(private val activity: MainActivity, private val
                 setPadding(dp(14), dp(7), dp(14), dp(7))
                 background = pressed(palette, shape(palette.fill, dp(26)))
                 addView(icon(icon, ink), LayoutParams(dp(24), dp(24)))
-                addView(name(activity, name, 14f, 18f, 600, ink).apply {
-                    maxLines = 3
-                }, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
+                addView(name(activity, name, 14f, 18f, 600, ink),
+                    LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
             }
 
             override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
