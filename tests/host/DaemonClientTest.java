@@ -512,8 +512,20 @@ public final class DaemonClientTest {
         checkRejected(() -> DaemonClient.parseHttpResponse(rawBytes(bareLfTrailer)),
                 "parseHttpResponse bare LF in chunk trailer");
         String bareCrTrailer = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-A: 1\rX-B: 2\r\n\r\n";
+        checkRejected(() -> DaemonClient.readHttpMessage(new ByteArrayInputStream(rawBytes(bareCrTrailer))),
+                "readHttpMessage bare CR in chunk trailer");
         checkRejected(() -> DaemonClient.parseHttpResponse(rawBytes(bareCrTrailer)),
                 "parseHttpResponse bare CR in chunk trailer");
+        String bareCrExt = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=a\rb\r\n{}\r\n0\r\n\r\n";
+        checkRejected(() -> DaemonClient.readHttpMessage(new ByteArrayInputStream(rawBytes(bareCrExt))),
+                "readHttpMessage bare CR in chunk size extension");
+        checkRejected(() -> DaemonClient.parseHttpResponse(rawBytes(bareCrExt)),
+                "parseHttpResponse bare CR in chunk size extension");
+        String bareCrSizeThenCrLf = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r \r\n{}\r\n0\r\n\r\n";
+        checkRejected(() -> DaemonClient.readHttpMessage(new ByteArrayInputStream(rawBytes(bareCrSizeThenCrLf))),
+                "readHttpMessage bare CR in chunk size line");
+        checkRejected(() -> DaemonClient.parseHttpResponse(rawBytes(bareCrSizeThenCrLf)),
+                "parseHttpResponse bare CR in chunk size line");
         String bareLfSizeThenCrLf = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\n{}\r\n0\r\n\r\n";
         checkRejected(() -> DaemonClient.parseHttpResponse(rawBytes(bareLfSizeThenCrLf)),
                 "parseHttpResponse bare LF in chunk size line");

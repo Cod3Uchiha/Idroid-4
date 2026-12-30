@@ -765,13 +765,17 @@ final class DaemonClient {
             int b = in.read();
             if (b < 0) throw new EOFException("Unexpected EOF in HTTP chunked stream");
             raw.write(b);
-            if (b == '\n') {
-                byte[] bytes = line.toByteArray();
-                int len = bytes.length;
-                if (len == 0 || bytes[len - 1] != '\r') {
+            if (b == '\r') {
+                int next = in.read();
+                if (next < 0) throw new EOFException("Unexpected EOF in HTTP chunked stream");
+                raw.write(next);
+                if (next != '\n') {
                     throw new IOException("Malformed HTTP chunk line ending (expected CRLF)");
                 }
-                return new String(bytes, 0, len - 1, StandardCharsets.ISO_8859_1);
+                return new String(line.toByteArray(), StandardCharsets.ISO_8859_1);
+            }
+            if (b == '\n') {
+                throw new IOException("Malformed HTTP chunk line ending (expected CRLF)");
             }
             line.write(b);
         }
