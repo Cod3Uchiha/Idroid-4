@@ -87,7 +87,7 @@ public class Probe {
         long start = System.currentTimeMillis();
         File pidFile = File.createTempFile("watch-timer-pid", ".txt");
         pidFile.deleteOnExit();
-        String trap = "echo $$ > '" + pidFile.getAbsolutePath() + "'; trap '' TERM; sleep 10";
+        String trap = "echo $$ > '" + pidFile.getAbsolutePath() + "'; trap '' TERM; exec sleep 10";
         check(WatchTimerWake.readFired(new String[]{"/bin/sh", "-c", trap}, f, 200) == null,
                 "expected null on timeout");
         long elapsed = System.currentTimeMillis() - start;
