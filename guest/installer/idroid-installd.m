@@ -498,6 +498,27 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
         }
       }
     }
+    if (!bundle.length && isApp) {
+      // An app can be installed without a LaunchServices registration: the replacement
+      // transaction finds it in its bundle container, so the previous copy is looked for there
+      // too. One that is there and cannot be named is not a fresh install, and signing it with a
+      // generated group would leave the items in its old group out of reach.
+      BOOL existed = NO;
+      NSURL *containerURL = [[NSClassFromString(@"MCMAppContainer") containerWithIdentifier:ident
+                                                                          createIfNecessary:NO
+                                                                                     existed:&existed
+                                                                                       error:nil] url];
+      if (existed && containerURL.path.length) {
+        NSFileManager *files = NSFileManager.defaultManager;
+        for (NSString *file in [files contentsOfDirectoryAtPath:containerURL.path error:NULL]) {
+          if (![file.pathExtension isEqualToString:@"app"]) continue;
+          NSString *candidate = [containerURL.path stringByAppendingPathComponent:file];
+          NSDictionary *candidateInfo = bundleInfo(candidate, cache);
+          if ([candidateInfo[@"CFBundleIdentifier"] isEqual:ident]) { bundle = candidate; break; }
+        }
+        if (!bundle.length) return ADHOC_SIGN_ERROR;
+      }
+    }
     NSDictionary *installedInfo = bundle.length ? bundleInfo(bundle, cache) : nil;
     id installedExe = installedInfo[@"CFBundleExecutable"];
     if ([installedExe isKindOfClass:NSString.class] && [installedExe length])

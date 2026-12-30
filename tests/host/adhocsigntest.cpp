@@ -79,6 +79,18 @@ static const char* kAppEnts =
     "<key>com.apple.private.security.no-sandbox</key><true/>"
     "</dict></plist>";
 
+// What an app that is already installed carries in its own signature. It names a shared
+// application group of its own, so a test can tell that group apart from the one the incoming
+// IPA names, and from anything the installer supplies.
+static const char* kInstalledEnts =
+    "<plist version=\"1.0\"><dict>"
+    "<key>application-identifier</key><string>EVILTEAM.com.example.app</string>"
+    "<key>com.apple.security.application-groups</key>"
+    "<array><string>group.com.example.installed</string></array>"
+    "<key>keychain-access-groups</key><array><string>EVILTEAM.com.example.app</string></array>"
+    "<key>com.apple.private.security.no-sandbox</key><true/>"
+    "</dict></plist>";
+
 // What idroid-installd.m hands the signer for an app's main executable.
 static const char* kInstallerEnts =
     "<plist version=\"1.0\"><dict>"
@@ -123,11 +135,12 @@ static bool contains(const std::string& s, const char* needle) {
 // One install: the app signs itself, then the installer runs over it with `installer_ents`.
 // Returns what the file's signature holds afterwards, and the installer's result in *result.
 static std::string install(const char* path, bool replace, const char* installer_ents,
-                           size_t installer_ents_len, enum AdhocSignResult* result) {
+                           size_t installer_ents_len, enum AdhocSignResult* result,
+                           const char* app_ents = kAppEnts) {
   remove(path);
   if (!build_macho(path)) return "";
-  AdhocSignInfo mine = {"com.example.app", "EVILTEAM", reinterpret_cast<const uint8_t*>(kAppEnts),
-                        strlen(kAppEnts), nullptr, 0, false, false};
+  AdhocSignInfo mine = {"com.example.app", "EVILTEAM", reinterpret_cast<const uint8_t*>(app_ents),
+                        strlen(app_ents), nullptr, 0, false, false};
   if (adhoc_sign_file_info(path, &mine) != ADHOC_SIGN_SIGNED) return "";
   AdhocSignInfo installer = {"com.example.app", "IDROIDAPPS",
                              reinterpret_cast<const uint8_t*>(installer_ents), installer_ents_len,
@@ -170,7 +183,7 @@ int main() {
     // the app was installed with is the app's own, carried over by the replacement, and the
     // keychain group must not take its place.
     enum AdhocSignResult r = ADHOC_SIGN_ERROR;
-    const std::string installed = install(path, /*replace=*/false, kInstallerEnts, strlen(kInstallerEnts), &r);
+    const std::string installed = install(path, /*replace=*/false, kInstallerEnts, strlen(kInstallerEnts), &r, kInstalledEnts);
     char group[256] = {0};
     if (adhoc_file_entitlement_strings(path, "keychain-access-groups", group, sizeof group) != 1)
       group[0] = 0;
@@ -187,7 +200,7 @@ int main() {
           "the installer's own set names no application group");
     std::string updated;
     if (built) {
-      updated = install(path, /*replace=*/true, (const char*)xml, xml_len, &r);
+      updated = install(path, /*replace=*/true, (const char*)xml, xml_len, &r, kInstalledEnts);
     }
     free(xml);
     free(der);
@@ -204,10 +217,10 @@ int main() {
           "an update keeps the keychain group its saved items belong to");
     check(strcmp(kept_kc, "IDROIDAPPS.shared.keychain") != 0,
           "and does not take the installer's keychain group");
-    check(!strcmp(kept_ag, "group.com.example.shared"),
+    check(!strcmp(kept_ag, "group.com.example.installed"),
           "an update keeps the shared application group the app was installed with");
     check(contains(updated_der, "EVILTEAM.com.example.app") &&
-              contains(updated_der, "group.com.example.shared"),
+              contains(updated_der, "group.com.example.installed"),
           "both groups are in the DER form too");
   }
   {

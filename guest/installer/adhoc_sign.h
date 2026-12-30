@@ -1913,29 +1913,37 @@ static inline bool adhoc_read_all(int fd, uint8_t* buf, size_t len) {
 }
 
 // The LC_CODE_SIGNATURE range of one thin 64-bit slice.
-static inline bool adhoc_slice_cs_range(const uint8_t* slice, size_t len, uint32_t* off,
-                                        uint32_t* size) {
+// 1: the load commands are well formed and carry LC_CODE_SIGNATURE, whose range is in *off and
+// *size. 0: they are well formed and carry none, so the file declares no entitlements. -1: they
+// are malformed or truncated, and what the file declares cannot be told from them.
+static inline int adhoc_slice_cs_state(const uint8_t* slice, size_t len, uint32_t* off,
+                                       uint32_t* size) {
   *off = *size = 0;
-  if (len < 32u || adhoc_le32(slice) != ADHOC_MH_MAGIC_64) return false;
+  if (len < 32u || adhoc_le32(slice) != ADHOC_MH_MAGIC_64) return -1;
   uint32_t ncmds = adhoc_le32(slice + 16);
   uint32_t sizeofcmds = adhoc_le32(slice + 20);
   uint64_t end = 32u + (uint64_t)sizeofcmds;
-  if (end > len) return false;
+  if (end > len) return -1;
   uint64_t p = 32u;
   for (uint32_t i = 0; i < ncmds; ++i) {
-    if (p + 8u > end) return false;
+    if (p + 8u > end) return -1;
     uint32_t cmd = adhoc_le32(slice + p);
     uint32_t cmdsize = adhoc_le32(slice + p + 4);
-    if (cmdsize < 8u || (cmdsize & 3u) != 0 || p + cmdsize > end) return false;
+    if (cmdsize < 8u || (cmdsize & 3u) != 0 || p + cmdsize > end) return -1;
     if (cmd == ADHOC_LC_CODE_SIGNATURE) {
-      if (cmdsize < 16u) return false;
+      if (cmdsize < 16u) return -1;
       *off = adhoc_le32(slice + p + 8);
       *size = adhoc_le32(slice + p + 12);
-      return true;
+      return 1;
     }
     p += cmdsize;
   }
-  return false;
+  return 0;
+}
+
+static inline bool adhoc_slice_cs_range(const uint8_t* slice, size_t len, uint32_t* off,
+                                        uint32_t* size) {
+  return adhoc_slice_cs_state(slice, len, off, size) == 1;
 }
 
 // The strings of `key` in a parsed entitlements value, one after another, each NUL-terminated.
@@ -2024,11 +2032,12 @@ static inline int adhoc_fd_entitlement_strings(int fd, uint64_t file_size, const
     return -1;
   }
   uint32_t cs_off = 0, cs_size = 0;
-  if (!adhoc_slice_cs_range(cmds, 32u + (size_t)sizeofcmds, &cs_off, &cs_size)) {
-    free(cmds);
-    return 0;  // no code signature at all: nothing is declared, and nothing is lost
-  }
+  const int cs_state = adhoc_slice_cs_state(cmds, 32u + (size_t)sizeofcmds, &cs_off, &cs_size);
   free(cmds);
+  // A well formed command list with no signature command declares nothing; one that cannot be
+  // walked says nothing, and an update must not read that as "no entitlements".
+  if (cs_state < 0) return -1;
+  if (cs_state == 0) return 0;
   if (cs_size < 12u || (uint64_t)cs_off + cs_size > slice_size || cs_size > (64u << 20)) return -1;
   uint8_t* blob = (uint8_t*)malloc(cs_size);
   if (!blob) return -1;
@@ -2046,32 +2055,35 @@ static inline int adhoc_fd_entitlement_strings(int fd, uint64_t file_size, const
     free(blob);
     return -1;
   }
+  bool unreadable = false;
   if (xml_p) {
     struct AdhocPlistVal* xml_dict = NULL;
     adhoc_plist_parse_xml(xml_p, xml_n, &xml_dict);
-    if (!xml_dict) {
-      free(blob);
-      return -1;
+    if (xml_dict) {
+      count = adhoc_plist_value_strings(adhoc_plist_dict_find(xml_dict, key), out, cap);
+      adhoc_plist_free(xml_dict);
+    } else {
+      // An XML value this reader does not support says nothing about the key; the DER slot may
+      // still carry it, so it is tried before the file is called unreadable.
+      unreadable = true;
     }
-    count = adhoc_plist_value_strings(adhoc_plist_dict_find(xml_dict, key), out, cap);
-    adhoc_plist_free(xml_dict);
-    read_one = true;
   }
   // A key the XML slot does not carry can still be in the DER slot: both are read.
   if (count == 0 && der_p) {
     struct AdhocPlistVal* der_dict = NULL;
     adhoc_plist_parse_der(der_p, der_n, &der_dict);
-    if (!der_dict) {
-      free(blob);
-      return -1;
+    if (der_dict) {
+      count = adhoc_plist_value_strings(adhoc_plist_dict_find(der_dict, key), out, cap);
+      adhoc_plist_free(der_dict);
+    } else {
+      unreadable = true;
     }
-    count = adhoc_plist_value_strings(adhoc_plist_dict_find(der_dict, key), out, cap);
-    adhoc_plist_free(der_dict);
-    read_one = true;
   }
   free(blob);
-  if (!read_one) return 0;  // signed without entitlements
-  return count;
+  if (count > 0) return count;
+  // Nothing named the key. That is an answer only if every representation present was read.
+  if (unreadable) return -1;
+  return 0;
 }
 
 // Whether the Mach-O at `path` carries an arm64 slice. The signer signs arm64 only, so a bundle
