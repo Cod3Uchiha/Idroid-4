@@ -26,6 +26,9 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Routes macOS or tvOS rendering to a connected presentation display (USB-C DP/HDMI,
  * wireless Miracast/Cast, or simulated secondary display) while turning the
@@ -77,6 +80,16 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
     static Display pickBootDisplay(Context c) {
         DisplayManager dm = c.getSystemService(DisplayManager.class);
         int id = launchDisplayId;
+        if (Device.current(c) == Device.MAC) {
+            MacDesktopPrefs.RotationStrategy strategy = MacDesktopPrefs.RotationStrategy.current(c);
+            if (strategy == MacDesktopPrefs.RotationStrategy.VISION_PRO) return null;
+            if (strategy == MacDesktopPrefs.RotationStrategy.APPLE_TV) {
+                Display target = pickMacTargetDisplay(c, Display.INVALID_DISPLAY);
+                if (target != null) return target;
+                if (MacDesktopPrefs.targetDisplayId(c) >= 0 || id == Display.DEFAULT_DISPLAY)
+                    return null;
+            }
+        }
         if (dm != null && id != Display.DEFAULT_DISPLAY) {
             Display d = dm.getDisplay(id);
             if (d != null && d.getState() != Display.STATE_OFF) return d;
@@ -118,6 +131,41 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
             }
         }
         return null;
+    }
+
+    static List<Display> presentationDisplays(Context c) {
+        ArrayList<Display> out = new ArrayList<>();
+        DisplayManager dm = c.getSystemService(DisplayManager.class);
+        if (dm == null) return out;
+        for (Display d : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
+            if (d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY
+                    && d.getState() != Display.STATE_OFF) out.add(d);
+        }
+        return out;
+    }
+
+    static Display macTargetDisplay(Context c) {
+        return pickMacTargetDisplay(c, Display.INVALID_DISPLAY);
+    }
+
+    private static Display pickMacTargetDisplay(Context c, int excludeDisplayId) {
+        int targetDisplayId = MacDesktopPrefs.targetDisplayId(c);
+        if (targetDisplayId < 0) return null;
+        for (Display d : presentationDisplays(c)) {
+            if (d.getDisplayId() != excludeDisplayId && d.getDisplayId() == targetDisplayId) return d;
+        }
+        return null;
+    }
+
+    private Display pickDisplayForActivity() {
+        int activityId = activityDisplayId(activity);
+        if (Device.current(activity) == Device.MAC) {
+            MacDesktopPrefs.RotationStrategy strategy = MacDesktopPrefs.RotationStrategy.current(activity);
+            if (strategy == MacDesktopPrefs.RotationStrategy.VISION_PRO) return null;
+            if (strategy == MacDesktopPrefs.RotationStrategy.APPLE_TV)
+                return pickMacTargetDisplay(activity, activityId);
+        }
+        return pickDisplay(activity, activityId);
     }
 
     void start() {
@@ -176,7 +224,7 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
 
     private void sync() {
         if (!started || activity.isFinishing() || activity.isDestroyed()) return;
-        Display picked = pickDisplay(activity, activityDisplayId(activity));
+        Display picked = pickDisplayForActivity();
         if (picked == null) {
             dismissPresentation();
             notifyListener(false, false, "");
@@ -225,7 +273,7 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
         host.onExternalDisplayChanged(available, active, label);
     }
 
-    private static String formatLabel(Display d) {
+    static String formatLabel(Display d) {
         DisplayMetrics dm = new DisplayMetrics();
         d.getRealMetrics(dm);
         String res = dm.widthPixels > 0 && dm.heightPixels > 0
@@ -257,7 +305,7 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
                 int dismissedId = activeDisplayId;
                 presentation = null;
                 activeDisplayId = Display.INVALID_DISPLAY;
-                Display cur = pickDisplay(activity, activityDisplayId(activity));
+                Display cur = pickDisplayForActivity();
                 if (cur != null && cur.getDisplayId() == dismissedId) enabled = false;
                 panel.setExternalSurface(null, 0, 0);
                 host.onFocus(false);

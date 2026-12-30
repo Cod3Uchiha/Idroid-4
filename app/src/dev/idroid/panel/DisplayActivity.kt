@@ -4,8 +4,12 @@ package dev.idroid.panel
 
 import android.content.Intent
 import android.content.SharedPreferences
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Display
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -39,9 +43,12 @@ import dev.idroid.panel.ui.ChoiceItem
 import dev.idroid.panel.ui.CustomItem
 import dev.idroid.panel.ui.LocalOverlay
 import dev.idroid.panel.ui.LocalPalette
+import dev.idroid.panel.ui.Mark
+import dev.idroid.panel.ui.Overlay
 import dev.idroid.panel.ui.Option
 import dev.idroid.panel.ui.Page
 import dev.idroid.panel.ui.Palette
+import dev.idroid.panel.ui.RowItem
 import dev.idroid.panel.ui.Section
 import dev.idroid.panel.ui.SectionCard
 import dev.idroid.panel.ui.Sign
@@ -67,6 +74,12 @@ class DisplayActivity : ScreenActivity() {
     /** Once shown a switch stays while the page does, so that a tap by mistake can be taken back. */
     private var offersCpu = false
     private var offersImmersive = false
+    private var displayManager: DisplayManager? = null
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = displayChanged()
+        override fun onDisplayRemoved(displayId: Int) = displayChanged()
+        override fun onDisplayChanged(displayId: Int) = displayChanged()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,9 +95,26 @@ class DisplayActivity : ScreenActivity() {
         if (Device.current(this).model != model) finish()
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (Device.current(this) == Device.MAC) {
+            displayManager = getSystemService(DisplayManager::class.java)
+            displayManager?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+        }
+    }
+
+    override fun onStop() {
+        displayManager?.unregisterDisplayListener(displayListener)
+        displayManager = null
+        super.onStop()
+    }
+
+    private fun displayChanged() {
+        if (Device.current(this) == Device.MAC && !isFinishing) changed()
+    }
+
     @Composable
     override fun Content() {
-        val sections = remember(revision) { sections() }
         var waiting by remember { mutableIntStateOf(0) }
         LaunchedEffect(revision) {
             waiting = withContext(Dispatchers.IO) { BootedSettings.waiting(applicationContext) }
@@ -111,6 +141,8 @@ class DisplayActivity : ScreenActivity() {
             }
         }
         Page(getString(R.string.settings_cat_display), getString(R.string.back), ::finish, bar.takeIf { waiting > 0 }) {
+            val overlay = LocalOverlay.current
+            val sections = remember(revision) { sections(overlay) }
             sections.forEach { SectionCard(it, focus) }
         }
     }
@@ -131,12 +163,12 @@ class DisplayActivity : ScreenActivity() {
 
     // ---- what is on the page ----
 
-    private fun sections(): List<Section> = buildList {
+    private fun sections(overlay: Overlay): List<Section> = buildList {
         val device = Device.current(this@DisplayActivity)
         add(appearance())
         if (device == Device.PHONE) phone()
         add(brightness(device))
-        if (device == Device.MAC) add(mac())
+        if (device == Device.MAC) add(mac(overlay))
         graphics(device)
     }
 
@@ -278,35 +310,133 @@ class DisplayActivity : ScreenActivity() {
         },
     )
 
-    private fun mac(): Section {
+    private fun mac(overlay: Overlay): Section {
         val c = this
         // The monitor of a computer decides both while iDroid shows macOS there.
-        val elsewhere = getString(R.string.settings_mac_resolution_desktop_override)
-            .takeIf { MacDesktopPrefs.load(c).enabled }
+        val desktop = MacDesktopPrefs.load(c)
+        val elsewhere = getString(R.string.settings_mac_resolution_desktop_override).takeIf { desktop.enabled }
+        val externalDisplayMode = desktop.enabled && desktop.mode == MacDesktop.Mode.EXTERNAL_DISPLAY
+        val compatibilityEnabled = MacDesktopPrefs.rotationCompatibilityEnabled(c)
+        val strategy = MacDesktopPrefs.RotationStrategy.current(c)
         val turned = Device.MacOrientation.current(c)
         val orientations = Device.MacOrientation.entries
         val (w, h, dpi) = Device.macLocalDisplayMetrics(c)
         val caps = MacDesktop.localResolutionChoiceCaps(
             Device.MacResolutionCap.entries.map { it.maxWidth }.toIntArray(), w, h, dpi,
         )
-        val cap = MacDesktop.selectedLocalResolutionIndex(caps, Device.MacResolutionCap.current(c).maxWidth, w, h, dpi)
+        val localResolutionCap = Device.MacResolutionCap.current(c)
+        val capIndex = MacDesktop.selectedLocalResolutionIndex(caps, localResolutionCap.maxWidth, w, h, dpi)
         val sizes = caps.map {
             val (x, y) = MacDesktop.resolveLocalGeometry(it, w, h, dpi, turned == Device.MacOrientation.PORTRAIT)
             Option(if (it == 0) getString(R.string.settings_mac_resolution_auto_detail, "$x×$y") else "$x×$y")
         }
+        val targetDisplays = ExternalDisplay.presentationDisplays(c)
+        val savedTargetId = MacDesktopPrefs.targetDisplayId(c)
+        val target = targetDisplays.firstOrNull { it.displayId == savedTargetId }
+        val targetValue = target?.let { "${ExternalDisplay.formatLabel(it)} · #${it.displayId}" }
+            ?: if (savedTargetId < 0) getString(R.string.settings_mac_rotation_target_none)
+            else getString(R.string.settings_mac_rotation_target_unavailable)
+        val portrait = strategy == MacDesktopPrefs.RotationStrategy.MACOS
+            && turned == Device.MacOrientation.PORTRAIT
+        val targetControlsResolution = strategy == MacDesktopPrefs.RotationStrategy.APPLE_TV && target != null
+        val geometry = if (strategy == MacDesktopPrefs.RotationStrategy.MACOS)
+            MacDesktop.resolveLocalGeometry(caps[capIndex], w, h, dpi, portrait)
+        else Device.macPanelGeometry(c)
+        val geometryLabel = "${geometry[0]}×${geometry[1]}"
+        val resolutionValue = when {
+            elsewhere != null -> elsewhere
+            targetControlsResolution -> geometryLabel
+            localResolutionCap == Device.MacResolutionCap.AUTO -> getString(R.string.settings_mac_resolution_auto_detail, geometryLabel)
+            else -> geometryLabel
+        }
+        val orientationManaged = elsewhere != null || strategy != MacDesktopPrefs.RotationStrategy.MACOS
+        val orientationValue = elsewhere ?: if (orientationManaged)
+            getString(R.string.settings_mac_orientation_strategy) else getString(turned.label)
+        val items = buildList {
+            add(SwitchItem(
+                getString(R.string.settings_mac_rotation_compatibility_mode), compatibilityEnabled,
+            ) { enabled ->
+                if (!enabled) {
+                    MacDesktopPrefs.setRotationCompatibilityEnabled(c, false)
+                    changed()
+                } else if (MacDesktopPrefs.RotationStrategy.saved(c) == MacDesktopPrefs.RotationStrategy.APPLE_TV) {
+                    confirmAppleTvImpact(overlay) {
+                        MacDesktopPrefs.setRotationCompatibilityEnabled(c, true)
+                        changed()
+                    }
+                } else {
+                    MacDesktopPrefs.setRotationCompatibilityEnabled(c, true)
+                    changed()
+                }
+            })
+            if (compatibilityEnabled) {
+                val strategies = MacDesktopPrefs.RotationStrategy.entries
+                add(ChoiceItem(
+                    getString(R.string.settings_mac_rotation_strategy), getString(strategy.label),
+                    { strategies.map { Option(getString(it.label)) } }, strategy.ordinal,
+                    note = getString(R.string.settings_mac_rotation_strategy_detail),
+                ) { index ->
+                    val picked = strategies[index]
+                    if (picked == strategy) return@ChoiceItem
+                    if (picked == MacDesktopPrefs.RotationStrategy.APPLE_TV) {
+                        confirmAppleTvImpact(overlay) { picked.save(c); changed() }
+                    } else {
+                        picked.save(c)
+                        changed()
+                    }
+                })
+                if (strategy == MacDesktopPrefs.RotationStrategy.APPLE_TV) {
+                    val selected = targetDisplays.indexOfFirst { it.displayId == savedTargetId }
+                    add(ChoiceItem(
+                        getString(R.string.settings_mac_rotation_target_display), targetValue,
+                        {
+                            listOf(Option(getString(R.string.settings_mac_rotation_target_none))) +
+                                targetDisplays.map { display ->
+                                    Option(
+                                        ExternalDisplay.formatLabel(display).ifBlank {
+                                            getString(R.string.settings_mac_rotation_target_display)
+                                        }, "#${display.displayId}",
+                                    )
+                                }
+                        }, (selected + 1).coerceAtLeast(0),
+                    ) { index ->
+                        val displayId = targetDisplays.getOrNull(index - 1)?.displayId ?: -1
+                        MacDesktopPrefs.setTargetDisplayId(c, displayId)
+                        changed()
+                    })
+                }
+                if (externalDisplayMode) add(RowItem(
+                    getString(R.string.settings_mac_rotation_external_warning_title),
+                    getString(R.string.settings_mac_rotation_external_warning), mark = Mark.WARNING,
+                ))
+            }
+            add(ChoiceItem(
+                getString(R.string.settings_mac_orientation), orientationValue,
+                { orientations.map { Option(getString(it.label)) } }, turned.ordinal,
+                enabled = !orientationManaged,
+            ) { orientations[it].save(c); changed() })
+            add(ChoiceItem(
+                getString(R.string.settings_mac_resolution), resolutionValue, { sizes }, capIndex,
+                enabled = elsewhere == null && !targetControlsResolution,
+            ) { Device.MacResolutionCap.fromMaxWidth(caps[it]).save(c); changed() })
+        }
         return Section(
             header = getString(R.string.phone_display),
-            footer = getString(R.string.settings_mac_resolution_help),
-            items = listOf(
-                ChoiceItem(
-                    getString(R.string.settings_mac_orientation), elsewhere ?: getString(turned.label),
-                    { orientations.map { Option(getString(it.label)) } }, turned.ordinal, enabled = elsewhere == null,
-                ) { orientations[it].save(c); changed() },
-                ChoiceItem(
-                    getString(R.string.settings_mac_resolution), elsewhere ?: sizes[cap].label, { sizes }, cap,
-                    enabled = elsewhere == null,
-                ) { Device.MacResolutionCap.fromMaxWidth(caps[it]).save(c); changed() },
-            ),
+            footer = listOf(
+                getString(R.string.settings_mac_rotation_strategy_detail),
+                getString(R.string.settings_mac_resolution_help),
+                Device.current(c).words(getString(R.string.display_next_boot)).toString(),
+            ).joinToString("\n\n"),
+            items = items,
+        )
+    }
+
+    private fun confirmAppleTvImpact(overlay: Overlay, confirmed: () -> Unit) {
+        overlay.alert(
+            getString(R.string.settings_mac_rotation_apple_tv_impact_title),
+            getString(R.string.settings_mac_rotation_apple_tv_impact_message),
+            AlertButton(getString(android.R.string.cancel)),
+            AlertButton(getString(R.string.settings_mac_rotation_apple_tv_confirm), onClick = confirmed),
         )
     }
 

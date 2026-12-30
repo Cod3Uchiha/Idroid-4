@@ -32,6 +32,9 @@ final class BootedSettings {
         } else if (device == Device.MAC) {
             now.put("orientation", Device.MacOrientation.current(c).name());
             now.put("resolution", Device.MacResolutionCap.current(c).name());
+            now.put("rotationCompatibility", "" + MacDesktopPrefs.rotationCompatibilityEnabled(c));
+            now.put("rotationStrategy", MacDesktopPrefs.RotationStrategy.current(c).name());
+            now.put("rotationTarget", "" + MacDesktopPrefs.targetDisplayId(c));
         }
         now.put("refresh", Gpu.RefreshMode.current(c).name());
         now.put("driver", Gpu.DriverMode.current(c).name());

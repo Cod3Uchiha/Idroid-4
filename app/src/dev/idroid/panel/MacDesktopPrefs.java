@@ -34,6 +34,9 @@ final class MacDesktopPrefs {
     private static final String KEY_VIDEO_CODEC = "video_codec";
     private static final String KEY_VIDEO_BIT_RATE = "video_bit_rate";
     private static final String KEY_FULL_RANGE_COLOR = "full_range_color";
+    private static final String KEY_ROTATION_STRATEGY = "rotation_strategy";
+    private static final String KEY_ROTATION_COMPATIBILITY_ENABLED = "rotation_compatibility_enabled";
+    private static final String KEY_TARGET_DISPLAY_ID = "target_display_id";
 
     private static volatile Set<MacDesktop.VideoCodec> cachedCodecs;
 
@@ -88,6 +91,55 @@ final class MacDesktopPrefs {
 
     private static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    static boolean rotationCompatibilityEnabled(Context c) {
+        return prefs(c).getBoolean(KEY_ROTATION_COMPATIBILITY_ENABLED, false);
+    }
+
+    static void setRotationCompatibilityEnabled(Context c, boolean enabled) {
+        prefs(c).edit().putBoolean(KEY_ROTATION_COMPATIBILITY_ENABLED, enabled).apply();
+    }
+
+    enum RotationStrategy {
+        MACOS(R.string.settings_mac_rotation_macos),
+        VISION_PRO(R.string.settings_mac_rotation_vision_pro),
+        APPLE_TV(R.string.settings_mac_rotation_apple_tv);
+
+        final int label;
+
+        RotationStrategy(int label) {
+            this.label = label;
+        }
+
+        static RotationStrategy saved(Context c) {
+            String saved = prefs(c).getString(KEY_ROTATION_STRATEGY, MACOS.name());
+            if (saved != null) {
+                try { return valueOf(saved); }
+                catch (IllegalArgumentException ignored) { }
+            }
+            return MACOS;
+        }
+
+        static RotationStrategy current(Context c) {
+            if (!rotationCompatibilityEnabled(c)) return MACOS;
+            return saved(c);
+        }
+
+        void save(Context c) {
+            prefs(c).edit().putString(KEY_ROTATION_STRATEGY, name()).apply();
+        }
+    }
+
+    static int targetDisplayId(Context c) {
+        return prefs(c).getInt(KEY_TARGET_DISPLAY_ID, -1);
+    }
+
+    static void setTargetDisplayId(Context c, int displayId) {
+        SharedPreferences.Editor edit = prefs(c).edit();
+        if (displayId < 0) edit.remove(KEY_TARGET_DISPLAY_ID);
+        else edit.putInt(KEY_TARGET_DISPLAY_ID, displayId);
+        edit.apply();
     }
 
     static MacDesktop.Config load(Context c) {
