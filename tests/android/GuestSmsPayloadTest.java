@@ -11,8 +11,12 @@ public final class GuestSmsPayloadTest {
         check(!GuestSmsPayload.isValidSendName("send-"), "empty suffix");
         check(!GuestSmsPayload.isValidSendName("send-1.part"), "part file");
         check(!GuestSmsPayload.isValidSendName("send-1.sent"), "sent file");
+        check(!GuestSmsPayload.isValidSendName("send-1.dispatched"), "dispatched file");
         check(!GuestSmsPayload.isValidSendName("send-1.failed"), "failed file");
         check(!GuestSmsPayload.isValidSendName("send-1.cancelled"), "cancelled file");
+        check(!GuestSmsPayload.isExpired(999L, 1000L), "not yet expired");
+        check(GuestSmsPayload.isExpired(1000L, 1000L), "expired at deadline");
+        check(GuestSmsPayload.isExpired(1500L, 1000L), "expired past deadline");
         check(!GuestSmsPayload.isValidSendName("../send-1"), "traversal");
         check(!GuestSmsPayload.isValidSendName("other-1"), "wrong prefix");
 

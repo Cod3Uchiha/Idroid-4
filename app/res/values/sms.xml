@@ -9,6 +9,7 @@
     <string name="sms_bridge_confirm_send">Send</string>
     <string name="sms_bridge_alert_title">SMS</string>
     <string name="sms_bridge_not_sent">Could not send SMS.</string>
+    <string name="sms_bridge_status_unknown">SMS status is unknown. Check your Android Messages app before sending again.</string>
     <string name="sms_bridge_invalid_number">Enter a valid phone number to send an SMS.</string>
     <string name="sms_bridge_single_recipient">SMS sending currently supports one phone number at a time.</string>
 </resources>

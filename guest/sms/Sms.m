@@ -16,6 +16,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +31,10 @@ static const NSInteger kMaxDigits = 20;
 static const NSUInteger kMaxFileBytes = 16 * 1024;
 static const double kDedupeWindowSec = 1.0;
 static const NSTimeInterval kPollIntervalSec = 0.25;
-static const int kPollMaxTries = 240;  // 60 seconds, allows reviewing the Android confirmation prompt
+// Android expires confirmation prompts at 45 s; wait 60 s here for scheduling margin.
+static const int kConfirmPollTries = 240;
+// After Android hands the SMS to SmsManager (.dispatched), wait up to 60 s more for the carrier callback.
+static const int kDispatchPollTries = 240;
 
 @interface NSObject (iDroidSmsPrivate)
 - (NSArray *)recipients;
@@ -68,6 +72,8 @@ static BOOL (*gOrigIsSendEnabled)(id, SEL);
 static BOOL (*gOrigSendEnabled)(id, SEL);
 static BOOL (*gOrigAllowDisabledSend)(id, SEL);
 
+static pthread_mutex_t gStateLock = PTHREAD_MUTEX_INITIALIZER;
+static NSString *gPendingRequestName;
 static NSString *gLastKey;
 static CFAbsoluteTime gLastTime;
 static unsigned int gSequence;
@@ -260,40 +266,114 @@ static void clearEntryView(id entry) {
   }
 }
 
-static void watchAnswer(NSString *name) {
+static void finishPendingRequest(NSString *name, BOOL clearDedupe) {
+  pthread_mutex_lock(&gStateLock);
+  if ([gPendingRequestName isEqualToString:name]) {
+    gPendingRequestName = nil;
+  }
+  if (clearDedupe) {
+    gLastKey = nil;
+    gLastTime = 0;
+  }
+  pthread_mutex_unlock(&gStateLock);
+}
+
+static void clearDraftIfUnchanged(id source, id entry, NSString *expectedNumber,
+                                  NSString *expectedBody) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (!source || !entry) return;
+    NSArray<NSString *> *currentRecipients = recipientsFromObject(source);
+    if (currentRecipients.count != 1) return;
+    NSString *currentNumber = normalizeNumber(currentRecipients.firstObject);
+    if (!currentNumber || ![currentNumber isEqualToString:expectedNumber]) return;
+    NSString *currentBody = textFromEntryView(entry);
+    if (!currentBody || ![currentBody isEqualToString:expectedBody]) return;
+    clearEntryView(entry);
+  });
+}
+
+static void watchAnswer(NSString *name, id source, id entry, NSString *expectedNumber,
+                        NSString *expectedBody) {
+  __weak id weakSource = source;
+  __weak id weakEntry = entry;
   NSString *sentPath = [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".sent"]];
+  NSString *dispatchedPath =
+      [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".dispatched"]];
   NSString *cancelledPath =
       [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".cancelled"]];
   NSString *failedPath =
       [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".failed"]];
   dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
   dispatch_async(q, ^{
-    for (int i = 0; i < kPollMaxTries; i++) {
+    BOOL dispatched = NO;
+    for (int i = 0; i < kConfirmPollTries; i++) {
       if (access(sentPath.fileSystemRepresentation, F_OK) == 0) {
         unlink(sentPath.fileSystemRepresentation);
+        unlink(dispatchedPath.fileSystemRepresentation);
+        finishPendingRequest(name, NO);
+        clearDraftIfUnchanged(weakSource, weakEntry, expectedNumber, expectedBody);
         return;
       }
       if (access(cancelledPath.fileSystemRepresentation, F_OK) == 0) {
         unlink(cancelledPath.fileSystemRepresentation);
+        finishPendingRequest(name, YES);
         return;
       }
       if (access(failedPath.fileSystemRepresentation, F_OK) == 0) {
         unlink(failedPath.fileSystemRepresentation);
+        unlink(dispatchedPath.fileSystemRepresentation);
+        finishPendingRequest(name, YES);
+        showAlert(localizedString(@"not_sent", @"Could not send SMS."));
+        return;
+      }
+      if (access(dispatchedPath.fileSystemRepresentation, F_OK) == 0) {
+        unlink(dispatchedPath.fileSystemRepresentation);
+        dispatched = YES;
+        break;
+      }
+      [NSThread sleepForTimeInterval:kPollIntervalSec];
+    }
+    if (!dispatched) {
+      finishPendingRequest(name, YES);
+      showAlert(localizedString(@"not_sent", @"Could not send SMS."));
+      return;
+    }
+    for (int i = 0; i < kDispatchPollTries; i++) {
+      if (access(sentPath.fileSystemRepresentation, F_OK) == 0) {
+        unlink(sentPath.fileSystemRepresentation);
+        finishPendingRequest(name, NO);
+        clearDraftIfUnchanged(weakSource, weakEntry, expectedNumber, expectedBody);
+        return;
+      }
+      if (access(failedPath.fileSystemRepresentation, F_OK) == 0) {
+        unlink(failedPath.fileSystemRepresentation);
+        finishPendingRequest(name, YES);
         showAlert(localizedString(@"not_sent", @"Could not send SMS."));
         return;
       }
       [NSThread sleepForTimeInterval:kPollIntervalSec];
     }
-    showAlert(localizedString(@"not_sent", @"Could not send SMS."));
+    finishPendingRequest(name, NO);
+    showAlert(localizedString(
+        @"status_unknown",
+        @"SMS status is unknown. Check your Android Messages app before sending again."));
   });
 }
 
 static BOOL queueMessage(id source, id composition, id entry) {
-  NSString *body = textFromComposition(composition);
-  if (!body.length && entry) body = textFromEntryView(entry);
-  if (!body.length && [source respondsToSelector:@selector(entryView)]) {
-    body = textFromEntryView([source entryView]);
+  pthread_mutex_lock(&gStateLock);
+  BOOL alreadyPending = gPendingRequestName != nil;
+  pthread_mutex_unlock(&gStateLock);
+  if (alreadyPending) {
+    return YES;
   }
+
+  id targetEntry = entry;
+  if (!targetEntry && [source respondsToSelector:@selector(entryView)]) {
+    targetEntry = [source entryView];
+  }
+  NSString *body = textFromComposition(composition);
+  if (!body.length && targetEntry) body = textFromEntryView(targetEntry);
   if (!body.length ||
       ![body stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) {
     return NO;
@@ -313,26 +393,32 @@ static BOOL queueMessage(id source, id composition, id entry) {
 
   NSString *dedupeKey = [NSString stringWithFormat:@"%@\n%@", number, body];
   CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+  pthread_mutex_lock(&gStateLock);
   if (gLastKey && [gLastKey isEqualToString:dedupeKey] && (now - gLastTime) < kDedupeWindowSec) {
+    pthread_mutex_unlock(&gStateLock);
     return YES;
   }
+  unsigned int seq = ++gSequence;
+  NSString *name = [NSString stringWithFormat:@"send-%ld-%d-%u", (long)time(NULL), getpid(), seq];
+  gPendingRequestName = name;
   gLastKey = dedupeKey;
   gLastTime = now;
+  pthread_mutex_unlock(&gStateLock);
 
   NSData *payload = [dedupeKey dataUsingEncoding:NSUTF8StringEncoding];
   if (!payload.length || payload.length > kMaxFileBytes) {
+    finishPendingRequest(name, YES);
     showAlert(localizedString(@"not_sent", @"Could not send SMS."));
     return YES;
   }
 
   mkdir(kSmsDir.fileSystemRepresentation, 0700);
-  NSString *name = [NSString stringWithFormat:@"send-%ld-%d-%u",
-                                              (long)time(NULL), getpid(), ++gSequence];
   NSString *partPath = [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".part"]];
   NSString *donePath = [kSmsDir stringByAppendingPathComponent:name];
 
   int fd = open(partPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
   if (fd < 0) {
+    finishPendingRequest(name, YES);
     showAlert(localizedString(@"not_sent", @"Could not send SMS."));
     return YES;
   }
@@ -351,13 +437,13 @@ static BOOL queueMessage(id source, id composition, id entry) {
   if (close(fd) != 0) ok = NO;
   if (!ok || rename(partPath.fileSystemRepresentation, donePath.fileSystemRepresentation) != 0) {
     unlink(partPath.fileSystemRepresentation);
+    finishPendingRequest(name, YES);
     showAlert(localizedString(@"not_sent", @"Could not send SMS."));
     return YES;
   }
 
-  if (entry) clearEntryView(entry);
-  else if ([source respondsToSelector:@selector(entryView)]) clearEntryView([source entryView]);
-  watchAnswer(name);
+  // Keep the draft until Android confirms .sent so cancel/failure never discards user text.
+  watchAnswer(name, source, targetEntry, [number copy], [body copy]);
   return YES;
 }
 

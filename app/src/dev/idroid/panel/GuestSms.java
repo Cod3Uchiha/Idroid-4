@@ -15,6 +15,7 @@ import android.os.FileObserver;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.telephony.SmsManager;
 import android.telephony.SubscriptionManager;
 import android.util.Log;
@@ -37,11 +38,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  * it to "send-…". Because that cache directory is writable by other guest processes, Android
  * always asks for foreground confirmation showing the recipient and full message before calling
  * SmsManager. It deletes each request before showing the prompt (so a message is never sent
- * twice) and answers beside it with "send-….sent", "send-….cancelled", or "send-….failed".
+ * twice) and answers beside it with "send-….sent", "send-….dispatched", "send-….cancelled", or
+ * "send-….failed".
  *
- * Off until the user turns it on in Settings and grants Android's SEND_SMS permission. Writes
- * ".enabled" only while opted in with permission granted, and clears any leftover requests when
- * iDroid starts.
+ * Off until the user turns it on in Settings and grants Android's SEND_SMS permission. The watcher
+ * thread runs only while the bridge is enabled. Writes ".enabled" only while opted in with
+ * permission granted, and clears any leftover requests when iDroid starts.
  */
 final class GuestSms {
     static final int REQUEST = 43;  // Activity.requestPermissions' code
@@ -51,12 +53,13 @@ final class GuestSms {
     private static final String STRINGS_FILE = ".strings";
     private static final String ACTION_SENT = "dev.idroid.panel.SMS_SENT";
     private static final String EXTRA_NAME = "name";
-    private static final long ANSWER_MS = 120_000L;
+    private static final long ANSWER_MS = 180_000L;
 
     private static final AtomicInteger NEXT_REQ = new AtomicInteger(1);
     private static final AtomicBoolean CONFIRMING = new AtomicBoolean(false);
     private static final ConcurrentHashMap<String, Pending> IN_FLIGHT = new ConcurrentHashMap<>();
     private static GuestSms instance;
+    private static ActiveConfirmation activeConfirm;  // main thread only
 
     private final Context context;
     private final File dir;
@@ -64,6 +67,45 @@ final class GuestSms {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FileObserver watch;
     private Object watched;
+
+    private static final class ActiveConfirmation {
+        final GuestSms bridge;
+        final MainActivity owner;
+        final String name;
+        final long deadlineMs;
+        final AtomicBoolean decided = new AtomicBoolean(false);
+        Dialogs.Modal dialog;
+        Runnable expire;
+
+        ActiveConfirmation(GuestSms bridge, MainActivity owner, String name, long deadlineMs) {
+            this.bridge = bridge;
+            this.owner = owner;
+            this.name = name;
+            this.deadlineMs = deadlineMs;
+        }
+
+        boolean finish(boolean approve, String replySuffix) {
+            if (!decided.compareAndSet(false, true)) return false;
+            if (expire != null) {
+                bridge.ui.removeCallbacks(expire);
+                expire = null;
+            }
+            if (activeConfirm == this) activeConfirm = null;
+            CONFIRMING.set(false);
+            if (dialog != null) {
+                Dialogs.Modal d = dialog;
+                dialog = null;
+                try {
+                    if (d.isShowing()) d.dismiss();
+                } catch (RuntimeException ignored) {
+                }
+            }
+            if (!approve && replySuffix != null) {
+                bridge.handler.post(() -> answerStatus(bridge.dir, name, replySuffix));
+            }
+            return true;
+        }
+    }
 
     private static final class Pending {
         int remaining;
@@ -136,25 +178,64 @@ final class GuestSms {
         }
         a.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(KEY, on).apply();
         Context app = a.getApplicationContext();
+        if (on && granted(app)) {
+            start(app);
+            return;
+        }
+        cancelConfirmation(null);
+        GuestSms cur;
+        synchronized (GuestSms.class) {
+            cur = instance;
+        }
         File dir = dirOf(app);
-        if (instance != null) {
-            instance.handler.post(() -> syncState(app, dir, on && granted(app)));
+        if (cur != null) {
+            cur.handler.post(() -> {
+                cur.unwatch();
+                syncState(app, dir, false);
+            });
         } else {
-            syncState(app, dir, on && granted(app));
+            syncState(app, dir, false);
         }
     }
 
-    /** Starts watching on every boot of the iPhone, clearing leftovers on the first start. */
+    /** Dismisses and cancels an open confirmation when its owning activity leaves the foreground. */
+    static void cancelConfirmation(Activity owner) {
+        Runnable task = () -> {
+            ActiveConfirmation cur = activeConfirm;
+            if (cur == null) return;
+            if (owner != null && cur.owner != owner) return;
+            cur.finish(false, ".cancelled");
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) task.run();
+        else new Handler(Looper.getMainLooper()).post(task);
+    }
+
+    /** Starts watching on every iPhone boot while enabled; keeps no thread when opted out. */
     static synchronized void start(Context c) {
+        Context app = c.getApplicationContext();
+        File dir = dirOf(app);
+        if (!active(app)) {
+            cancelConfirmation(null);
+            if (instance != null) {
+                GuestSms cur = instance;
+                cur.handler.post(() -> {
+                    cur.unwatch();
+                    syncState(cur.context, cur.dir, false);
+                });
+            } else if (dir.isDirectory()) {
+                syncState(app, dir, false);
+            }
+            return;
+        }
         if (instance == null) {
-            Context app = c.getApplicationContext();
-            instance = new GuestSms(app, dirOf(app));
+            instance = new GuestSms(app, dir);
             instance.handler.post(() -> clearPending(instance.dir));
         }
-        instance.handler.post(() -> {
-            instance.watch();
-            syncState(instance.context, instance.dir, active(instance.context));
-            writeStrings(instance.context, instance.dir);
+        GuestSms cur = instance;
+        cur.handler.post(() -> {
+            cur.watch();
+            syncState(cur.context, cur.dir, active(cur.context));
+            writeStrings(cur.context, cur.dir);
         });
     }
 
@@ -199,6 +280,7 @@ final class GuestSms {
                     guest.getString(R.string.sms_bridge_alert_title),
                     guest.getString(android.R.string.ok),
                     guest.getString(R.string.sms_bridge_not_sent),
+                    guest.getString(R.string.sms_bridge_status_unknown),
                     guest.getString(R.string.sms_bridge_invalid_number),
                     guest.getString(R.string.sms_bridge_single_recipient));
         } catch (IOException | RuntimeException e) {
@@ -213,11 +295,13 @@ final class GuestSms {
     }
 
     private static void writeStrings(File dir, String title, String ok, String notSent,
-                                     String invalidNumber, String singleRecipient) throws IOException {
+                                     String statusUnknown, String invalidNumber,
+                                     String singleRecipient) throws IOException {
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no directory: " + dir);
         String body = "alert_title=" + oneLine(title) + "\n"
                 + "ok=" + oneLine(ok) + "\n"
                 + "not_sent=" + oneLine(notSent) + "\n"
+                + "status_unknown=" + oneLine(statusUnknown) + "\n"
                 + "invalid_number=" + oneLine(invalidNumber) + "\n"
                 + "single_recipient=" + oneLine(singleRecipient) + "\n";
         File target = new File(dir, STRINGS_FILE);
@@ -317,16 +401,24 @@ final class GuestSms {
             answerStatus(dir, name, ".failed");
             return;
         }
-        ui.post(() -> promptAndSend(name, payload));
+        long deadlineMs = SystemClock.elapsedRealtime() + GuestSmsPayload.CONFIRM_TIMEOUT_MS;
+        ui.post(() -> promptAndSend(name, payload, deadlineMs));
     }
 
-    private void promptAndSend(String name, GuestSmsPayload payload) {
+    private void promptAndSend(String name, GuestSmsPayload payload, long deadlineMs) {
         if (!active(context)) {
             CONFIRMING.set(false);
             handler.post(() -> {
+                unwatch();
                 syncState(context, dir, false);
                 answerStatus(dir, name, ".cancelled");
             });
+            return;
+        }
+        long remainingMs = deadlineMs - SystemClock.elapsedRealtime();
+        if (remainingMs <= 0) {
+            CONFIRMING.set(false);
+            handler.post(() -> answerStatus(dir, name, ".cancelled"));
             return;
         }
         MainActivity panel = MainActivity.shown();
@@ -335,48 +427,49 @@ final class GuestSms {
             handler.post(() -> answerStatus(dir, name, ".cancelled"));
             return;
         }
-        AtomicBoolean decided = new AtomicBoolean(false);
+        ActiveConfirmation confirm = new ActiveConfirmation(this, panel, name, deadlineMs);
+        activeConfirm = confirm;
+        confirm.expire = () -> confirm.finish(false, ".cancelled");
         String message = panel.getString(R.string.sms_bridge_confirm_body, payload.recipient, payload.body);
         try {
             Dialogs.Modal dialog = Dialogs.builder(panel)
                     .setTitle(R.string.sms_bridge_confirm_title)
                     .setMessage(message)
                     .setPositiveButton(R.string.sms_bridge_confirm_send, (d, which) -> {
-                        if (!decided.compareAndSet(false, true)) return;
-                        CONFIRMING.set(false);
-                        handler.post(() -> dispatchSms(name, payload));
+                        boolean stillValid = activeConfirm == confirm
+                                && !GuestSmsPayload.isExpired(SystemClock.elapsedRealtime(), deadlineMs)
+                                && active(context)
+                                && panel.onScreen() && !panel.isFinishing() && !panel.isDestroyed();
+                        if (!stillValid) {
+                            confirm.finish(false, ".cancelled");
+                            return;
+                        }
+                        if (confirm.finish(true, null)) {
+                            handler.post(() -> dispatchSms(name, payload, deadlineMs));
+                        }
                     })
-                    .setNegativeButton(android.R.string.cancel, (d, which) -> {
-                        if (!decided.compareAndSet(false, true)) return;
-                        CONFIRMING.set(false);
-                        handler.post(() -> answerStatus(dir, name, ".cancelled"));
-                    })
-                    .setOnCancelListener(d -> {
-                        if (!decided.compareAndSet(false, true)) return;
-                        CONFIRMING.set(false);
-                        handler.post(() -> answerStatus(dir, name, ".cancelled"));
-                    })
+                    .setNegativeButton(android.R.string.cancel, (d, which) -> confirm.finish(false, ".cancelled"))
+                    .setOnCancelListener(d -> confirm.finish(false, ".cancelled"))
                     .create();
-            dialog.setOnDismissListener(d -> {
-                if (decided.compareAndSet(false, true)) {
-                    CONFIRMING.set(false);
-                    handler.post(() -> answerStatus(dir, name, ".cancelled"));
-                }
-            });
+            confirm.dialog = dialog;
+            dialog.setOnDismissListener(d -> confirm.finish(false, ".cancelled"));
+            ui.postDelayed(confirm.expire, remainingMs);
             dialog.show();
         } catch (RuntimeException e) {
-            if (decided.compareAndSet(false, true)) {
-                CONFIRMING.set(false);
-                Log.w(TAG, "SMS bridge confirmation dialog failed: " + e.getClass().getSimpleName());
-                handler.post(() -> answerStatus(dir, name, ".failed"));
-            }
+            Log.w(TAG, "SMS bridge confirmation dialog failed: " + e.getClass().getSimpleName());
+            confirm.finish(false, ".failed");
         }
     }
 
-    private void dispatchSms(String name, GuestSmsPayload payload) {
+    private void dispatchSms(String name, GuestSmsPayload payload, long deadlineMs) {
         if (!active(context)) {
+            unwatch();
             syncState(context, dir, false);
-            answerStatus(dir, name, ".failed");
+            answerStatus(dir, name, ".cancelled");
+            return;
+        }
+        if (GuestSmsPayload.isExpired(SystemClock.elapsedRealtime(), deadlineMs)) {
+            answerStatus(dir, name, ".cancelled");
             return;
         }
         SmsManager sms = smsManager(context);
@@ -400,6 +493,8 @@ final class GuestSms {
                 for (int i = 0; i < parts.size(); i++) intents.add(sentIntent(context, name));
                 sms.sendMultipartTextMessage(payload.recipient, null, parts, intents, null);
             }
+            // Mark dispatch as started so Messages does not report definite failure if the carrier callback is slow.
+            answerStatus(dir, name, ".dispatched");
         } catch (RuntimeException e) {
             IN_FLIGHT.remove(name);
             Log.w(TAG, "SMS bridge failed to send: " + e.getClass().getSimpleName());
@@ -436,7 +531,8 @@ final class GuestSms {
         for (File f : files) {
             String n = f.getName();
             if (f.isFile() && n.startsWith("send-")
-                    && (n.endsWith(".sent") || n.endsWith(".failed") || n.endsWith(".cancelled"))
+                    && (n.endsWith(".sent") || n.endsWith(".dispatched")
+                            || n.endsWith(".failed") || n.endsWith(".cancelled"))
                     && now - f.lastModified() > ANSWER_MS) {
                 f.delete();
             }

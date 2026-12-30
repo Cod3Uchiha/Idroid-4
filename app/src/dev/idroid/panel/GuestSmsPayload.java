@@ -20,9 +20,15 @@ final class GuestSmsPayload {
         this.body = body;
     }
 
+    static final long CONFIRM_TIMEOUT_MS = 45_000L;
+
+    static boolean isExpired(long nowElapsedMs, long deadlineElapsedMs) {
+        return nowElapsedMs >= deadlineElapsedMs;
+    }
+
     static boolean isValidSendName(String name) {
         if (name == null || !name.startsWith("send-") || name.length() <= 5) return false;
-        if (name.endsWith(".part") || name.endsWith(".sent")
+        if (name.endsWith(".part") || name.endsWith(".sent") || name.endsWith(".dispatched")
                 || name.endsWith(".failed") || name.endsWith(".cancelled")) return false;
         for (int i = 0; i < name.length(); i++) {
             char c = name.charAt(i);
