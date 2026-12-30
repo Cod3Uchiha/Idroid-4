@@ -202,9 +202,10 @@ bool host_path_denied(const char* path, bool) {
 namespace path {
 const char* root() { return test_root.c_str(); }
 const char* shm_dir() { return test_root == "/" ? "/unused" : test_root.c_str(); }
-size_t root_len() { return 1; }
-int resolve(const char* guest, bool, char* host_out, char*, const char*, bool) {
-  snprintf(host_out, kMax, "%s", guest);
+size_t root_len() { return test_root.size(); }
+int resolve(const char* guest, bool, char* host_out, char* guest_out, const char*, bool) {
+  snprintf(host_out, kMax, "%s%s", test_root.c_str(), guest);
+  if (guest_out) snprintf(guest_out, kMax, "%s", guest);
   return 0;
 }
 }  // namespace path
