@@ -498,8 +498,9 @@ constexpr int kMotionOid = 0x1ffb;
 // others' too (net.idroid.dns4's took kern.grade_cputype's, and apps on an arm64e_x1 firmware all
 // "needed to be updated").
 constexpr bool distinct_oids() {
-  constexpr int oids[] = {kCellularOid, kLocationDemandOid, kLocationWaitOid, kLocationOid,
-                          kResolve4Oid, kProcCpuType,       kGradeCpuType,    kDns4Oid,
+  constexpr int oids[] = {kCellularOid,       kSmsStateOid,      kSmsSendOid,   kSmsStatusOid,
+                          kSmsRecvOid,        kLocationDemandOid, kLocationWaitOid, kLocationOid,
+                          kResolve4Oid,       kProcCpuType,      kGradeCpuType, kDns4Oid,
                           kMotionOid};
   for (size_t i = 0; i < sizeof(oids) / sizeof(oids[0]); ++i)
     for (size_t j = i + 1; j < sizeof(oids) / sizeof(oids[0]); ++j)
@@ -1051,6 +1052,14 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       return reply_oid(&kMotionOid, sizeof kMotionOid);
     if (nl == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, nl))
       return reply_oid(&kCellularOid, sizeof kCellularOid);
+    if (nl == sizeof(kSmsStateName) - 1 && !memcmp(nm, kSmsStateName, nl))
+      return reply_oid(&kSmsStateOid, sizeof kSmsStateOid);
+    if (nl == sizeof(kSmsSendName) - 1 && !memcmp(nm, kSmsSendName, nl))
+      return reply_oid(&kSmsSendOid, sizeof kSmsSendOid);
+    if (nl == sizeof(kSmsStatusName) - 1 && !memcmp(nm, kSmsStatusName, nl))
+      return reply_oid(&kSmsStatusOid, sizeof kSmsStatusOid);
+    if (nl == sizeof(kSmsRecvName) - 1 && !memcmp(nm, kSmsRecvName, nl))
+      return reply_oid(&kSmsRecvOid, sizeof kSmsRecvOid);
     if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl)) {
       int oid = kLocationOid;
       return reply_oid(&oid, sizeof oid);
