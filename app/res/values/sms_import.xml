@@ -1,0 +1,16 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="sms_import">Import SMS history</string>
+    <string name="sms_import_detail">Copies existing Android SMS messages into iOS Messages while iOS is stopped. Makes a backup of sms.db first and skips duplicates.</string>
+    <string name="sms_import_denied">Allow the SMS permission for iDroid in Android settings, then try again.</string>
+    <string name="sms_import_ios_running">Shut down iOS first (Settings → Shut down all instances), then import SMS history.</string>
+    <string name="sms_import_no_db">Messages has not created its database yet. Open Messages once in iOS, shut down iOS, and try again.</string>
+    <string name="sms_import_confirm_title">Import SMS history?</string>
+    <string name="sms_import_confirm_body">This will copy your Android SMS inbox and sent messages into iOS’s sms.db. A backup is saved to idroid-import-bak before any change. Duplicate messages are skipped.</string>
+    <string name="sms_import_confirm_action">Import</string>
+    <string name="sms_import_preparing">Preparing SMS database…</string>
+    <string name="sms_import_progress">Importing SMS history… (%1$d of %2$d)</string>
+    <string name="sms_import_busy">Wait for the SMS history import to finish.</string>
+    <string name="sms_import_done">Imported %1$d messages (%2$d skipped or already present). Open iOS and check Messages.</string>
+    <string name="sms_import_failed">Could not import SMS history (backup restored): %1$s</string>
+</resources>

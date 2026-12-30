@@ -581,6 +581,9 @@ public final class SettingsActivity extends Activity {
             if (CellularLink.granted(this)) CellularLink.toggle(this, true);
             else permissionDenied(permissions, R.string.cellular_status, R.string.cellular_status_denied);
             render();
+        } else if (request == SmsHistoryImport.REQUEST) {
+            if (SmsHistoryImport.granted(this)) SmsHistoryImport.start(this);
+            else permissionDenied(permissions, R.string.sms_import, R.string.sms_import_denied);
         }
     }
 
@@ -1310,6 +1313,11 @@ public final class SettingsActivity extends Activity {
                     indexSetting(R.string.clip_title,
                             "clipboard copy paste sync 剪贴板 复制 粘贴 同步", Page.APPS,
                             R.drawable.ic_ui_home_apps, green);
+                    if (SmsHistoryImport.supported(this)) {
+                        indexSetting(R.string.sms_import,
+                                "sms messages history import backup 短信 信息 历史 导入 备份", Page.APPS,
+                                R.drawable.ic_ui_home_apps, green);
+                    }
                 }
                 indexSetting(R.string.folder_title,
                         "android folder files shared directory 文件 目录 共享", Page.APPS,
@@ -2260,6 +2268,9 @@ public final class SettingsActivity extends Activity {
                 row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
             row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
                     v -> AndroidFolder.choose(this, current));
+            if (SmsHistoryImport.supported(this))
+                row(g, getString(R.string.sms_import), getString(R.string.sms_import_detail),
+                        v -> SmsHistoryImport.start(this));
         }
     }
 

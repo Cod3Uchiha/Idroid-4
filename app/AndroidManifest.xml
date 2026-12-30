@@ -41,6 +41,10 @@
     <!-- The phone's signal, carrier and network type, for iOS's status bar (CellularLink): asked
          when the user turns it on. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- Optional one-shot offline SMS history import into iOS (SmsHistoryImport): asked only
+         when tapped. -->
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
+    <uses-permission android:name="android.permission.READ_SMS" />
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <queries>

@@ -252,6 +252,7 @@ public class BackgroundService extends Service {
             synchronized (Kernel.class) {
                 if (running != this || Kernel.generation() != removed
                         || Device.current(app) != Device.PHONE || DownloadService.running() || Installer.busy()
+                        || SmsHistoryImport.busy()
                         || !app.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
                 // The callback can arrive after the user already reopened the panel.
                 try {

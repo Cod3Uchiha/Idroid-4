@@ -131,6 +131,8 @@ final class Kernel {
             throw new IOException(c.getString(R.string.settings_device_busy));
         if (Installer.busy())
             throw new IOException(c.getString(Installer.busyMessage()));
+        if (SmsHistoryImport.busy())
+            throw new IOException(c.getString(R.string.sms_import_busy));
         // Safe mode draws on the CPU: a way around a GPU setting that went wrong, not a way
         // to run iOS where the GPU cannot draw for it.
         if (!Gpu.cpuAllowed(c, home(c))) {
@@ -145,6 +147,10 @@ final class Kernel {
 
     private static State boot(Context c, boolean safe) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
+        if (SmsHistoryImport.busy()) {
+            Log.w(TAG, "boot blocked: SMS history import in progress");
+            return State.FAILED;
+        }
         if (Device.current(c) == Device.PHONE) GuestAirDrop.start(c);
         if (process != null && process.isAlive()) {
             if (Device.current(c).wifiBridge()) WifiLink.start(c);
