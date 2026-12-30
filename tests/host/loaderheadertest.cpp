@@ -78,4 +78,34 @@ static void check_macho_header() {
   printf("Mach-O headers: 1 pread each for executable and dyld, short reads and fat32/64 selection ok\n");
 }
 
-int main() { check_macho_header(); }
+static void check_cache_file_family() {
+  using namespace idroid::loader;
+  assert(is_cache_file("dyld_shared_cache_arm64e", kCacheName));
+  assert(is_cache_file("dyld_shared_cache_arm64e.01", kCacheName));
+  assert(is_cache_file("dyld_shared_cache_arm64e.01.dylddata", kCacheName));
+  assert(!is_cache_file("dyld_shared_cache_arm64e_x1", kCacheName));
+  assert(!is_cache_file("dyld_shared_cache_arm64e_x1.01", kCacheName));
+  assert(!is_cache_file("dyld_shared_cache_arm64e_x1.idroid-islands", kCacheName));
+  assert(!is_cache_file("dyld_shared_cache_arm64e.symbols", kCacheName));
+  assert(!is_cache_file("dyld_shared_cache_arm64e.atlas", kCacheName));
+  assert(!is_cache_file("dyld_shared_cache_arm64e.map", kCacheName));
+  assert(!is_cache_file("dyld_shared_cache_arm64e.json", kCacheName));
+  assert(!is_cache_file("dyld_shared_cache_arm64e.01.tmp-1234", kCacheName));
+
+  assert(is_cache_file("dyld_shared_cache_arm64e_x1", kCacheNameX1));
+  assert(is_cache_file("dyld_shared_cache_arm64e_x1.01", kCacheNameX1));
+  assert(is_cache_file("dyld_shared_cache_arm64e_x1.01.dylddata", kCacheNameX1));
+  assert(is_cache_file("dyld_shared_cache_arm64e_x1.idroid-islands", kCacheNameX1));
+  assert(!is_cache_file("dyld_shared_cache_arm64e", kCacheNameX1));
+  assert(!is_cache_file("dyld_shared_cache_arm64e.01", kCacheNameX1));
+  assert(!is_cache_file("dyld_shared_cache_arm64e.01.dylddata", kCacheNameX1));
+  assert(!is_cache_file("dyld_shared_cache_arm64e_x1.symbols", kCacheNameX1));
+  assert(!is_cache_file("dyld_shared_cache_arm64e_x1.idroid-islands.tmp-1234", kCacheNameX1));
+  assert(!is_cache_file("idroid-islands.pending", kCacheNameX1));
+  printf("Cache file family filter: arm64e and arm64e_x1 isolation ok\n");
+}
+
+int main() {
+  check_macho_header();
+  check_cache_file_family();
+}
