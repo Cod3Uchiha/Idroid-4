@@ -267,7 +267,7 @@ if [ -x "$CXX" ]; then
   link_syscall_test() { link_test "$@" "tests/host/$1.cpp" "$OBJ"/*.o kernel/entry.S; }
   link_test locktest       tests/host/locktest.cpp "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o"
   link_test bsdlocktest    tests/host/bsdlocktest.cpp "$OBJ/bsd_lock.o" "$OBJ/darwin.o"
-  link_test bsdflocklogtest tests/host/bsdflocklogtest.cpp "$OBJ/bsd_fs.o" "$OBJ/bsd_lock.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o" "$OBJ/sandbox.o" "$OBJ/fsevents.o" "$OBJ/sem.o" "$OBJ/memobj.o" "$OBJ/kevent.o" "$OBJ/diskimage.o"
+  link_test bsdflocklogtest tests/host/bsdflocklogtest.cpp "$OBJ"/*.o kernel/entry.S
   link_test bsdmisctest    tests/host/bsdmisctest.cpp kernel/bsd_misc.cpp "$OBJ/darwin.o"
   link_test proclifecycle  -Wl,--wrap=waitid -Wl,--wrap=waitpid -Wl,--wrap=wait4 tests/host/proclifecycle.cpp "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o" "$OBJ/sysv_sem.o" "$OBJ/sysv_shm.o"
   link_test procsignaltest -Wl,--wrap=kill,--wrap=fopen,--wrap=clock_gettime tests/host/procsignaltest.cpp "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"

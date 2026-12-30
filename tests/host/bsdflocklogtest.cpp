@@ -3,43 +3,22 @@
 // Host test of the flock diagnostic in kernel/bsd_fs.cpp: a lock that fails has to name the
 // guest's own errno. host() has already turned the failure into Darwin numbering, and Darwin's
 // EAGAIN is 35 where Linux's is 11 - Linux calls 35 EDEADLK, so a line that formats the host's
-// number reports a deadlock for ordinary lock contention. The line is read back from a
-// capturing logf, the way the kernel would write it.
+// number reports a deadlock for ordinary lock contention. The line is read back from the
+// kernel's own writer, pointed at a file for the length of the run.
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
 
 #include <cerrno>
-#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 #include "../../kernel/darwin.h"
+#include "../../kernel/log.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/gen/trap_names.inc"
-
-namespace idroid {
-uint32_t g_log_mask = 0;
-char g_exe_path[1024];
-static char g_log[1024];
-void logf(const char* fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(g_log, sizeof g_log, fmt, ap);
-  va_end(ap);
-}
-[[noreturn]] void fatal(const char* fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  vfprintf(stderr, fmt, ap);
-  va_end(ap);
-  fputc('\n', stderr);
-  abort();
-}
-}  // namespace idroid
 
 namespace idroid::trap {
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
@@ -50,15 +29,38 @@ using namespace idroid::trap;
 namespace d = idroid::darwin;
 
 static int failures;
+// stderr is the kernel's writer for the length of the run, so the report keeps its own
+// descriptor on the terminal the test was started from.
+static int g_report = 2;
 static void check(bool ok, const char* what) {
-  if (!ok) { fprintf(stderr, "FAIL %s\n", what); ++failures; }
+  if (!ok) { dprintf(g_report, "FAIL %s\n", what); ++failures; }
   else { printf("ok %s\n", what); }
 }
 
-static bool named(const char* s) { return strstr(g_log, s) != nullptr; }
-static void forget() { g_log[0] = 0; }
+// What the kernel wrote since the last read, and then nothing.
+static char g_written[8192];
+static void take_written(const char* log_path) {
+  g_written[0] = 0;
+  const int fd = open(log_path, O_RDWR);
+  if (fd < 0) return;
+  const ssize_t n = read(fd, g_written, sizeof g_written - 1);
+  if (n > 0) g_written[n] = 0;
+  if (ftruncate(fd, 0) != 0) dprintf(g_report, "could not empty %s\n", log_path);
+  close(fd);
+}
+static bool named(const char* s) { return strstr(g_written, s) != nullptr; }
 
 int main() {
+  g_report = dup(2);
+  char log_path[] = "/tmp/bsdflocklogtest-log-XXXXXX";
+  const int log_fd = mkstemp(log_path);
+  if (log_fd < 0) { perror("mkstemp"); return 1; }
+  // The kernel's writer keeps its own descriptor on stderr, and only does so when stderr is a
+  // regular file: give it one, then let log_init() take it.
+  if (dup2(log_fd, 2) < 0) { perror("dup2"); return 1; }
+  close(log_fd);
+  log_init();
+
   char path[] = "/tmp/bsdflocklogtest-XXXXXX";
   const int holder = mkstemp(path);
   if (holder < 0) { perror("mkstemp"); return 1; }
@@ -69,30 +71,31 @@ int main() {
 
   Ctx c{nullptr, nullptr};
   Sys out;
-  forget();
   uint64_t a[2] = {static_cast<uint64_t>(second), LOCK_EX | LOCK_NB};
   check(fs_call(c, gen::B_flock, a, &out), "flock reaches the kernel's handler");
   check(out.err == d::EAGAIN_, "the guest is told EAGAIN (35), not the host's number");
-  check(g_log[0] != 0, "a failed lock writes one line");
+  take_written(log_path);
+  check(g_written[0] != 0, "a failed lock writes one line");
   check(named("ikernel: lock: flock failed on"), "the line names the call and the failure");
   check(named("errno 35: EAGAIN"), "the line names the guest's errno 35 as EAGAIN");
   check(!named("EDEADLK"), "the line does not report a deadlock for lock contention");
   check(named(path), "the line names the file the lock failed on");
 
-  forget();
   uint64_t unlock[2] = {static_cast<uint64_t>(holder), LOCK_UN};
   check(fs_call(c, gen::B_flock, unlock, &out) && out.err == 0, "unlocking succeeds");
-  check(g_log[0] == 0, "a lock that succeeds writes no line");
+  take_written(log_path);
+  check(g_written[0] == 0, "a lock that succeeds writes no line");
 
-  forget();
   uint64_t shared[2] = {static_cast<uint64_t>(second), LOCK_SH | LOCK_NB};
   check(fs_call(c, gen::B_flock, shared, &out) && out.err == 0, "the shared lock is taken once the exclusive one is gone");
-  check(g_log[0] == 0, "a successful shared lock writes no line");
+  take_written(log_path);
+  check(g_written[0] == 0, "a successful shared lock writes no line");
 
   close(second);
   close(holder);
   unlink(path);
-  if (failures) { fprintf(stderr, "%d bsdflocklogtest checks failed\n", failures); return 1; }
+  unlink(log_path);
+  if (failures) { dprintf(g_report, "%d bsdflocklogtest checks failed\n", failures); return 1; }
   printf("all bsdflocklogtest checks passed\n");
   return 0;
 }
