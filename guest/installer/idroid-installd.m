@@ -52,6 +52,7 @@
 
 #include "adhoc_sign.h"
 #include "clipboard_restore.h"
+#include "install_choice.h"
 #import "install_transaction.h"
 #import "install_registration.h"
 #import "jb_sync.h"
@@ -498,6 +499,35 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
         }
       }
     }
+    // An extension is registered under its containing application, and that application need not
+    // be registered in LaunchServices either: the payload's own app bundle names it, and that app's
+    // container is where the installed extension is looked for when LaunchServices knows neither.
+    NSDictionary *ownerInfo = (isAppex && appDir.length) ? bundleInfo(appDir, cache) : nil;
+    id ownerName = ownerInfo[@"CFBundleIdentifier"];
+    NSString *ownerId = [ownerName isKindOfClass:NSString.class] ? ownerName : nil;
+    if (idroid_installed_look_in_owner(isAppex ? 1 : 0, bundle.length ? 1 : 0,
+                                       ownerId.length ? 1 : 0)) {
+      BOOL ownerExisted = NO;
+      NSURL *ownerURL = [[NSClassFromString(@"MCMAppContainer") containerWithIdentifier:ownerId
+                                                                      createIfNecessary:NO
+                                                                                 existed:&ownerExisted
+                                                                                   error:nil] url];
+      if (ownerExisted && ownerURL.path.length) {
+        NSFileManager *files = NSFileManager.defaultManager;
+        for (NSString *file in [files contentsOfDirectoryAtPath:ownerURL.path error:NULL]) {
+          if (![file.pathExtension isEqualToString:@"app"]) continue;
+          NSString *plugins = [[ownerURL.path stringByAppendingPathComponent:file]
+              stringByAppendingPathComponent:@"PlugIns"];
+          for (NSString *ext in [files contentsOfDirectoryAtPath:plugins error:NULL]) {
+            if (![ext.pathExtension isEqualToString:@"appex"]) continue;
+            NSString *candidate = [plugins stringByAppendingPathComponent:ext];
+            NSDictionary *candidateInfo = bundleInfo(candidate, cache);
+            if ([candidateInfo[@"CFBundleIdentifier"] isEqual:ident]) { bundle = candidate; break; }
+          }
+          if (bundle.length) break;
+        }
+      }
+    }
     if (!bundle.length && isApp) {
       // An app can be installed without a LaunchServices registration: the replacement
       // transaction finds it in its bundle container, so the previous copy is looked for there
@@ -508,16 +538,26 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
                                                                           createIfNecessary:NO
                                                                                      existed:&existed
                                                                                        error:nil] url];
+      struct idroid_installed_facts facts = {0, 0, 0, 0};
       if (existed && containerURL.path.length) {
+        facts.container_existed = 1;
         NSFileManager *files = NSFileManager.defaultManager;
-        for (NSString *file in [files contentsOfDirectoryAtPath:containerURL.path error:NULL]) {
+        NSArray* contents = [files contentsOfDirectoryAtPath:containerURL.path error:NULL];
+        facts.container_listed = contents != nil ? 1 : 0;
+        for (NSString *file in contents) {
           if (![file.pathExtension isEqualToString:@"app"]) continue;
+          ++facts.bundles;
           NSString *candidate = [containerURL.path stringByAppendingPathComponent:file];
           NSDictionary *candidateInfo = bundleInfo(candidate, cache);
-          if ([candidateInfo[@"CFBundleIdentifier"] isEqual:ident]) { bundle = candidate; break; }
+          if ([candidateInfo[@"CFBundleIdentifier"] isEqual:ident]) {
+            if (++facts.matching == 1) bundle = candidate;
+          }
         }
-        if (!bundle.length) return ADHOC_SIGN_ERROR;
       }
+      // A container that was looked in and holds no bundle is not an installed copy: an install
+      // that failed part way leaves its container behind, and the retry is a fresh install. Every
+      // other answer is the one the installer gave before (install_choice.h).
+      if (idroid_installed_choose(&facts) == IDROID_INSTALLED_REFUSE) return ADHOC_SIGN_ERROR;
     }
     NSDictionary *installedInfo = bundle.length ? bundleInfo(bundle, cache) : nil;
     id installedExe = installedInfo[@"CFBundleExecutable"];
