@@ -31,6 +31,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
   return true;
 }
 void necp_duplicated(int, int, bool, bool) {}
+void close_all_files() {}
 void net_fd_closed(int) {}
 bool necp_has_route_watch() { return false; }
 void necp_route_tick() {}
@@ -140,10 +141,16 @@ extern "C" int __wrap_waitid(idtype_t type, id_t id, siginfo_t* si, int options)
 #ifndef IDROID_REAL_IOSURFACE  // surfaceexittest.cpp has the kernel's own
 namespace idroid::iosurface {
 void port_gone(uint32_t) { fatal("unexpected IOSurface"); }
-// Another surface can have the process's from here on: it must have ended on the host.
+// Another surface can have the process's from here on: it must have ended on the host, or be
+// giving them back itself as the last thing it does (leave), before anyone else asks.
+int32_t gave_back;
 void process_gone(int32_t pid) {
+  if (pid == proc::self_pid()) {
+    gave_back = pid;
+    return;
+  }
   for (const auto& p : proc::g->procs) {
-    if (p.pid != pid || p.host_pid <= 0) continue;
+    if (p.pid != pid || p.host_pid <= 0 || p.leaving) continue;
     char path[32], stat[256] = {};
     snprintf(path, sizeof path, "/proc/%d/stat", p.host_pid);
     FILE* f = fopen(path, "re");
@@ -356,6 +363,60 @@ void blocking_wait(int32_t selector) {
   check(w.result.err == 0 && w.result.v0 == static_cast<uint64_t>(c.pid) && w.status == (17 << 8),
         "blocking wait returns the published child");
   refs(baseline_refs);
+}
+
+// A child that ends by itself has its status taken while the host still holds it (leave), by a
+// waiter for any child and by one that is in the host's waitid for it. The host's own record is
+// collected later, and a second wait finds no child.
+void early_status(bool specific) {
+  struct sigaction sa{}, old{};
+  sa.sa_handler = [](int) {};
+  check(!sigaction(idroid::kTerminateSignal, &sa, &old), "wake signal handler");
+  Child c = reserve_child(false);
+  int go[2];
+  check(!pipe(go), "early status pipe");
+  c.host = ::fork();
+  check(c.host >= 0, "fork leaving child");
+  if (!c.host) {
+    close(go[1]);
+    p::g_self = c.slot;
+    ipc::become_task(c.task);
+    byte(go[0], false);
+    p::on_exit(23 << 8);
+    p::leave();
+#ifndef IDROID_REAL_IOSURFACE
+    check(idroid::iosurface::gave_back == c.pid && p::g->procs[c.slot].leaving, "its surfaces go back first");
+#endif
+    byte(go[0], false);  // the host taking it apart, for as long as the test likes
+    _exit(23);
+  }
+  close(go[0]);
+  {
+    shm::Hold h(p::g->lock);
+    p::g->procs[c.slot].host_pid = c.host;
+  }
+  Waiter w{};
+  w.pid = specific ? c.pid : -1;
+  pthread_t th;
+  check(!pthread_create(&th, nullptr, wait_thread, &w), "early status waiter");
+  while (!w.entered.load(std::memory_order_acquire)) sched_yield();
+  usleep(100000);
+  byte(go[1], true);
+  check(!pthread_join(th, nullptr), "join early status waiter");
+  check(!w.result.err && w.result.v0 == static_cast<uint64_t>(c.pid) && w.status == (23 << 8),
+        "the status is there before the host's");
+  siginfo_t si{};
+  check(!waitid(P_PID, c.host, &si, WEXITED | WNOWAIT | WNOHANG) && !si.si_pid, "the host's process still is");
+  int status = 0;
+  check(wait_guest(-1, WNOHANG, &status).err == d::ECHILD_, "its status is taken once");
+  byte(go[1], true); close(go[1]);
+  host_ended(c);
+  p::poll_children();
+  check(waitid(P_PID, c.host, &si, WEXITED | WNOWAIT | WNOHANG) < 0 && errno == ECHILD,
+        "the host's record is collected after it");
+  refs(baseline_refs);
+  sigaction(idroid::kTerminateSignal, &old, nullptr);
+  printf("ok a leaving child's status is taken early by a %s wait\n", specific ? "specific" : "wildcard");
 }
 
 void silent_termination() {
@@ -1906,6 +1967,7 @@ int main(int argc, char** argv) {
     detached_undo_waiter();
     guest_abort();
     silent_termination();
+    early_status(false); early_status(true);
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
   }
   if (!strcmp(group, "all") || !strcmp(group, "dyld")) {

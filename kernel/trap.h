@@ -131,6 +131,8 @@ void open_after_fork(bool child);
 
 // Serialize close and replacement against file range operations.
 void reset_fd_slots_after_fork();
+// Every descriptor of the process, the kernel's own too: only right before its end.
+void close_all_files();
 int close_guest_slot(int fd);
 int replace_guest_slot(int from, int to, int flags);
 

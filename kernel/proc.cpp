@@ -201,6 +201,10 @@ struct Proc {
   bool defer_release;            // teardown began before host death was confirmed
   bool exit_ready;               // on_exit can hand off to a surviving process
   bool exit_reported;             // on_exit ran; host death is confirmed separately by the parent
+  bool leaving;                   // leave(): nothing of it is left but its host memory
+  bool lingers;                   // leave(): only the host can tell when it is gone
+  int32_t waiter_tid;             // the parent's thread in the host's waitid for it (wait_child), or 0
+  struct rusage exit_ru;          // what it used, its collected children's too, where `leaving`
   int32_t killed_by;              // who sent the SIGKILL ending it: a guest pid, kKilledByJetsam, 0 none
   int32_t pid;
   int32_t ppid;
@@ -282,6 +286,7 @@ struct Helper {
   int owner_slot;
   int32_t owner;
   pid_t host;
+  bool leaving;  // a guest child collected while the host still ended it (collect_left)
 };
 
 struct Table {
@@ -420,6 +425,34 @@ int take_task(Proc& p) {
 void retire(Proc& p) {
   p.cleanup_pending = true;
   p.used = false;
+}
+
+// Under the process lock: the host's record of a child whose status was taken while the host
+// still ended it (Proc::leaving) is left to collect_left. Where this process ends first the host
+// hands the child to pid 1, which knows it by the same entry.
+void leave_to_observer(const Proc& p) {
+  Helper* h = shm::make<Helper>();
+  *h = {g->helpers, g_self, self().pid, p.host_pid, true};
+  g->helpers = h;
+}
+
+// Under the process lock: collects those the host is done with. Whether any is left.
+bool collect_left() {
+  bool left = false;
+  for (auto** link = &g->helpers; *link;) {
+    Helper& h = **link;
+    if (h.leaving && h.owner_slot == g_self && h.owner == self().pid) {
+      const int r = waitpid(h.host, nullptr, WNOHANG);
+      if (r == h.host || (r < 0 && errno == ECHILD)) {
+        *link = h.next;
+        shm::free(&h);
+        continue;
+      }
+      left = true;
+    }
+    link = &h.next;
+  }
+  return left;
 }
 
 // Under the process lock. A detached process can drop its task before
@@ -1092,7 +1125,7 @@ int clone_helper(int (*fn)(void*), void* stack, int flags, void* arg) {
   Helper* h = shm::make<Helper>();
   {
     shm::Hold lock(g->lock);
-    *h = {g->helpers, g_self, self().pid, 0};
+    *h = {g->helpers, g_self, self().pid, 0, false};
     g->helpers = h;
   }
   // Publish before either side returns from clone. Never hold the process
@@ -2188,6 +2221,52 @@ void on_exit(int status) {
     }
     w.send();
   }
+}
+
+// As XNU's ruadd: times and counts summed, the largest resident size kept.
+static void add_usage(struct rusage& t, const struct rusage& ru) {
+  auto add_tv = [](struct timeval& to, const struct timeval& v) {
+    to.tv_sec += v.tv_sec;
+    to.tv_usec += v.tv_usec;
+    if (to.tv_usec >= 1000000) { to.tv_sec += 1; to.tv_usec -= 1000000; }
+  };
+  add_tv(t.ru_utime, ru.ru_utime);
+  add_tv(t.ru_stime, ru.ru_stime);
+  if (ru.ru_maxrss > t.ru_maxrss) t.ru_maxrss = ru.ru_maxrss;
+  t.ru_ixrss += ru.ru_ixrss; t.ru_idrss += ru.ru_idrss; t.ru_isrss += ru.ru_isrss;
+  t.ru_minflt += ru.ru_minflt; t.ru_majflt += ru.ru_majflt; t.ru_nswap += ru.ru_nswap;
+  t.ru_inblock += ru.ru_inblock; t.ru_oublock += ru.ru_oublock;
+  t.ru_msgsnd += ru.ru_msgsnd; t.ru_msgrcv += ru.ru_msgrcv; t.ru_nsignals += ru.ru_nsignals;
+  t.ru_nvcsw += ru.ru_nvcsw; t.ru_nivcsw += ru.ru_nivcsw;
+}
+
+// After on_exit, right before the host's exit. The host then takes this process's memory apart,
+// 5 ms for a shell on a Snapdragon 888, and only at the end closes its files and lets the parent
+// have the status. Nothing of the guest is in that: with no other thread left to run its code,
+// the files are closed here, and the parent need not wait for the rest.
+void leave() {
+  if (!g || g_self == 0) return;
+  struct stat threads;
+  if (::stat("/proc/self/task", &threads) || threads.st_nlink != 3) {  // "." and "..", and one
+    shm::Hold h(g->lock);
+    self().lingers = true;
+    wake_parent(self());
+    return;
+  }
+  struct rusage used{};
+  getrusage(RUSAGE_SELF, &used);
+  trap::close_all_files();
+  // Its surfaces too: the parent gives back those of a process the host is done with.
+  iosurface::process_gone(self_pid());
+  shm::Hold h(g->lock);
+  Proc& p = self();
+  add_usage(used, p.children_ru);
+  p.exit_ru = used;
+  p.leaving = true;
+  wake_parent(p);
+  // A thread that waits for this very process is in the host's waitid, not at the parent's word.
+  // One about to enter it misses this and has the status when the host is done.
+  if (p.waiter_tid) syscall(SYS_tgkill, g->procs[p.parent_slot].host_pid, p.waiter_tid, kTerminateSignal);
 }
 
 // Host memory pressure as the guest's memorystatus level (kern.memorystatus_level,
@@ -3287,14 +3366,14 @@ int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
 // then tells the guest, which reaps them) and ends their tasks. Returns whether this
 // process has children that run.
 static bool poll_children(bool* exiting = nullptr) {
-  struct Child { int slot; pid_t host; int32_t pid; bool detached; };
+  struct Child { int slot; pid_t host; int32_t pid; bool detached, leaving; };
   static thread_local Child kids[kMaxProcs];
   struct Retired { int slot, task; int32_t pid; };
   static thread_local Retired retired[kMaxProcs];
   struct Stray { int idx; int32_t host; };
   Stray strays[kStrays];
   int n = 0, nretired = 0, nstrays = 0;
-  bool running = false, has_adopted = false;
+  bool running = false, has_adopted = false, has_leaving = false;
   Wakes retired_wakes;  // the EVFILT_PROC watchers of the retired processes
   // One thread of pid 1 at a time collects strays, so a record is freed only by the thread
   // that collected its child.
@@ -3302,6 +3381,10 @@ static bool poll_children(bool* exiting = nullptr) {
   const bool collect = g_self == 0 && !collecting.exchange(true, std::memory_order_acquire);
   {
     shm::Hold h(g->lock);
+    if (collect_left()) {
+      running = true;
+      if (exiting) *exiting = true;
+    }
     if (g_self == 0) {
       for (auto** link = &g->helpers; *link;) {
         Helper& helper = **link;
@@ -3374,7 +3457,9 @@ static bool poll_children(bool* exiting = nullptr) {
       }
       if (exiting && (p.exit_reported || p.killed)) *exiting = true;
       has_adopted |= p.auto_collect;
-      kids[n++] = {k, p.host_pid, p.pid, p.auto_collect && !g->subreaper && g_self == 0};
+      const bool leaving = p.leaving && !p.auto_collect;
+      has_leaving |= leaving;
+      kids[n++] = {k, p.host_pid, p.pid, p.auto_collect && !g->subreaper && g_self == 0, leaving};
     }
   }
   for (int i = 0; i < nretired; ++i) finish_cleanup(retired[i].slot, retired[i].task, retired[i].pid);
@@ -3414,7 +3499,7 @@ static bool poll_children(bool* exiting = nullptr) {
   // Probe once for a group of live children without consuming any status.
   // Adoption and cleanup above must still run. Adopted children can require
   // an exact ECHILD check even when no new exit is observable.
-  if (n > 1 && !has_adopted) {
+  if (n > 1 && !has_adopted && !has_leaving) {
     siginfo_t any{};
     if (waitid(P_ALL, 0, &any, WEXITED | WNOHANG | WNOWAIT) == 0 && !any.si_pid) {
       running = true;
@@ -3424,7 +3509,13 @@ static bool poll_children(bool* exiting = nullptr) {
   for (int i = 0; i < n; ++i) {
     siginfo_t si{};
     // First observe death without consuming any status owned by guest wait4.
-    int result = waitid(P_PID, static_cast<id_t>(kids[i].host), &si, WEXITED | WNOHANG | WNOWAIT);
+    int result = 0;
+    if (kids[i].leaving) {
+      si.si_pid = kids[i].host;
+      si.si_code = CLD_EXITED;
+    } else {
+      result = waitid(P_PID, static_cast<id_t>(kids[i].host), &si, WEXITED | WNOHANG | WNOWAIT);
+    }
     // If the host refused subreaper mode, Linux reaps adopted children elsewhere.
     bool gone = result < 0 && errno == ECHILD && kids[i].detached &&
                 ::kill(kids[i].host, 0) < 0 && errno == ESRCH;
@@ -5290,6 +5381,11 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
     uint32_t ev = self().child_events.load(std::memory_order_acquire);
     bool live = false, exiting = false, posted = false;
     pid_t wait_host = 0;
+    Proc* waited = nullptr;
+    const auto wait_directly = [&](Proc& p) {
+      wait_host = p.host_pid;
+      waited = &p;
+    };
     int slot = -1;
     int task = -1;
     int32_t pid = 0;
@@ -5307,6 +5403,8 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
           live = true;
           continue;
         }
+        // wait4 takes the status of a child that the host still ends (leave). waitid leaves it.
+        const bool left = p.leaving && !report;
         if (report && !events) {
           live = true;  // WNOHANG alone still checks for a matching child.
           continue;
@@ -5319,9 +5417,14 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
           siginfo_t info{};
           int flags = events | WNOWAIT | WNOHANG;
           if (options & WUNTRACED) flags |= WSTOPPED;
-          int r;
-          do r = waitid(P_PID, p.host_pid, &info, flags);
-          while (r < 0 && errno == EINTR && !guest_signal_has_pending(thread));
+          int r = 0;
+          if (left) {
+            info.si_pid = p.host_pid;
+            info.si_code = CLD_EXITED;
+          } else {
+            do r = waitid(P_PID, p.host_pid, &info, flags);
+            while (r < 0 && errno == EINTR && !guest_signal_has_pending(thread));
+          }
           if (r < 0) {
             if (errno == ECHILD) continue;
             return trap::Sys::fail(d::err(errno));
@@ -5329,7 +5432,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
           if (!info.si_pid) {
             live = true;
             exiting |= p.exit_reported;
-            if (selector > 0) wait_host = p.host_pid;
+            if (selector > 0 || (p.lingers && (events & WEXITED))) wait_directly(p);
             continue;
           }
           if (report) {
@@ -5400,6 +5503,13 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
           }
         }
         do {
+          if (left) {
+            host = p.host_pid;
+            st = p.status;
+            if (ru) *ru = p.exit_ru;
+            leave_to_observer(p);
+            break;
+          }
           host = ::wait4(p.host_pid, &st, WNOHANG | (options & WUNTRACED), ru);
           if (host < 0 && errno == EINTR && guest_signal_has_pending(thread))
             return trap::Sys::fail(d::EINTR_);
@@ -5411,7 +5521,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
         if (!host) {
           live = true;
           exiting |= p.exit_reported;
-          if (selector > 0) wait_host = p.host_pid;
+          if (selector > 0 || p.lingers) wait_directly(p);
           continue;
         }
         pid = p.pid;
@@ -5454,22 +5564,33 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
     };
     if (wait_interrupted()) return trap::Sys::fail(d::EINTR_);
     if (wait_host) {
-      // A published, specific child can be waited for directly. Do not
+      // A published, specific child can be waited for directly, and so can one that said it
+      // ends: no other is worth a look in the time that takes the host. Do not
       // consume its status here. A competing waiter may win, so recheck
       // the guest PID and collect only under the process lock above.
       siginfo_t info{};
       int flags = events | WNOWAIT;
       if (options & WUNTRACED) flags |= WSTOPPED;
+      const int32_t tid = gettid();
+      if (!report) {
+        shm::Hold h(g->lock);
+        if (waited->host_pid != wait_host || waited->leaving) continue;
+        waited->waiter_tid = tid;
+      }
       threads::BlockingGuard bg;
       const long wr = pthread_cancel::use_cancel_syscall()
                           ? pthread_cancel::raw_or_cancel(SYS_waitid, P_PID,
                                                           static_cast<long>(wait_host),
                                                           reinterpret_cast<long>(&info), flags, 0)
                           : waitid(P_PID, static_cast<id_t>(wait_host), &info, flags);
-      if (wr < 0) {
-        if (errno == EINTR && wait_interrupted()) return trap::Sys::fail(d::EINTR_);
-        if (errno != EINTR && errno != ECHILD) return trap::Sys::fail(d::err(errno));
+      const int err = wr < 0 ? errno : 0;
+      if (!report) {
+        // leave() signals under this lock: after it, no signal of its can end another wait.
+        shm::Hold h(g->lock);
+        if (waited->waiter_tid == tid) waited->waiter_tid = 0;
       }
+      if (err == EINTR && wait_interrupted()) return trap::Sys::fail(d::EINTR_);
+      if (err && err != EINTR && err != ECHILD) return trap::Sys::fail(d::err(err));
       continue;
     }
     // on_exit wakes us just before the host makes the status waitable. There
@@ -5491,24 +5612,10 @@ void reap_auto_reaped_children() {
   }
 }
 
-// A collected child's usage, added to what RUSAGE_CHILDREN answers as XNU's ruadd adds it:
-// times and counts summed, the largest resident size kept.
+// A collected child's usage, added to what RUSAGE_CHILDREN answers.
 void add_children_usage(const struct rusage& ru) {
   shm::Hold h(g->lock);
-  struct rusage& t = self().children_ru;
-  auto add_tv = [](struct timeval& to, const struct timeval& v) {
-    to.tv_sec += v.tv_sec;
-    to.tv_usec += v.tv_usec;
-    if (to.tv_usec >= 1000000) { to.tv_sec += 1; to.tv_usec -= 1000000; }
-  };
-  add_tv(t.ru_utime, ru.ru_utime);
-  add_tv(t.ru_stime, ru.ru_stime);
-  if (ru.ru_maxrss > t.ru_maxrss) t.ru_maxrss = ru.ru_maxrss;
-  t.ru_ixrss += ru.ru_ixrss; t.ru_idrss += ru.ru_idrss; t.ru_isrss += ru.ru_isrss;
-  t.ru_minflt += ru.ru_minflt; t.ru_majflt += ru.ru_majflt; t.ru_nswap += ru.ru_nswap;
-  t.ru_inblock += ru.ru_inblock; t.ru_oublock += ru.ru_oublock;
-  t.ru_msgsnd += ru.ru_msgsnd; t.ru_msgrcv += ru.ru_msgrcv; t.ru_nsignals += ru.ru_nsignals;
-  t.ru_nvcsw += ru.ru_nvcsw; t.ru_nivcsw += ru.ru_nivcsw;
+  add_usage(self().children_ru, ru);
 }
 
 void children_usage(struct rusage* out) {

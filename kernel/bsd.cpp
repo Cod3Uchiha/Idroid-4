@@ -3654,6 +3654,21 @@ void reconcile_exec_fds_after_fork() {
   if (failed) reconcile_exec_fds_fallback();
 }
 
+void close_all_files() {
+  const int dir = open("/proc/self/fd", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  if (dir < 0) return;  // the host's exit closes them, later
+  alignas(dirent) char entries[4096];
+  for (long len; (len = syscall(SYS_getdents64, dir, entries, sizeof entries)) > 0;) {
+    for (long pos = 0; pos < len;) {
+      auto* e = reinterpret_cast<dirent*>(entries + pos);
+      pos += e->d_reclen;
+      const int fd = atoi(e->d_name);
+      if (e->d_name[0] != '.' && fd != dir) close(fd);
+    }
+  }
+  close(dir);
+}
+
 void close_exec_pipes() {
   // The only surviving guest thread, after spawn actions and queue reset.
   auto tracked = std::move(g_exec_pipes);
@@ -3926,6 +3941,7 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
 [[noreturn]] void do_exit(int status) {
   ILOG(kTrap, "exit(%d)", status);
   proc::on_exit(status << 8);
+  proc::leave();
   _exit(status);
 }
 
