@@ -2,8 +2,8 @@
 
 // Host test of AppleKeyStore selector 43 reference-key operations (kernel/aks.h):
 // create, blob structure & external_data preservation, encrypt/decrypt, wrap/unwrap,
-// create-and-encrypt/wrap, delete, class/key mismatch rejection, biometric/passcode/akpu
-// policy rejection, and malformed DER bounds checks.
+// create-and-encrypt/wrap, delete, the system-key "osko" dispatch, class/key mismatch
+// rejection, biometric/passcode/akpu policy rejection, and malformed DER bounds checks.
 //   scripts/test-host.sh
 #include <cstdio>
 #include <cstring>
@@ -631,6 +631,46 @@ int main() {
 
   check(ref_key_method(0, create_req.data(), create_req.size(), out, failing_rng) == kReturnError,
         "RNG failure returns kReturnError");
+
+  // 7b. System-key operation (osko): akd's UCRT heal asks selector 43 for a UIK bump, and the
+  //     request below is the 33 bytes captured on the device in issue #5670. It has to reach a
+  //     branch of its own instead of falling through to kReturnUnsupported; what the branch
+  //     answers is only the dispatch (see the note in kernel/aks.h), not a usable UIK.
+  {
+    static const uint8_t captured[] = {
+        0x31, 0x1f, 0x30, 0x09, 0x0c, 0x01, 0x6f, 0x0c, 0x04, 0x6f, 0x73, 0x6b, 0x6f, 0x30, 0x08,
+        0x0c, 0x03, 0x73, 0x6b, 0x6f, 0x02, 0x01, 0x01, 0x30, 0x08, 0x0c, 0x03, 0x73, 0x6b, 0x74,
+        0x02, 0x01, 0x02,
+    };
+    std::vector<uint8_t> osko_out;
+    check(ref_key_method(0, captured, sizeof captured, osko_out) == kReturnSuccess,
+          "osko UIK bump reaches its own branch instead of kReturnUnsupported");
+    check(osko_out.empty(), "osko UIK bump answers with an empty reply");
+
+    // The same fields through the codec: write_dict orders the SET, so the bytes differ from
+    // the capture while the request means the same, and the branch has to read the fields.
+    const auto uik_bump =
+        make_dict({{"o", der_str("osko")}, {"sko", der_num(1)}, {"skt", der_num(2)}});
+    check(ref_key_method(0, uik_bump.data(), uik_bump.size(), osko_out) == kReturnSuccess &&
+              osko_out.empty(),
+          "osko UIK bump built from its fields is answered the same way");
+
+    // Parameters the capture does not show, and the SIK, keep the refusal they had.
+    const auto osko_no_skt = make_dict({{"o", der_str("osko")}, {"sko", der_num(1)}});
+    check(ref_key_method(0, osko_no_skt.data(), osko_no_skt.size(), osko_out) == kReturnBadArgument,
+          "osko without skt returns kReturnBadArgument");
+    const auto osko_no_sko = make_dict({{"o", der_str("osko")}, {"skt", der_num(2)}});
+    check(ref_key_method(0, osko_no_sko.data(), osko_no_sko.size(), osko_out) == kReturnBadArgument,
+          "osko without sko returns kReturnBadArgument");
+    const auto osko_other_op =
+        make_dict({{"o", der_str("osko")}, {"sko", der_num(2)}, {"skt", der_num(2)}});
+    check(ref_key_method(0, osko_other_op.data(), osko_other_op.size(), osko_out) == kReturnUnsupported,
+          "osko with an operation outside the capture returns kReturnUnsupported");
+    const auto osko_sik =
+        make_dict({{"o", der_str("osko")}, {"sko", der_num(1)}, {"skt", der_num(1)}});
+    check(ref_key_method(0, osko_sik.data(), osko_sik.size(), osko_out) == kReturnUnsupported,
+          "osko on the SIK (skt 1) returns kReturnUnsupported");
+  }
 
   // 8. Official cryptographic test vectors (RFC 3394, RFC 5649, RFC 8439)
   {
