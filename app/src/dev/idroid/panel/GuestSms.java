@@ -14,6 +14,7 @@ import android.os.Build;
 import android.os.FileObserver;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
 import android.telephony.SmsManager;
 import android.telephony.SubscriptionManager;
 import android.util.Log;
@@ -27,13 +28,16 @@ import java.nio.file.Files;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Sends SMS from iOS's Messages app through the Android phone's SIM card. iOS's side
  * (guest/sms/Sms.m) writes each request to "send-….part" as "<number>\n<utf8 body>" and renames
- * it to "send-…". This deletes the file before handing it to SmsManager (so a message is never
- * sent twice) and answers beside it with "send-….sent" or "send-….failed".
+ * it to "send-…". Because that cache directory is writable by other guest processes, Android
+ * always asks for foreground confirmation showing the recipient and full message before calling
+ * SmsManager. It deletes each request before showing the prompt (so a message is never sent
+ * twice) and answers beside it with "send-….sent", "send-….cancelled", or "send-….failed".
  *
  * Off until the user turns it on in Settings and grants Android's SEND_SMS permission. Writes
  * ".enabled" only while opted in with permission granted, and clears any leftover requests when
@@ -47,15 +51,17 @@ final class GuestSms {
     private static final String STRINGS_FILE = ".strings";
     private static final String ACTION_SENT = "dev.idroid.panel.SMS_SENT";
     private static final String EXTRA_NAME = "name";
-    private static final long ANSWER_MS = 60_000L;
+    private static final long ANSWER_MS = 120_000L;
 
     private static final AtomicInteger NEXT_REQ = new AtomicInteger(1);
+    private static final AtomicBoolean CONFIRMING = new AtomicBoolean(false);
     private static final ConcurrentHashMap<String, Pending> IN_FLIGHT = new ConcurrentHashMap<>();
     private static GuestSms instance;
 
     private final Context context;
     private final File dir;
     private final Handler handler;
+    private final Handler ui = new Handler(Looper.getMainLooper());
     private FileObserver watch;
     private Object watched;
 
@@ -306,6 +312,73 @@ final class GuestSms {
             answer(dir, name, false);
             return;
         }
+        if (!CONFIRMING.compareAndSet(false, true)) {
+            Log.w(TAG, "SMS bridge refused concurrent confirmation request");
+            answerStatus(dir, name, ".failed");
+            return;
+        }
+        ui.post(() -> promptAndSend(name, payload));
+    }
+
+    private void promptAndSend(String name, GuestSmsPayload payload) {
+        if (!active(context)) {
+            CONFIRMING.set(false);
+            handler.post(() -> {
+                syncState(context, dir, false);
+                answerStatus(dir, name, ".cancelled");
+            });
+            return;
+        }
+        MainActivity panel = MainActivity.shown();
+        if (panel == null || !panel.onScreen() || panel.isFinishing() || panel.isDestroyed()) {
+            CONFIRMING.set(false);
+            handler.post(() -> answerStatus(dir, name, ".cancelled"));
+            return;
+        }
+        AtomicBoolean decided = new AtomicBoolean(false);
+        String message = panel.getString(R.string.sms_bridge_confirm_body, payload.recipient, payload.body);
+        try {
+            Dialogs.Modal dialog = Dialogs.builder(panel)
+                    .setTitle(R.string.sms_bridge_confirm_title)
+                    .setMessage(message)
+                    .setPositiveButton(R.string.sms_bridge_confirm_send, (d, which) -> {
+                        if (!decided.compareAndSet(false, true)) return;
+                        CONFIRMING.set(false);
+                        handler.post(() -> dispatchSms(name, payload));
+                    })
+                    .setNegativeButton(android.R.string.cancel, (d, which) -> {
+                        if (!decided.compareAndSet(false, true)) return;
+                        CONFIRMING.set(false);
+                        handler.post(() -> answerStatus(dir, name, ".cancelled"));
+                    })
+                    .setOnCancelListener(d -> {
+                        if (!decided.compareAndSet(false, true)) return;
+                        CONFIRMING.set(false);
+                        handler.post(() -> answerStatus(dir, name, ".cancelled"));
+                    })
+                    .create();
+            dialog.setOnDismissListener(d -> {
+                if (decided.compareAndSet(false, true)) {
+                    CONFIRMING.set(false);
+                    handler.post(() -> answerStatus(dir, name, ".cancelled"));
+                }
+            });
+            dialog.show();
+        } catch (RuntimeException e) {
+            if (decided.compareAndSet(false, true)) {
+                CONFIRMING.set(false);
+                Log.w(TAG, "SMS bridge confirmation dialog failed: " + e.getClass().getSimpleName());
+                handler.post(() -> answerStatus(dir, name, ".failed"));
+            }
+        }
+    }
+
+    private void dispatchSms(String name, GuestSmsPayload payload) {
+        if (!active(context)) {
+            syncState(context, dir, false);
+            answerStatus(dir, name, ".failed");
+            return;
+        }
         SmsManager sms = smsManager(context);
         if (sms == null) {
             Log.w(TAG, "SMS bridge has no SmsManager");
@@ -362,7 +435,8 @@ final class GuestSms {
         long now = System.currentTimeMillis();
         for (File f : files) {
             String n = f.getName();
-            if (f.isFile() && n.startsWith("send-") && (n.endsWith(".sent") || n.endsWith(".failed"))
+            if (f.isFile() && n.startsWith("send-")
+                    && (n.endsWith(".sent") || n.endsWith(".failed") || n.endsWith(".cancelled"))
                     && now - f.lastModified() > ANSWER_MS) {
                 f.delete();
             }
@@ -370,8 +444,12 @@ final class GuestSms {
     }
 
     private static void answer(File dir, String name, boolean sent) {
+        answerStatus(dir, name, sent ? ".sent" : ".failed");
+    }
+
+    private static void answerStatus(File dir, String name, String suffix) {
         try {
-            new File(dir, name + (sent ? ".sent" : ".failed")).createNewFile();
+            new File(dir, name + suffix).createNewFile();
         } catch (IOException e) {
             Log.w(TAG, "cannot answer SMS bridge: " + e);
         }

@@ -30,7 +30,7 @@ static const NSInteger kMaxDigits = 20;
 static const NSUInteger kMaxFileBytes = 16 * 1024;
 static const double kDedupeWindowSec = 1.0;
 static const NSTimeInterval kPollIntervalSec = 0.25;
-static const int kPollMaxTries = 60;  // 15 seconds
+static const int kPollMaxTries = 240;  // 60 seconds, allows reviewing the Android confirmation prompt
 
 @interface NSObject (iDroidSmsPrivate)
 - (NSArray *)recipients;
@@ -262,6 +262,8 @@ static void clearEntryView(id entry) {
 
 static void watchAnswer(NSString *name) {
   NSString *sentPath = [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".sent"]];
+  NSString *cancelledPath =
+      [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".cancelled"]];
   NSString *failedPath =
       [kSmsDir stringByAppendingPathComponent:[name stringByAppendingString:@".failed"]];
   dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
@@ -269,6 +271,10 @@ static void watchAnswer(NSString *name) {
     for (int i = 0; i < kPollMaxTries; i++) {
       if (access(sentPath.fileSystemRepresentation, F_OK) == 0) {
         unlink(sentPath.fileSystemRepresentation);
+        return;
+      }
+      if (access(cancelledPath.fileSystemRepresentation, F_OK) == 0) {
+        unlink(cancelledPath.fileSystemRepresentation);
         return;
       }
       if (access(failedPath.fileSystemRepresentation, F_OK) == 0) {

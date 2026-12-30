@@ -22,7 +22,8 @@ final class GuestSmsPayload {
 
     static boolean isValidSendName(String name) {
         if (name == null || !name.startsWith("send-") || name.length() <= 5) return false;
-        if (name.endsWith(".part") || name.endsWith(".sent") || name.endsWith(".failed")) return false;
+        if (name.endsWith(".part") || name.endsWith(".sent")
+                || name.endsWith(".failed") || name.endsWith(".cancelled")) return false;
         for (int i = 0; i < name.length(); i++) {
             char c = name.charAt(i);
             boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')

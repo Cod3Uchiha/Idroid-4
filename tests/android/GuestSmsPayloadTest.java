@@ -12,6 +12,7 @@ public final class GuestSmsPayloadTest {
         check(!GuestSmsPayload.isValidSendName("send-1.part"), "part file");
         check(!GuestSmsPayload.isValidSendName("send-1.sent"), "sent file");
         check(!GuestSmsPayload.isValidSendName("send-1.failed"), "failed file");
+        check(!GuestSmsPayload.isValidSendName("send-1.cancelled"), "cancelled file");
         check(!GuestSmsPayload.isValidSendName("../send-1"), "traversal");
         check(!GuestSmsPayload.isValidSendName("other-1"), "wrong prefix");
 
