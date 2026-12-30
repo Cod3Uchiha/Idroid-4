@@ -28,6 +28,8 @@ import java.util.Map;
 
 /** A single foreground BR/EDR inquiry, scoped to the guest's open socket. */
 final class BluetoothInquiry extends BroadcastReceiver {
+    static final String CONCURRENT = "bluetoothConcurrent";
+
     // ACTION_FOUND carries the class, but Android may resolve the name later.
     private static final class Sighting {
         int cod = -1;  // absent, distinct from an all-zero 24-bit Class of Device
@@ -55,11 +57,13 @@ final class BluetoothInquiry extends BroadcastReceiver {
         this.observeAccessory = observeAccessory;
     }
 
-    // Discovery occupies the shared radio. Leave an existing discovery and
-    // active links alone. Never return the adapter's list of bonds.
+    // Inquiry, discoverability and pairing share the same connection policy.
+    // Never interrupt another discovery, even when existing links are allowed.
     static boolean idle(Context context, BluetoothAdapter adapter) {
-        if (!adapter.isEnabled()
-                || adapter.getProfileConnectionState(BluetoothProfile.A2DP) != BluetoothProfile.STATE_DISCONNECTED
+        if (!adapter.isEnabled()) return false;
+        if (context.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(CONCURRENT, false))
+            return !adapter.isDiscovering();
+        if (adapter.getProfileConnectionState(BluetoothProfile.A2DP) != BluetoothProfile.STATE_DISCONNECTED
                 || adapter.getProfileConnectionState(BluetoothProfile.HEADSET) != BluetoothProfile.STATE_DISCONNECTED)
             return false;
         BluetoothManager manager = context.getSystemService(BluetoothManager.class);

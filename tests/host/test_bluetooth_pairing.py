@@ -180,7 +180,8 @@ STUBS = {
         public String getName() { return name; }
         public String getAddress() { return address; }
         public int getType() { return DEVICE_TYPE_CLASSIC; }
-        public boolean createBond(int t) { return true; }
+        public int bondRequests;
+        public boolean createBond(int t) { ++bondRequests; return true; }
     """,
     "android.bluetooth.BluetoothSocket": """
         public static final int TYPE_RFCOMM = 1;
@@ -258,7 +259,8 @@ STUBS = {
         static android.bluetooth.BluetoothAdapter adapter(android.content.Context c) { return adapter; }
     """,
     "dev.idroid.panel.BluetoothInquiry": """
-        static boolean idle(android.content.Context c, android.bluetooth.BluetoothAdapter a) { return true; }
+        static boolean allowed = true;
+        static boolean idle(android.content.Context c, android.bluetooth.BluetoothAdapter a) { return allowed; }
         static int deviceClass(android.bluetooth.BluetoothClass cls) { return cls.getDeviceClass(); }
     """,
     "dev.idroid.panel.BluetoothOutput": """
@@ -328,7 +330,34 @@ public final class PairingReplay {
         }
     }
 
+    private static void connectionPolicy(boolean allowed) {
+        Activity act = new Activity();
+        BluetoothPairing pairing = new BluetoothPairing(act);
+        pairing.focus(true);
+        act.advertisePermission = PackageManager.PERMISSION_DENIED;
+        pairing.request(new LocalSocket());
+        check(act.permissionRequests == 1, "visibility must still require permission");
+        act.advertisePermission = PackageManager.PERMISSION_GRANTED;
+        BluetoothInquiry.allowed = allowed;
+        pairing.permissionResult(true);
+        check(act.discoverableRequests == (allowed ? 1 : 0), "visibility must recheck connections");
+        pairing.result(0);
+
+        android.os.Build.VERSION.SDK_INT = 37;
+        android.bluetooth.BluetoothDevice device = new android.bluetooth.BluetoothDevice();
+        device.bondState = android.bluetooth.BluetoothDevice.BOND_NONE;
+        pairing.audio.report(new byte[]{1,2,3,4,5,6,0,4,0,0,1}, device, 900);
+        pairing.audio.input(990);
+        pairing.select(new LocalSocket(), new byte[]{'C',1,2,3,4,5,6}, 1000);
+        check(device.bondRequests == (allowed ? 1 : 0), "bond must respect connection policy");
+        pairing.stop();
+        android.os.Build.VERSION.SDK_INT = 36;
+        BluetoothInquiry.allowed = true;
+    }
+
     public static void main(String[] args) throws Exception {
+        connectionPolicy(false);
+        connectionPolicy(true);
         // 1. Focus loss without any visibility/pairing dialog must close carInquiry immediately.
         Activity act = new Activity();
         BluetoothPairing pairing = new BluetoothPairing(act);

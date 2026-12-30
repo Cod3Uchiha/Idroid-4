@@ -14,7 +14,16 @@ STUBS = {
     "android.os.Build": "public static class VERSION { public static int SDK_INT = 37; }",
     "android.os.SystemClock": "public static long now; public static long elapsedRealtime() { return now; }",
     "android.content.Context": """
-        public static final int RECEIVER_EXPORTED = 1;
+        public static final int RECEIVER_EXPORTED = 1, MODE_PRIVATE = 0;
+        public Boolean concurrent;
+        public Context getSharedPreferences(String name, int mode) {
+            if (!name.equals("panel") || mode != MODE_PRIVATE) throw new AssertionError();
+            return this;
+        }
+        public boolean getBoolean(String key, boolean fallback) {
+            if (!key.equals("bluetoothConcurrent")) throw new AssertionError();
+            return concurrent == null ? fallback : concurrent;
+        }
         public static BroadcastReceiver listener;
         public <T> T getSystemService(Class<T> type) { return type.cast(new android.bluetooth.BluetoothManager()); }
         public void registerReceiver(BroadcastReceiver r, IntentFilter f, String p, Object h, int flags) { listener=r; }
@@ -40,7 +49,10 @@ STUBS = {
     """,
     "android.content.IntentFilter": "public IntentFilter(String action) {} public void addAction(String action) {}",
     "android.bluetooth.BluetoothManager": """
-        public java.util.List<BluetoothDevice> getConnectedDevices(int p) { return java.util.Collections.emptyList(); }
+        public java.util.List<BluetoothDevice> getConnectedDevices(int p) {
+            return p == BluetoothAdapter.connected ? java.util.Collections.singletonList(new BluetoothDevice())
+                    : java.util.Collections.emptyList();
+        }
     """,
     "android.bluetooth.BluetoothProfile": """
         public static final int A2DP=2, HEADSET=1, GATT=7, GATT_SERVER=8, STATE_CONNECTED=2, STATE_DISCONNECTED=0;
@@ -50,10 +62,11 @@ STUBS = {
             ACTION_STATE_CHANGED="state";
         public static int connected;
         public static long started, cancelled;
-        public boolean isEnabled() { return true; }
+        public static boolean enabled = true, discovering;
+        public boolean isEnabled() { return enabled; }
         public int getProfileConnectionState(int profile) { return profile == connected ? 2 : 0; }
         public java.util.Set<BluetoothDevice> getBondedDevices() { return java.util.Collections.emptySet(); }
-        public boolean isDiscovering() { return false; }
+        public boolean isDiscovering() { return discovering; }
         public boolean startDiscovery() { started = android.os.SystemClock.now; return true; }
         public void cancelDiscovery() { cancelled = android.os.SystemClock.now; }
     """,
@@ -240,6 +253,48 @@ public class InquiryReplay {
             check(Os.written == -1 && BluetoothAdapter.cancelled >= 5120);
         }
     }
+    private static BluetoothPairing attempt(Context context, int profile, long expectedStart) throws Exception {
+        SystemClock.now = 350;
+        BluetoothAdapter.connected = profile;
+        BluetoothAdapter.started = BluetoothAdapter.cancelled = -1;
+        Os.shortWrite = Os.ended = Os.acl = false;
+        Os.packets.clear();
+        BluetoothPairing pairing = new BluetoothPairing();
+        BluetoothInquiry.scan(context, new StructPollfd[]{new StructPollfd()}, new BluetoothDiscovery(), pairing, 0);
+        check(Context.listener == null && BluetoothAdapter.started == expectedStart);
+        if (expectedStart < 0) check(BluetoothAdapter.cancelled == -1);
+        return pairing;
+    }
+    private static void concurrentScans() throws Exception {
+        for (int profile : new int[]{BluetoothProfile.GATT, BluetoothProfile.GATT_SERVER,
+                BluetoothProfile.HEADSET, BluetoothProfile.A2DP}) {
+            Context context = new Context();
+            attempt(context, profile, -1); // default off
+            check(!BluetoothInquiry.idle(context, new BluetoothAdapter()));
+            context.concurrent = true;
+            attempt(context, profile, 350);
+            check(BluetoothInquiry.idle(context, new BluetoothAdapter()));
+            context.concurrent = false;
+            attempt(context, profile, -1);
+        }
+        Context context = new Context();
+        context.concurrent = true;
+        BluetoothAdapter.discovering = true;
+        attempt(context, BluetoothProfile.GATT, -1); // never cancel another app's discovery
+        BluetoothAdapter.discovering = false;
+        BluetoothAdapter.enabled = false;
+        attempt(context, BluetoothProfile.GATT, -1);
+        BluetoothAdapter.enabled = true;
+
+        // Android 17 still reports only the active headset, even with concurrency enabled.
+        android.os.Build.VERSION.SDK_INT = 37;
+        BluetoothPairing pairing = attempt(context, BluetoothProfile.A2DP, -1);
+        check(Os.packets.size() == 1 && Os.written == 350 + 1280);
+        byte[] request = {'C',1,2,3,4,5,6};
+        pairing.audio.input(SystemClock.now + 1);
+        check(pairing.audio.routed(request, SystemClock.now + 2));
+        check(pairing.audio.take(request, SystemClock.now + 2) == null);
+    }
     public static void main(String[] args) throws Exception {
         scan(0, false, false);
         scan(BluetoothProfile.A2DP, false, false);
@@ -250,6 +305,7 @@ public class InquiryReplay {
         scan(0, true, false);
         scan(BluetoothProfile.HEADSET, true, false);
         scan(BluetoothProfile.HEADSET, true, true);
+        concurrentScans();
     }
 }
 """
