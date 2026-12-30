@@ -2002,10 +2002,12 @@ void write_corevideo_alignment() {
   // which can be a host path outside the root. Write a fresh regular file or nothing.
   int fd = ::open(fresh, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
   bool ok = fd >= 0;
+  if (!ok) logf("ikernel: CoreVideo preferences %s: not written (%s)", fresh, strerror(errno));
   if (ok) {
     struct stat st;
     ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
     if (!ok) {
+      logf("ikernel: CoreVideo preferences %s: not a regular file, left as it is", fresh);
       ::close(fd);
       fd = -1;
     }

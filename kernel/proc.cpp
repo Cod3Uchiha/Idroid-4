@@ -1407,7 +1407,7 @@ static void clear_assumed_identity();
 
 // Writes the marker that tells the next boot why SpringBoard was put in safe mode: how many
 // times it crashed with tweaks, whether the culprit is exact, and the culprit's path.
-static void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
+void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   char dir_hp[path::kMax], part_hp[path::kMax], final_hp[path::kMax];
   if (path::resolve("/private/var/idroid", true, dir_hp) == 0) mkdir(dir_hp, 0755);
   if (path::resolve("/private/var/idroid/safe-mode.txt.part", false, part_hp) != 0 ||
@@ -1417,9 +1417,15 @@ static void write_safe_mode_marker(const char* culprit, bool exact, uint32_t cra
   // The name is under the guest's root and a guest can put a link there: open the file
   // itself, never what it points at, and write only to a regular file.
   int sfd = open(part_hp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
-  if (sfd < 0) return;
+  if (sfd < 0) {
+    // A link planted at the name, or a file this daemon may not write: the marker is not
+    // written, and the log says why the next boot has none.
+    logf("ikernel: safe-mode marker %s: not written (%s)", part_hp, strerror(errno));
+    return;
+  }
   struct stat st{};
   if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    logf("ikernel: safe-mode marker %s: not a regular file, left as it is", part_hp);
     close(sfd);
     return;
   }
