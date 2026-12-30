@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <time.h>
 
 #include "abi.h"
 
@@ -179,6 +180,44 @@ static void number_of_a_pipe(void) {
   else REC("a pipe, whose number a socket had", "still waiting");
 }
 
+static void* close_it(void* arg) {
+  close(*(int*)arg);
+  return NULL;
+}
+
+// A close that waits for unread data to leave (SO_LINGER) holds up no call on a socket that has
+// the number meanwhile.
+static void number_of_a_lingering_socket(void) {
+  static char data[16384];
+  static int fd;
+  int peer;
+  fd = connected(&peer);
+  struct linger linger = {1, 300};
+  setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof linger);
+  fcntl(fd, F_SETFL, O_NONBLOCK);  // XNU's send waits with MSG_DONTWAIT
+  while (send(fd, data, sizeof data, 0) > 0) {}
+  fcntl(fd, F_SETFL, 0);
+  int low[16], lows = 0;  // so that fd's is the lowest free number
+  while (lows < 16 && (low[lows] = dup(0)) >= 0 && low[lows] < fd) ++lows;
+  close(low[lows]);
+  pthread_t t;
+  pthread_create(&t, NULL, close_it, &fd);
+  usleep(100000);
+  int next = socket(AF_INET, SOCK_DGRAM, 0);
+  struct timespec from, to;
+  clock_gettime(CLOCK_MONOTONIC, &from);
+  long r = recv(next, data, sizeof data, MSG_DONTWAIT);
+  int err = errno;
+  clock_gettime(CLOCK_MONOTONIC, &to);
+  REC("a socket lingers, its number is free", "%d", next == fd);
+  REC("a receive there that is not to wait", "r=%ld errno=%d, %s", r, err,
+      to.tv_sec - from.tv_sec < 2 ? "at once" : "late");
+  close(peer);
+  pthread_join(t, NULL);
+  close(next);
+  while (lows) close(low[--lows]);
+}
+
 // Closed as the thread is on its way into the read, or in it: EBADF all the same.
 static void often(void) {
   enum { TIMES = 300 };
@@ -211,6 +250,7 @@ int main(void) {
   ends(LISTENER, ACCEPT, DUP2);
   with_duplicate();
   number_of_a_pipe();
+  number_of_a_lingering_socket();
   often();
   ABI_END();
   return 0;

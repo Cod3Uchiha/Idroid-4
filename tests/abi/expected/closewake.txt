@@ -20,5 +20,7 @@ a duplicate is open, read: r=-1 errno=9
 then the peer writes: 5
 the duplicate reads: 5 after
 a pipe, whose number a socket had: r=0 errno=0
+a socket lingers, its number is free: 1
+a receive there that is not to wait: r=-1 errno=35, at once
 closed at any moment, reads that end with EBADF: 300 of 300
 end: reached
