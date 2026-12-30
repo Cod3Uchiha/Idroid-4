@@ -1463,6 +1463,28 @@ uint32_t live_threads(LiveThread* out, uint32_t max) {
   return n;
 }
 
+bool live_thread_named(uint32_t port) {
+  // One the table had no room for cannot be asked: it may be the one.
+  if (g_unregistered.load()) return true;
+  for (auto& slot : g_live) {
+    uint64_t tsd = 0;
+    {
+      RetiredHold h;
+      ThreadHost* th = slot.load(std::memory_order_acquire);
+      if (!th) continue;
+      if (__atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port) return true;
+      tsd = __atomic_load_n(&th->tsd, __ATOMIC_RELAXED);
+    }
+    // The program's own memory, gone where the thread has ended since.
+    uint64_t name = 0;
+    if (tsd &&
+        !idroid_guest_load_acq(reinterpret_cast<const void*>(tsd + threads::g_reg.mach_thread_self_offset), &name, 4) &&
+        name == port)
+      return true;
+  }
+  return false;
+}
+
 ThreadHost* thread_prepare() {
   // 256 KiB, aligned to its size so the handler finds the block from sp.
   constexpr uint64_t kSize = ThreadHost::kStackSize;

@@ -3532,12 +3532,8 @@ int32_t ulock_waiter_leave(uint64_t addr) {
 // The word is its holder's thread port, whose two low bits are the lock's flags.
 bool ulock_owner_gone(uint64_t addr, uint32_t value) {
   const uint32_t owner = value | 3;
-  if (ipc::kobject_key(owner, mig::Kobj::kThread)) return false;
   // A thread may have dropped the right to its own port, and hold the lock under that name yet.
-  constexpr uint32_t kMaxThreads = 1024;
-  static thread_local LiveThread live[kMaxThreads];
-  const uint32_t found = live_threads(live, kMaxThreads);
-  if (std::any_of(live, live + found, [&](const LiveThread& t) { return t.port == owner; })) return false;
+  if (ipc::kobject_key(owner, mig::Kobj::kThread) || live_thread_named(owner)) return false;
   uint64_t now = 0;
   if (idroid_guest_load_acq(reinterpret_cast<const void*>(addr), &now, 4) != 0 || static_cast<uint32_t>(now) != value)
     return false;
