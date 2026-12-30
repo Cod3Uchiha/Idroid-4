@@ -2039,10 +2039,22 @@ static void unix_path_policy() {
   }
   const std::string saved = test_root;
   test_root = std::string(dir) + "/root";
+  // One cleanup for every exit below, partial setup included: the listener's pathname goes
+  // whether or not listen was reached, so the folders can be removed.
+  auto cleanup = [&](int listener_fd) {
+    if (listener_fd >= 0) close(listener_fd);
+    unlink((test_root + "/policy/listened.sock").c_str());
+    unlink((test_root + "/policy/allowed.sock").c_str());
+    unlink((test_root + "/policy/denied-by-policy.sock").c_str());
+    rmdir((test_root + "/policy").c_str());
+    rmdir(test_root.c_str());
+    test_root = saved;
+    rmdir(dir);
+  };
   if (mkdir(test_root.c_str(), 0700) != 0 ||
       mkdir((test_root + "/policy").c_str(), 0700) != 0) {
     check("the policy root's folders", false);
-    test_root = saved;
+    cleanup(-1);
     return;
   }
   auto bind_at = [&](const char* leaf) {
@@ -2063,20 +2075,6 @@ static void unix_path_policy() {
     if (!err) unlink((test_root + guest_path).c_str());
     return err;
   };
-  // One cleanup for every exit below, including a partial setup: the listener's pathname goes
-  // too, so the folders can be removed.
-  auto cleanup = [&](int listener_fd) {
-    if (listener_fd >= 0) {
-      close(listener_fd);
-      unlink((test_root + "/policy/listened.sock").c_str());
-    }
-    unlink((test_root + "/policy/allowed.sock").c_str());
-    unlink((test_root + "/policy/denied-by-policy.sock").c_str());
-    rmdir((test_root + "/policy").c_str());
-    rmdir(test_root.c_str());
-    test_root = saved;
-    rmdir(dir);
-  };
   // Whether the host itself can bind a pathname socket at all. Some Android hosts forbid it,
   // and then a refusal here says nothing about the policy; a host that allows it means the
   // refusal came from the implementation under test, which must fail the test, not skip it.
@@ -2087,10 +2085,16 @@ static void unix_path_policy() {
     snprintf(a.sun_path, sizeof a.sun_path, "%s", probe.c_str());
     const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return false;
-    const bool ok = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0;
+    const int bound = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
+    const int err = bound == 0 ? 0 : errno;  // before the cleanup below can change it
     close(fd);
     unlink(probe.c_str());
-    return ok;
+    // Only a refusal of the pathname itself says the host forbids one; any other failure is
+    // this test's own setup, and skipping on it would hide a real regression.
+    if (err == 0) return true;
+    if (err == EACCES || err == EPERM) return false;
+    printf("  unix policy: the native probe failed with %d\n", err);
+    return true;
   };
   const int allowed = bind_at("allowed.sock");
   if (allowed == darwin::EPERM_ || allowed == darwin::EACCES_) {
