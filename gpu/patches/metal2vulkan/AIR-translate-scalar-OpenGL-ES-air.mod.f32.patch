@@ -10,27 +10,26 @@ semantics and the native division precision note. Other spellings and
 the existing fmod lowering stay unchanged.
 
 MathFn gains a Mod variant. Consumers matching the enum exhaustively
-need a case for it. Bump SEMANTICS_VERSION to 2533.
+need a case for it. Bump SEMANTICS_VERSION to 2730.
 
-A synthetic reproducer failed with UnknownIntrinsic before the change.
-The AIR suite and 51 arithmetic tests passed. All twelve distinct
-SPIR-V modules returned the expected values on lavapipe, with and
-without driver optimization, under the Vulkan validation layer.
+The regression covers negative operands and periods, positive values,
+and exact multiples across three device profiles. It checks the floor
+semantics and the native division precision note.
 
 Upstream-Status: Pending
 Signed-off-by: lvbaoshigao <434264329@qq.com>
 ---
  .../metal2vulkan-air/src/intrinsics/math.rs   | 16 +++++--
- .../metal2vulkan-air/src/intrinsics/tests.rs  | 39 ++++++++++++++++
+ .../metal2vulkan-air/src/intrinsics/tests.rs  | 39 +++++++++++++++++
  crates/metal2vulkan/src/cache/mod.rs          |  2 +-
  crates/metal2vulkan/src/lower/arith/math.rs   | 19 ++++++--
  crates/metal2vulkan/src/lower/arith/mod.rs    |  1 +
- crates/metal2vulkan/src/tests/engine_arith.rs | 45 +++++++++++++++++++
- crates/metal2vulkan/tests/api_signatures.tsv  |  1 +
+ crates/metal2vulkan/src/tests/engine_arith.rs | 43 +++++++++++++++++++
+ crates/metal2vulkan/tests/api_signatures.tsv  |  3 ++
  7 files changed, 116 insertions(+), 7 deletions(-)
 
 diff --git a/crates/metal2vulkan-air/src/intrinsics/math.rs b/crates/metal2vulkan-air/src/intrinsics/math.rs
-index 1fb631018972b53b46a1bd21b1a5ef2278f5d5cf..f3f82f3210c7a01b8a051a2c3130f093eec82614 100644
+index 98598c6fa7a13e18882e2a26a23e57333faa3fe4..0cd2d4e69d885c30474be27404220e45b1370def 100644
 --- a/crates/metal2vulkan-air/src/intrinsics/math.rs
 +++ b/crates/metal2vulkan-air/src/intrinsics/math.rs
 @@ -1,7 +1,7 @@
@@ -70,7 +69,7 @@ index 1fb631018972b53b46a1bd21b1a5ef2278f5d5cf..f3f82f3210c7a01b8a051a2c3130f093
          if let Some(ty) = rest.strip_prefix("mad.") {
              let ty = NumTy::parse(ty)?;
              return MAD_TYPES.contains(&ty).then_some(Math {
-@@ -584,7 +594,7 @@ impl Math {
+@@ -571,7 +581,7 @@ impl Math {
              MathFn::Frexp { .. } => return Shape::Frexp,
              MathFn::Ilogb { denormals } => return Shape::Ilogb { mode: !denormals },
              MathFn::Mad => return Shape::Same(3),
@@ -80,10 +79,10 @@ index 1fb631018972b53b46a1bd21b1a5ef2278f5d5cf..f3f82f3210c7a01b8a051a2c3130f093
          }
          TABLE
 diff --git a/crates/metal2vulkan-air/src/intrinsics/tests.rs b/crates/metal2vulkan-air/src/intrinsics/tests.rs
-index 2fdf251c004be3e07eb055bcada7a094f0de978d..c240353b080ed825d85a559437e80df55d7ca556 100644
+index 0f960830ecdc752b075166c84eac70c848237c74..d3c02b504e263657a853ce93a253412ab47f2073 100644
 --- a/crates/metal2vulkan-air/src/intrinsics/tests.rs
 +++ b/crates/metal2vulkan-air/src/intrinsics/tests.rs
-@@ -1413,6 +1413,45 @@ fn opencl_native_and_half_functions_read_as_the_fast_form() {
+@@ -1461,6 +1461,45 @@ fn opencl_native_and_half_functions_read_as_the_fast_form() {
      }
  }
  
@@ -130,23 +129,23 @@ index 2fdf251c004be3e07eb055bcada7a094f0de978d..c240353b080ed825d85a559437e80df5
  /// `Mad`. Other types and spellings stay unknown.
  #[test]
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 0043d530c4c9cce444d78f2e888492f77833940a..c8327487e0f1349a4461cc9de66e4389e99da1ef 100644
+index 4ff0a2423aec66403fd9785687c9e6e036486387..d466c2389956ecc2382558ebcdcd2eabc04b1495 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -60,7 +60,7 @@ mod tests;
+@@ -58,7 +58,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2532;
-+pub const SEMANTICS_VERSION: u32 = 2533;
+-pub const SEMANTICS_VERSION: u32 = 2729;
++pub const SEMANTICS_VERSION: u32 = 2730;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/arith/math.rs b/crates/metal2vulkan/src/lower/arith/math.rs
-index 316c57c13bb5a01a3ce6570c09688658b423e619..3016e941db3ee1fbb10086cc5647b8fa31c558ab 100644
+index 5b2e0c3ec060c9ab2f6007d8cbb0bb1a7935deac..eee84f94c09aa046367e1d7b1983badf995aee05 100644
 --- a/crates/metal2vulkan/src/lower/arith/math.rs
 +++ b/crates/metal2vulkan/src/lower/arith/math.rs
-@@ -829,6 +829,8 @@ pub enum FloatFn {
+@@ -1071,6 +1071,8 @@ pub enum FloatFn {
      /// Metal's precise `fmod`: exact (Table 8.1), `fmod(x, ±inf) = x`. On `float` and `half` its
      /// routine.
      Fmod,
@@ -155,7 +154,7 @@ index 316c57c13bb5a01a3ce6570c09688658b423e619..3016e941db3ee1fbb10086cc5647b8fa
      /// `dot`: the device's `OpDot`.
      Dot,
      // Device precision (`PrecisionNote::DeviceTranscendentals`).
-@@ -980,6 +982,7 @@ impl FloatFn {
+@@ -1201,6 +1203,7 @@ impl FloatFn {
              | F::MaxNum
              | F::Ldexp
              | F::Fmod
@@ -163,7 +162,7 @@ index 316c57c13bb5a01a3ce6570c09688658b423e619..3016e941db3ee1fbb10086cc5647b8fa
              | F::Dot
              | F::Powr
              | F::FastPowr
-@@ -1003,7 +1006,7 @@ impl FloatFn {
+@@ -1218,7 +1221,7 @@ impl FloatFn {
      pub fn precision(self) -> FloatPrecision {
          use FloatFn as F;
          match self {
@@ -172,7 +171,7 @@ index 316c57c13bb5a01a3ce6570c09688658b423e619..3016e941db3ee1fbb10086cc5647b8fa
              F::Rsqrt
              | F::FastRsqrt
              | F::FastSqrt
-@@ -1184,9 +1187,12 @@ impl FloatFn {
+@@ -1379,9 +1382,12 @@ impl FloatFn {
  
      /// Whether the function divides by a device division besides its [`FloatFn::precision`]
      /// class (`PrecisionNote::DeviceArithmetic`): `fast_atan2`'s `y / x` (the device's division)
@@ -187,7 +186,7 @@ index 316c57c13bb5a01a3ce6570c09688658b423e619..3016e941db3ee1fbb10086cc5647b8fa
      }
  
      /// Whether the function is lowered on 64-bit floats: `GLSL.std.450` offers the
-@@ -1543,6 +1549,13 @@ fn float_fn_core(
+@@ -1759,6 +1765,13 @@ fn float_fn_core(
                  _ => bin(fb, BinOp::FRem, a, y),
              }
          }
@@ -202,10 +201,10 @@ index 316c57c13bb5a01a3ce6570c09688658b423e619..3016e941db3ee1fbb10086cc5647b8fa
          F::Rsqrt => g1(fb, GlslOp::InverseSqrt),
          F::FastRsqrt => g1(fb, GlslOp::InverseSqrt),
 diff --git a/crates/metal2vulkan/src/lower/arith/mod.rs b/crates/metal2vulkan/src/lower/arith/mod.rs
-index ba62c13f57c15b4abd99ba66b94d82dc2224d9a6..e4e11394a9ff5479e308ebdb8dc41a95c49d3a42 100644
+index 78f49c5fbfc8c90358f7ff4751e6d18bbdd446d5..c9d12333b5b41adbd4bfe20cb67e81836edc6273 100644
 --- a/crates/metal2vulkan/src/lower/arith/mod.rs
 +++ b/crates/metal2vulkan/src/lower/arith/mod.rs
-@@ -1597,6 +1597,7 @@ fn air_math(f: MathFn) -> Result<Fun, Error> {
+@@ -1673,6 +1673,7 @@ fn air_math(f: MathFn) -> Result<Fun, Error> {
          M::FMax | M::Max => Fun::Float(F::Max),
          M::Powr => Fun::Float(F::Powr),
          M::Fmod => Fun::Float(F::Fmod),
@@ -214,11 +213,11 @@ index ba62c13f57c15b4abd99ba66b94d82dc2224d9a6..e4e11394a9ff5479e308ebdb8dc41a95
          M::Fma => Fun::Float(F::Fma),
          M::Mix => Fun::Float(F::Mix),
 diff --git a/crates/metal2vulkan/src/tests/engine_arith.rs b/crates/metal2vulkan/src/tests/engine_arith.rs
-index 8d395270dc2422d1f5320d2f154ac302e7872cf0..a0cd8b514d4b5a69a2db51865e6bc67af4158bda 100644
+index 40c29060a047666d5687e45b6e9917fe87c0fa53..7ec335ce6f7cce77122dbc4a37bb038f29e686e5 100644
 --- a/crates/metal2vulkan/src/tests/engine_arith.rs
 +++ b/crates/metal2vulkan/src/tests/engine_arith.rs
-@@ -4880,3 +4880,48 @@ fn half_functions_answer_the_device_s_nan() {
-     };
+@@ -4900,3 +4900,46 @@ fn half_functions_answer_the_device_s_nan() {
+     let bitcode = llvm_assemble_text(&text);
      nans_are_the_device_s(&bitcode, &ks, true, &["half_asin"], &|_| true);
  }
 +
@@ -248,9 +247,7 @@ index 8d395270dc2422d1f5320d2f154ac302e7872cf0..a0cd8b514d4b5a69a2db51865e6bc67a
 +        DECLS,
 +        &format!("{DECLS}declare float @air.mod.f32(float, float)\n"),
 +    );
-+    let Some(bitcode) = assemble("glsl-mod", &text) else {
-+        return;
-+    };
++    let bitcode = llvm_assemble_text(&text);
 +    for stem in PROFILES {
 +        let p = profile(stem).expect("profile");
 +        for k in &ks {
@@ -267,10 +264,18 @@ index 8d395270dc2422d1f5320d2f154ac302e7872cf0..a0cd8b514d4b5a69a2db51865e6bc67a
 +    }
 +}
 diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
-index 32e0833a82afbec0dceca565ab02afe09cc6e83e..8a22e64560dab4a351b45d84500a906117bfd3c7 100644
+index 9851f2185b5bb67684fa74ab1f581392b4fa6b6e..2215988a6aae264118a72c4908ce157eb4838b69 100644
 --- a/crates/metal2vulkan/tests/api_signatures.tsv
 +++ b/crates/metal2vulkan/tests/api_signatures.tsv
-@@ -8490,6 +8490,7 @@ variant	metal2vulkan-air::intrinsics::MathFn::MadSat	MadSat(Sign)
+@@ -6499,6 +6499,7 @@ method	metal2vulkan-runtime::Device::new_command_queue	pub fn new_command_queue(
+ method	metal2vulkan-runtime::Device::new_compute_pipeline_state	pub fn new_compute_pipeline_state(&self, descriptor: &ComputePipelineDescriptor, sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>) -> Result<ComputePipelineState, Error>
+ method	metal2vulkan-runtime::Device::new_depth_stencil_state	pub fn new_depth_stencil_state(&self, descriptor: &DepthStencilDescriptor) -> DepthStencilState
+ method	metal2vulkan-runtime::Device::new_drawable_texture	pub unsafe fn new_drawable_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, image: vk::Image, swapchain: &vk::SwapchainCreateInfoKHR<'_>) -> Result<Texture, Error>
++method	metal2vulkan-runtime::Device::new_drawable_texture_with_views	pub unsafe fn new_drawable_texture_with_views(&self, descriptor: &TextureDescriptor, index: Option<u32>, image: vk::Image, swapchain: &vk::SwapchainCreateInfoKHR<'_>, view_formats: &[vk::Format]) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Device::new_event	pub fn new_event(&self) -> Result<Event, Error>
+ method	metal2vulkan-runtime::Device::new_exported_block	pub fn new_exported_block(&self, handle: ExportHandle, len: u64) -> Result<(Block, Export), Error>
+ method	metal2vulkan-runtime::Device::new_exported_surface	pub fn new_exported_surface(&self, spec: &SurfaceSpec<'_>) -> Result<(Surface, SurfaceExport), Error>
+@@ -8735,6 +8736,7 @@ variant	metal2vulkan-air::intrinsics::MathFn::MadSat	MadSat(Sign)
  variant	metal2vulkan-air::intrinsics::MathFn::Max	Max
  variant	metal2vulkan-air::intrinsics::MathFn::Min	Min
  variant	metal2vulkan-air::intrinsics::MathFn::Mix	Mix
@@ -278,3 +283,11 @@ index 32e0833a82afbec0dceca565ab02afe09cc6e83e..8a22e64560dab4a351b45d84500a9061
  variant	metal2vulkan-air::intrinsics::MathFn::Mul24	Mul24(Sign)
  variant	metal2vulkan-air::intrinsics::MathFn::MulHi	MulHi(Sign)
  variant	metal2vulkan-air::intrinsics::MathFn::NextAfter	NextAfter
+@@ -9824,6 +9826,7 @@ variant	metal2vulkan-runtime::floor::DriverBug::IndirectPatchInstances	IndirectP
+ variant	metal2vulkan-runtime::floor::DriverBug::InputAttachmentReads	InputAttachmentReads
+ variant	metal2vulkan-runtime::floor::DriverBug::LayeredInputReads	LayeredInputReads
+ variant	metal2vulkan-runtime::floor::DriverBug::LinearPlanePitch	LinearPlanePitch
++variant	metal2vulkan-runtime::floor::DriverBug::MultiTargetDualSrc	MultiTargetDualSrc
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleFormatCopy	MultisampleFormatCopy
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleStencilCopy	MultisampleStencilCopy
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleTileRead	MultisampleTileRead

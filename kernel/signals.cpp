@@ -431,6 +431,20 @@ fpsimd_context* find_fpsimd(mcontext_t& m) {
   return nullptr;
 }
 
+// The fault's syndrome (ESR_EL1), which Linux leaves in the frame of a memory fault; 0 without one.
+uint32_t find_esr(const mcontext_t& m) {
+  const auto* p = m.__reserved;
+  const auto* end = p + sizeof m.__reserved;
+  while (static_cast<size_t>(end - p) >= sizeof(_aarch64_ctx)) {
+    const auto* hdr = reinterpret_cast<const _aarch64_ctx*>(p);
+    if (hdr->size < sizeof *hdr || (hdr->size & 15) || hdr->size > end - p) break;
+    if (hdr->magic == ESR_MAGIC && hdr->size >= sizeof(esr_context))
+      return static_cast<uint32_t>(reinterpret_cast<const esr_context*>(p)->esr);
+    p += hdr->size;
+  }
+  return 0;
+}
+
 void sync_host_sigmask(uint32_t dmask) {
   sigset_t add{}, del{};
   sigemptyset(&add);
@@ -502,6 +516,12 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
     // sender's pid and uid. One sent by kill or sigqueue keeps its sender's below.
     frame.si.code = lsi->si_code;
     frame.si.addr = reinterpret_cast<uint64_t>(lsi->si_addr);
+    // Emulators read the address and whether it was a write (ESR's WnR bit) from the exception
+    // state. Only a memory fault sets both on the host.
+    if (dsig == 10 /*SIGBUS*/ || dsig == 11 /*SIGSEGV*/) {
+      frame.mc.es.far = frame.si.addr;
+      frame.mc.es.esr = find_esr(m);
+    }
   } else if (lsi) {
     frame.si.err = lsi->si_errno ? d::err(lsi->si_errno) : 0;
     frame.si.code = lsi->si_code;
@@ -2115,7 +2135,17 @@ bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd) {
   return false;
 }
 
-extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
+bool is_guest_null_pc_fault(int sig, int si_code, uint64_t pc, uint64_t fault_addr,
+                            const ThreadHost* th, uint64_t sp, uint64_t lr, bool from_guest) {
+  if (!from_guest || !th || th->in_call != nullptr) return false;
+  if (sig != SIGSEGV || si_code <= 0) return false;
+  const uint64_t raw_pc = pc & 0x0000ffffffffffffull;
+  const uint64_t raw_addr = fault_addr & 0x0000ffffffffffffull;
+  if (raw_pc != 0 || raw_addr != 0) return false;
+  return vm::in_guest(sp) || vm::in_guest(lr & 0x0000ffffffffffffull);
+}
+
+extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx, int from_guest) {
   // The interrupted code's errno, which what runs here (on_remote_fault's open and mmap, say)
   // would otherwise change under it.
   struct KeepErrno {
@@ -2236,7 +2266,10 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_word_recover);
     return;
   }
-  if (!vm::in_guest(pc)) {
+  const bool guest_null_pc = is_guest_null_pc_fault(
+      sig, si->si_code, pc, reinterpret_cast<uint64_t>(si->si_addr), current_thread(),
+      uc->uc_mcontext.sp, uc->uc_mcontext.regs[30], from_guest != 0);
+  if (!vm::in_guest(pc) && !guest_null_pc) {
     // A fault in the kernel itself: report and die with the default action.
     logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
          (unsigned long long)uc->uc_mcontext.regs[30],
