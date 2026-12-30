@@ -71,6 +71,7 @@ EXPECTED_HOST_ORDER = [
     "sysvshmtest",
     "codesigntest",
     "adhocsigntest",
+    "installchoicetest",
     "vmforktest",
     "forklocktest",
     "knownfiletest",
