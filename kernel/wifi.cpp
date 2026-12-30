@@ -1431,11 +1431,13 @@ BindResult bind_carplay_socket(int fd, const CarPlayLink& link) {
       result = BindResult::kUnconfirmed;
       char answer;
       if (sent == sizeof bytes) {
-        ssize_t got;
-        do {
-          got = recv(ctrl, &answer, 1, 0);
-        } while (got < 0 && errno == EINTR && set_remaining_timeout(ctrl, SO_RCVTIMEO, deadline));
-        if (got == 1 && answer == '1') result = BindResult::kConfirmed;
+        if (set_remaining_timeout(ctrl, SO_RCVTIMEO, deadline)) {
+          ssize_t got;
+          do {
+            got = recv(ctrl, &answer, 1, 0);
+          } while (got < 0 && errno == EINTR && set_remaining_timeout(ctrl, SO_RCVTIMEO, deadline));
+          if (got == 1 && answer == '1') result = BindResult::kConfirmed;
+        }
       }
     }
   }
