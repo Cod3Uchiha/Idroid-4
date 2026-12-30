@@ -97,6 +97,12 @@ const char* boot_volume_uuid() { return ""; }
 namespace cellular {
 bool wait(uint32_t, int, Report*, uint32_t*) { return false; }
 }
+namespace sms {
+uint32_t flags() { return 0; }
+bool enqueue_outbound(const char*, uint16_t, const char*, uint16_t, uint64_t*) { return false; }
+bool wait_status(uint64_t, uint32_t, int, uint32_t*) { return false; }
+bool wait_inbound(uint64_t, int, Inbound*) { return false; }
+}
 namespace sensors {
 bool location(Fix*, uint32_t*, int64_t*) { return false; }
 bool wait_location(uint32_t, int, Fix*, uint32_t*, int64_t*, ThreadHost*) { return false; }
@@ -111,6 +117,7 @@ Sys dns4(const uint64_t*) { return Sys::fail(darwin::ENOSYS_); }
 Sys net_mib(const int*, unsigned, uint64_t, uint64_t) { return Sys::fail(darwin::ENOENT_); }
 Sys vfs_mib(const int*, unsigned, uint64_t, uint64_t, uint64_t) { return Sys::fail(darwin::ENOENT_); }
 bool entitlement(const char*, const char*, char*, size_t) { return false; }
+bool responsibility_code_info(int32_t, ResponsibilityCodeInfo*) { return false; }
 }  // namespace trap
 }  // namespace idroid
 
