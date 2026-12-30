@@ -1006,9 +1006,56 @@ int main() {
   assert(edge_count == 32);
   assert(edges[31].page == 0x01u && edges[31].usage == 0x90u && !edges[31].down);
   assert(full_hat_state.hat_dir_mask == 0u);
-  // Repeating the neutral report emits no stale release.
+  // Repeating the neutral report flushes the deferred 32nd button press, then settles to 0 edges.
   assert(decode_button_report_ex(full_hat_layout, full_hat_state,
                                  std::string_view("\xff\xff\xff\xff\x08", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x0cu && edges[0].usage == 0x4fu && edges[0].down);
+  assert(decode_button_report_ex(full_hat_layout, full_hat_state,
+                                 std::string_view("\xff\xff\xff\xff\x08", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 0);
+  // Press hat Up again while all 32 buttons remain held, then release all 32 buttons + hat together.
+  assert(decode_button_report_ex(full_hat_layout, full_hat_state,
+                                 std::string_view("\xff\xff\xff\xff\x00", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x01u && edges[0].usage == 0x90u && edges[0].down);
+  assert(decode_button_report_ex(full_hat_layout, full_hat_state,
+                                 std::string_view("\x00\x00\x00\x00\x08", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 32);
+  assert(edges[31].page == 0x01u && edges[31].usage == 0x90u && !edges[31].down);
+  assert(full_hat_state.hat_dir_mask == 0u);
+  assert(full_hat_state.pressed_mask != 0u);
+  // Repeating the all-released report emits the deferred 32nd button release and clears pressed_mask.
+  assert(decode_button_report_ex(full_hat_layout, full_hat_state,
+                                 std::string_view("\x00\x00\x00\x00\x08", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x0cu && edges[0].usage == 0x4fu && !edges[0].down);
+  assert(full_hat_state.pressed_mask == 0u);
+  assert(decode_button_report_ex(full_hat_layout, full_hat_state,
+                                 std::string_view("\x00\x00\x00\x00\x08", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 0);
+  // 31 button presses + 1 button release + 1 hat release: the button release and hat release
+  // must both emit immediately, deferring only one press.
+  assert(decode_button_report_ex(full_hat_layout, full_hat_state,
+                                 std::string_view("\x00\x00\x00\x80\x00", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 2);
+  assert(decode_button_report_ex(full_hat_layout, full_hat_state,
+                                 std::string_view("\xff\xff\xff\x7f\x08", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 32);
+  assert(edges[0].page == 0x0cu && edges[0].usage == 0x4fu && !edges[0].down);
+  assert(edges[31].page == 0x01u && edges[31].usage == 0x90u && !edges[31].down);
+  assert(full_hat_state.hat_dir_mask == 0u);
+  assert(decode_button_report_ex(full_hat_layout, full_hat_state,
+                                 std::string_view("\xff\xff\xff\x7f\x08", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x0cu && edges[0].usage == 0x4eu && edges[0].down);
+  assert(decode_button_report_ex(full_hat_layout, full_hat_state,
+                                 std::string_view("\xff\xff\xff\x7f\x08", 5),
                                  edges, edge_count, &scroll));
   assert(edge_count == 0);
 

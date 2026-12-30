@@ -1376,6 +1376,35 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
   // cannot starve a D-pad release and leave hat/axis state stuck across report IDs.
   const size_t button_cap = 32u - dpad_edges_needed;
 
+  // Emit ordinary button edges with releases first when saturated so a release
+  // is not displaced by a simultaneous press; keep unemitted bits at their prior
+  // state in next_mask so a subsequent report with room retries them instead of
+  // silently discarding the transition.
+  for (int pass = 0; pass < 2; ++pass) {
+    const bool want_down = (pass == 1);
+    for (uint8_t i = 0; i < layout.field_count; ++i) {
+      const ButtonField& f = layout.fields[i];
+      if (f.report_id != rid || f.is_hat || f.is_axis || f.is_relative ||
+          (f.is_array && f.array_group < layout.array_group_count)) continue;
+      if ((static_cast<size_t>(f.bit_offset) + f.bit_size + 7u) / 8u > payload_len) return false;
+      bool down = read_ubits(payload, payload_len, f.bit_offset, f.bit_size) != 0u;
+      if (down != want_down) continue;
+      uint64_t bit = 1ull << i;
+      bool was_down = (state.pressed_mask & bit) != 0u;
+      if (down != was_down && out_count < button_cap) {
+        if (down) next_mask |= bit;
+        else next_mask &= ~bit;
+        uint16_t emit_page = f.page;
+        uint16_t emit_usage = f.usage;
+        // Map Generic Button 1 (rotary knob push) to Consumer Menu Pick (Select).
+        if (emit_page == 0x09u && emit_usage == 0x01u) {
+          emit_page = 0x0cu;
+          emit_usage = 0x41u;
+        }
+        out[out_count++] = {emit_page, emit_usage, down};
+      }
+    }
+  }
   for (uint8_t i = 0; i < layout.field_count; ++i) {
     const ButtonField& f = layout.fields[i];
     if (f.report_id != rid || f.is_hat || f.is_axis) continue;
@@ -1412,24 +1441,6 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
         if (!dup) next_group_usages[gidx][next_group_count[gidx]++] = u16;
       }
       continue;
-    }
-    if ((static_cast<size_t>(f.bit_offset) + f.bit_size + 7u) / 8u > payload_len) return false;
-    bool down = read_ubits(payload, payload_len, f.bit_offset, f.bit_size) != 0u;
-    uint64_t bit = 1ull << i;
-    bool was_down = (state.pressed_mask & bit) != 0u;
-    if (down != was_down) {
-      if (down) next_mask |= bit;
-      else next_mask &= ~bit;
-      if (out_count < button_cap) {
-        uint16_t emit_page = f.page;
-        uint16_t emit_usage = f.usage;
-        // Map Generic Button 1 (rotary knob push) to Consumer Menu Pick (Select).
-        if (emit_page == 0x09u && emit_usage == 0x01u) {
-          emit_page = 0x0cu;
-          emit_usage = 0x41u;
-        }
-        out[out_count++] = {emit_page, emit_usage, down};
-      }
     }
   }
   if (saw_hat || saw_axis) {
