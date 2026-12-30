@@ -93,10 +93,9 @@ public class Probe {
         long elapsed = System.currentTimeMillis() - start;
         check(elapsed < 4000, "timeout did not forcibly terminate child in time: " + elapsed + "ms");
         String pid = new String(Files.readAllBytes(pidFile.toPath()), "UTF-8").trim();
-        if (!pid.isEmpty()) {
-            int rc = new ProcessBuilder("/bin/sh", "-c", "kill -0 " + pid + " 2>/dev/null").start().waitFor();
-            check(rc != 0, "timed-out child still alive: pid=" + pid);
-        }
+        check(!pid.isEmpty(), "timeout probe did not record child pid");
+        int rc = new ProcessBuilder("/bin/sh", "-c", "kill -0 " + pid + " 2>/dev/null").start().waitFor();
+        check(rc != 0, "timed-out child still alive: pid=" + pid);
     }
 }
 """
