@@ -38,6 +38,11 @@ char g_cwd[kMax] = "/";
 // A thread's own working directory (__pthread_chdir, __pthread_fchdir), or empty: the
 // process's. Relative paths the thread names are taken from it while it has one.
 thread_local std::string t_cwd;
+// The process's root directory once chroot(2) moved it (a resolved guest path, never
+// ending in a slash), or null while it is the guest's own "/". Absolute names, ".." and
+// absolute symbolic link targets stop there. A root is never changed or freed once it is
+// published, so a lookup on another thread keeps the one it began with.
+std::atomic<const std::string*> g_chroot{nullptr};
 
 // Appends component c (length n) to the guest path buffer p (length *len).
 bool append(char* p, size_t* len, const char* c, size_t n) {
@@ -72,6 +77,7 @@ struct alignas(64) SysCacheSlot {
   uint16_t tlen{0};
   uint32_t gen{0};
   uint64_t hash{0};
+  uint64_t dir_ino{0};
   char key[256];
   char target[256];
 };
@@ -123,7 +129,7 @@ bool is_cacheable_system_path(const char* guest, size_t len) {
 }
 
 bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint32_t gen, uint8_t* kind_out,
-                      char* target_out, size_t* tlen_out) {
+                      char* target_out, size_t* tlen_out, uint64_t* dir_ino = nullptr) {
   SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
   if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
   bool hit = false;
@@ -131,8 +137,9 @@ bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint32_t gen, ui
       memcmp(slot.key, key, klen) == 0) {
     if (slot.kind == 1 || slot.kind == 3) {
       *kind_out = slot.kind;
+      if (dir_ino && slot.kind == 1) *dir_ino = slot.dir_ino;
       hit = true;
-    } else if (slot.kind == 2 && slot.tlen < 256) {
+    } else if (slot.kind == 2 && target_out && slot.tlen < 256) {
       *kind_out = 2;
       if (tlen_out) *tlen_out = slot.tlen;
       memcpy(target_out, slot.target, slot.tlen + 1);
@@ -144,7 +151,7 @@ bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint32_t gen, ui
 }
 
 void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint32_t gen, uint8_t kind,
-                      const char* target, size_t tlen) {
+                      const char* target, size_t tlen, uint64_t dir_ino = 0) {
   if (klen >= 256 || (kind == 2 && tlen >= 256)) return;
   SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
   if (slot.busy.test_and_set(std::memory_order_acquire)) return;
@@ -153,6 +160,7 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint32_t gen, ui
   slot.hash = h;
   slot.klen = static_cast<uint16_t>(klen);
   slot.kind = kind;
+  slot.dir_ino = dir_ino;
   memcpy(slot.key, key, klen + 1);
   if (kind == 2) {
     slot.tlen = static_cast<uint16_t>(tlen);
@@ -165,6 +173,16 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint32_t gen, ui
 }
 
 }  // namespace
+
+uint64_t cached_sealed_directory_inode(const char* guest) {
+  if (!darwin::g_macos_ssv) return 0;
+  const size_t len = strlen(guest);
+  if (!is_cacheable_system_path(guest, len)) return 0;
+  uint8_t kind;
+  uint64_t ino = 0;
+  sys_cache_lookup(guest, len, fnv1a(guest, len), current_sys_cache_gen(), &kind, nullptr, nullptr, &ino);
+  return ino;
+}
 
 void set_root(const char* r_in) {
   // Absolute: host paths read back from /proc/self/fd are matched against it.
@@ -332,7 +350,8 @@ const char* firmlink_root(const char* guest) {
 
 static int resolve_impl(const char* guest, bool follow_last, char* host_out, char* guest_out,
                         const char* base, bool no_link_anywhere,
-                        struct stat* st_out, bool* have_st, bool* missing) {
+                        struct stat* st_out, bool* have_st, bool* missing,
+                        const std::string* croot) {
   if (have_st) *have_st = false;
   if (missing) *missing = false;
   if (!guest) return darwin::EFAULT_;
@@ -343,7 +362,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   if (plen == 0) return darwin::ENOENT_;
   memcpy(pending, guest, plen);
   pending[plen] = 0;
-  if (g_direct_lookup && !no_link_anywhere &&
+  if (g_direct_lookup && !no_link_anywhere && !croot &&
       direct_lookup(pending, plen, follow_last, tmp, st_out, have_st)) {
     if (guest_out) memcpy(guest_out, pending, plen + 1);
     memcpy(host_out, tmp, g_root_len + plen + 1);
@@ -363,8 +382,12 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     prefixed = true;
   }
   size_t olen;
+  const auto start_at_root = [&] {
+    olen = croot ? croot->size() : 1;
+    memcpy(out, croot ? croot->c_str() : "/", olen + 1);
+  };
   if (guest[0] == '/') {
-    out[0] = '/'; out[1] = 0; olen = 1;
+    start_at_root();
   } else {
     const char* b = base ? base : cwd();
     olen = strlen(b);
@@ -388,7 +411,8 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
       struct stat st;
       if (lstat(tmp, &st) != 0) return darwin::err(errno);
       if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
-      if (n == 2) pop(out, &olen);
+      // ".." of the chroot root is the root itself.
+      if (n == 2 && !(croot && *croot == std::string_view(out, olen))) pop(out, &olen);
       pos = end;
       continue;
     }
@@ -466,7 +490,8 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
       continue;
     }
     if (!S_ISLNK(st.st_mode)) {
-      if (cacheable && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, cgen, 1, nullptr, 0);
+      if (cacheable && S_ISDIR(st.st_mode))
+        sys_cache_insert(out, olen, ch, cgen, 1, nullptr, 0, st.st_ino);
       if (last && follow_last && st_out && have_st) {
         *st_out = st;
         *have_st = true;
@@ -493,8 +518,12 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     memmove(pending + ln, pending + pos, rest + 1);
     memcpy(pending, link, ln);
     pos = 0;
-    if (link[0] == '/') { out[0] = '/'; out[1] = 0; olen = 1; }
-    else { olen = saved; out[olen] = 0; if (olen == 0) { out[0] = '/'; out[1] = 0; olen = 1; } }
+    if (link[0] == '/') {
+      start_at_root();
+    } else {
+      olen = saved; out[olen] = 0;
+      if (olen == 0) { out[0] = '/'; out[1] = 0; olen = 1; }
+    }
   }
   if (guest_out) memcpy(guest_out, out, olen + 1);
   // Device nodes are the host's (null, zero, random, urandom, tty, ...).
@@ -524,6 +553,13 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   return 0;
 }
 
+static int resolve_impl(const char* guest, bool follow_last, char* host_out, char* guest_out,
+                        const char* base, bool no_link_anywhere,
+                        struct stat* st_out, bool* have_st, bool* missing) {
+  return resolve_impl(guest, follow_last, host_out, guest_out, base, no_link_anywhere,
+                      st_out, have_st, missing, g_chroot.load(std::memory_order_acquire));
+}
+
 int fd_guest_path(int fd, char* out, char* sealed_host) {
   char proc[64], host[kMax];
   format_proc_self_fd(proc, sizeof proc, fd);
@@ -548,6 +584,33 @@ int fd_guest_path(int fd, char* out, char* sealed_host) {
   return 0;
 }
 
+int resolve_real(const char* real, bool follow_last, char* host_out, char* guest_out) {
+  const std::string* const croot = g_chroot.load(std::memory_order_acquire);
+  if (!real || real[0] != '/' || !croot)
+    return resolve_impl(real, follow_last, host_out, guest_out, nullptr, false, nullptr, nullptr,
+                        nullptr, croot);
+  while (*real == '/') ++real;
+  return resolve_impl(*real ? real : ".", follow_last, host_out, guest_out, "/", false, nullptr,
+                      nullptr, nullptr, croot);
+}
+
+bool to_process_name(char* real) {
+  const std::string* const croot = g_chroot.load(std::memory_order_acquire);
+  if (!croot) return true;
+  const size_t n = croot->size();
+  if (strncmp(real, croot->c_str(), n) != 0 || (real[n] && real[n] != '/')) return false;
+  if (real[n]) memmove(real, real + n, strlen(real + n) + 1);
+  else strcpy(real, "/");
+  return true;
+}
+
+bool chrooted() { return g_chroot.load(std::memory_order_acquire) != nullptr; }
+
+const char* process_root() {
+  const std::string* const croot = g_chroot.load(std::memory_order_acquire);
+  return croot ? croot->c_str() : "/";
+}
+
 static int set_cwd(const char* resolved, const struct stat& st, bool thread) {
   if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
   if (thread) t_cwd = resolved;
@@ -558,8 +621,13 @@ static int set_cwd(const char* resolved, const struct stat& st, bool thread) {
 int chdir_fd(int fd, bool thread) {
   char guest[kMax], sealed[kMax];
   if (int e = fd_guest_path(fd, guest, sealed)) return e;
-  if (!sealed[0]) return chdir(guest, thread);
   struct stat st;
+  if (!sealed[0]) {
+    char host[kMax], resolved[kMax];
+    if (int e = resolve_real(guest, true, host, resolved)) return e;
+    if (stat(host, &st) != 0) return darwin::err(errno);
+    return set_cwd(resolved, st, thread);
+  }
   // The caller can replace fd after the path read. Check that same sealed path.
   if (stat(sealed, &st) != 0) return darwin::err(errno);
   return set_cwd(guest, st, thread);
@@ -573,6 +641,25 @@ int chdir(const char* guest, bool thread) {
     return e;
   if (!have_st && stat(host, &st) != 0) return darwin::err(errno);
   return set_cwd(resolved, st, thread);
+}
+
+// chroot(2): moves the process's root to the directory guest names paths from now on.
+// The working directory stays where it was, as XNU leaves it (and a relative name can
+// still walk out of the root from there, as on any system). The caller's privilege is
+// the syscall's check.
+int chroot(const char* guest) {
+  char host[kMax], resolved[kMax];
+  struct stat st{};
+  bool have_st = false;
+  if (int e = resolve_impl(guest, true, host, resolved, nullptr, false, &st, &have_st, nullptr))
+    return e;
+  if (!have_st && stat(host, &st) != 0) return darwin::err(errno);
+  if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
+  size_t n = strlen(resolved);
+  while (n > 1 && resolved[n - 1] == '/') --n;
+  // "/" is the guest's own root: no root of the process's own to keep.
+  g_chroot.store(n == 1 ? nullptr : new std::string(resolved, n), std::memory_order_release);
+  return 0;
 }
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
