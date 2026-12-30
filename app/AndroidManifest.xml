@@ -41,6 +41,9 @@
     <!-- The phone's signal, carrier and network type, for iOS's status bar (CellularLink): asked
          when the user turns it on. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- Optional one-shot export of Android contacts (.vcf) into iOS Files (ContactsExport):
+         asked only when tapped. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <queries>

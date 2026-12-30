@@ -1,0 +1,9 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="contacts_export">Export contacts to iPhone</string>
+    <string name="contacts_export_detail">Saves your Android contacts as a vCard (.vcf) file in Files → On My iPhone. Open it in iOS to import them into Contacts.</string>
+    <string name="contacts_export_denied">Allow the Contacts permission for iDroid in Android settings, then try again.</string>
+    <string name="contacts_export_empty">No contacts with a phone number or email were found.</string>
+    <string name="contacts_export_done">Exported %1$d contacts to Files → On My iPhone → %2$s → %3$s. Open that file in iOS and tap Add All Contacts.</string>
+    <string name="contacts_export_failed">Could not export contacts: %1$s</string>
+</resources>

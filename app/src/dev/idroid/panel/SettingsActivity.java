@@ -581,6 +581,9 @@ public final class SettingsActivity extends Activity {
             if (CellularLink.granted(this)) CellularLink.toggle(this, true);
             else permissionDenied(permissions, R.string.cellular_status, R.string.cellular_status_denied);
             render();
+        } else if (request == ContactsExport.REQUEST) {
+            if (ContactsExport.granted(this)) ContactsExport.start(this);
+            else permissionDenied(permissions, R.string.contacts_export, R.string.contacts_export_denied);
         }
     }
 
@@ -1309,6 +1312,9 @@ public final class SettingsActivity extends Activity {
                 if (phone) {
                     indexSetting(R.string.clip_title,
                             "clipboard copy paste sync 剪贴板 复制 粘贴 同步", Page.APPS,
+                            R.drawable.ic_ui_home_apps, green);
+                    indexSetting(R.string.contacts_export,
+                            "contacts vcard vcf export import phonebook 联系人 通讯录 导出 导入", Page.APPS,
                             R.drawable.ic_ui_home_apps, green);
                 }
                 indexSetting(R.string.folder_title,
@@ -2260,6 +2266,9 @@ public final class SettingsActivity extends Activity {
                 row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
             row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
                     v -> AndroidFolder.choose(this, current));
+            if (ContactsExport.supported(this))
+                row(g, getString(R.string.contacts_export), getString(R.string.contacts_export_detail),
+                        v -> ContactsExport.start(this));
         }
     }
 
