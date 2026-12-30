@@ -2549,6 +2549,10 @@ bool test_ulock_renamed_holder() {
   using namespace idroid::gen;
   constexpr uint32_t kUnfairNoErrno = 2u | 0x01000000u;  // UL_UNFAIR_LOCK | ULF_NO_ERRNO
   threads::g_reg = {0, 0, 16384, 0, 16, 8};
+  // First, so that the threads made here start with the pointer keys off, as this one's are now: one
+  // that signed a return address before its thread_prepare turned them off cannot return to it.
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, thread_prepare()};
   uint64_t page = 0x170040000ull;
   if (vm::map_anon(&page, vm::kPage, 0, 1 /* ANYWHERE */, 3) != 0) return false;
   auto* const word = reinterpret_cast<uint32_t*>(page);
@@ -2584,8 +2588,6 @@ bool test_ulock_renamed_holder() {
   usleep(1500000);
   const int64_t before_wake = ret.load(std::memory_order_acquire);
   __atomic_store_n(word, 0, __ATOMIC_RELEASE);
-  ucontext_t uc{};
-  trap::Ctx ctx{&uc, thread_prepare()};
   uint64_t wake[4] = {kUnfairNoErrno, page, 0, 0};
   trap::bsd(ctx, B_ulock_wake, wake);
   waiter.join();
