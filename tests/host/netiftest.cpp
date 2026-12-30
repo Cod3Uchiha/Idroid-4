@@ -75,5 +75,27 @@ int main() {
     active.mdns_responder = false;
   }
   active = {};
+  // Published direct cellular/VPN default route (gateway == 0, flags bit 0 set):
+  // NET_RT_DUMP emits an AF_LINK default route while NET_RT_FLAGS(RTF_GATEWAY) omits it.
+  fixture.addr = htonl(0x0a141e28);
+  fixture.mask = htonl(0xffffffffu);
+  fixture.gateway = 0;
+  fixture.flags = 0x076d;
+  fixture.published = true;
+  if (dump() != 144 || bytes[92 + 16 + 1] != 18 /* AF_LINK */) return 10;
+  const int gw_flags[] = {4, 17, 0, 2, 2 /* NET_RT_FLAGS */, 2 /* RTF_GATEWAY */};
+  uint64_t gw_size = sizeof bytes;
+  if (net_mib(gw_flags, 6, reinterpret_cast<uint64_t>(bytes), reinterpret_cast<uint64_t>(&gw_size)).err || gw_size != 0)
+    return 11;
+  // Unpublished live route fallback (e.g. stacked 464XLAT CLAT when Android hides
+  // RTM_GETROUTE): a source address present in getifaddrs() still emits a direct default
+  // route in NET_RT_DUMP even when RTM_GETROUTE cannot resolve 192.0.2.1 from that source.
+  fixture = {};
+  fixture.addr = htonl(0x7f000001u);
+  fixture.published = false;
+  if (dump() != 144 || bytes[92 + 16 + 1] != 18 /* AF_LINK */) return 12;
+  // An unpublished address not present on any host interface must still be dropped.
+  fixture.addr = htonl(0xc6336401u);  // 198.51.100.1 (TEST-NET-2)
+  if (dump() != 0) return 13;
   puts("route interface replay: default and scoped addresses ok");
 }
