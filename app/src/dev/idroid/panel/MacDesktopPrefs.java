@@ -37,7 +37,8 @@ final class MacDesktopPrefs {
     private static final String KEY_ROTATION_STRATEGY = "rotation_strategy";
     private static final String KEY_ROTATION_COMPATIBILITY_ENABLED = "rotation_compatibility_enabled";
     private static final String KEY_TARGET_DISPLAY_ID = "target_display_id";
-    private static final String KEY_TARGET_DISPLAY_UNIQUE_ID = "target_display_unique_id";
+    private static final String KEY_TARGET_DISPLAY_CONNECTION_TOKEN = "target_display_connection_token";
+    private static final String KEY_LEGACY_TARGET_DISPLAY_UNIQUE_ID = "target_display_unique_id";
 
     private static volatile Set<MacDesktop.VideoCodec> cachedCodecs;
 
@@ -123,7 +124,11 @@ final class MacDesktopPrefs {
         }
 
         static RotationStrategy active(Context c) {
-            return Kernel.running(c) ? fromName(BootedSettings.last(c, "rotationStrategy")) : current(c);
+            BootedSettings.RotationSnapshot snapshot = BootedSettings.activeRotationSnapshot(c);
+            return fromName(MacDesktop.activeRotationStrategyName(
+                    snapshot == null ? null : snapshot.strategyName,
+                    rotationCompatibilityEnabled(c),
+                    prefs(c).getString(KEY_ROTATION_STRATEGY, MACOS.name())));
         }
 
         private static RotationStrategy fromName(String name) {
@@ -140,37 +145,37 @@ final class MacDesktopPrefs {
         return prefs(c).getInt(KEY_TARGET_DISPLAY_ID, -1);
     }
 
-    static String targetDisplayUniqueId(Context c) {
-        return prefs(c).getString(KEY_TARGET_DISPLAY_UNIQUE_ID, null);
+    static String targetDisplayConnectionToken(Context c) {
+        return prefs(c).getString(KEY_TARGET_DISPLAY_CONNECTION_TOKEN, null);
     }
 
     static boolean hasSavedTarget(Context c) {
-        return MacDesktop.hasSavedDisplayTarget(targetDisplayId(c), targetDisplayUniqueId(c));
+        return MacDesktop.hasSavedDisplayTarget(targetDisplayId(c), targetDisplayConnectionToken(c));
     }
 
-    static String activeTargetDisplayUniqueId(Context c) {
-        if (!Kernel.running(c)) return targetDisplayUniqueId(c);
-        String active = BootedSettings.last(c, "activeRotationTargetUniqueId");
-        return active == null ? "" : active;
+    static String activeTargetDisplayConnectionToken(Context c) {
+        BootedSettings.RotationSnapshot snapshot = BootedSettings.activeRotationSnapshot(c);
+        return MacDesktop.activeRotationTargetIdentity(
+                snapshot != null, snapshot == null ? null : snapshot.targetConnectionToken,
+                targetDisplayConnectionToken(c));
     }
 
     static boolean activeTargetConfigured(Context c) {
-        if (!Kernel.running(c)) return hasSavedTarget(c);
-        String savedId = BootedSettings.last(c, "activeRotationTargetId");
-        if (savedId == null) savedId = BootedSettings.last(c, "rotationTarget");
-        try {
-            if (savedId != null && Integer.parseInt(savedId) >= 0) return true;
-        } catch (NumberFormatException ignored) {
-        }
-        return MacDesktop.hasDisplayIdentity(activeTargetDisplayUniqueId(c));
+        BootedSettings.RotationSnapshot snapshot = BootedSettings.activeRotationSnapshot(c);
+        return MacDesktop.activeRotationTargetConfigured(snapshot != null,
+                snapshot == null ? -1 : snapshot.targetDisplayId,
+                snapshot == null ? null : snapshot.targetConnectionToken,
+                targetDisplayId(c), targetDisplayConnectionToken(c));
     }
 
-    static void setTargetDisplay(Context c, int displayId, String uniqueId) {
+    static void setTargetDisplay(Context c, int displayId, String connectionToken) {
         SharedPreferences.Editor edit = prefs(c).edit();
-        if (displayId < 0 || !MacDesktop.hasDisplayIdentity(uniqueId)) {
-            edit.remove(KEY_TARGET_DISPLAY_ID).remove(KEY_TARGET_DISPLAY_UNIQUE_ID);
+        if (displayId < 0 || !MacDesktop.hasDisplayIdentity(connectionToken)) {
+            edit.remove(KEY_TARGET_DISPLAY_ID).remove(KEY_TARGET_DISPLAY_CONNECTION_TOKEN)
+                    .remove(KEY_LEGACY_TARGET_DISPLAY_UNIQUE_ID);
         } else {
-            edit.putInt(KEY_TARGET_DISPLAY_ID, displayId).putString(KEY_TARGET_DISPLAY_UNIQUE_ID, uniqueId);
+            edit.putInt(KEY_TARGET_DISPLAY_ID, displayId).putString(KEY_TARGET_DISPLAY_CONNECTION_TOKEN, connectionToken)
+                    .remove(KEY_LEGACY_TARGET_DISPLAY_UNIQUE_ID);
         }
         edit.apply();
     }

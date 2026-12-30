@@ -27,7 +27,36 @@ class MacRotationStrategyTest(unittest.TestCase):
         self.assertIn("getBoolean(KEY_ROTATION_COMPATIBILITY_ENABLED, false)", prefs)
         self.assertIn("MacDesktop.effectiveRotationStrategyName(", prefs)
         self.assertIn("RotationStrategy active(Context c)", prefs)
-        self.assertIn('BootedSettings.last(c, "rotationStrategy")', prefs)
+
+    def test_active_rotation_policy_reads_immutable_snapshot_without_kernel_lock(self):
+        prefs = source("MacDesktopPrefs.java")
+        active = re.search(
+            r"static RotationStrategy active\(Context c\)\s*\{(?P<body>.*?)\n        \}",
+            prefs, re.S,
+        )
+        self.assertIsNotNone(active)
+        self.assertIn("BootedSettings.activeRotationSnapshot(c)", active.group("body"))
+        self.assertNotIn("Kernel.running(", active.group("body"))
+        self.assertNotIn("Kernel.running(", prefs)
+        booted = source("BootedSettings.java")
+        self.assertIn("private static volatile RotationSnapshot activeRotationSnapshot", booted)
+        snapshot_reader = re.search(
+            r"static RotationSnapshot activeRotationSnapshot\(Context c\)\s*\{(?P<body>.*?)\n    \}",
+            booted, re.S,
+        )
+        self.assertIsNotNone(snapshot_reader)
+        self.assertIn(
+            "if (!booted.contains(sessionKey) || !booted.getBoolean(sessionKey, false)) return null;",
+            snapshot_reader.group("body"),
+        )
+        self.assertIn("activeRotationSession", booted)
+        self.assertIn("final String strategyName", booted)
+        self.assertIn("BootedSettings.activeRotationSnapshot(c)", prefs)
+
+    def test_active_snapshot_is_restored_on_reattach_and_cleared_on_failure_or_shutdown(self):
+        kernel = source("Kernel.java")
+        self.assertIn("BootedSettings.restoreActiveRotationSnapshot(c);", kernel)
+        self.assertGreaterEqual(kernel.count("BootedSettings.clearActiveRotationSnapshot(c);"), 3)
 
     def test_compose_hides_strategy_choices_until_compatibility_is_enabled(self):
         page = source("DisplayActivity.kt")
@@ -62,11 +91,12 @@ class MacRotationStrategyTest(unittest.TestCase):
             activity,
         )
 
-    def test_apple_tv_routes_by_stable_identity_without_wrong_display_fallback(self):
+    def test_apple_tv_routes_by_process_and_connection_token_without_wrong_display_fallback(self):
         external = source("ExternalDisplay.java")
-        self.assertIn("d.getUniqueId()", external)
-        self.assertIn("MacDesktop.matchesDisplayIdentity(targetIdentity, d.getUniqueId())", external)
-        self.assertIn("MacDesktop.hasDisplayIdentity(d.getUniqueId())", external)
+        self.assertIn("DISPLAY_CONNECTION_SESSION = UUID.randomUUID().toString()", external)
+        self.assertIn("MacDesktop.matchesDisplayIdentity(targetIdentity, displayConnectionToken(c, d))", external)
+        self.assertIn("displayConnectionTokens.remove(displayId)", external)
+        self.assertIn("if (!ensureDisplayConnectionTracking(c.getApplicationContext())) return \"\";", external)
         self.assertRegex(
             external,
             re.compile(
@@ -81,7 +111,8 @@ class MacRotationStrategyTest(unittest.TestCase):
         page = source("DisplayActivity.kt")
         external = source("ExternalDisplay.java")
         self.assertIn("ExternalDisplay.presentationDisplays(c)", page)
-        self.assertIn("MacDesktopPrefs.setTargetDisplay(c, display.displayId, display.uniqueId)", page)
+        self.assertIn("val targetConnectionTokens = targetDisplays.map", page)
+        self.assertIn("MacDesktopPrefs.setTargetDisplay(c, display.displayId, token)", page)
         self.assertIn("MacDesktopPrefs.setTargetDisplay(c, -1, null)", page)
         self.assertIn("MacDesktop.showRotationExternalWarning(compatibilityEnabled, externalDisplayMode)", page)
         self.assertIn("getString(R.string.settings_mac_rotation_external_warning)", page)
@@ -92,8 +123,8 @@ class MacRotationStrategyTest(unittest.TestCase):
     def test_rotation_preferences_are_counted_as_boot_pending(self):
         booted = source("BootedSettings.java")
         self.assertIn('now.put("rotationStrategy",', booted)
-        self.assertIn('now.put("rotationTargetUniqueId",', booted)
-        self.assertIn('"activeRotationTargetUniqueId"', booted)
+        self.assertIn('now.put("rotationTargetConnectionToken",', booted)
+        self.assertIn('"activeRotationTargetConnectionToken"', booted)
         self.assertNotIn('now.put("rotationCompatibility",', booted)
 
     def test_running_mac_orientation_and_refresh_rate_use_boot_snapshot(self):
@@ -103,7 +134,8 @@ class MacRotationStrategyTest(unittest.TestCase):
         self.assertIn("MacDesktopPrefs.RotationStrategy.active(this)", activity)
         self.assertIn("MacDesktopPrefs.RotationStrategy.active(activity)", external)
         self.assertIn("ExternalDisplay.pickMacSessionDisplay(c)", gpu)
-        self.assertIn('BootedSettings.last(c, "activeRotationTargetUniqueId")', source("MacDesktopPrefs.java"))
+        self.assertIn("BootedSettings.activeRotationSnapshot(c)", source("MacDesktopPrefs.java"))
+        self.assertIn('booted.getString(key(c, "activeRotationTargetConnectionToken")', source("BootedSettings.java"))
 
     def test_target_clear_and_restart_policy_ignore_inactive_preferences(self):
         page = source("DisplayActivity.kt")
@@ -114,11 +146,19 @@ class MacRotationStrategyTest(unittest.TestCase):
         self.assertRegex(
             booted,
             re.compile(
-                r'now\.put\("rotationTargetUniqueId",\s*'
-                r'MacDesktop\.rotationTargetIdentity\(\s*strategy\.name\(\),\s*'
-                r'MacDesktopPrefs\.targetDisplayUniqueId\(c\)\)\);'
+                r'now\.put\("rotationTargetConnectionToken",\s*'
+                r'MacDesktop\.rotationTargetConnectionToken\(\s*strategy\.name\(\),\s*'
+                r'MacDesktopPrefs\.targetDisplayConnectionToken\(c\)\)\);'
             ),
         )
+
+    def test_no_android_display_unique_id_api_calls_remain(self):
+        source_text = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in SRC.rglob("*")
+            if path.suffix in {".java", ".kt"}
+        )
+        self.assertNotRegex(source_text, r"(?:\.getUniqueId\s*\(|\.uniqueId\b)")
 
     def test_host_java_rotation_decisions_execute_without_android_sdk(self):
         if not shutil.which("javac") or not shutil.which("java"):

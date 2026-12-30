@@ -240,6 +240,11 @@ final class MacDesktop {
         return "MACOS";
     }
 
+    static String activeRotationStrategyName(String bootedName, boolean compatibilityEnabled, String savedName) {
+        return bootedName == null ? effectiveRotationStrategyName(compatibilityEnabled, savedName)
+                : effectiveRotationStrategyName(true, bootedName);
+    }
+
     static boolean rotationUsesSelectedDisplay(String strategyName) {
         return "APPLE_TV".equals(strategyName);
     }
@@ -252,12 +257,30 @@ final class MacDesktop {
         return identity != null && !identity.isEmpty();
     }
 
+    /** A target token is valid only for one app process and one uninterrupted display connection. */
+    static String displayConnectionIdentity(String processSession, int displayId, long generation) {
+        if (!hasDisplayIdentity(processSession) || displayId < 0 || generation <= 0) return "";
+        return processSession + ":" + displayId + ":" + generation;
+    }
+
     static boolean matchesDisplayIdentity(String expected, String actual) {
         return hasDisplayIdentity(expected) && hasDisplayIdentity(actual) && expected.equals(actual);
     }
 
     static boolean hasSavedDisplayTarget(int savedDisplayId, String savedIdentity) {
         return savedDisplayId >= 0 || hasDisplayIdentity(savedIdentity);
+    }
+
+    static String activeRotationTargetIdentity(boolean hasSnapshot, String bootedIdentity, String savedIdentity) {
+        String identity = hasSnapshot ? bootedIdentity : savedIdentity;
+        return hasDisplayIdentity(identity) ? identity : "";
+    }
+
+    static boolean activeRotationTargetConfigured(boolean hasSnapshot, int bootedDisplayId,
+                                                  String bootedIdentity, int savedDisplayId,
+                                                  String savedIdentity) {
+        return hasSnapshot ? hasSavedDisplayTarget(bootedDisplayId, bootedIdentity)
+                : hasSavedDisplayTarget(savedDisplayId, savedIdentity);
     }
 
     /** 0 means no saved target, -1 means a saved target is unavailable or unverifiable. */
@@ -271,7 +294,7 @@ final class MacDesktop {
     }
 
     /** Only an active Apple TV-style target can affect the next boot or its restart prompt. */
-    static String rotationTargetIdentity(String strategyName, String targetIdentity) {
+    static String rotationTargetConnectionToken(String strategyName, String targetIdentity) {
         return rotationUsesSelectedDisplay(strategyName) && hasDisplayIdentity(targetIdentity)
                 ? targetIdentity : "";
     }

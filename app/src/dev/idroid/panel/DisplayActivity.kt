@@ -335,11 +335,13 @@ class DisplayActivity : ScreenActivity() {
         }
         val targetDisplays = ExternalDisplay.presentationDisplays(c)
         val savedTargetId = MacDesktopPrefs.targetDisplayId(c)
-        val savedTargetIdentity = MacDesktopPrefs.targetDisplayUniqueId(c)
+        val targetConnectionTokens = targetDisplays.map { ExternalDisplay.displayConnectionToken(c, it) }
+        val savedTargetIdentity = MacDesktopPrefs.targetDisplayConnectionToken(c)
         val hasSavedTarget = MacDesktop.hasSavedDisplayTarget(savedTargetId, savedTargetIdentity)
-        val target = targetDisplays.firstOrNull {
-            MacDesktop.matchesDisplayIdentity(savedTargetIdentity, it.uniqueId)
+        val targetIndex = targetDisplays.indices.firstOrNull {
+            MacDesktop.matchesDisplayIdentity(savedTargetIdentity, targetConnectionTokens[it])
         }
+        val target = targetIndex?.let { targetDisplays[it] }
         val targetValue = target?.let { "${ExternalDisplay.formatLabel(it)} · #${it.displayId}" }
             ?: if (!hasSavedTarget) getString(R.string.settings_mac_rotation_target_none)
             else getString(R.string.settings_mac_rotation_target_unavailable)
@@ -403,12 +405,16 @@ class DisplayActivity : ScreenActivity() {
                                     )
                                 }
                         }, MacDesktop.selectedDisplayChoiceIndex(
-                            savedTargetId, savedTargetIdentity, targetDisplays.map { it.uniqueId },
+                            savedTargetId, savedTargetIdentity, targetConnectionTokens,
                         ),
                     ) { index ->
-                        val display = targetDisplays.getOrNull(index - 1)
-                        if (display == null) MacDesktopPrefs.setTargetDisplay(c, -1, null)
-                        else MacDesktopPrefs.setTargetDisplay(c, display.displayId, display.uniqueId)
+                        if (index == 0) {
+                            MacDesktopPrefs.setTargetDisplay(c, -1, null)
+                        } else {
+                            val display = targetDisplays.getOrNull(index - 1) ?: return@ChoiceItem
+                            val token = targetConnectionTokens.getOrNull(index - 1) ?: return@ChoiceItem
+                            MacDesktopPrefs.setTargetDisplay(c, display.displayId, token)
+                        }
                         changed()
                     })
                 }

@@ -68,15 +68,29 @@ public final class MacDesktopTest {
                 "enabled Vision Pro policy");
         checkEq(MacDesktop.effectiveRotationStrategyName(true, "UNKNOWN"), "MACOS",
                 "unknown strategy falls back to Mac");
+        checkEq(MacDesktop.activeRotationStrategyName("APPLE_TV", false, "VISION_PRO"), "APPLE_TV",
+                "running session keeps its booted strategy when pending preferences change");
+        checkEq(MacDesktop.activeRotationStrategyName("MACOS", true, "VISION_PRO"), "MACOS",
+                "running Mac strategy is not changed by pending Vision Pro preference");
+        checkEq(MacDesktop.activeRotationStrategyName(null, true, "VISION_PRO"), "VISION_PRO",
+                "missing snapshot falls back to current preference");
         check(MacDesktop.rotationUsesSelectedDisplay("APPLE_TV"), "Apple TV uses explicit target");
         check(!MacDesktop.rotationUsesSelectedDisplay("VISION_PRO"), "Vision Pro uses local display");
         check(MacDesktop.rotationUsesLocalPortrait("MACOS", true), "Mac portrait preference is active");
         check(!MacDesktop.rotationUsesLocalPortrait("VISION_PRO", true),
                 "compatibility strategy ignores stale portrait preference");
-        checkEq(MacDesktop.rotationTargetIdentity("MACOS", "monitor-a"), "",
+        checkEq(MacDesktop.rotationTargetConnectionToken("MACOS", "monitor-a"), "",
                 "inactive target does not affect restart policy");
-        checkEq(MacDesktop.rotationTargetIdentity("APPLE_TV", "monitor-a"), "monitor-a",
+        checkEq(MacDesktop.rotationTargetConnectionToken("APPLE_TV", "monitor-a"), "monitor-a",
                 "active Apple TV target is part of restart policy");
+        checkEq(MacDesktop.activeRotationTargetIdentity(true, "boot-token", "pending-token"), "boot-token",
+                "running session keeps its booted external target");
+        checkEq(MacDesktop.activeRotationTargetIdentity(false, null, "pending-token"), "pending-token",
+                "no active snapshot uses the selected target");
+        check(MacDesktop.activeRotationTargetConfigured(true, 7, "boot-token", 8, "pending-token"),
+                "running session keeps booted target configuration");
+        check(!MacDesktop.activeRotationTargetConfigured(true, -1, "", 8, "pending-token"),
+                "pending target does not become active without a booted target");
         check(MacDesktop.showRotationExternalWarning(true, true), "combined-mode warning is visible");
         check(!MacDesktop.showRotationExternalWarning(false, true), "warning hidden when compatibility is off");
         check(!MacDesktop.showRotationExternalWarning(true, false), "warning hidden outside external mode");
@@ -92,6 +106,19 @@ public final class MacDesktopTest {
                 "stable identity survives a changed logical display ID");
         check(!MacDesktop.matchesDisplayIdentity("monitor-a", "monitor-b"),
                 "different display identities never match");
+        String firstConnection = MacDesktop.displayConnectionIdentity("process-a", 7, 1);
+        String reconnected = MacDesktop.displayConnectionIdentity("process-a", 7, 2);
+        String otherProcess = MacDesktop.displayConnectionIdentity("process-b", 7, 1);
+        check(MacDesktop.hasDisplayIdentity(firstConnection), "valid display connection token");
+        check(!MacDesktop.matchesDisplayIdentity(firstConnection, reconnected),
+                "disconnect and reconnect invalidates the prior token");
+        check(!MacDesktop.matchesDisplayIdentity(firstConnection, otherProcess),
+                "process restart invalidates the prior token");
+        checkEq(MacDesktop.selectedDisplayChoiceIndex(7, firstConnection, Arrays.asList(reconnected)), -1,
+                "a reused display ID cannot select a reconnected monitor");
+        checkEq(MacDesktop.selectedDisplayChoiceIndex(7, firstConnection, Arrays.asList(otherProcess)), -1,
+                "a reused display ID cannot select a monitor after process restart");
+        checkEq(MacDesktop.displayConnectionIdentity("", 7, 1), "", "invalid session has no token");
 
         checkEq(MacDesktop.Preset.fromName(null), MacDesktop.Preset.AUTO, "fromName(null)");
         checkEq(MacDesktop.Preset.fromName("UNKNOWN"), MacDesktop.Preset.AUTO, "fromName(unknown)");

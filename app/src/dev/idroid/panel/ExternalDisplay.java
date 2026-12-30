@@ -27,7 +27,10 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 /**
  * Routes macOS or tvOS rendering to a connected presentation display (USB-C DP/HDMI,
@@ -66,6 +69,69 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
     private ExternalPresentation presentation;
     private int activeDisplayId = Display.INVALID_DISPLAY;
     private static volatile int launchDisplayId = Display.DEFAULT_DISPLAY;
+    private static final Object DISPLAY_CONNECTION_LOCK = new Object();
+    private static final String DISPLAY_CONNECTION_SESSION = UUID.randomUUID().toString();
+    private static final Map<Integer, String> displayConnectionTokens = new HashMap<>();
+    private static long displayConnectionGeneration;
+    private static DisplayManager connectionManager;
+    private static boolean connectionTrackingReady;
+    private static final DisplayManager.DisplayListener connectionListener = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int displayId) { rememberDisplayConnection(displayId, true); }
+        @Override public void onDisplayRemoved(int displayId) {
+            synchronized (DISPLAY_CONNECTION_LOCK) { displayConnectionTokens.remove(displayId); }
+        }
+        @Override public void onDisplayChanged(int displayId) { rememberDisplayConnection(displayId, false); }
+    };
+
+    private static boolean ensureDisplayConnectionTracking(Context c) {
+        DisplayManager manager = c.getSystemService(DisplayManager.class);
+        if (manager == null) return false;
+        synchronized (DISPLAY_CONNECTION_LOCK) {
+            if (connectionManager != null) return connectionTrackingReady;
+            connectionManager = manager;
+        }
+        try {
+            manager.registerDisplayListener(connectionListener, new Handler(Looper.getMainLooper()));
+        } catch (RuntimeException e) {
+            synchronized (DISPLAY_CONNECTION_LOCK) {
+                if (connectionManager == manager) connectionManager = null;
+                connectionTrackingReady = false;
+            }
+            return false;
+        }
+        synchronized (DISPLAY_CONNECTION_LOCK) { connectionTrackingReady = true; }
+        for (Display d : manager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
+            if (d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY && d.getState() != Display.STATE_OFF)
+                rememberDisplayConnection(d.getDisplayId(), false);
+        }
+        return true;
+    }
+
+    private static void rememberDisplayConnection(int displayId, boolean newConnection) {
+        if (displayId == Display.DEFAULT_DISPLAY || displayId < 0) return;
+        synchronized (DISPLAY_CONNECTION_LOCK) {
+            if (newConnection || !displayConnectionTokens.containsKey(displayId)) {
+                displayConnectionTokens.put(displayId, MacDesktop.displayConnectionIdentity(
+                        DISPLAY_CONNECTION_SESSION, displayId, ++displayConnectionGeneration));
+            }
+        }
+    }
+
+    static String displayConnectionToken(Context c, Display display) {
+        if (display == null || display.getDisplayId() == Display.DEFAULT_DISPLAY
+                || display.getDisplayId() < 0 || display.getState() == Display.STATE_OFF) return "";
+        if (!ensureDisplayConnectionTracking(c.getApplicationContext())) return "";
+        int displayId = display.getDisplayId();
+        synchronized (DISPLAY_CONNECTION_LOCK) {
+            String token = displayConnectionTokens.get(displayId);
+            if (token == null) {
+                token = MacDesktop.displayConnectionIdentity(
+                        DISPLAY_CONNECTION_SESSION, displayId, ++displayConnectionGeneration);
+                displayConnectionTokens.put(displayId, token);
+            }
+            return token;
+        }
+    }
 
     /** Records the display MainActivity is running on for macOS boot geometry lookup. */
     static void setLaunchDisplayId(int displayId) {
@@ -95,7 +161,8 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
             if (strategy == MacDesktopPrefs.RotationStrategy.VISION_PRO) return null;
             if (MacDesktop.rotationUsesSelectedDisplay(strategy.name())) {
                 String targetIdentity = activeSession
-                        ? MacDesktopPrefs.activeTargetDisplayUniqueId(c) : MacDesktopPrefs.targetDisplayUniqueId(c);
+                        ? MacDesktopPrefs.activeTargetDisplayConnectionToken(c)
+                        : MacDesktopPrefs.targetDisplayConnectionToken(c);
                 Display target = pickMacTargetDisplay(c, Display.INVALID_DISPLAY, targetIdentity);
                 if (target != null) return target;
                 boolean targetConfigured = activeSession
@@ -150,11 +217,11 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
     static List<Display> presentationDisplays(Context c) {
         ArrayList<Display> out = new ArrayList<>();
         DisplayManager dm = c.getSystemService(DisplayManager.class);
-        if (dm == null) return out;
+        if (dm == null || !ensureDisplayConnectionTracking(c.getApplicationContext())) return out;
         for (Display d : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
             if (d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY
                     && d.getState() != Display.STATE_OFF
-                    && MacDesktop.hasDisplayIdentity(d.getUniqueId())) out.add(d);
+                    && MacDesktop.hasDisplayIdentity(displayConnectionToken(c, d))) out.add(d);
         }
         return out;
     }
@@ -164,14 +231,14 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
     }
 
     private static Display pickMacTargetDisplay(Context c, int excludeDisplayId) {
-        return pickMacTargetDisplay(c, excludeDisplayId, MacDesktopPrefs.targetDisplayUniqueId(c));
+        return pickMacTargetDisplay(c, excludeDisplayId, MacDesktopPrefs.targetDisplayConnectionToken(c));
     }
 
     private static Display pickMacTargetDisplay(Context c, int excludeDisplayId, String targetIdentity) {
         if (!MacDesktop.hasDisplayIdentity(targetIdentity)) return null;
         for (Display d : presentationDisplays(c)) {
             if (d.getDisplayId() != excludeDisplayId
-                    && MacDesktop.matchesDisplayIdentity(targetIdentity, d.getUniqueId())) return d;
+                    && MacDesktop.matchesDisplayIdentity(targetIdentity, displayConnectionToken(c, d))) return d;
         }
         return null;
     }
@@ -183,7 +250,7 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
             if (strategy == MacDesktopPrefs.RotationStrategy.VISION_PRO) return null;
             if (MacDesktop.rotationUsesSelectedDisplay(strategy.name()))
                 return pickMacTargetDisplay(activity, activityId,
-                        MacDesktopPrefs.activeTargetDisplayUniqueId(activity));
+                        MacDesktopPrefs.activeTargetDisplayConnectionToken(activity));
         }
         return pickDisplay(activity, activityId);
     }

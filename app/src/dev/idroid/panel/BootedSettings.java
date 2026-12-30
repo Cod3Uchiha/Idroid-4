@@ -14,6 +14,19 @@ import java.util.TreeMap;
  */
 final class BootedSettings {
     private static final String PREFS = "booted-settings";
+    private static volatile RotationSnapshot activeRotationSnapshot;
+
+    static final class RotationSnapshot {
+        final String strategyName;
+        final int targetDisplayId;
+        final String targetConnectionToken;
+
+        RotationSnapshot(String strategyName, int targetDisplayId, String targetConnectionToken) {
+            this.strategyName = strategyName;
+            this.targetDisplayId = targetDisplayId;
+            this.targetConnectionToken = targetConnectionToken == null ? "" : targetConnectionToken;
+        }
+    }
 
     private BootedSettings() { }
 
@@ -34,8 +47,8 @@ final class BootedSettings {
             now.put("resolution", Device.MacResolutionCap.current(c).name());
             MacDesktopPrefs.RotationStrategy strategy = MacDesktopPrefs.RotationStrategy.current(c);
             now.put("rotationStrategy", strategy.name());
-            now.put("rotationTargetUniqueId", MacDesktop.rotationTargetIdentity(
-                    strategy.name(), MacDesktopPrefs.targetDisplayUniqueId(c)));
+            now.put("rotationTargetConnectionToken", MacDesktop.rotationTargetConnectionToken(
+                    strategy.name(), MacDesktopPrefs.targetDisplayConnectionToken(c)));
         }
         now.put("refresh", Gpu.RefreshMode.current(c).name());
         now.put("driver", Gpu.DriverMode.current(c).name());
@@ -52,15 +65,64 @@ final class BootedSettings {
         return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(key(c, name), null);
     }
 
+    static RotationSnapshot activeRotationSnapshot(Context c) {
+        RotationSnapshot snapshot = activeRotationSnapshot;
+        if (snapshot != null) return snapshot;
+        SharedPreferences booted = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String sessionKey = key(c, "activeRotationSession");
+        if (!booted.contains(sessionKey) || !booted.getBoolean(sessionKey, false)) return null;
+        if (booted.getString(key(c, "rotationStrategy"), null) == null) return null;
+        restoreActiveRotationSnapshot(c);
+        return activeRotationSnapshot;
+    }
+
+    static void restoreActiveRotationSnapshot(Context c) {
+        SharedPreferences booted = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String sessionKey = key(c, "activeRotationSession");
+        if (booted.contains(sessionKey) && !booted.getBoolean(sessionKey, false)) {
+            activeRotationSnapshot = null;
+            return;
+        }
+        String strategy = booted.getString(key(c, "rotationStrategy"), null);
+        if (strategy == null) {
+            activeRotationSnapshot = null;
+            return;
+        }
+        String savedId = booted.getString(key(c, "activeRotationTargetId"), null);
+        if (savedId == null) savedId = booted.getString(key(c, "rotationTarget"), null);
+        int displayId = -1;
+        try {
+            if (savedId != null) displayId = Integer.parseInt(savedId);
+        } catch (NumberFormatException ignored) {
+        }
+        String token = booted.getString(key(c, "activeRotationTargetConnectionToken"), null);
+        RotationSnapshot restored = new RotationSnapshot(strategy, displayId, token);
+        if (!booted.contains(sessionKey) || booted.getBoolean(sessionKey, false))
+            activeRotationSnapshot = restored;
+    }
+
+    static void clearActiveRotationSnapshot(Context c) {
+        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(key(c, "activeRotationSession"), false).apply();
+        activeRotationSnapshot = null;
+    }
+
     /** Called as a boot begins, before it reads any of them. */
     static void remember(Context c) {
         SharedPreferences.Editor e = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
         Map<String, String> settings = now(c);
         settings.forEach((name, value) -> e.putString(key(c, name), value));
         if (Device.current(c) == Device.MAC) {
-            String identity = MacDesktopPrefs.targetDisplayUniqueId(c);
-            e.putString(key(c, "activeRotationTargetId"), "" + MacDesktopPrefs.targetDisplayId(c));
-            e.putString(key(c, "activeRotationTargetUniqueId"), identity == null ? "" : identity);
+            e.putBoolean(key(c, "activeRotationSession"), true);
+            String token = MacDesktop.rotationTargetConnectionToken(settings.get("rotationStrategy"),
+                    MacDesktopPrefs.targetDisplayConnectionToken(c));
+            int displayId = MacDesktop.hasDisplayIdentity(token) ? MacDesktopPrefs.targetDisplayId(c) : -1;
+            e.putString(key(c, "activeRotationTargetId"), "" + displayId);
+            e.putString(key(c, "activeRotationTargetConnectionToken"), token == null ? "" : token);
+            activeRotationSnapshot = new RotationSnapshot(settings.get("rotationStrategy"), displayId, token);
+        } else {
+            e.putBoolean(key(c, "activeRotationSession"), false);
+            activeRotationSnapshot = null;
         }
         e.apply();
     }
