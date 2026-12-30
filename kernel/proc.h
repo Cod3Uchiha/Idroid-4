@@ -662,8 +662,10 @@ extern const char* g_e_core_programs;
 extern bool g_packages_enabled;  // read-only boot decision for the installer
 extern bool g_tweaks_enabled;
 bool safe_mode_active();         // true after SpringBoard crashes twice with tweaks
-// Writes the file the next boot reads to know why SpringBoard was put in safe mode: how many
-// times it crashed with tweaks, whether the culprit is exact, and the culprit's path.
+// Writes the marker this boot's HomeReady reads and consumes to know why SpringBoard was put in
+// safe mode: how many times it crashed with tweaks, whether the culprit is exact, and the
+// culprit's path. A later boot clears any marker left over before it starts a fresh system, so
+// the file speaks for the boot that wrote it, not for the next one.
 void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes);
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.

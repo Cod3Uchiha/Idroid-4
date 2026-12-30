@@ -1405,8 +1405,9 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
 static void set_assumed_identity(const Cred& cr);
 static void clear_assumed_identity();
 
-// Writes the marker that tells the next boot why SpringBoard was put in safe mode: how many
-// times it crashed with tweaks, whether the culprit is exact, and the culprit's path.
+// Writes the marker this boot's HomeReady reads and consumes to know why SpringBoard was put in
+// safe mode: how many times it crashed with tweaks, whether the culprit is exact, and the
+// culprit's path. A later boot clears any marker left over before it starts a fresh system.
 void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   char dir_hp[path::kMax], part_hp[path::kMax], final_hp[path::kMax];
   if (path::resolve("/private/var/idroid", true, dir_hp) == 0) mkdir(dir_hp, 0755);

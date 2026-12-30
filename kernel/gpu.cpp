@@ -2005,9 +2005,15 @@ void write_corevideo_alignment() {
   if (!ok) logf("ikernel: CoreVideo preferences %s: not written (%s)", fresh, strerror(errno));
   if (ok) {
     struct stat st;
-    ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+    ok = fstat(fd, &st) == 0;
     if (!ok) {
-      logf("ikernel: CoreVideo preferences %s: not a regular file, left as it is", fresh);
+      logf("ikernel: CoreVideo preferences %s: not written (%s)", fresh, strerror(errno));
+    } else if (!S_ISREG(st.st_mode)) {
+      // The staging entry is removed below with the rest of a failed write.
+      logf("ikernel: CoreVideo preferences %s: not a regular file, refused", fresh);
+      ok = false;
+    }
+    if (!ok) {
       ::close(fd);
       fd = -1;
     }
