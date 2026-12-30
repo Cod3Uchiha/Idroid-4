@@ -1374,9 +1374,9 @@ uint64_t corecrypto_check_end() {
 }
 
 // Puts the file's bytes back where an earlier program's traps rewrote corecrypto (the cache is kept
-// across exec), for one that checks them.
-void restore_corecrypto() {
-  if (!g_cc_rewritten) return;
+// across exec), for one that checks them. False when they could not be: that one must not run.
+bool restore_corecrypto() {
+  if (!g_cc_rewritten) return true;
   for (int i = 0; i < g_nexec_maps; ++i) {
     if (g_corecrypto.lo < g_exec_maps[i].lo || g_corecrypto.hi > g_exec_maps[i].hi) continue;
     const int fd = open(g_exec_sources[i].host_path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -1392,9 +1392,10 @@ void restore_corecrypto() {
     close(fd);
     if (!ok) break;
     g_cc_rewritten = false;
-    return;
+    return true;
   }
   logf("ikernel: corecrypto's code could not be put back for its self-test");
+  return false;
 }
 
 }  // namespace
@@ -1621,6 +1622,7 @@ struct DyldText {
   std::string host_path;  // and where that is
   uint64_t offset = 0;    // of the text in it
   std::string path;       // empty: none could be kept
+  struct stat file{};     // the file there: another process may have put its own in its place
   uint64_t mapped = 0;
   std::vector<uint32_t> svc;  // the words that branch to the trampolines, in their order
 };
@@ -1628,13 +1630,15 @@ static DyldText g_dyld_text;
 
 static void keep_dyld_text(const struct stat& of, const char* host, uint64_t offset, uint64_t at, uint64_t mapped,
                            const std::vector<uint64_t>& sites) {
-  g_dyld_text = {of, host, offset, "", 0, {}};
+  g_dyld_text = {of, host, offset, "", {}, 0, {}};
   struct rlimit limit;
   if (getrlimit(RLIMIT_FSIZE, &limit) || mapped > limit.rlim_cur) return;
   const std::string path = std::string(path::shm_dir()) + kDyldTextName;
   mkdir(path::shm_dir(), 0777);
-  unlink(path.c_str());
-  const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  // Under a name of this process's until it is whole: others open the final name meanwhile.
+  const std::string temp = path + "." + std::to_string(getpid());
+  unlink(temp.c_str());
+  const int fd = open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
   if (fd < 0) return;
   uint64_t done = 0;
   while (done < mapped) {
@@ -1642,7 +1646,13 @@ static void keep_dyld_text(const struct stat& of, const char* host, uint64_t off
     if (n <= 0 && !(n < 0 && errno == EINTR)) break;
     if (n > 0) done += n;
   }
-  if (close(fd) || done != mapped) return;
+  struct stat written{};
+  const bool whole = done == mapped && fstat(fd, &written) == 0;
+  if (close(fd) || !whole || rename(temp.c_str(), path.c_str())) {
+    unlink(temp.c_str());
+    return;
+  }
+  g_dyld_text.file = written;
   for (uint64_t site : sites) g_dyld_text.svc.push_back(static_cast<uint32_t>((site - at) / 4));
   char real[PATH_MAX];  // as /proc names it (kept_dyld_path)
   g_dyld_text.path = realpath(path.c_str(), real) ? real : path;
@@ -1651,7 +1661,9 @@ static void keep_dyld_text(const struct stat& of, const char* host, uint64_t off
 
 // The dyld a mapping of the kept text stands for, and the offset there; null for any other name.
 static const char* kept_dyld_path(const char* name, uint64_t& off) {
-  if (g_dyld_text.path.empty() || g_dyld_text.path != name) return nullptr;
+  const size_t n = g_dyld_text.path.size();
+  // (deleted: another process has since put its own there)
+  if (!n || strncmp(name, g_dyld_text.path.c_str(), n) || (name[n] && strcmp(name + n, " (deleted)"))) return nullptr;
   off += g_dyld_text.offset;
   return g_dyld_text.host_path.c_str();
 }
@@ -1662,6 +1674,13 @@ static bool map_kept_dyld_text(const struct stat& of, uint64_t offset, uint64_t 
   if (k.path.empty() || k.mapped != mapped || k.offset != offset || !same_file(k.of, of)) return false;
   const int fd = open(k.path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0) return false;
+  struct stat now;  // (not the change time: the rename that published the file set it)
+  if (fstat(fd, &now) || now.st_dev != k.file.st_dev || now.st_ino != k.file.st_ino ||
+      static_cast<uint64_t>(now.st_size) != mapped || now.st_mtim.tv_sec != k.file.st_mtim.tv_sec ||
+      now.st_mtim.tv_nsec != k.file.st_mtim.tv_nsec) {
+    close(fd);
+    return false;
+  }
   std::vector<uint64_t> sites;
   for (uint32_t word : k.svc) sites.push_back(at + uint64_t{word} * 4);
   const bool ok = emit_svc_trampoline(tramp, vm::kPage, sites) &&
@@ -1673,6 +1692,24 @@ static bool map_kept_dyld_text(const struct stat& of, uint64_t offset, uint64_t 
 
 static void flush_word(uint32_t* word) {
   __builtin___clear_cache(reinterpret_cast<char*>(word), reinterpret_cast<char*>(word + 1));
+}
+
+// Whether an executable whose __LINKEDIT (filesize bytes at fileoff of its file) is at `linkedit`
+// names fipspost_post among its symbols.
+static bool imports_self_test(const uint8_t* cmds, uint32_t ncmds, uint32_t sizeofcmds, uint64_t fileoff,
+                              uint64_t filesize, const uint8_t* linkedit) {
+  static constexpr char kImport[] = "\0_fipspost_post";  // and the NUL that ends it
+  for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
+    uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+    if (!size) return false;
+    if (cmd == 0x2 /* LC_SYMTAB */ && size >= 24) {
+      const uint64_t stroff = rd<uint32_t>(cmds + off + 16), strsize = rd<uint32_t>(cmds + off + 20);
+      return stroff >= fileoff && stroff - fileoff <= filesize && strsize <= filesize - (stroff - fileoff) &&
+             memmem(linkedit + (stroff - fileoff), strsize, kImport, sizeof kImport);
+    }
+    off += size;
+  }
+  return false;
 }
 
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
@@ -1895,11 +1932,10 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           // A short segment can end on a 4 KiB host boundary inside one.
           if ((initprot & 4) && whole_text)
             isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
-          // An executable's imports are named in its __LINKEDIT (with their NULs either side).
-          if (filetype == 2 && !strcmp(name, "__LINKEDIT")) {
-            static constexpr char kImport[] = "\0_fipspost_post";  // and the NUL that ends it
-            g_cc_self_test = memmem(reinterpret_cast<const void*>(vmaddr), filesize, kImport, sizeof kImport);
-            if (g_cc_self_test) restore_corecrypto();
+          if (filetype == 2 && !strcmp(name, "__LINKEDIT") && g_corecrypto.lo && isa_compat::emulates_address_pac()) {
+            g_cc_self_test = imports_self_test(cmds, ncmds, sizeofcmds, fileoff, filesize,
+                                               reinterpret_cast<const uint8_t*>(vmaddr));
+            if (g_cc_self_test && !restore_corecrypto()) { close(fd); return 5; }  // EIO
           }
           if (!kept) mprotect(r, mapped, prot);
           if (seq_scan) (void)madvise(r, mapped, MADV_NORMAL);
