@@ -473,7 +473,8 @@ public final class DaemonClientTest {
         String dupChunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
         String chunkedThenGzip = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n";
         String gzipThenChunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-        for (String badTe : new String[]{dupChunked, chunkedThenGzip, gzipThenChunked}) {
+        String paramChunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked;ext=1\r\n\r\n0\r\n\r\n";
+        for (String badTe : new String[]{dupChunked, chunkedThenGzip, gzipThenChunked, paramChunked}) {
             checkRejected(() -> DaemonClient.readHttpMessage(new ByteArrayInputStream(rawBytes(badTe))),
                     "readHttpMessage unsupported Transfer-Encoding");
             checkRejected(() -> DaemonClient.parseHttpResponse(rawBytes(badTe)),
@@ -501,10 +502,21 @@ public final class DaemonClientTest {
         checkRejected(() -> DaemonClient.parseHttpResponse(rawBytes(minusZeroChunk)),
                 "parseHttpResponse signed chunk size -0");
 
-        // Bare LF chunk line endings must be rejected by readHttpMessage too.
+        // Bare LF chunk line endings (size line and trailer lines) must be rejected on both paths.
         String bareLf = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\n{}\n0\n\n";
         checkRejected(() -> DaemonClient.readHttpMessage(new ByteArrayInputStream(rawBytes(bareLf))),
                 "readHttpMessage bare LF chunk line ending");
+        String bareLfTrailer = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-A: 1\nX-B: 2\r\n\r\n";
+        checkRejected(() -> DaemonClient.readHttpMessage(new ByteArrayInputStream(rawBytes(bareLfTrailer))),
+                "readHttpMessage bare LF in chunk trailer");
+        checkRejected(() -> DaemonClient.parseHttpResponse(rawBytes(bareLfTrailer)),
+                "parseHttpResponse bare LF in chunk trailer");
+        String bareCrTrailer = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-A: 1\rX-B: 2\r\n\r\n";
+        checkRejected(() -> DaemonClient.parseHttpResponse(rawBytes(bareCrTrailer)),
+                "parseHttpResponse bare CR in chunk trailer");
+        String bareLfSizeThenCrLf = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\n{}\r\n0\r\n\r\n";
+        checkRejected(() -> DaemonClient.parseHttpResponse(rawBytes(bareLfSizeThenCrLf)),
+                "parseHttpResponse bare LF in chunk size line");
 
         // Corrupt chunk terminator and truncated chunked body must be rejected by parseHttpResponse.
         String badAfterChunk = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n";

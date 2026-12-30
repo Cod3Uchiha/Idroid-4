@@ -852,7 +852,14 @@ final class DaemonClient {
         for (String part : value.split(",")) {
             String coding = part.trim().toLowerCase(Locale.ROOT);
             if (coding.isEmpty()) continue;
-            if ("chunked".equals(coding)) sawChunked = true;
+            int semi = coding.indexOf(';');
+            String base = semi >= 0 ? coding.substring(0, semi).trim() : coding;
+            if ("chunked".equals(base)) {
+                if (semi >= 0) {
+                    throw new IOException("Unsupported Transfer-Encoding: " + value);
+                }
+                sawChunked = true;
+            }
             count++;
         }
         if (sawChunked && count != 1) {
@@ -936,8 +943,11 @@ final class DaemonClient {
     }
 
     private static int findCrLf(byte[] raw, int from, int end) {
-        for (int i = from; i + 1 < end; i++) {
-            if (raw[i] == '\r' && raw[i + 1] == '\n') return i;
+        for (int i = from; i < end; i++) {
+            if (raw[i] == '\n') return -1;
+            if (raw[i] == '\r') {
+                return (i + 1 < end && raw[i + 1] == '\n') ? i : -1;
+            }
         }
         return -1;
     }
