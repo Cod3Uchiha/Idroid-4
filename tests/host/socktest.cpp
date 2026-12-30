@@ -2063,15 +2063,44 @@ static void unix_path_policy() {
     if (!err) unlink((test_root + guest_path).c_str());
     return err;
   };
-  const int allowed = bind_at("allowed.sock");
-  if (allowed == darwin::EPERM_ || allowed == darwin::EACCES_) {
-    // Some Android hosts forbid a pathname socket outright, so neither answer here is about
-    // the policy: say so and leave the two checks out.
-    printf("  unix policy: this host does not allow a pathname socket, skipped\n");
+  // One cleanup for every exit below, including a partial setup: the listener's pathname goes
+  // too, so the folders can be removed.
+  auto cleanup = [&](int listener_fd) {
+    if (listener_fd >= 0) {
+      close(listener_fd);
+      unlink((test_root + "/policy/listened.sock").c_str());
+    }
+    unlink((test_root + "/policy/allowed.sock").c_str());
+    unlink((test_root + "/policy/denied-by-policy.sock").c_str());
     rmdir((test_root + "/policy").c_str());
     rmdir(test_root.c_str());
     test_root = saved;
     rmdir(dir);
+  };
+  // Whether the host itself can bind a pathname socket at all. Some Android hosts forbid it,
+  // and then a refusal here says nothing about the policy; a host that allows it means the
+  // refusal came from the implementation under test, which must fail the test, not skip it.
+  auto host_takes_pathname_socket = [&] {
+    const std::string probe = std::string(dir) + "/probe.sock";
+    struct sockaddr_un a {};
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", probe.c_str());
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    const bool ok = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0;
+    close(fd);
+    unlink(probe.c_str());
+    return ok;
+  };
+  const int allowed = bind_at("allowed.sock");
+  if (allowed == darwin::EPERM_ || allowed == darwin::EACCES_) {
+    if (host_takes_pathname_socket()) {
+      check("a Unix address the policy allows", false);
+      check("a Unix address the policy refuses", false);
+    } else {
+      printf("  unix policy: this host does not allow a pathname socket, skipped\n");
+    }
+    cleanup(-1);
     return;
   }
   // connect asks the same policy as a read: the refused name is refused before any address
@@ -2119,19 +2148,12 @@ static void unix_path_policy() {
     check("connect to a name the policy allows", connect_at("listened.sock") == 0);
     check("connect to a name the policy refuses",
           connect_at("denied-by-policy.sock") == darwin::EPERM_);
-    close(listener);
-    unlink((test_root + "/policy/listened.sock").c_str());
   }
   const int refused = bind_at("denied-by-policy.sock");
   printf("  unix policy: refused %d, allowed %d\n", refused, allowed);
   check("a Unix address the policy refuses", refused == darwin::EPERM_);
   check("a Unix address the policy allows", allowed == 0);
-  // Leave nothing behind: the socket the test bound is unlinked by bind_at, and the two
-  // folders go too.
-  rmdir((test_root + "/policy").c_str());
-  rmdir(test_root.c_str());
-  test_root = saved;
-  rmdir(dir);
+  cleanup(listener);
 }
 
 int main() {
