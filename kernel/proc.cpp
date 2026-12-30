@@ -1420,7 +1420,7 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   int sfd = open(part_hp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
   if (sfd < 0) {
     // A link planted at the name, or a file this daemon may not write: the marker is not
-    // written, and the log says why the next boot has none.
+    // written, and the log says why this boot has none to read.
     logf("ikernel: safe-mode marker %s: not written (%s)", part_hp, strerror(errno));
     return;
   }
