@@ -1099,5 +1099,64 @@ int main() {
   assert(edge_count == 1 && edges[0].page == 0x01u && edges[0].usage == 0x90u && !edges[0].down);
   assert(split_full_state.hat_dir_mask == 0u && split_full_state.axis_dir_mask == 0u);
 
+  // 33-button saturation: if button 32's release is deferred and the next report presses
+  // button 32 again, emit the deferred release before the new press instead of losing it.
+  static constexpr uint8_t btn33_ctrl[] = {
+      0x05, 0x01, 0x09, 0x08, 0xa1, 0x01,
+      0x05, 0x0c, 0x19, 0x30, 0x29, 0x50, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x21, 0x81, 0x02,
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+      0xc0,
+  };
+  ButtonLayout btn33_layout{};
+  assert(parse_button_descriptor(
+      std::string_view(reinterpret_cast<const char*>(btn33_ctrl), sizeof btn33_ctrl),
+      &btn33_layout));
+  ButtonState btn33_state{};
+  assert(decode_button_report_ex(btn33_layout, btn33_state,
+                                 std::string_view("\xff\xff\xff\xff\x00", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 32);
+  assert(decode_button_report_ex(btn33_layout, btn33_state,
+                                 std::string_view("\xff\xff\xff\xff\x01", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x0cu && edges[0].usage == 0x50u && edges[0].down);
+  // Release all 33 buttons at once: button 32 (usage 0x50) is deferred into pending_release_mask.
+  assert(decode_button_report_ex(btn33_layout, btn33_state,
+                                 std::string_view("\x00\x00\x00\x00\x00", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 32);
+  assert((btn33_state.pressed_mask & (1ull << 32)) != 0u);
+  assert((btn33_state.pending_release_mask & (1ull << 32)) != 0u);
+  // Immediately press button 32 again: deferred release must emit before the new press.
+  assert(decode_button_report_ex(btn33_layout, btn33_state,
+                                 std::string_view("\x00\x00\x00\x00\x01", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 2);
+  assert(edges[0].page == 0x0cu && edges[0].usage == 0x50u && !edges[0].down);
+  assert(edges[1].page == 0x0cu && edges[1].usage == 0x50u && edges[1].down);
+  assert(btn33_state.pressed_mask == (1ull << 32) && btn33_state.pending_release_mask == 0u);
+  // Also cover pressing all 33 right after a deferred 33rd release: release emits first,
+  // re-press waits for room in the next report alongside button 31.
+  assert(decode_button_report_ex(btn33_layout, btn33_state,
+                                 std::string_view("\xff\xff\xff\xff\x01", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 32);
+  assert(decode_button_report_ex(btn33_layout, btn33_state,
+                                 std::string_view("\x00\x00\x00\x00\x00", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 32 && (btn33_state.pending_release_mask & (1ull << 32)) != 0u);
+  assert(decode_button_report_ex(btn33_layout, btn33_state,
+                                 std::string_view("\xff\xff\xff\xff\x01", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 32);
+  assert(edges[0].page == 0x0cu && edges[0].usage == 0x50u && !edges[0].down);
+  assert(btn33_state.pending_release_mask == 0u);
+  assert(decode_button_report_ex(btn33_layout, btn33_state,
+                                 std::string_view("\xff\xff\xff\xff\x01", 5),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 2);
+  assert(edges[0].page == 0x0cu && edges[0].usage == 0x4fu && edges[0].down);
+  assert(edges[1].page == 0x0cu && edges[1].usage == 0x50u && edges[1].down);
+
   puts("CarPlay touchscreen + buttons/dial: HID layout, reports and bounds passed");
 }

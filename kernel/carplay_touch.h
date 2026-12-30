@@ -1075,6 +1075,7 @@ struct ButtonLayout {
 struct ButtonState {
   static constexpr size_t kMaxArrayUsages = 8;
   uint64_t pressed_mask = 0;
+  uint64_t pending_release_mask = 0;
   uint8_t hat_dir_mask = 0;   // bit 0: Up, 1: Down, 2: Right, 3: Left
   uint8_t axis_dir_mask = 0;  // bit 0: Up (-Y), 1: Down (+Y), 2: Right (+X), 3: Left (-X)
   uint8_t array_count[ButtonLayout::kMaxArrayGroups]{};
@@ -1299,6 +1300,7 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
 
   static constexpr uint16_t kDpadUsages[4] = {0x90u, 0x91u, 0x92u, 0x93u};
   uint64_t next_mask = state.pressed_mask;
+  uint64_t next_pending_release = state.pending_release_mask;
   bool saw_hat = false;
   uint8_t next_hat_mask = state.hat_dir_mask;
   bool saw_axis = false;
@@ -1377,9 +1379,10 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
   const size_t button_cap = 32u - dpad_edges_needed;
 
   // Emit ordinary button edges with releases first when saturated so a release
-  // is not displaced by a simultaneous press; keep unemitted bits at their prior
-  // state in next_mask so a subsequent report with room retries them instead of
-  // silently discarding the transition.
+  // is not displaced by a simultaneous press. Record unemitted releases in
+  // pending_release_mask so a subsequent report still emits the release even
+  // if the button is immediately pressed again; keep unemitted presses clear in
+  // next_mask so a subsequent report with room retries them.
   for (int pass = 0; pass < 2; ++pass) {
     const bool want_down = (pass == 1);
     for (uint8_t i = 0; i < layout.field_count; ++i) {
@@ -1388,12 +1391,25 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
           (f.is_array && f.array_group < layout.array_group_count)) continue;
       if ((static_cast<size_t>(f.bit_offset) + f.bit_size + 7u) / 8u > payload_len) return false;
       bool down = read_ubits(payload, payload_len, f.bit_offset, f.bit_size) != 0u;
-      if (down != want_down) continue;
       uint64_t bit = 1ull << i;
-      bool was_down = (state.pressed_mask & bit) != 0u;
-      if (down != was_down && out_count < button_cap) {
-        if (down) next_mask |= bit;
-        else next_mask &= ~bit;
+      bool should_emit = false;
+      if (!want_down) {
+        bool was_down = (state.pressed_mask & bit) != 0u;
+        bool need_release = was_down && (!down || (state.pending_release_mask & bit) != 0u);
+        if (!need_release) continue;
+        if (out_count < button_cap) {
+          next_mask &= ~bit;
+          next_pending_release &= ~bit;
+          should_emit = true;
+        } else if (!down) {
+          next_pending_release |= bit;
+        }
+      } else {
+        if (!down || (next_mask & bit) != 0u || out_count >= button_cap) continue;
+        next_mask |= bit;
+        should_emit = true;
+      }
+      if (should_emit) {
         uint16_t emit_page = f.page;
         uint16_t emit_usage = f.usage;
         // Map Generic Button 1 (rotary knob push) to Consumer Menu Pick (Select).
@@ -1401,7 +1417,7 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
           emit_page = 0x0cu;
           emit_usage = 0x41u;
         }
-        out[out_count++] = {emit_page, emit_usage, down};
+        out[out_count++] = {emit_page, emit_usage, want_down};
       }
     }
   }
@@ -1484,6 +1500,7 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
     }
   }
   state.pressed_mask = next_mask;
+  state.pending_release_mask = next_pending_release;
   return true;
 }
 
@@ -1497,6 +1514,7 @@ inline void release_all_buttons(const ButtonLayout& layout, ButtonState& state,
   out_count = 0;
   uint64_t mask = state.pressed_mask;
   state.pressed_mask = 0;
+  state.pending_release_mask = 0;
   for (uint8_t i = 0; i < layout.field_count && mask != 0u; ++i) {
     uint64_t bit = 1ull << i;
     if ((mask & bit) == 0u) continue;
