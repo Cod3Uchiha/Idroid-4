@@ -148,9 +148,24 @@ final class PhoneDisplay {
         // The camera is a circle as wide as the hole. A hole that reaches the panel's top edge
         // otherwise ends at the camera's bottom, so the camera is the round end of it: that is what
         // the rectangle Android reports and a notch both say. A rectangle the cutout's own outline
-        // is instead is a window in the edge, with its camera in the middle of its depth (#5583).
-        float cameraTop = top > 0 ? top : (window ? (bottom - across) / 2 : bottom - across);
-        float cameraBottom = top > 0 ? bottom : cameraTop + across;
+        // is instead may be a window in the edge with its camera in the middle of its depth
+        // (#5583), or a drop reported up to the edge with the camera at the round end of it (#5884).
+        // Read it as the window first and as the drop second: a phone whose reading the guard takes
+        // keeps it, and one whose reading the guard rejects gets the other instead of no line.
+        if (top > 0) return hole(top, bottom, across, point, panelWidth, panelHeight, left, right, bottom);
+        float dropTop = bottom - across;
+        float windowTop = (bottom - across) / 2;
+        float firstTop = window ? windowTop : dropTop;
+        String line = hole(firstTop, firstTop + across, across, point, panelWidth, panelHeight, left, right, bottom);
+        if (line == null && window)
+            line = hole(dropTop, bottom, across, point, panelWidth, panelHeight, left, right, bottom);
+        return line;
+    }
+
+    /** The hole as "centre,width,height" in the guest's points, or null when the shape of this
+     * picture or the guard below rejects it. */
+    private static String hole(float cameraTop, float cameraBottom, float across, float point,
+            int panelWidth, int panelHeight, float left, float right, float bottom) {
         float centrePt = (cameraTop + cameraBottom) / 2 / point;
         float heightPt = (cameraBottom - cameraTop) / point;
         // Reject cutouts whose padded island (max(28 pt content min, holeHeight + 4 pt)) cannot fit

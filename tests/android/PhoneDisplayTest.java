@@ -283,6 +283,20 @@ public final class PhoneDisplayTest {
         String two = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 420, 30, 660, 105);
         if (!"21.92,24.17,24.17".equals(edge) || !"22.50,80.00,25.00".equals(two))
             throw new AssertionError("camera hole " + edge + " " + two);
+        // A rectangle up to the edge can be a drop with the camera at its round end (#5884):
+        // realme GT7 Pro's 116 x 140 px hole in a 1264 x 2780 px panel, whose guest mode the app
+        // selects itself. Read as a window the padded island no longer fits and the report is
+        // null, so the guest falls back to the stock island; read as the drop it aligns on the lens.
+        PhoneDisplay realme = new PhoneDisplay(390, 3, false, 1264, 2780, 0);
+        String rectDrop = PhoneDisplay.cameraHole(realme.width, realme.height, realme.scale, 0, 0,
+                1264, 2780, 574, 0, 690, 140, true);
+        if (!"25.31,35.80,35.80".equals(rectDrop))
+            throw new AssertionError("a drop reported as a rectangle " + rectDrop);
+        // Neither reading fits when the hole is only a little deeper than it is wide: the island
+        // is taller than the hole, so the second reading does not invent a line (#5884).
+        if (PhoneDisplay.cameraHole(realme.width, realme.height, realme.scale, 0, 0,
+                1264, 2780, 574, 0, 690, 124, true) != null)
+            throw new AssertionError("a hole too shallow for either reading");
         // Turned, the panel's top edge is on the left, at the bottom, on the right.
         String left = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 1, 2400, 1080, 29.5f, 504, 102, 576.5f);
         String down = PhoneDisplay.cameraHole(1080, 2400, 3, 0, 2, 1080, 2400, 504, 2298, 576.5f, 2370.5f);
