@@ -13,6 +13,7 @@
 #include "hostlink.h"
 #include "identity.h"
 #include "launch_boost.h"
+#include "start_boost.h"
 #include "panel_clients.h"
 #include "iokit.h"
 #include "iosurface.h"
@@ -95,6 +96,7 @@ std::atomic<uint32_t> g_reaper{kIdle};
 bool g_frame_thread_sent = false;
 
 pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
+  start_boost::begin(start_boost::kForkNs);
   loader::stop_cache_prefetch();
   mig::before_fork();
   battery::before_fork();
@@ -1599,6 +1601,7 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   char resolved[path::kMax];
   record_exec_image(path_buf, resolved, sizeof resolved, argc, argv, own_responsibility);
   launch_boost::end();
+  start_boost::begin(start_boost::kExecNs);
   g_frame_thread_sent = false;
   start_order::end();
   exec_affinity(resolved);

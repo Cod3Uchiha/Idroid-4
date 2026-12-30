@@ -9,6 +9,7 @@
 #include "../../kernel/cpu_topo.h"
 #include "../../kernel/home_cores.h"
 #include "../../kernel/launch_boost.h"
+#include "../../kernel/start_boost.h"
 
 namespace idroid {
 void logf(const char*, ...) {}
@@ -23,6 +24,39 @@ static int failures;
 static void check(bool ok, const char* what) {
   printf("%s %s\n", ok ? "ok" : "FAIL", what);
   if (!ok) ++failures;
+}
+
+static void test_start_boost() {
+  namespace sb = idroid::start_boost;
+  static int64_t now;
+  static int calls;
+  static uint32_t clamp;
+  static long answer;
+  now = 1000, calls = 0, clamp = 0, answer = 0;
+  sb::g_now = [] { return now; };
+  sb::g_clamp = [](uint32_t v) { ++calls; if (!answer) clamp = v; return answer; };
+  sb::begin(100);
+  sb::begin(50);
+  check(sb::active() && clamp == 1024 && calls == 1, "start boost: a second begin asks nothing more");
+  now += 99;
+  sb::tick();
+  check(sb::active(), "start boost: and does not shorten the window");
+  {
+    sb::ThreadGuard guard;
+    check(clamp == 0, "start boost: a new thread inherits no clamp");
+  }
+  check(clamp == 1024, "start boost: its creator has it back");
+  ++now;
+  sb::tick();
+  check(!sb::active() && clamp == 0, "start boost: the window ends");
+  calls = 0;
+  sb::tick();
+  { sb::ThreadGuard guard; }
+  check(calls == 0, "start boost: nothing is asked outside a window");
+  answer = -1;
+  sb::begin(100);
+  sb::begin(100);
+  check(!sb::active() && calls == 1, "start boost: a host that refuses is asked once");
 }
 
 static cpu_topo::Policy make_policy(long max_khz, const char* list) {
@@ -43,6 +77,7 @@ static bool has_exact_cpus(const cpu_set_t& set, std::initializer_list<int> want
 }
 
 int main() {
+  test_start_boost();
   {
     check(!home_cores::before_clone().owns_lock(), "no placement lock without a watcher");
     home_cores::Placement state;
