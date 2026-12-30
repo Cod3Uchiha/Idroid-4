@@ -72,7 +72,10 @@ const char* cache_region_path(const char* name, uint64_t, uint64_t, uint64_t&) {
 
 namespace darwin {
 bool g_macos_ssv = false;
-void sealed_volume_times(const char*, struct stat&) {}
+void stat_from_linux(const struct stat& in, stat64_* out) {
+  *out = {};
+  out->ino = in.st_ino;
+}
 }  // namespace darwin
 
 namespace gpu {
@@ -228,6 +231,13 @@ Sys proc_info(Ctx&, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 
 int32_t volume_dev(const char*, uint64_t*, bool) { return -1; }
+constexpr int32_t kVolume = 0x1000004;  // no device of the host's
+darwin::stat64_ stat_of_file(const char*, struct stat st, int, bool) {
+  darwin::stat64_ s{};
+  s.dev = kVolume;
+  s.ino = st.st_ino;
+  return s;
+}
 bool is_open_receiver(int) { return false; }
 bool net_is_internal_fd(int) { return false; }
 bool entitlement(const char* path, const char* key, char*, size_t) {
@@ -400,6 +410,9 @@ void test_pidinfo() {
   check(!vr.err && strcmp(reinterpret_cast<const char*>(vnp + 152), "/var/mobile") == 0 &&
             strcmp(reinterpret_cast<const char*>(vnp + 1176 + 152), "/") == 0,
         "PROC_PIDVNODEPATHINFO populates cwd and root");
+  int32_t dev = 0;
+  memcpy(&dev, vnp + 1176, sizeof dev);
+  check(dev == trap::kVolume, "PROC_PIDVNODEPATHINFO gives the device the guest's stat gives");
 
   // EFAULT handling.
   g_fail_copy_out = true;
