@@ -94,11 +94,13 @@ inline void end() {
 
 // Begins this thread's window, or makes it last at least this long from now and ask for this much.
 // A fork's child inherits the clamp and the window both.
+// What it had already is never lowered: the app gives its frame threads a clamp of about 700.
 inline void begin(int64_t ns, uint32_t level = kFastest) {
   if (g_refused.load(std::memory_order_relaxed)) return;
   if (active() && !still_ours()) t_until = 0;
+  const long before = active() ? static_cast<long>(t_before) : g_clamped();
+  if (before > static_cast<long>(level)) level = static_cast<uint32_t>(before);
   if (!active()) {
-    const long before = g_clamped();
     if (before < 0 || g_clamp(level) != 0) {
       g_refused.store(true, std::memory_order_relaxed);
       return;

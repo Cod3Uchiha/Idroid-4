@@ -88,6 +88,14 @@ static void test_start_boost() {
   calls = 0;
   { sb::ThreadGuard guard; }
   check(!sb::active() && clamp == 700 && !calls, "start boost: and ends the window at a new thread");
+  sb::begin(100, sb::kFast);
+  check(sb::active() && clamp == 700, "start boost: a stronger clamp is not lowered after a fork");
+  sb::begin(100);
+  check(clamp == sb::kFastest, "start boost: only raised");
+  sb::begin(100, sb::kFast);
+  check(clamp == 700, "start boost: and lowered to what it was");
+  sb::end();
+  check(clamp == 700, "start boost: which stays");
   calls = 0;
   answer = -1;
   sb::begin(100);
