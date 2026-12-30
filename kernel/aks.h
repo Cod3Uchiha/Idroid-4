@@ -3,7 +3,8 @@
 // AppleKeyStore reference-key (selector 43 / 0x2b) stand-in for a device with no passcode
 // set. Handles DER-encoded ref-key operations (create, encrypt, decrypt, wrap, unwrap,
 // create-and-encrypt, create-and-wrap, delete) while refusing passcode/biometry/user-presence
-// ACL constraints and passcode-only protection classes.
+// ACL constraints and passcode-only protection classes. Also answers the system-key operation
+// "osko", which akd uses to bump the UIK, without holding a UIK (see ref_key_method).
 //
 // Interface provenance: selector 43 ("o"/"bc"/"kt"/"kv"/"id"/"rk"/"ed"/"d" DER layout and
 // 32 KiB OOL replies) follows observed iOS 27.2.1 (24B156) libaks / securityd IOKit calls;
@@ -51,6 +52,16 @@ constexpr uint32_t kKeyClassAkpu = 12;
 // Only symmetric ref-keys (key_type_sym = 0) are modeled; asymmetric/EC/attestation key types
 // require SEP hardware and public-key generation, so they return kReturnUnsupported.
 constexpr int64_t kKeyTypeSym = 0;
+
+// The "osko" system-key operation names a system key type in "skt" and an operation in "sko".
+// libaks reports a refusal of it as "Failed to perform system key (%d) operation (%d)", which is
+// where the two numbers in the request come from: in the #5670 capture the call sits inside
+// "Trying to heal UCRT" and the failure that follows is "Failed to bump UIK", with skt 2. So
+// skt 2 is the UIK, the Activation Lock user identity key whose certificate (UCRT) akd
+// reissues, and sko 1 is that bump; skt 1 is the SIK, the device identity key. Both live in the
+// SEP, so this model holds neither and only acknowledges the bump (see ref_key_method).
+constexpr int64_t kSystemKeyTypeUik = 2;
+constexpr int64_t kSystemKeyOpBump = 1;
 
 // Internal envelope markers for software ref-keys and their ciphertexts (there is no SEP).
 constexpr uint32_t kWrappedKeyMagicLegacy = 0x574b4449u;  // 'IDKW': legacy plaintext wrap (sel 10/11)
@@ -965,6 +976,27 @@ inline int32_t ref_key_method(int32_t keybag_handle, const uint8_t* in, size_t i
     ParsedRefKey rk;
     if (int32_t r = parse_ref_key_blob(rk_der, rk)) return r;
     if (int32_t r = check_acl(rk.ed, "odel")) return r;
+    return kReturnSuccess;
+  }
+
+  // "osko" is the system-key operation, not a reference-key one: the guest names the system key
+  // type in "skt" and the operation in "sko". akd asks for it while healing the UCRT - the
+  // capture in issue #5670 has {"o":"osko","sko":1,"skt":2} inside "Trying to heal UCRT",
+  // once per SRP round, and the fallthrough below answered kReturnUnsupported, which libaks
+  // reported as "Failed to bump UIK" and left the response without a CK token.
+  //
+  // SIK and UIK are SEP keys: there is no hardware here that could hold one, so the model has
+  // no key material to return and answers the bump with an empty reply. What this establishes
+  // is the dispatch - the operation is understood and acknowledged instead of refused. Whether
+  // akd accepts an empty reply as a completed bump is not something this model can show; it
+  // needs a device. Only the operation the capture shows is answered; the SIK (skt 1) and every
+  // other "sko" keep the refusal they had, since nothing has asked for them yet.
+  if (str_eq(op_str, "osko")) {
+    DerView sko_der, skt_der;
+    int64_t sko = 0, skt = 0;
+    if (!dict_find(req, "sko", sko_der) || !read_int(sko_der, sko)) return kReturnBadArgument;
+    if (!dict_find(req, "skt", skt_der) || !read_int(skt_der, skt)) return kReturnBadArgument;
+    if (skt != kSystemKeyTypeUik || sko != kSystemKeyOpBump) return kReturnUnsupported;
     return kReturnSuccess;
   }
 
