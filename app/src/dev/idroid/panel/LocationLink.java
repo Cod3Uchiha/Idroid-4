@@ -194,12 +194,18 @@ final class LocationLink {
         if (resetFilter) lastPreciseFixNs = 0;
     }
 
+    private static boolean fusedDisabled(LocationManager lm) {
+        return lm.isLocationEnabled() && !lm.isProviderEnabled(LocationManager.FUSED_PROVIDER);
+    }
+
     private static void startInternal(Context c, boolean carPlayNav, boolean highAccuracy, boolean resetFilter) {
         if (listener != null || !granted(c)) return;
         Context app = c.getApplicationContext();
         LocationManager lm = app.getSystemService(LocationManager.class);
         if (lm == null) return;
         if (resetFilter) lastPreciseFixNs = 0;
+        boolean hasFused = Build.VERSION.SDK_INT >= 31 && lm.hasProvider(LocationManager.FUSED_PROVIDER);
+        boolean disabled = hasFused && fusedDisabled(lm);
         LocationListener l = new LocationListener() {
             @Override
             public void onLocationChanged(Location loc) {
@@ -211,14 +217,23 @@ final class LocationLink {
             public void onStatusChanged(String provider, int status, Bundle extras) {}
 
             @Override
-            public void onProviderEnabled(String provider) {}
+            public void onProviderEnabled(String provider) { providerChanged(provider); }
 
             @Override
-            public void onProviderDisabled(String provider) {}
+            public void onProviderDisabled(String provider) { providerChanged(provider); }
+
+            private void providerChanged(String provider) {
+                if (!hasFused || !LocationManager.FUSED_PROVIDER.equals(provider)) return;
+                synchronized (LocationLink.class) {
+                    // 注册已停用的定位源也会收到停用通知。只在实际状态变化时重新选择。
+                    if (listener != this || disabled == fusedDisabled(lm)) return;
+                    removeUpdatesLocked(app, false);
+                    reconcileLocked(false, null);
+                }
+            }
         };
         boolean fine = c.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                 == PackageManager.PERMISSION_GRANTED;
-        boolean hasFused = Build.VERSION.SDK_INT >= 31 && lm.hasProvider(LocationManager.FUSED_PROVIDER);
         java.util.List<String> available = lm.getAllProviders();
         boolean any = false;
         Location best = null;
@@ -249,8 +264,7 @@ final class LocationLink {
                 };
         for (int pass = 0; pass < passes.length; pass++) {
             String[] providers = passes[pass];
-            boolean runCarPlayFallback = pass > 0 && carPlayNav && hasFused && fine && !fusedOk;
-            if ((any && !runCarPlayFallback) || providers.length == 0) continue;
+            if (pass > 0 && fusedOk) break;
             for (String p : providers) {
                 if (available == null || !available.contains(p)) continue;
                 try {
@@ -267,7 +281,11 @@ final class LocationLink {
                         lm.requestLocationUpdates(p, INTERVAL_MS, 0f, l, Looper.getMainLooper());
                     }
                     any = true;
-                    if (LocationManager.FUSED_PROVIDER.equals(p)) fusedOk = true;
+                    if (LocationManager.FUSED_PROVIDER.equals(p)) {
+                        // 保留监听以感知恢复，但停用时不能让注册成功挡住 GPS 和网络定位。
+                        if (disabled) continue;
+                        fusedOk = true;
+                    }
                     if (resetFilter) {
                         Location known = lm.getLastKnownLocation(p);
                         // The newest by when each was made (the clock the record carries, not the
