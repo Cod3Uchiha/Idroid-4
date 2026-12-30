@@ -55,6 +55,15 @@ static void test_start_boost() {
   sb::tick();
   { sb::ThreadGuard guard; }
   check(calls == 0, "start boost: nothing is asked outside a window");
+  sb::begin(100);
+  sb::begin(100, sb::kFast);
+  check(sb::active() && clamp == sb::kFast, "start boost: after a fork the parent asks for less");
+  { sb::ThreadGuard guard; }
+  check(clamp == sb::kFast, "start boost: and still does after a new thread");
+  sb::begin(100);
+  check(clamp == sb::kFastest, "start boost: until it starts a program itself");
+  sb::end();
+  check(!clamp, "start boost: nothing of either stays");
   clamp = 300;
   sb::begin(100);
   {
