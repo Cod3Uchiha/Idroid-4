@@ -82,6 +82,16 @@ class Overlay {
         closing = true
     }
 
+    /**
+     * Closes [what] for the choice made in it. False if it was closing already: it stays on the
+     * screen and can be touched until it has faded, and a second touch must do nothing.
+     */
+    internal fun answer(what: Shown): Boolean {
+        if (shown !== what || closing) return false
+        dismiss()
+        return true
+    }
+
     private fun show(what: Shown) {
         closing = false
         shown = what
@@ -143,8 +153,7 @@ private fun MenuPanel(overlay: Overlay, menu: Overlay.Menu, progress: () -> Floa
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 46.dp)
                         .selectable(i == menu.selected, enabled = overlay.open, role = Role.RadioButton) {
-                            overlay.dismiss()
-                            if (i != menu.selected) menu.onPick(i)
+                            if (overlay.answer(menu) && i != menu.selected) menu.onPick(i)
                         }
                         .padding(horizontal = 18.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -212,8 +221,7 @@ private fun AlertPanel(overlay: Overlay, alert: Overlay.Alert, progress: () -> F
                             else LocalPalette.current.fill,
                         ink = if (b.danger || main) Color.White else LocalPalette.current.ink,
                     ) {
-                        overlay.dismiss()
-                        b.onClick()
+                        if (overlay.answer(alert)) b.onClick()
                     }
                 }
             }
