@@ -62,6 +62,7 @@ import dev.idroid.panel.ui.Toggle
 import dev.idroid.panel.ui.Type
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -236,6 +237,7 @@ class SetupActivity : ScreenActivity() {
 
     /** Reads it all again: now and then, and at once after something was done. */
     private fun look() {
+        if (switching != null) return  // what is read belongs to one device: [choose] reads it after
         looking?.cancel()
         looking = lifecycleScope.launch {
             lastSeen = withContext(Dispatchers.IO) { read(seen) }
@@ -308,8 +310,8 @@ class SetupActivity : ScreenActivity() {
     private fun page(
         title: CharSequence, body: CharSequence? = null, sections: List<Section> = emptyList(),
         action: GuideAction? = null, other: GuideAction? = null, note: String? = null,
-        picture: @Composable ColumnScope.() -> Unit,
-    ) = GuidePage(step.ordinal, title.toString(), body, sections, action, other, note, back(), picture)
+        warns: Boolean = false, picture: @Composable ColumnScope.() -> Unit,
+    ) = GuidePage(step.ordinal, title.toString(), body, sections, action, other, note, warns, back(), picture)
 
     private fun next(to: Step, enabled: Boolean = true) =
         GuideAction(getString(R.string.next), enabled) { go(to) }
@@ -376,21 +378,21 @@ class SetupActivity : ScreenActivity() {
         if (switching != null) return
         switching = d
         val app = applicationContext
-        thread(name = "choose device") {
-            Kernel.switchTo(app, d)
-            val needed = Setup.needed(app)
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                if (needed) {
-                    lastSeen = read(seen)
-                    switching = null
-                } else {  // set up already: the app opens as it
-                    startActivity(
-                        Intent(app, MainActivity::class.java)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
-                    )
-                    finish()
-                }
+        lifecycleScope.launch {
+            looking?.cancelAndJoin()  // a reading that has begun goes on to its end
+            val needed = withContext(Dispatchers.IO) {
+                Kernel.switchTo(app, d)
+                Setup.needed(app)
+            }
+            if (needed) {
+                lastSeen = read(seen)
+                switching = null
+            } else {  // set up already: the app opens as it
+                startActivity(
+                    Intent(app, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
+                )
+                finish()
             }
         }
     }
@@ -461,7 +463,7 @@ class SetupActivity : ScreenActivity() {
             storage(true).takeIf { !unsupported },
         )
         val noCamera = s.device == Device.PHONE && hardware && s.cpuAllowed && !asking &&
-            verdict?.cpuRendering() != false
+            verdict?.cpuRendering() != false && verdict != Gpu.Probe.SERVICES
         val again = {
             if (verdict == Gpu.Probe.FAILED) gpu = null
             settle()
@@ -591,7 +593,7 @@ class SetupActivity : ScreenActivity() {
             when {
                 s.hasFirmware -> getString(R.string.device_storage_installed, s.free)
                 s.room -> getString(R.string.device_storage_ok, s.free)
-                ok -> getString(R.string.device_storage_local, s.free, Setup.bytes(Setup.storageNeeded(this)))
+                ok -> words(R.string.device_storage_local, s.free, Setup.bytes(Setup.storageNeeded(this)))
                 else -> getString(
                     R.string.device_storage_low, s.free,
                     Setup.bytes(if (local) Setup.storageNeededLocal(this) else Setup.storageNeeded(this)),
@@ -730,7 +732,10 @@ class SetupActivity : ScreenActivity() {
         ) { if (limited) HeroTile(Signs.Processes, Hue.Orange) else HeroTile(Signs.Battery, Hue.Green) }
     }
 
-    /** Developer options first, then the switch in them; each is told of when it is its turn. */
+    /**
+     * Developer options first, then the switch in them. Android 17 never says that the options are
+     * shown, so what to do there is told from the start.
+     */
     @Composable
     private fun Steps(way: PhantomGuide) {
         val first = way.showStep1()
@@ -761,7 +766,9 @@ class SetupActivity : ScreenActivity() {
                 ),
                 Stage(
                     getString(R.string.phantom_step2), if (first) Stage.At.LATER else Stage.At.NOW,
-                    detail = turnOn.takeIf { !first },
+                    detail = if (!first) turnOn else {
+                        { RichText(switch, style = Type.subhead, color = LocalPalette.current.secondary) }
+                    },
                 ),
             ),
         )
@@ -870,7 +877,6 @@ class SetupActivity : ScreenActivity() {
         val notes = listOfNotNull(
             failed,
             NoteItem(progress(), mark = Mark.FAILED).takeIf { s.phase == FirmwareDownload.Phase.FAILED },
-            NoteItem(getString(R.string.firmware_metered, size), mark = Mark.WARNING).takeIf { s.metered },
         )
         return page(
             words(R.string.firmware_title),
@@ -882,7 +888,7 @@ class SetupActivity : ScreenActivity() {
                     listOfNotNull(
                         storage(false),
                         RowItem(
-                            getString(R.string.local_open), words(R.string.local_hint),
+                            words(R.string.local_open).toString(), words(R.string.local_hint),
                             icon = Tile(Signs.File, Hue.Purple), mark = Mark.NEXT,
                         ) { pickLocal() }.takeIf { s.have == 0L && s.roomLocal },
                         ChoiceItem(
@@ -905,6 +911,8 @@ class SetupActivity : ScreenActivity() {
                 s.hasDownload -> GuideAction(getString(R.string.firmware_resume)) { startDownload(s.metered) }
                 else -> GuideAction("${getString(R.string.firmware_download)} · $size") { startDownload(s.metered) }
             },
+            // Beside the button, whose press then means mobile data too: it must not scroll away.
+            note = getString(R.string.firmware_metered, size).takeIf { s.metered && s.room }, warns = true,
         ) { if (s.hasDownload) Download() else HeroTile(Signs.Download, Hue.Blue) }
     }
 

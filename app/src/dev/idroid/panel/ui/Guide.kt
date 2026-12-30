@@ -74,6 +74,8 @@ class GuidePage(
     val action: GuideAction? = null,
     val other: GuideAction? = null,
     val note: String? = null,
+    /** The [note] is a warning. */
+    val warns: Boolean = false,
     /** Where back leads; null: out of the guide, and there is no button for it. */
     val onBack: (() -> Unit)? = null,
     val picture: @Composable ColumnScope.() -> Unit,
@@ -166,7 +168,12 @@ private fun Foot(page: GuidePage, modifier: Modifier) {
         verticalArrangement = Arrangement.spacedBy(10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        page.note?.let { Text(it, style = Type.footnote, color = palette.secondary, align = TextAlign.Center) }
+        page.note?.let {
+            Text(
+                it, style = Type.footnote, color = if (page.warns) palette.warn else palette.secondary,
+                align = TextAlign.Center,
+            )
+        }
         page.action?.let {
             val wide = Modifier.fillMaxWidth().heightIn(min = 54.dp)
             if (it.quiet) Box(
@@ -182,7 +189,7 @@ private fun Foot(page: GuidePage, modifier: Modifier) {
 private val CAPSULE = RoundedCornerShape(27.dp)
 private val FOOT_FADE = 26.dp
 
-/** A step of something long. [detail]: how it goes or what to do, below the one that is [NOW]. */
+/** A step of something long. [detail]: how it goes or what to do, below its title. */
 class Stage(val title: String, val at: At, val detail: (@Composable () -> Unit)? = null) {
     enum class At { DONE, NOW, LATER }
 }
