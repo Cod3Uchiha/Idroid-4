@@ -568,6 +568,38 @@ static void test_ldapr(uint32_t* slot, uint8_t* guest) {
   check(!run_insn(slot, uc, enc_ldapr(3, 10, 11)), "ldapr: out-of-guest rejected");
 }
 
+// The pointer-authentication hints: a host with no keys traps on them, and the emulation has to
+// move past them the way it does for the register forms, or the guest dies with SIGILL. pacibsp
+// is the one a WebKit content process died on (report #6043, an Exynos 990 without PAuth).
+static void test_pac_hints(uint32_t* slot) {
+  set_hwcaps(0, 0);
+  struct {
+    uint32_t insn;
+    const char* what;
+  } const hints[] = {
+      {0xd503233fu, "paciasp is skipped on a host without PAuth"},
+      {0xd503237fu, "pacibsp is skipped on a host without PAuth"},
+      {0xd50323bfu, "autiasp is skipped on a host without PAuth"},
+      {0xd50323ffu, "autibsp is skipped on a host without PAuth"},
+      {0xd503231fu, "paciaz is skipped on a host without PAuth"},
+      {0xd503235fu, "pacibz is skipped on a host without PAuth"},
+      {0xd503239fu, "autiaz is skipped on a host without PAuth"},
+      {0xd50323dfu, "autibz is skipped on a host without PAuth"},
+      {0xd503211fu, "pacia1716 is skipped on a host without PAuth"},
+      {0xd503215fu, "pacib1716 is skipped on a host without PAuth"},
+      {0xd503219fu, "autia1716 is skipped on a host without PAuth"},
+      {0xd50321dfu, "autib1716 is skipped on a host without PAuth"},
+      {0xd50320ffu, "xpaclri is skipped on a host without PAuth"},
+  };
+  for (const auto& h : hints) {
+    ucontext_t uc{};
+    attach_fp(uc);
+    const bool took = run_insn(slot, uc, h.insn);
+    check(took, h.what);
+    check(uc.uc_mcontext.pc == reinterpret_cast<uint64_t>(slot) + 4, "and moves past it");
+  }
+}
+
 int main() {
   struct sigaction sa{};
   sa.sa_sigaction = fault_handler;
@@ -585,6 +617,7 @@ int main() {
   test_dit_sb_and_counters(slot);
   test_pacga(slot);
   test_ldapr(slot, guest);
+  test_pac_hints(slot);
 
   if (failures) {
     fprintf(stderr, "%d failure(s)\n", failures);
