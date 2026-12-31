@@ -138,6 +138,9 @@ private fun repair(app: Context, device: Device): Pair<Int, Int> {
         var error: String? = null
         var completed = false
         try {
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedIOException("repair-perms interrupted")
+            }
             process.inputStream.bufferedReader().useLines { lines ->
                 for (line in lines) {
                     if (Thread.currentThread().isInterrupted) {
@@ -163,8 +166,8 @@ private fun repair(app: Context, device: Device): Pair<Int, Int> {
             closeQuietly(process.outputStream)
             closeQuietly(process.inputStream)
             closeQuietly(process.errorStream)
-            if (!completed) {
-                reapRepairProcess(process)
+            if (!completed && !reapRepairProcess(process)) {
+                Log.w("iDroid", "fwprep repair-perms did not exit after forced termination")
             }
         }
         result
@@ -180,25 +183,36 @@ private fun closeQuietly(stream: Closeable?) {
     }
 }
 
-private fun reapRepairProcess(process: Process, reapSeconds: Long = 5L) {
+private fun reapRepairProcess(process: java.lang.Process, reapSeconds: Long = 5L): Boolean {
     process.destroyForcibly()
-    var interrupted = false
+    var interrupted = Thread.interrupted()
+    var reaped = false
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(reapSeconds)
+    val maxStep = TimeUnit.MILLISECONDS.toNanos(100)
     try {
-        if (!process.waitFor(reapSeconds, TimeUnit.SECONDS)) {
-            process.destroyForcibly()
-            process.waitFor(reapSeconds, TimeUnit.SECONDS)
-        }
-    } catch (_: InterruptedException) {
-        interrupted = true
-        process.destroyForcibly()
-        try {
-            process.waitFor(reapSeconds, TimeUnit.SECONDS)
-        } catch (_: InterruptedException) {
-            // Best-effort reap before restoring the interrupt flag.
+        while (true) {
+            if (!process.isAlive) {
+                reaped = true
+                break
+            }
+            val left = deadline - System.nanoTime()
+            if (left <= 0) {
+                reaped = !process.isAlive
+                break
+            }
+            try {
+                if (process.waitFor(minOf(left, maxStep), TimeUnit.NANOSECONDS)) {
+                    reaped = true
+                    break
+                }
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
         }
     } finally {
         if (interrupted) Thread.currentThread().interrupt()
     }
+    return reaped
 }
 
 /** Deletes one of the systems, with its apps and data, to free its storage. */
