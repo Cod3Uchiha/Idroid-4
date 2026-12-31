@@ -406,7 +406,7 @@ bool pacga_stubs() { return (g_generic_pac || g_soft_pacga) && g_pacga_stubs; }
 void init() {
   if (!g_child_site) {
     void* site = mmap(nullptr, sizeof *g_child_site, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (site != MAP_FAILED) g_child_site = static_cast<std::atomic<uint64_t>*>(site);
+    if (site != MAP_FAILED) g_child_site = new (site) std::atomic<uint64_t>(0);
   }
   const unsigned long hwcap = getauxval(AT_HWCAP);
   g_jscvt = !(hwcap & HWCAP_JSCVT);
@@ -485,7 +485,7 @@ void before_fork() {
   const uint64_t pc = g_child_site ? g_child_site->load(std::memory_order_relaxed) : 0;
   uint32_t insn;
   if (!pc || !trap::copy_in(&insn, pc, sizeof insn) || !plain_forms::plain_form(insn, lacks())) return;
-  loader::corecrypto_trap(pc);
+  loader::corecrypto_child_trap(pc);
   rewrite_page(pc);
 }
 

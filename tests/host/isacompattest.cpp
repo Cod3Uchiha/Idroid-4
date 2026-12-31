@@ -112,7 +112,9 @@ void patch_pacga(uint64_t site, uint32_t insn) {
   last_pacga_insn = insn;
 }
 bool is_pacga_branch(uint64_t, uint32_t) { return false; }
-void corecrypto_trap(uint64_t) {}
+static int traps = 0, child_traps = 0;
+void corecrypto_trap(uint64_t) { ++traps; }
+void corecrypto_child_trap(uint64_t) { ++child_traps; }
 }  // namespace loader
 
 namespace trap {
@@ -595,8 +597,10 @@ static void test_fork_site() {
   int status = 1;
   waitpid(child, &status, 0);
   check(!status && *code == kRetab, "fork: a child's trap rewrites its own page");
+  loader::traps = loader::child_traps = 0;
   isa_compat::before_fork();
   check(*code == kRet, "fork: and its parent's before the next fork");
+  check(!loader::traps && loader::child_traps == 1, "fork: the parent has not come to the child's trap itself");
   vm::writes = false;
   isa_compat::forget_all();
   munmap(page, vm::kPage);

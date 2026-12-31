@@ -56,6 +56,8 @@ bool is_pacga_branch(uint64_t site, uint32_t insn);
 // corecrypto code is noted for isa_compat to rewrite page by page like a program's. The
 // next exec keeps those pages, and puts the file's back for a program that runs the test.
 void corecrypto_trap(uint64_t pc);
+// The same for a trap a fork's child took: its end of the check is not this process's.
+void corecrypto_child_trap(uint64_t pc);
 
 struct Image {
   uint64_t mh = 0;  // address of the image's mach_header_64

@@ -1424,6 +1424,10 @@ void corecrypto_trap(uint64_t pc) {
   each_cache_code_section(g_corecrypto, [](uint64_t lo, uint64_t hi) { isa_compat::note_code(lo, hi); });
 }
 
+void corecrypto_child_trap(uint64_t pc) {
+  if (!g_cc_self_test) corecrypto_trap(pc);
+}
+
 void patch_pacga(uint64_t site, uint32_t insn) {
   if (!g_npacga_regions || (site >= g_corecrypto.lo && site < g_corecrypto.hi)) return;
   // A thread that finds another patching goes on trapping here until a later run.
