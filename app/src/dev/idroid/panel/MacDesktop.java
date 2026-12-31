@@ -267,6 +267,18 @@ final class MacDesktop {
         return hasDisplayIdentity(expected) && hasDisplayIdentity(actual) && expected.equals(actual);
     }
 
+    /** A picker snapshot is saveable only while this display ID and connection token are still live. */
+    static boolean isCurrentDisplayConnection(int selectedDisplayId, String selectedIdentity,
+                                              int[] connectedDisplayIds, String[] connectedIdentities) {
+        if (selectedDisplayId < 0 || !hasDisplayIdentity(selectedIdentity)
+                || connectedDisplayIds == null || connectedIdentities == null) return false;
+        int count = Math.min(connectedDisplayIds.length, connectedIdentities.length);
+        for (int i = 0; i < count; ++i)
+            if (connectedDisplayIds[i] == selectedDisplayId
+                    && matchesDisplayIdentity(selectedIdentity, connectedIdentities[i])) return true;
+        return false;
+    }
+
     static boolean hasSavedDisplayTarget(int savedDisplayId, String savedIdentity) {
         return savedDisplayId >= 0 || hasDisplayIdentity(savedIdentity);
     }

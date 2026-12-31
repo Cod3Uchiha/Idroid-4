@@ -411,8 +411,24 @@ class DisplayActivity : ScreenActivity() {
                         if (index == 0) {
                             MacDesktopPrefs.setTargetDisplay(c, -1, null)
                         } else {
-                            val display = targetDisplays.getOrNull(index - 1) ?: return@ChoiceItem
-                            val token = targetConnectionTokens.getOrNull(index - 1) ?: return@ChoiceItem
+                            val display = targetDisplays.getOrNull(index - 1) ?: run {
+                                changed()
+                                return@ChoiceItem
+                            }
+                            val token = targetConnectionTokens.getOrNull(index - 1) ?: run {
+                                changed()
+                                return@ChoiceItem
+                            }
+                            val currentDisplays = ExternalDisplay.presentationDisplays(c)
+                            if (!MacDesktop.isCurrentDisplayConnection(
+                                    display.displayId,
+                                    token,
+                                    currentDisplays.map { it.displayId }.toIntArray(),
+                                    currentDisplays.map { ExternalDisplay.displayConnectionToken(c, it) }.toTypedArray(),
+                                )) {
+                                changed()
+                                return@ChoiceItem
+                            }
                             MacDesktopPrefs.setTargetDisplay(c, display.displayId, token)
                         }
                         changed()

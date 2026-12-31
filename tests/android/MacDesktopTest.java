@@ -119,6 +119,18 @@ public final class MacDesktopTest {
         checkEq(MacDesktop.selectedDisplayChoiceIndex(7, firstConnection, Arrays.asList(otherProcess)), -1,
                 "a reused display ID cannot select a monitor after process restart");
         checkEq(MacDesktop.displayConnectionIdentity("", 7, 1), "", "invalid session has no token");
+        check(MacDesktop.isCurrentDisplayConnection(7, reconnected,
+                        new int[] {7}, new String[] {reconnected}),
+                "picker can save the still-current display connection");
+        check(!MacDesktop.isCurrentDisplayConnection(7, firstConnection,
+                        new int[] {7}, new String[] {reconnected}),
+                "open picker cannot save a stale token after the same display ID reconnects");
+        check(!MacDesktop.isCurrentDisplayConnection(7, firstConnection,
+                        new int[0], new String[0]),
+                "open picker cannot save a display connection that is no longer present");
+        check(!MacDesktop.isCurrentDisplayConnection(7, firstConnection,
+                        new int[] {8}, new String[] {firstConnection}),
+                "open picker cannot save a token for a different current display ID");
 
         checkEq(MacDesktop.Preset.fromName(null), MacDesktop.Preset.AUTO, "fromName(null)");
         checkEq(MacDesktop.Preset.fromName("UNKNOWN"), MacDesktop.Preset.AUTO, "fromName(unknown)");
