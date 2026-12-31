@@ -396,6 +396,13 @@ static void system_volume_set(float v) {
                                               (id)CFSTR("Audio/Video"));
 }
 
+// Closes what earlier ticks withdrew, once no writer can still be inside a write on it.
+static void haptic_retire(void) {  // holds gLock
+  if (gHapticRetiredCount == 0 || atomic_load(&gHapticWriters) != 0) return;
+  for (int i = 0; i < gHapticRetiredCount; ++i) close(gHapticRetired[i]);
+  gHapticRetiredCount = 0;
+}
+
 // The app that plays the haptics comes and goes with the screen: the device is opened as iOS
 // starts the actuator, and tried again while it runs, which can be for as long as a game does.
 static void haptic_open(void) {  // holds gLock
@@ -413,13 +420,9 @@ static void haptic_open(void) {  // holds gLock
   int old = atomic_exchange(&gHaptic, fd);
   if (old >= 0) gHapticRetired[gHapticRetiredCount++] = old;
   atomic_store(&gHapticGone, fd < 0);
-}
-
-// Closes what earlier ticks withdrew, once no writer can still be inside a write on it.
-static void haptic_retire(void) {  // holds gLock
-  if (gHapticRetiredCount == 0 || atomic_load(&gHapticWriters) != 0) return;
-  for (int i = 0; i < gHapticRetiredCount; ++i) close(gHapticRetired[i]);
-  gHapticRetiredCount = 0;
+  // A restart with no writer is the ordinary case, and the base closed the old descriptor at once:
+  // only an outstanding writer holds one open until it leaves.
+  haptic_retire();
 }
 
 static void haptic_retry(void) {
