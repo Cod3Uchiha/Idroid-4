@@ -4442,7 +4442,15 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         int lflags = d::open_flags_to_linux(oflag, hp);
         if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
         int nfd = trap::spawn_open(hp, lflags, mode);
-        if (nfd < 0) fail_setup(d::err(errno));
+        if (nfd < 0) {
+          // The host's console is root's alone, and a container has none. launchd names it for its
+          // jobs' standard descriptors, and restarts the system when a boot task does not start.
+          // So the child keeps what the parent has there, launchd's own output.
+          if (strcmp(hp, "/dev/console") != 0) fail_setup(d::err(errno));
+          if (fcntl(fd, F_GETFD) >= 0) break;
+          nfd = trap::spawn_open("/dev/null", lflags, mode);
+          if (nfd < 0) fail_setup(d::err(errno));
+        }
         if (nfd != fd) {
           if (trap::replace_guest_slot(nfd, fd, 0) >= 0) {
             if (setexec) kevent::fd_gone(fd);
