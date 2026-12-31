@@ -124,9 +124,10 @@ void necp_duplicated(int, int) {}
 void note_exec_pipe(int) {}
 uint64_t exec_fd_gen(int) { return 0; }
 void forget_exec_fd(int, uint64_t) {}
+int refusal = EACCES;
 int spawn_open(const char* name, int flags, unsigned) {  // a host that opens /dev/null alone
   if (!strcmp(name, "/dev/null")) return ::open(name, flags);
-  errno = EACCES;
+  errno = refusal;
   return -1;
 }
 Lock g_open_lock, g_pipe_exec_lock, fd_slots[256];
@@ -308,6 +309,18 @@ int main() {
     }
     if (!check(fstat(ends[0], &after) == 0 && after.st_rdev == null.st_rdev,
                "spawn OPEN of a console the host refuses opens /dev/null where the parent has nothing")) return 1;
+    // Exec would close the parent's, and leave the child with nothing.
+    assert(fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0);
+    action(0, ends[1], O_RDWR);
+    if (!check(fstat(ends[1], &after) == 0 && after.st_rdev == null.st_rdev && fcntl(ends[1], F_GETFD) == 0,
+               "spawn OPEN of a console the host refuses opens /dev/null over a close-on-exec descriptor")) return 1;
+    // An error that is not about the host's console is the caller's.
+    trap::refusal = ENOTDIR;
+    refused = 0;
+    try { action(0, ends[1], O_RDONLY | O_DIRECTORY); }
+    catch (int e) { refused = e; }
+    if (!check(refused == ENOTDIR, "spawn OPEN of the console fails the spawn for another error")) return 1;
+    trap::refusal = EACCES;
     ::close(ends[0]); ::close(ends[1]);
     path::resolved = nullptr;
   }
