@@ -211,7 +211,9 @@ static uint64_t task_name_for_pid(uint32_t pid, uint32_t* name) {
   const uint64_t out = guest_word();
   if (!out) { *name = 0xdeadbeefu; return ~uint64_t{0}; }
   *reinterpret_cast<uint32_t*>(out) = 0xffffffffu;
-  uint64_t a[3] = {0, pid, out};
+  // A real task port as the first argument, as a caller sends: XNU validates it before it looks
+  // at credentials, so these cases stay applicable if that check is added here.
+  uint64_t a[3] = {ipc::kTaskName, pid, out};
   Ctx c{nullptr, nullptr};
   const uint64_t kr = mach(c, gen::M_task_name_for_pid, a);
   *name = *reinterpret_cast<uint32_t*>(out);
