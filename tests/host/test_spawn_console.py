@@ -130,6 +130,25 @@ int main() {
     close(ends[0]); close(ends[1]);
   }
 
+  // 2. The console the host refuses, on a standard descriptor: the one launchd names for its
+  //    boot tasks, and the case that took the beta builds into the boot loop.
+  {
+    int ends[2];
+    if (pipe(ends) != 0) return 1;
+    struct stat before{};
+    fstat(ends[0], &before);
+    const int saved = dup(0);
+    if (saved < 0 || dup2(ends[0], 0) < 0) return 1;
+    int refused = 0;
+    try { action(0, 0, O_RDONLY, "/dev/console", false); }
+    catch (int e) { refused = e; }
+    check(refused == 0, "a console the host refuses does not fail the spawn at a standard descriptor");
+    check(fstat(0, &got) == 0 && got.st_ino == before.st_ino && got.st_dev == before.st_dev,
+          "and leaves the parent's descriptor at a standard one");
+    dup2(saved, 0); close(saved);
+    close(ends[0]); close(ends[1]);
+  }
+
   // 2. The console the host refuses, at a descriptor launchd does not name: the child keeps the
   //    parent's descriptor. The exception is keyed on the path alone, so this is not limited to
   //    the standard descriptors; the test pins that as the current behaviour.
