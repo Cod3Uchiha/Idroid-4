@@ -32,7 +32,8 @@ final class GuestFiles {
 
     static void install(Context c, File root) {
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        if (copy(c, "assets/installer/", new File(root, "usr/libexec")) > 0) installerJob(c, root);
+        copy(c, "assets/installer/", new File(root, "usr/libexec"));
+        installerJob(c, root);
         shallowFramebuffer(root);
     }
 
@@ -72,9 +73,7 @@ final class GuestFiles {
     private static void installerJob(Context c, File root) {
         File cache = new File(root, "System/Library/xpc/launchd.plist");
         try {
-            // A binary plist keeps its strings as they are: the label is in it once the job is.
-            byte[] all = readAll(cache);
-            if (new String(all, java.nio.charset.StandardCharsets.ISO_8859_1).contains("dev.idroid.installd")) return;
+            if (!cache.exists()) return;
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
                 Log.w(TAG, "no fwprep in this build: no app installer");
