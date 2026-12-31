@@ -163,6 +163,7 @@ final class Kernel {
         AndroidFolder.start(c, Device.current(c));
         if (runsWithoutHandle(c)) {
             Device current = Device.current(c);
+            BootedSettings.restoreActiveRotationSnapshot(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current == Device.PHONE || current == Device.MAC) && video == null)
                 video = VideoDecoderLink.reattach(home(c), current == Device.MAC);
@@ -294,6 +295,7 @@ final class Kernel {
             visionPrepFailed = true;
             synchronized (boot) { boot.failed = true; }
             Log.e(TAG, "visionOS preparation failed (see " + home + "/fwprep-{job,registry}.log)");
+            BootedSettings.clearActiveRotationSnapshot(c);
             return State.FAILED;
         }
         if (safe && device != Device.VISION) {
@@ -345,6 +347,7 @@ final class Kernel {
             synchronized (boot) { boot.failed = true; }
             gpuRequired = true;
             Log.e(TAG, "GPU host unavailable for " + device.system + " (see " + new File(home, "gpu-host.log") + ")");
+            BootedSettings.clearActiveRotationSnapshot(c);
             return State.FAILED;
         }
         cmd.addAll(gpu);
@@ -525,6 +528,7 @@ final class Kernel {
         synchronized (boot) { boot.failed = true; }
         ExitReport.save(c, 0, 0, 0);
         Log.e(TAG, reason, e);
+        BootedSettings.clearActiveRotationSnapshot(c);
         return State.FAILED;
     }
 
@@ -1321,6 +1325,7 @@ final class Kernel {
         process = null;
         reattached = null;
         activeMacPanelSpec = null;
+        BootedSettings.clearActiveRotationSnapshot(c);
         File f = lastMacPanelFile;
         if (f != null) f.delete();
     }
