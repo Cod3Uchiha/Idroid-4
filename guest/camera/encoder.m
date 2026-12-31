@@ -111,6 +111,9 @@ static int invalidate(CFTypeRef object) {
   // An emit callback can release the last reference to this encoder, which invalidates it from
   // the very queue this would wait on: the same hazard the CarPlay branch above drains around.
   if (e->queue && dispatch_get_specific(&cameraQueueKey) != e) dispatch_sync(e->queue, ^{});
+  // Mark the session failed before the socket goes: a frame still outstanding then reads the
+  // failure rather than the success its own reply had already recorded.
+  if (e->socket >= 0) failSession(e, kVTInvalidSessionErr);
   if (e->socket >= 0) close(e->socket);
   e->socket = -1;
 #endif
