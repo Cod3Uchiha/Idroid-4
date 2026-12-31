@@ -35,4 +35,6 @@
     <string name="companion_pip_failed">पिक्चर-इन-पिक्चर उपलब्ध नहीं है। Android में iDroid की अनुमति जांचें।</string>
     <string name="companion_alarms">Apple Watch के नए अलार्म सिंक करें</string>
     <string name="companion_alarms_detail">दोनों के कनेक्ट रहने पर नए एक-बार वाले अलार्म एक साथ चलते रहते हैं। रीस्टार्ट के बाद पहले दोनों पर अलार्म सूची खोलें। किसी एक को उसके पहले मिनट में रोकने से दोनों रुक सकते हैं।</string>
+    <string name="nav_home_cores">होम स्क्रीन टच बूस्ट (प्रयोगात्मक)</string>
+    <string name="nav_home_cores_detail">iOS के अगले स्टार्ट से, स्क्रीन छूने पर होम स्क्रीन के लिए कुछ देर तक तेज़ CPU कोर को प्राथमिकता दी जाएगी। यह ऐप्स में टच पर भी लागू होता है और अधिक बिजली ले सकता है।</string>
 </resources>
