@@ -660,6 +660,10 @@ inline int granted_access(const Cred& cr, uint32_t uid, uint32_t gid, const stru
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
 Cred& cred();
+// The process's own, whatever identity its thread has assumed. XNU's task_for_pid asks
+// proc_ucred, not the thread's assumed identity, and a check of who may act on another process
+// has to ask the same.
+Cred& ucred();
 // setgroups/initgroups: root's list replaces the groups, each kept once, under the process
 // lock (as set_ids), so fork and spawn copy the old list or the new one whole, and
 // groups_seq around the change, so group_list reads one or the other. 0 or an errno.

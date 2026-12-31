@@ -50,9 +50,12 @@ namespace idroid {
 static int32_t g_self_pid = 0, g_other_pid = 0;
 static int g_self_task = -1, g_other_task = -1;
 namespace proc {
-// Who is asking, and which task a pid belongs to: the two things mach.cpp's gate reads.
-Cred g_cred{};
+// Who is asking, and which task a pid belongs to: the two things mach.cpp's gate reads. cred()
+// is the thread's (what settid can change) and ucred() the process's own, which is what the gate
+// must ask: the two differ exactly in the case this test now covers.
+Cred g_cred{}, g_ucred{};
 Cred& cred() { return g_cred; }
+Cred& ucred() { return g_ucred; }
 int32_t task_of_pid(int32_t pid) {
   if (pid == g_self_pid) return g_self_task;
   if (pid == g_other_pid) return g_other_task;
@@ -193,6 +196,18 @@ static uint64_t guest_word() {
   return 0;
 }
 
+// What M_task_name_for_pid answered, and the name it wrote.
+static uint64_t task_name_for_pid(uint32_t pid, uint32_t* name) {
+  const uint64_t out = guest_word();
+  if (!out) { *name = 0xdeadbeefu; return ~uint64_t{0}; }
+  *reinterpret_cast<uint32_t*>(out) = 0xffffffffu;
+  uint64_t a[3] = {0, pid, out};
+  Ctx c{nullptr, nullptr};
+  const uint64_t kr = mach(c, gen::M_task_name_for_pid, a);
+  *name = *reinterpret_cast<uint32_t*>(out);
+  return kr;
+}
+
 // What M_task_for_pid answered, and the name it wrote.
 static uint64_t task_for_pid(uint32_t pid, uint32_t* name) {
   const uint64_t out = guest_word();
@@ -220,6 +235,7 @@ int main() {
 
   uint32_t name = 0;
   proc::g_cred.euid = 501;
+  proc::g_ucred.euid = 501;
 
   uint64_t kr = task_for_pid(static_cast<uint32_t>(g_self_pid), &name);
   check(kr == KERN_SUCCESS && name != 0 && name != 0xffffffffu,
@@ -229,12 +245,45 @@ int main() {
   check(kr == KERN_FAILURE && name == 0,
         "another process's task port is refused to an ordinary user");
 
+  kr = task_name_for_pid(static_cast<uint32_t>(g_other_pid), &name);
+  check(kr == KERN_FAILURE && name == 0,
+        "another process's task_name port is refused to an ordinary user");
+
+  kr = task_name_for_pid(static_cast<uint32_t>(g_self_pid), &name);
+  check(kr == KERN_SUCCESS && name != 0 && name != 0xffffffffu,
+        "a process takes its own task_name port");
+
   proc::g_cred.euid = 0;
+  proc::g_ucred.euid = 0;
   kr = task_for_pid(static_cast<uint32_t>(g_other_pid), &name);
   check(kr == KERN_SUCCESS && name != 0 && name != 0xffffffffu,
         "the superuser takes another process's task port");
 
+  kr = task_name_for_pid(static_cast<uint32_t>(g_other_pid), &name);
+  check(kr == KERN_SUCCESS && name != 0 && name != 0xffffffffu,
+        "the superuser takes another process's task_name port");
+
+  // A root process whose thread assumed another identity (settid, pthread_setugid_np) is still
+  // that root process asking: the gate asks the process's own credential, not the thread's.
+  proc::g_ucred.euid = 0;
   proc::g_cred.euid = 501;
+  kr = task_for_pid(static_cast<uint32_t>(g_other_pid), &name);
+  check(kr == KERN_SUCCESS && name != 0 && name != 0xffffffffu,
+        "a root process keeps the right when its thread assumed another identity");
+
+  kr = task_name_for_pid(static_cast<uint32_t>(g_other_pid), &name);
+  check(kr == KERN_SUCCESS && name != 0 && name != 0xffffffffu,
+        "and the same for the task_name port");
+
+  // The other way round: an ordinary process whose thread assumed root is not the superuser.
+  proc::g_ucred.euid = 501;
+  proc::g_cred.euid = 0;
+  kr = task_for_pid(static_cast<uint32_t>(g_other_pid), &name);
+  check(kr == KERN_FAILURE && name == 0,
+        "an ordinary process is not the superuser because its thread assumed root");
+
+  proc::g_cred.euid = 501;
+  proc::g_ucred.euid = 501;
   check(ipc::task_port_name(g_other_task, g_self_pid) == 0,
         "a task port is not named for a pid the slot does not hold");
   check(ipc::task_port_name(g_other_task, -1) == 0,

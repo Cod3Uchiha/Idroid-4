@@ -4723,6 +4723,8 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+Cred& ucred() { return self().cred; }
+
 static void write_groups_locked(Cred& cr, const uint32_t* gids, uint32_t n,
                                 bool set_egid = false, uint32_t new_egid = 0) {
   uint32_t kept[idroid::cred::kMaxGroups];
