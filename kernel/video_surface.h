@@ -2,6 +2,7 @@
 #pragma once
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <stdint.h>
@@ -113,13 +114,28 @@ inline Transfer write_surface(int socket, int ram, uint32_t start, uint32_t uv) 
   const bool snd_clock_ok =
       deadline_from_opt(SO_SNDTIMEO, &has_snd_deadline, &snd_deadline_ns, &orig_snd_tv);
   if (has_snd_deadline && !snd_clock_ok) return Transfer::Fallback;
+  const int sock_flags = fcntl(socket, F_GETFL, 0);
+  const bool nonblock = sock_flags >= 0 && (sock_flags & O_NONBLOCK) != 0;
+  const bool wait_snd = has_snd_deadline && !nonblock;
+  auto deadline_expired = [&](int64_t deadline_ns) -> bool {
+    const int64_t now = monotonic_ns();
+    if (now < 0 || now >= deadline_ns) {
+      errno = EAGAIN;
+      return true;
+    }
+    return false;
+  };
 
   ssize_t sent;
   while (true) {
-    const int flags = has_snd_deadline ? (MSG_NOSIGNAL | MSG_DONTWAIT) : MSG_NOSIGNAL;
+    if (wait_snd && deadline_expired(snd_deadline_ns)) {
+      sent = -1;
+      break;
+    }
+    const int flags = wait_snd ? (MSG_NOSIGNAL | MSG_DONTWAIT) : MSG_NOSIGNAL;
     sent = sendmsg(socket, &message, flags);
     if (sent >= 0) break;
-    if (has_snd_deadline) {
+    if (wait_snd) {
       if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
       if (!wait_writable(snd_deadline_ns)) break;
       continue;
@@ -133,14 +149,15 @@ inline Transfer write_surface(int socket, int ram, uint32_t start, uint32_t uv) 
   memcpy(wire + 1, offsets, sizeof offsets);
   size_t total_sent = static_cast<size_t>(sent);
   while (total_sent < sizeof wire) {
-    const int flags = has_snd_deadline ? (MSG_NOSIGNAL | MSG_DONTWAIT) : MSG_NOSIGNAL;
+    if (wait_snd && deadline_expired(snd_deadline_ns)) break;
+    const int flags = wait_snd ? (MSG_NOSIGNAL | MSG_DONTWAIT) : MSG_NOSIGNAL;
     ssize_t more = send(socket, wire + total_sent, sizeof wire - total_sent, flags);
     if (more > 0) {
       total_sent += static_cast<size_t>(more);
       continue;
     }
     if (more == 0) break;
-    if (has_snd_deadline) {
+    if (wait_snd) {
       if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
       if (!wait_writable(snd_deadline_ns)) break;
       continue;

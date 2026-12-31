@@ -155,6 +155,7 @@ static void transfer(End end) {
     }
     assert(wait_for_signals(1));
     guest.join();
+    assert(elapsed_ms.load(std::memory_order_acquire) >= 80);
     assert(elapsed_ms.load(std::memory_order_acquire) < 250);
     timeval after{};
     socklen_t len = sizeof after;
