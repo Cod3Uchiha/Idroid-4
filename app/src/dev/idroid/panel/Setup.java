@@ -120,19 +120,21 @@ final class Setup {
     }
 
     /**
-     * The Linux release ikernel needs, as 5.x: 5.13 where the processor has pointer
-     * authentication (PR_PAC_SET_ENABLED_KEYS turns its keys off), 5.10 otherwise: what else
-     * ikernel uses is older (pidfd_getfd, 5.6, with a fallback). Not tried below 6.1.
+     * The minimum kernel: 4.14 for processors without pointer authentication. On
+     * pointer-authentication CPUs, Linux 5.13 is needed to disable the guest keys.
+     * Older kernels are supported for the remaining host operations by compatibility paths.
      */
-    static int kernelMinor(boolean pauth) {
-        return pauth ? 13 : 10;
+    static String kernelMinimum(boolean pauth) {
+        return pauth ? "5.13" : "4.14";
     }
 
     static boolean kernelOk(boolean pauth) {
         String[] v = kernelRelease().split("[.-]");
+        String[] minimum = kernelMinimum(pauth).split("\\.");
         try {
             int major = Integer.parseInt(v[0]), minor = Integer.parseInt(v[1]);
-            return major > 5 || (major == 5 && minor >= kernelMinor(pauth));
+            int minMajor = Integer.parseInt(minimum[0]), minMinor = Integer.parseInt(minimum[1]);
+            return major > minMajor || (major == minMajor && minor >= minMinor);
         } catch (RuntimeException e) {
             return true;
         }
