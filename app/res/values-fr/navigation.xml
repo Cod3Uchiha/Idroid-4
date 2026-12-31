@@ -34,4 +34,6 @@
     <string name="companion_pip_failed">L’image dans l’image n’est pas disponible. Vérifie l’autorisation Android pour iDroid.</string>
     <string name="companion_alarms">Synchroniser les nouvelles alarmes de l’Apple Watch</string>
     <string name="companion_alarms_detail">Les nouvelles alarmes ponctuelles restent synchronisées tant que les deux sont connectés. Après un redémarrage, ouvre d’abord la liste des alarmes sur chacun. Arrêter une alarme dans sa première minute peut arrêter les deux.</string>
+    <string name="nav_home_cores">Boost tactile de l\'écran d\'accueil (expérimental)</string>
+    <string name="nav_home_cores_detail">À partir du prochain démarrage d\'iOS, privilégie brièvement les cœurs du processeur les plus rapides pour l\'écran d\'accueil quand tu touches l\'écran. Cela vaut aussi pour les touchers dans les apps et peut consommer plus d\'énergie.</string>
 </resources>
