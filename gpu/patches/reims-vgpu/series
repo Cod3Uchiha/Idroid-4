@@ -68,3 +68,5 @@ Limit-compiler-pressure-for-the-mono-compositor.patch
 graphics-allow-partial-memory_map-without-capping-ho.patch
 RtSwapchain-enable-mutable-sRGB-drawable-views-when-.patch
 pool-compact-Shared-headroom-on-low-RAM-Android.patch
+guest-enable-compositor-IOSurface-keep-cache-for-bac.patch
+guest-block-pre-commit-waitUntilScheduled-Completed-.patch
