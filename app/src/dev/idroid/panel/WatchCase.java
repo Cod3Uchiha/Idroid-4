@@ -471,10 +471,15 @@ final class WatchCase extends View {
         fill.setShader(null);
     }
 
+    /** Whether the two buttons under the watch are drawn: never in picture-in-picture. */
+    private boolean buttonsHidden() {
+        return getContext() instanceof WatchActivity
+                && ((WatchActivity) getContext()).isInPictureInPictureMode();
+    }
+
     /** The two buttons under the watch: the band off or on (a small watch, its band drawn or struck out), and its colour. */
     private void buttons(Canvas c) {
-        if (bandButton.isEmpty()) return;
-        if (getContext() instanceof WatchActivity && ((WatchActivity) getContext()).isInPictureInPictureMode()) return;
+        if (bandButton.isEmpty() || buttonsHidden()) return;
         float r = bandButton.width() / 2, x = bandButton.centerX(), y = bandButton.centerY();
         fill.setShader(null);
         fill.setColor(0xFF1C1C1E);
@@ -686,8 +691,11 @@ final class WatchCase extends View {
      * buttons under the watch, 0 the watch's front (the panel's), and 3 the dark around it.
      */
     private int where(float x, float y) {
-        if (bandButton.contains(x, y)) return 4;
-        if (band && colourButton.contains(x, y)) return 5;
+        // buttons() draws nothing in picture-in-picture: do not let it be pressed there.
+        if (!buttonsHidden()) {
+            if (bandButton.contains(x, y)) return 4;
+            if (band && colourButton.contains(x, y)) return 5;
+        }
         at[0] = x;
         at[1] = y;
         faceBack.mapPoints(at, 0, at, 0, 1);  // where that is on the watch, seen from the front
