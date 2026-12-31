@@ -312,8 +312,16 @@ final class DaemonClient {
         String message = asString(result.get("message"));
         if (message == null || message.isEmpty()) message = asString(result.get("error"));
         String detail = asString(result.get("detail"));
-        long permille = asLong(result.get("progress_permille"), -1L);
-        int progressPermille = permille < 0L || permille > 1000L ? -1 : (int) permille;
+        // Read as a number before truncating: 1000.5 and -0.5 both truncate into the valid
+        // range and would read as progress the daemon did not report.
+        Object rawPermille = result.get("progress_permille");
+        int progressPermille = -1;
+        if (rawPermille instanceof Number) {
+            double permille = ((Number) rawPermille).doubleValue();
+            if (permille >= 0d && permille <= 1000d && permille == Math.rint(permille)) {
+                progressPermille = (int) permille;
+            }
+        }
         List<String> packages = result.containsKey("packages") && result.get("packages") instanceof List
                 ? asStringList(result.get("packages"))
                 : null;
@@ -750,7 +758,9 @@ final class DaemonClient {
                 while (true) {
                     String trailer = readCrLfLine(in, raw);
                     if (trailer.isEmpty()) return;
-                    trailers += trailer.length();
+                    // The line as it sits in raw, terminator included: counting only the
+                    // characters would let a peer send short fields forever.
+                    trailers += trailer.length() + 2;
                     if (trailers > MAX_BODY_BYTES) {
                         throw new IOException("HTTP trailers exceeded limit");
                     }
