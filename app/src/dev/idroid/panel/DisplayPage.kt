@@ -309,6 +309,7 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
                         }, MacDesktop.selectedDisplayChoiceIndex(
                             savedTargetId, savedTargetIdentity, targetConnectionTokens,
                         ),
+                        note = text(R.string.settings_mac_rotation_target_reselect_note),
                     ) { index ->
                         if (index == 0) {
                             MacDesktopPrefs.setTargetDisplay(a, -1, null)

@@ -294,6 +294,7 @@
     <string name="settings_mac_rotation_apple_tv_impact_message">guest 画面会路由到所选外屏，手机窗口会跟随用户方向变化。所选外屏断连后，画面不会自动改投其他屏幕。</string>
     <string name="settings_mac_rotation_apple_tv_confirm">启用此方案</string>
     <string name="settings_mac_rotation_target_display">外接目标显示屏</string>
+    <string name="settings_mac_rotation_target_reselect_note">外接显示器断开后重新连接，或 Android 应用进程重启后，需手动重新选择目标显示屏。</string>
     <string name="settings_mac_rotation_target_none">未选择</string>
     <string name="settings_mac_rotation_target_unavailable">已保存的显示屏当前不可用</string>
     <string name="settings_mac_orientation_strategy">由所选显示策略控制</string>
