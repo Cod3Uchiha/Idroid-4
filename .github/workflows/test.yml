@@ -317,6 +317,12 @@ jobs:
             app/src/dev/idroid/panel/FirmwareInstall.java app/src/dev/idroid/panel/FirmwareStaging.java \
             tests/host/FirmwareInstallTest.java
           java -cp build/host/firmware-classes dev.idroid.panel.FirmwareInstallTest
+          mkdir -p build/host/download-classes
+          javac --release 8 -encoding UTF-8 -Xlint:-options -nowarn -d build/host/download-classes \
+            $(find tests/host/service-stubs -name '*.java') \
+            app/src/dev/idroid/panel/DownloadService.java \
+            tests/host/DownloadServiceTest.java
+          java -cp build/host/download-classes dev.idroid.panel.DownloadServiceTest
           # The two native clock links' wire, against a peer that only replays a reply.
           mkdir -p build/host/clock-classes
           javac --release 8 -encoding UTF-8 -Xlint:-options -nowarn -d build/host/clock-classes \

@@ -147,8 +147,8 @@ public final class DownloadService extends Service {
             } finally {
                 main.post(() -> {
                     main.removeCallbacks(update);
-                    running = null;
-                    installing = null;
+                    // A run started since (after onTimeout's stopSelf) owns these now.
+                    if (running == d) running = null;
                     localRun = false;
                     cleaning = false;
                     if (wake.isHeld()) wake.release();
@@ -171,6 +171,12 @@ public final class DownloadService extends Service {
         cancelled = true;
         FirmwareDownload download = running;
         FirmwareInstall install = installing;
+        // Give the slots back now, on the main thread. The worker's finally may be seconds away
+        // (it is blocked in a read), and a start that arrives meanwhile must not be swallowed by
+        // the value this run is about to clear: it would show its notification and download
+        // nothing, then have it cancelled under it by the old run's finally.
+        running = null;
+        installing = null;
         main.removeCallbacks(update);
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
