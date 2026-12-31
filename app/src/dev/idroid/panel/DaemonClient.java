@@ -255,7 +255,8 @@ final class DaemonClient {
     }
 
     static File socketFile(File root) {
-        File parent = root != null ? root.getParentFile() : null;
+        if (root == null) throw new IllegalArgumentException("root is null");
+        File parent = root.getParentFile();
         return parent != null
                 ? new File(parent, DAEMON_SOCKET_NAME)
                 : new File(root, "private/var/idroid/daemon.sock");
@@ -311,7 +312,8 @@ final class DaemonClient {
         String message = asString(result.get("message"));
         if (message == null || message.isEmpty()) message = asString(result.get("error"));
         String detail = asString(result.get("detail"));
-        int progressPermille = (int) asLong(result.get("progress_permille"), -1L);
+        long permille = asLong(result.get("progress_permille"), -1L);
+        int progressPermille = permille < 0L || permille > 1000L ? -1 : (int) permille;
         List<String> packages = result.containsKey("packages") && result.get("packages") instanceof List
                 ? asStringList(result.get("packages"))
                 : null;
@@ -1261,11 +1263,15 @@ final class DaemonClient {
                         case 't': sb.append('\t'); break;
                         case 'u':
                             if (pos + 4 > src.length()) throw new IOException("Truncated \\u escape");
-                            try {
-                                sb.append((char) Integer.parseInt(src.substring(pos, pos + 4), 16));
-                            } catch (NumberFormatException e) {
-                                throw new IOException("Invalid \\u escape", e);
+                            int code = 0;
+                            for (int i = 0; i < 4; i++) {
+                                int digit = Character.digit(src.charAt(pos + i), 16);
+                                if (digit < 0 || src.charAt(pos + i) > 127) {
+                                    throw new IOException("Invalid \\u escape");
+                                }
+                                code = code * 16 + digit;
                             }
+                            sb.append((char) code);
                             pos += 4;
                             break;
                         default:
