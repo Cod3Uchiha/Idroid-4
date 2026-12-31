@@ -1661,7 +1661,6 @@ final class CameraLink implements Closeable {
                     if (client.selected != null) rejectLens(client, "preview start");
                     else lose();
                 }
-                catch (IOException e) { disconnect(client.socket); }
             }
             @Override public void onConfigureFailed(CameraCaptureSession failed) {
                 if (opened != generation || current != client || closed || paused) return;
