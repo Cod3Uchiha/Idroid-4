@@ -3443,6 +3443,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return true;
     }
 
+    /**
+     * Android's own arrow over an iPhone's or iPad's desktop window: iOS's pointer does not follow
+     * the uncaptured mouse there (desktopPointer), so nothing else shows where a click lands.
+     * Resolved for each event, so it follows the window into and out of desktop mode. Elsewhere
+     * the panel has no Android cursor, as iOS draws its own pointer.
+     */
+    @Override public PointerIcon onResolvePointerIcon(MotionEvent e, int pointerIndex) {
+        if (iosDesktop() && isMouseEvent(e))
+            return PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_ARROW);
+        return super.onResolvePointerIcon(e, pointerIndex);
+    }
+
     private void updateMouseCapture() {
         if (!mice.shouldCapture() || iosDesktop()) {
             if (hasPointerCapture()) releasePointerCapture();

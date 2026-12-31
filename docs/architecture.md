@@ -343,10 +343,11 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   shape are not taken for one), and a switch to another system from Settings opens a new
   window in that system's shape where the old one was. iOS stays upright in it: the panel
   does not turn with the monitor. Its mouse (an iPhone's or iPad's) is not captured, so it
-  can leave the window as from any other and reach the caption: over the panel a press, its
-  drag and release are a touch there. iOS's own pointer does not follow the cursor there,
-  nor does the wheel scroll: an absolute pointer is placed as iOS's interface is turned,
-  which an app may turn inside the window, and the panel does not know that way yet.
+  can leave the window as from any other and reach the caption: over the panel Android's
+  arrow is shown, and a press, its drag and release are a touch there. iOS's own pointer
+  does not follow the cursor there, nor does the wheel scroll: an absolute pointer is placed
+  as iOS's interface is turned, which an app may turn inside the window, and the panel does
+  not know that way yet.
 - **Mac shortcuts.** Tap **⌘** to show editing actions such as Select All, Copy, Undo
   and Save. **Full Screen** sends **⌃⌘F** to enter or leave full screen in supported apps.
   These use the foreground Mac app's keyboard shortcuts and its own clipboard.
