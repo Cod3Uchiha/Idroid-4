@@ -443,7 +443,7 @@
     <string name="settings_mac_orientation_portrait">رأسي</string>
     <string name="settings_mac_resolution">دقة العرض</string>
     <string name="settings_mac_resolution_auto_detail">تلقائي (%1$s)</string>
-    <string name="settings_mac_resolution_desktop_override">تم تجاوزه بواسطة Desktop على حاسوب</string>
+    <string name="settings_mac_resolution_desktop_override">يتجاوزه إعداد «سطح المكتب على حاسوب»</string>
     <string name="settings_pin_screen">تثبيت الشاشة لمنع إيماءات Android</string>
     <string name="settings_right_edge_home">إيماءة الرجوع من الحافة اليمنى تفتح الشاشة الرئيسية</string>
     <string name="status_failed_phantom">غالبًا أُوقف بسبب حدّ Android البالغ 32 عملية فرعية. ارفعه من خيارات المطوّرين أو بـADB.</string>
