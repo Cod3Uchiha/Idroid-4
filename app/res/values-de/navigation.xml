@@ -34,4 +34,6 @@
     <string name="companion_pip_failed">Bild-in-Bild ist nicht verfügbar. Prüfe die Android-Berechtigung für iDroid.</string>
     <string name="companion_alarms">Neue Apple Watch-Alarme synchronisieren</string>
     <string name="companion_alarms_detail">Neue einmalige Alarme bleiben abgeglichen, solange beide verbunden sind. Öffne nach einem Neustart zuerst die Alarmliste auf beiden. Ein Alarm, der in der ersten Minute gestoppt wird, kann beide stoppen.</string>
+    <string name="nav_home_cores">Touch-Boost für den Home-Bildschirm (experimentell)</string>
+    <string name="nav_home_cores_detail">Ab dem nächsten Start von iOS werden beim Berühren des Bildschirms kurzzeitig schnellere CPU-Kerne für den Home-Bildschirm bevorzugt. Das gilt auch für Berührungen in Apps und kann mehr Strom verbrauchen.</string>
 </resources>
