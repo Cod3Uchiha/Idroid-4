@@ -299,6 +299,13 @@ final class BluetoothCarPlay extends BroadcastReceiver {
         private long reconnectGeneration;
         private volatile boolean reconnectPaused;
         private boolean reconnectStarting;
+        // The handoff state is read before stateLock and applied under it, so two readers can
+        // finish in the other order. A ticket is taken before the read; the newest one applied
+        // is kept here, and an older read does not answer over it.
+        private final java.util.concurrent.atomic.AtomicLong handoffTickets =
+                new java.util.concurrent.atomic.AtomicLong();
+        private long handoffPublished;      // guarded by stateLock
+        private boolean handoffSpentAnswer; // guarded by stateLock
         private BroadcastReceiver reconnectReceiver;
         private int nextObservedSize;
 
@@ -320,11 +327,25 @@ final class BluetoothCarPlay extends BroadcastReceiver {
 
         boolean isHandoffSpent() {
             // CarPlay.route() asks ConnectivityManager; answer it before the lock.
+            long ticket = handoffTickets.incrementAndGet();
             boolean routeUp = CarPlay.route() != null;
             int session = CarPlay.requestSession();
             synchronized (stateLock) {
-                return !closed && isHandoffSpentLocked(routeUp, session);
+                if (closed) return false;
+                return applyHandoffLocked(ticket, routeUp, session);
             }
+        }
+
+        /**
+         * The handoff answer for a read taken at `ticket`. The ticket is taken before the stack is
+         * asked, so a read that finishes first but started later is the newer one: it answers, and
+         * a read that started earlier and arrives after it does not overwrite the answer.
+         */
+        private boolean applyHandoffLocked(long ticket, boolean routeUp, int session) {
+            if (ticket < handoffPublished) return handoffSpentAnswer;
+            handoffPublished = ticket;
+            handoffSpentAnswer = isHandoffSpentLocked(routeUp, session);
+            return handoffSpentAnswer;
         }
 
         void attachOwner() {
@@ -561,12 +582,14 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                 if (device == null || device.getBondState() != BluetoothDevice.BOND_BONDED) return -1;
                 if (Build.VERSION.SDK_INT >= 37 && device.getBondStatus(BluetoothDevice.TRANSPORT_BREDR) == null)
                     return -1;
+                long ticket = handoffTickets.incrementAndGet();
                 boolean routeUp = CarPlay.route() != null;
                 int session = CarPlay.requestSession();
                 synchronized (stateLock) {
                     if (closed) return -1;
-                    if (verify && reattachUntil != window) return null;
-                    boolean spent = isHandoffSpentLocked(routeUp, session);
+                    // A read taken before a newer one is looked at again rather than applied.
+                    if (verify && (reattachUntil != window || ticket < handoffPublished)) return null;
+                    boolean spent = applyHandoffLocked(ticket, routeUp, session);
                     if (joining() || (!spent && (routeUp || session != 0))) {
                         reattachUntil = SystemClock.elapsedRealtime() + REATTACH_WINDOW_MS;
                     } else if (spent && socket == null && pendingSocket == null) {
@@ -583,15 +606,21 @@ final class BluetoothCarPlay extends BroadcastReceiver {
             boolean usePending = staged != null && bonded(staged);
             BluetoothSocket checked = usePending ? staged : active;
             if (checked == null || (!haveReader && checked == active && now >= openByNow)
-                    || (!usePending && !bonded(checked)))
+                    || (!usePending && !bonded(checked))) {
+                // A failed check on a socket that has since been replaced says nothing about the
+                // session: look again at the newer snapshot instead of dropping the session.
+                if (replacedSince(verify, staged, active)) return null;
                 return -1;
+            }
             int size = usePending ? stagedSize : activeSize;
             if (Build.VERSION.SDK_INT >= 37) {
                 EncryptionStatus status = device == null ? null
                         : device.getEncryptionStatus(BluetoothDevice.TRANSPORT_BREDR);
                 if (status == null || status.getAlgorithm() == BluetoothDevice.ENCRYPTION_ALGORITHM_NONE
-                        || status.getAlgorithm() == BluetoothDevice.ENCRYPTION_ALGORITHM_UNKNOWN)
+                        || status.getAlgorithm() == BluetoothDevice.ENCRYPTION_ALGORITHM_UNKNOWN) {
+                    if (replacedSince(verify, staged, active)) return null;
                     return -1;
+                }
                 size = status.getKeySize();
             }
             if (verify) {
@@ -602,6 +631,18 @@ final class BluetoothCarPlay extends BroadcastReceiver {
             }
             if (size == 0 && Build.VERSION.SDK_INT < 37) return 0;
             return size >= 7 && size <= 16 ? size : -1;
+        }
+
+        /**
+         * Whether a failed check was made on a snapshot that has since been replaced. Then the
+         * failure describes a socket that is no longer the session's, and the caller looks again
+         * instead of treating it as a lost link. False keeps the failure.
+         */
+        private boolean replacedSince(boolean verify, BluetoothSocket staged, BluetoothSocket active) {
+            if (!verify) return false;
+            synchronized (stateLock) {
+                return !closed && (pendingSocket != staged || socket != active);
+            }
         }
 
         @Override public BluetoothRfcomm.Accessory open(BluetoothRfcomm.GuestPort toGuest) throws IOException {
@@ -707,6 +748,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
             if (activeReader != null) activeReader.pump();
             BluetoothSocket superseded = null;
             BluetoothSocket droppedPending = null;
+            long ticket = handoffTickets.incrementAndGet();
             boolean routeUp = CarPlay.route() != null;
             int session = CarPlay.requestSession();
             synchronized (stateLock) {
@@ -720,7 +762,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                 } else {
                     superseded = socket;
                 }
-                if (isHandoffSpentLocked(routeUp, session)) {
+                if (applyHandoffLocked(ticket, routeUp, session)) {
                     socket = null;
                     droppedPending = pendingSocket;
                     pendingSocket = null;
