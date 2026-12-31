@@ -34,4 +34,6 @@
     <string name="companion_pip_failed">الصورة داخل الصورة غير متاحة. تحقّق من إذن Android لـ iDroid.</string>
     <string name="companion_alarms">مزامنة منبهات Apple Watch الجديدة</string>
     <string name="companion_alarms_detail">تبقى المنبهات الجديدة لمرة واحدة متزامنة ما دام الجهازان متصلين. بعد إعادة التشغيل، افتح قائمة المنبهات على كل منهما أولًا. وإيقاف منبّه في دقيقته الأولى قد يوقفهما معًا.</string>
+    <string name="nav_home_cores">تعزيز استجابة الشاشة الرئيسية (تجريبي)</string>
+    <string name="nav_home_cores_detail">بدءًا من التشغيل التالي لـiOS، يُفضّل أنوية المعالج الأسرع للشاشة الرئيسية لفترة وجيزة عند لمس الشاشة. ينطبق هذا أيضًا على اللمس داخل التطبيقات وقد يستهلك طاقة أكبر.</string>
 </resources>
