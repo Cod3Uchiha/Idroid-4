@@ -398,10 +398,13 @@ final class Gpu {
         File dir = new File(home, "gpu"), log = new File(home, "gpu-probe.log");
         new File(dir, "tmp").mkdirs();
         log.delete();
-        DriverPolicy policy = DriverPolicy.current(c, home);
-        List<Attempt> order = attempts(c, home, policy);
-        boolean allRefused = !order.isEmpty();
+        boolean allRefused = false;
         try {
+            // The policy and the attempt list read files too, so they sit inside the guard:
+            // the review was right that leaving them out left the same crash reachable.
+            DriverPolicy policy = DriverPolicy.current(c, home);
+            List<Attempt> order = attempts(c, home, policy);
+            allRefused = !order.isEmpty();
             boolean timedOut = false;
             for (Attempt a : order) {
                 List<String> cmd = a.command(libs, host, policy.turnip);
