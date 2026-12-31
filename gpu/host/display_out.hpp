@@ -62,6 +62,9 @@ class DisplayOut {
     width_ = width, height_ = height, relay_ = relay;
     const char* drv = getenv("IDROID_VULKAN_DRIVER_NAME");
     panvk_ = drv && strcmp(drv, "libvulkan_panfrost.so") == 0;
+    const char* hdr_env = getenv("IDROID_HDR_DISPLAY");
+    hdr_requested_ = !panvk_ && hdr_env && strcmp(hdr_env, "1") == 0;
+    if (hdr_requested_) setenv("IDROID_HDR_SWAPCHAIN", "1", 1);
     reader_ = make_reader(&window_);
     if (!reader_) return false;
     const pid_t parent = display_socket::direct_parent(getenv("IDROID_DISPLAY_DIRECT"), relay.c_str());
@@ -245,8 +248,21 @@ class DisplayOut {
            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
         : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
     AImageReader* reader = nullptr;
-    media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
-                                                      AIMAGE_FORMAT_RGBA_8888, usage, max_images_, &reader);
+    media_status_t result = AMEDIA_ERROR_UNSUPPORTED;
+    if (hdr_requested_) {
+      // Try FP16 AImageReader for extended-range HDR10 BT.2020 PQ fallback (AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT = 0x16).
+      result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
+                                         static_cast<int32_t>(AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT),
+                                         usage, max_images_, &reader);
+      if (result != AMEDIA_OK || !reader) {
+        say_("the display: FP16 image reader unavailable (%d); falling back to RGBA8", result);
+        reader = nullptr;
+      }
+    }
+    if (!reader) {
+      result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
+                                         AIMAGE_FORMAT_RGBA_8888, usage, max_images_, &reader);
+    }
     if (result != AMEDIA_OK || !reader) {
       say_("the display: no image reader (%d)", result);
       return nullptr;
@@ -519,7 +535,8 @@ class DisplayOut {
                                (release_fences_ ? kDisplayReleaseFences : 0u) | (awaited ? kDisplayGlassTime : 0u) |
                                (awaited && sure && (feedback_ & idroid::gpulink::kTimeline) ? kDisplayTimeline : 0u) |
                                (awaited && sure && (feedback_ & idroid::gpulink::kTransit) ? kDisplayMeasure : 0u) |
-                               (color_applied ? kDisplayColorApplied : 0u)};
+                               (color_applied ? kDisplayColorApplied : 0u) |
+                               (frame_color.hdr ? kDisplayHdr : 0u)};
         iovec iov = {&p, sizeof p};
         msghdr msg = {};
         msg.msg_iov = &iov;
@@ -992,6 +1009,7 @@ class DisplayOut {
   uint32_t width_ = 0, height_ = 0;
   std::string relay_;
   bool panvk_ = false;
+  bool hdr_requested_ = false;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
   DisplayGate gate_;
   DisplayPace pace_;

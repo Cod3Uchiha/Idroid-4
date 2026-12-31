@@ -162,6 +162,10 @@ enum Op : uint32_t {
   // linear RGB when the display backend defers colour to the GPU layer (kDisplayDefersColor).
   // Older hosts return kIOReturnUnsupported. Of no client.
   kDisplayColor = 24,
+  // Live OLED EDR headroom from iOS SwapEnd (in[0] = 16.16 fixed-point, <= 65536 for SDR 1.0x;
+  // optional in[1] = NitsSDR in 16.16 fixed-point, 0 = default 203.0 nits).
+  // Sent on the display swap thread before kSwap/kPresent whenever headroom or NitsSDR changes.
+  kSetEdrHeadroom = 25,
 };
 inline constexpr uint64_t kOpenOneWay = 1u;
 inline constexpr uint64_t kOpenShmRpc = 2u;

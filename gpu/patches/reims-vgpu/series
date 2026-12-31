@@ -68,3 +68,6 @@ Limit-compiler-pressure-for-the-mono-compositor.patch
 graphics-allow-partial-memory_map-without-capping-ho.patch
 RtSwapchain-enable-mutable-sRGB-drawable-views-when-.patch
 pool-compact-Shared-headroom-on-low-RAM-Android.patch
+swapchain-allow-opt-in-R16G16B16A16_SFLOAT-for-AHB-a.patch
+display-encode-extended-sRGB-RGhA-frames-to-BT.2020-.patch
+display-add-async-GPU-peak-radiance-probe-for-extend.patch

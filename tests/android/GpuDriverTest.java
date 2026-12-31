@@ -477,6 +477,20 @@ public class GpuDriverTest {
                 Arrays.asList("--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1")) >= 0;
         if (edrPinned != device.ios() || compOff != device.ios())
             throw new AssertionError("SDR HDR env for " + device + "/" + attempt.probe);
+        if (device == Device.PHONE) {
+            List<String> hdrOpts = new java.util.ArrayList<>();
+            Gpu.addRenderingEnvironment(hdrOpts, device, attempt, true);
+            boolean hdrEdrPinned = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_DISPLAY_EDR_HEADROOM=1.0")) >= 0;
+            boolean hdrCompOff = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1")) >= 0;
+            boolean hdrFp16 = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_FORCE_FP16_FRAMEBUFFER=1")) >= 0;
+            boolean hdrNoRefl = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_DISABLE_REFLECTION_COMPENSATION=1")) >= 0;
+            if (hdrEdrPinned || !hdrCompOff || !hdrFp16 || !hdrNoRefl)
+                throw new AssertionError("phone HDR boot env mismatch");
+        }
     }
 
     private static void checkHostIsolation(File log) throws Exception {
