@@ -4,6 +4,19 @@ package dev.idroid.panel;
 public final class PhoneDisplayTest {
     public static void main(String[] args) throws Exception {
         cameraHole();
+        PhoneDisplay wide = new PhoneDisplay(390, 3, false, 1080, 2400);
+        if (!Integer.valueOf(PhoneDisplay.AUTO).equals(wide.pixelPerfectWidth(false))
+                || !Integer.valueOf(390).equals(wide.pixelPerfectWidth(true)))
+            throw new AssertionError("only 3x needs Auto width");
+        PhoneDisplay small = new PhoneDisplay(390, 3, false, 720, 1600);
+        if (small.pixelPerfectWidth(false) != null
+                || !Integer.valueOf(PhoneDisplay.AUTO).equals(small.pixelPerfectWidth(true))
+                || !Integer.valueOf(PhoneDisplay.AUTO).equals(
+                        new PhoneDisplay(390, PhoneDisplay.AUTO, true, 720, 1600).pixelPerfectWidth(false)))
+            throw new AssertionError("720p needs both 2x and Auto width");
+        if (new PhoneDisplay(390, 3, false, 1100, 2400).pixelPerfectWidth(false) != null
+                || new PhoneDisplay(390, 3).pixelPerfectWidth(false) != null)
+            throw new AssertionError("Auto must match exactly to change the width");
         navigationBar();
         // A 1488 x 2266 panel fitted in a 2400 x 1080 view spans x = 378..2022.
         // With a portrait surface those edges must both fit inside its 1080 pixels.
@@ -93,6 +106,9 @@ public final class PhoneDisplayTest {
         if (!fhd20x9Auto.spec().equals("1080x2400@3") || !fhd20x9Auto.nativeFit()
                 || fhd20x9Auto.autoFit() != PhoneDisplay.AutoFit.NATIVE)
             throw new AssertionError(fhd20x9Auto.spec());
+        if (!fhd20x9Auto.fitsPhysicalPanel()) throw new AssertionError("1080x2400 fits 1080x2400");
+        if (new PhoneDisplay(390, 3, false, 1080, 2400).fitsPhysicalPanel())
+            throw new AssertionError("1170x2598 does not fit 1080x2400");
         PhoneDisplay qhdAuto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1440, 3120);
         if (!qhdAuto.spec().equals("1170x2538@3") || qhdAuto.autoFit() != PhoneDisplay.AutoFit.FITS)
             throw new AssertionError(qhdAuto.spec());

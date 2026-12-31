@@ -93,6 +93,15 @@ class SettingsActivity : ScreenActivity() {
         if (Device.current(this).model != model) return if (entry == Pages.MAIN) recreate() else finish()
         inFront = true
         page.shown()
+        if (entry == Pages.MAIN || entry == Pages.DISPLAY) {
+            // A check started by the previous page can finish while this one opens.
+            val before = Kernel.reattachedCpu
+            thread(name = "display-renderer") {
+                if (Kernel.recallCpuDisplay(this) || before != Kernel.reattachedCpu) runOnUiThread {
+                    if (inFront && !isFinishing && !isDestroyed) changed()
+                }
+            }
+        }
     }
 
     override fun onPause() {
