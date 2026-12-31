@@ -13,6 +13,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/statfs.h>
 #include <sys/time.h>
 #include <sys/xattr.h>
@@ -1000,6 +1001,39 @@ struct AttrLookup {
   }
 };
 
+// ATTR_CMN_USERACCESS, by the guest's owner and mode in st (a link's own, for a link asked
+// about) and the effective credential, less what the sandbox refuses and, for W, the volume:
+// mount_flags are of the mount this getattrlist answers for. Only paths under /Volumes
+// can need a live volume lookup: getattrlistbulk asks once an entry.
+uint32_t user_access(const char* host_path, const char* guest_path, const struct stat& st,
+                     uint32_t mount_flags) {
+  if (sandbox::host_path_denied(host_path, false)) return 0;
+  const proc::Cred& cr = proc::cred();
+  int granted = proc::granted_access(cr, cr.euid, cr.egid, st);
+  if (granted & W_OK) {
+    // XNU's read-only volume refuses writes to files, directories and links, not to nodes.
+    // The OS cryptex is mounted read-only at /System/Cryptexes/OS but is a folder of the
+    // Preboot volume, whose mount a resolved path selects: a Mac's is a sealed path, iOS's
+    // is where fwprep puts it.
+    static constexpr char kCryptex[] = "/private/preboot/Cryptexes/OS";
+    constexpr size_t kLen = sizeof kCryptex - 1;
+    const bool cryptex = !d::g_macos_ssv && !strncmp(guest_path, kCryptex, kLen) &&
+                         (!guest_path[kLen] || guest_path[kLen] == '/');
+    // iOS installers can write under /usr/local even though it reports the root mount.
+    const bool ios_local = !d::g_macos_ssv && (mount_flags & 0x4000 /*MNT_ROOTFS*/) &&
+                           !strncmp(guest_path, "/usr/local", 10) &&
+                           (!guest_path[10] || guest_path[10] == '/');
+    const bool mount_read_only = (mount_flags & 0x1 /*MNT_RDONLY*/) && !ios_local;
+    bool read_only = (mount_read_only || cryptex || d::is_macos_sealed_host_path(host_path)) &&
+                     (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode));
+    // The mount snapshot can miss an image whose reservation is being published.
+    read_only = read_only || diskimage::in_hidden_folder(guest_path) ||
+                (!strncmp(guest_path, "/Volumes/", 9) && on_attached_volume(host_path));
+    if (read_only || sandbox::host_path_denied(host_path, true)) granted &= ~W_OK;
+  }
+  return static_cast<uint32_t>(granted);
+}
+
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1, const AttrLookup* lookup = nullptr,
                    BulkDirectory* bulk = nullptr) {
@@ -1049,8 +1083,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   } else r = nofollow ? lstat(host_path, &st) : stat(host_path, &st);
   if (r != 0) return Sys::fail(d::err(errno));
   if (dir_only && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
-  bool need_owner = (common & (0x8000u | 0x10000u)) != 0;
-  bool need_mode = (common & 0x20000u) != 0;
+  bool need_owner = (common & (0x8000u | 0x10000u | 0x200000u)) != 0;
+  bool need_mode = (common & (0x20000u | 0x200000u)) != 0;
   if (pin.fd >= 0 && !S_ISLNK(st.st_mode) && (need_owner || need_mode)) {
     // O_PATH cannot use fgetxattr. Keep owner and mode on this same inode.
     char proc[32];
@@ -1224,7 +1258,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x40000: o.put32(flags); break;
       case 0x80000: o.put32(0); break;
       case 0x100000: o.put32(document); break;
-      case 0x200000: o.put32(7); break;  // user access: R|W|X
+      case 0x200000: o.put32(user_access(host_path, guest_path, st, mnt.flags)); break;
       case 0x400000: {  // ATTR_CMN_EXTENDED_SECURITY: the stored kauth_filesec, if any
         uint8_t acl[d::kAclMaxSize];
         ssize_t alen = d::get_guest_acl(host_path, fd, !nofollow, acl, sizeof acl);
@@ -2642,7 +2676,7 @@ bool preboot_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
     shm::Hold h(g_ino_cache->preboot_lock);
     index = g_ino_cache->preboot.load(std::memory_order_relaxed);
     if (!index) {
-      if (path::resolve(kMacPreboot, true, host) || volume_dev(host) != fsid) return false;
+      if (path::resolve_real(kMacPreboot, true, host) || volume_dev(host) != fsid) return false;
       int fd = open(host, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
       if (fd < 0) return false;
       index = shm::make<PrebootIndex>();
@@ -2674,7 +2708,7 @@ bool preboot_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   char* guest = buf + pos;
   memcpy(guest, kMacPreboot, sizeof kMacPreboot - 1);
   struct stat st;
-  if (path::resolve(guest, false, host) || volume_dev(host) != fsid ||
+  if (path::resolve_real(guest, false, host) || volume_dev(host) != fsid ||
       lstat(host, &st) || static_cast<uint64_t>(st.st_ino) != ino) return false;
   record_inode_path(fsid, ino, guest);
   memcpy(out, guest, sizeof buf - pos);
@@ -2816,7 +2850,7 @@ template <class T>
   }
   const size_t len = strlen(guest);
   struct stat st;
-  if (len >= cap || path::resolve(guest, false, host) != 0 || lstat(host, &st) != 0 ||
+  if (len >= cap || path::resolve_real(guest, false, host) != 0 || lstat(host, &st) != 0 ||
       static_cast<uint64_t>(st.st_ino) != ino || !S_ISDIR(st.st_mode) ||
       !identity_matches(fsid, host)) {
     return false;
@@ -2851,7 +2885,7 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
     memcpy(parent, stale, len);
     parent[len] = 0;
     int budget = 4096;
-    if (path::resolve(parent, true, host) == 0 &&
+    if (path::resolve_real(parent, true, host) == 0 &&
         find_inode_at(host, parent, fsid, ino, out, cap, kInodeWalkDepth, &budget, nullptr, 0))
       return true;
   }
@@ -2859,7 +2893,7 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
   auto try_root = [&](const char* r, int start_depth, int* budget,
                       const char* const* skip, size_t n_skip, Walk walk = Walk::Tree) -> bool {
     char h[path::kMax];
-    if (path::resolve(r, true, h) != 0) return false;
+    if (path::resolve_real(r, true, h) != 0) return false;
     struct stat st;
     if (lstat(h, &st) == 0 && identity_matches(fsid, h) && static_cast<uint64_t>(st.st_ino) == ino) {
       record_inode_path(volume_dev(h), st.st_ino, r);
@@ -2920,6 +2954,15 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
     int budget = kPriorityBudget;
     if (try_root(r, kPriorityDepth, &budget, nullptr, 0)) return true;
     if (budget > 0) completed[n_completed++] = r;
+  }
+
+  // The folders for temporary files, with budgets of their own: after the larger roots below
+  // nothing was left to find a file there with. The last is for iCloud Drive's uploads, which
+  // cloudd opens by id.
+  for (const char* r : {"/private/var/tmp", "/private/tmp",
+                        "/private/var/mobile/Library/Application Support/CloudDocs/session"}) {
+    int budget = 2048;
+    if (try_root(r, 0, &budget, nullptr, 0)) return true;
   }
 
   // Then all of those places, with the full original 4096-entry budget.
@@ -3223,6 +3266,23 @@ int sem_host_path(const char* nm, char* hp, size_t cap) {
 }
 }  // namespace
 
+Sys file_sync(int fd, bool data_only) {
+  struct stat st;
+  if (fstat(fd, &st)) return Sys::fail(d::EBADF_);
+  // A descriptor that is no file's (a pipe, a socket) has nothing to write out.
+  if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(fd))) return Sys::fail(d::EINVAL_);
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return Sys::ok();
+  // The disk can take its time: a thread pool's worker lets the next one run meanwhile.
+  threads::BlockingGuard bg;
+  int r;
+  do r = data_only ? fdatasync(fd) : fsync(fd);
+  while (r != 0 && errno == EINTR);
+  // Anything else is answered as before: EINVAL and EROFS of a file system that has nothing to
+  // write, and EBADF of an O_EVTONLY descriptor, which is O_PATH here and not flushed by Linux.
+  if (r != 0 && (errno == EIO || errno == ENOSPC || errno == EDQUOT)) return Sys::fail(d::err(errno));
+  return Sys::ok();
+}
+
 // freadlink: the target of the link an O_SYMLINK descriptor holds. Validate the open
 // descriptor with fstat first so non-link descriptors return EINVAL (Linux readlinkat
 // with an empty path returns ENOENT on regular files) and read directly from the fd.
@@ -3237,6 +3297,49 @@ Sys freadlink(int fd, uint64_t buf, size_t cap) {
   const size_t take = std::min(cap, static_cast<size_t>(n));
   if (take && !copy_out(buf, target, take)) return Sys::fail(d::EFAULT_);
   return Sys::ok(take);
+}
+
+// mknod/mknodat: FIFOs are allowed for any user (via mkfifo); character and block nodes
+// require the superuser, with Darwin's dev_t split into the host's major and minor numbers.
+// Matches XNU: S_IFSOCK and other file types return EINVAL, and the process umask applies.
+Sys make_node(const char* guest_path, int64_t dirfd, uint32_t mode, uint32_t dev) {
+  const uint32_t type = mode & S_IFMT;
+  // XNU checks superuser privilege for non-FIFO nodes before lookup and type validation.
+  if (type != S_IFIFO && proc::cred().euid) return Sys::fail(d::EPERM_);
+  char hp[path::kMax];
+  int e = at_path(dirfd, guest_path, false, hp);
+  if (e) return Sys::fail(e);
+  if (sandbox::host_path_denied(hp, true)) return Sys::fail(d::EPERM_);
+  VolumePlaces places(hp);
+  if (d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
+  if (type != S_IFIFO && type != S_IFCHR && type != S_IFBLK) {
+    struct stat st{};
+    if (lstat(hp, &st) == 0) return Sys::fail(d::EEXIST_);
+    if (errno != ENOENT) return Sys::fail(d::err(errno));
+    // Check that the parent directory exists before rejecting unsupported node types.
+    char parent[path::kMax];
+    strncpy(parent, hp, sizeof parent - 1);
+    parent[sizeof parent - 1] = 0;
+    char* slash = strrchr(parent, '/');
+    if (slash) {
+      if (slash == parent) slash[1] = 0;
+      else *slash = 0;
+      if (stat(parent, &st) != 0) return Sys::fail(d::err(errno));
+      if (!S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
+    }
+    return Sys::fail(d::EINVAL_);
+  }
+  const uint32_t perm = mode & 07777;
+  if (type == S_IFIFO) {
+    if (mkfifo(hp, static_cast<mode_t>(perm)) != 0) return Sys::fail(d::err(errno));
+  } else {
+    // Darwin's dev_t packs major in the top byte and the low 24 bits are the minor.
+    const dev_t host_dev = makedev((dev >> 24) & 0xff, dev & 0xffffff);
+    if (mknod(hp, static_cast<mode_t>(type | perm), host_dev) != 0)
+      return Sys::fail(d::err(errno));
+  }
+  d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
+  return Sys::ok();
 }
 
 Sys named_sem_open(const char* nm, int oflag, uint32_t value) {
@@ -3441,6 +3544,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (fl & ~0x37u) { *out = Sys::fail(d::EINVAL_); return true; }
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp, nullptr, no_links)) ||
           (e = at(fd2, a[isat ? 3 : 1], false, hp2, nullptr, no_links))) { *out = Sys::fail(e); return true; }
+      // Two spellings of one file's name give one path here, and the rename does nothing. So does
+      // XNU's, on a volume that minds case, as iOS's do (vfs_syscalls.c, renameat_internal).
       if (sandbox::host_path_denied(hp, true) || sandbox::host_path_denied(hp2, true)) {
         *out = Sys::fail(d::EPERM_);
         return true;
@@ -3692,17 +3797,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
       return true;
-    // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
-    // installs from stalling on host block-device flushes during boot.
-    // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
-    // fdatasync asks for less than fsync and is answered the same way.
-    case B_fsync: case B_fsync_nocancel: case B_fdatasync: {
-      struct stat st;
-      if (fstat(static_cast<int>(a[0]), &st)) *out = Sys::fail(d::EBADF_);
-      else if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(static_cast<int>(a[0])))) *out = Sys::fail(d::EINVAL_);
-      else *out = Sys::ok();
+    case B_fsync: case B_fsync_nocancel: case B_fdatasync:
+      *out = file_sync(static_cast<int>(a[0]), n == B_fdatasync);
       return true;
-    }
     case B_sync: *out = Sys::ok(); return true;
     case B_chroot: {
       // XNU chroot(2): only the super-user may move the root, and the name must be a
@@ -3914,6 +4011,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (fstat(fd, &st)) { *out = Sys::fail(d::EBADF_); return true; }
       if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(fd))) { *out = Sys::fail(d::ENOTSUP_); return true; }
       if (!lock) { *out = Sys::fail(d::EBADF_); return true; }
+      if (lock != LOCK_UN) note_description_lock(fd);
       threads::BlockingGuard bg(lock != LOCK_UN && !(op & LOCK_NB));
       *out = host(flock(fd, lock | (op & LOCK_NB)));
       return true;
@@ -3929,6 +4027,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       mode_t m = static_cast<mode_t>(a[0]) & 0777;
       g_umask.store(static_cast<uint16_t>(m), std::memory_order_relaxed);
       *out = Sys::ok(umask(m));
+      return true;
+    }
+    case B_mknod: case B_mknodat: {
+      const bool isat = n == B_mknodat;
+      if ((e = copy_in_path(a[isat ? 1 : 0], gpath))) { *out = Sys::fail(e); return true; }
+      *out = make_node(gpath, isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_,
+                       static_cast<uint32_t>(a[isat ? 2 : 1]), static_cast<uint32_t>(a[isat ? 3 : 2]));
       return true;
     }
     case B_mkfifo: case B_mkfifo_extended: case B_mkfifoat: {

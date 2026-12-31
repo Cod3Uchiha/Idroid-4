@@ -33,6 +33,7 @@ EXPECTED_HOST_ORDER = [
     "netiftest",
     "bsdifmibtest",
     "stattest",
+    "specialporttest",
     "bsdproctest",
     "procstatparsetest",
     "backlighttest",
@@ -42,6 +43,7 @@ EXPECTED_HOST_ORDER = [
     "bluetoothtest",
     "bluetoothaudiotest",
     "audiolinktest",
+    "panelresendtest",
     "torchtest",
     "wifitest",
     "wifibandtest",
@@ -67,6 +69,7 @@ EXPECTED_HOST_ORDER = [
     "semtest",
     "mutexslottest",
     "chroottest",
+    "sysvmsgtest",
     "sysvsemtest",
     "sysvshmtest",
     "codesigntest",
@@ -133,6 +136,8 @@ EXPECTED_HOST_ORDER = [
     "clonecuttest",
     "semopentest",
     "freadlinktest",
+    "fsynctest",
+    "mknodtest",
     "displayrefreshtest",
     "displaygatetest",
     "displayeventstest",
@@ -163,6 +168,8 @@ EXPECTED_HOST_ORDER = [
     "stacklayouttest",
     "writenofollowtest",
     "disknodeopentest",
+    "openbyidtest",
+    "taskporttest",
     "workqtest",
     "locktest",
 ]
@@ -297,6 +304,7 @@ class HostWrapperTest(unittest.TestCase):
         required = script.split('PREBUILT_TESTS="', 1)[1].split('"', 1)[0].split()
         missing = set(EXPECTED_HOST_ORDER) - set(required)
         self.assertIn("tsdtest", missing)
+        self.assertIn("mknodtest", missing)
         for name in missing:
             (root / "build" / "host" / name).unlink()
         # The workqtest fallback links objects from the caller's temporary directory.
