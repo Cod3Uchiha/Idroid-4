@@ -78,9 +78,10 @@
 struct DisplayColorState {
   bool applied = false;
   float matrix[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  bool hdr = false;
 
   bool same_as(const DisplayColorState& o) const {
-    return applied == o.applied && memcmp(matrix, o.matrix, sizeof matrix) == 0;
+    return applied == o.applied && hdr == o.hdr && memcmp(matrix, o.matrix, sizeof matrix) == 0;
   }
 };
 

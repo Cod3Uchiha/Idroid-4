@@ -269,6 +269,9 @@ final class Gpu {
                 if (device == Device.VISION) Collections.addAll(cmd,
                         "--env", "IDROID_SHARED_TEXTURES=1",
                         "--env", "IDROID_VISION_MONO=1");
+                if ((device.tvos() || device == Device.PHONE) && supportsHdr(c)) {
+                    Collections.addAll(cmd, "--env", "IDROID_HDR_DISPLAY=1");
+                }
                 cmd.addAll(hostFlags(home));
                 PhoneDisplay drawn = displayForAttempt(a, display, lighter, autoQuality);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
@@ -851,8 +854,21 @@ final class Gpu {
                 ? c.getString(R.string.gpu_detail_missing) : detail.toString());
     }
 
+    /** Whether this Android device can scan out extended-range FP16 HDR layers (API 34+ with HDR display). */
+    private static boolean supportsHdr(Context c) {
+        if (Build.VERSION.SDK_INT < 34) return false;
+        android.hardware.display.DisplayManager dm =
+                c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display d = dm != null ? dm.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        return d != null && d.isHdr();
+    }
+
     /** The rendering options shared with scripts/boot-gpu.sh. */
     static void addRenderingEnvironment(List<String> o, Device device, Attempt a) {
+        addRenderingEnvironment(o, device, a, false);
+    }
+
+    static void addRenderingEnvironment(List<String> o, Device device, Attempt a, boolean hdrDisplay) {
         if (device != Device.MAC) {
             Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                     "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
@@ -861,15 +877,20 @@ final class Gpu {
         // Otherwise the press highlight turns a light button and its glyph white together.
         if (device.ios() && (a.probe == Probe.YES || a.probe == Probe.EXPERIMENTAL))
             Collections.addAll(o, "--system-env", "CA_VIBRANT_CLAMP_LIMIT=1");
-        // iOS/iPadOS boots present SDR (ADATASPACE_SRGB) directly to Android with no Apple DCP
-        // hardware display-pipeline compensation LUT: pin EDR headroom to 1.0 (LCD panels like
-        // iPad14,1 lack DeviceTree EDRPotentialHeadroom/EDRReferenceHeadroom keys and otherwise
-        // climb above 1.0 during HDR media, dimming SDR UI by 1/headroom) and disable HDR
-        // display-pipeline pre-compensation so HDRProcessing does not burn an uninverted shadow
-        // lift into SDR tone-mapped frames.
+        // iDroid has no Apple DCP hardware display-pipeline compensation LUT, so always disable
+        // HDR display-pipeline pre-compensation on iOS/iPadOS. For SDR boots (including LCD iPads
+        // lacking DeviceTree EDR keys), pin EDR headroom to 1.0 so HDR media does not dim SDR UI.
+        // For OLED HDR phone boots, composite into an FP16 RGhA framebuffer (matching tvOS) for
+        // sub-millinit shadow precision without 8-bit quantization banding, and disable Apple's
+        // OLED ambient reflection black-level lift while keeping native highlight roll-off.
         if (device.ios()) {
-            Collections.addAll(o, "--system-env", "CA_DISPLAY_EDR_HEADROOM=1.0",
-                    "--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1");
+            Collections.addAll(o, "--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1");
+            if (hdrDisplay && device == Device.PHONE) {
+                Collections.addAll(o, "--system-env", "CA_FORCE_FP16_FRAMEBUFFER=1",
+                        "--system-env", "CA_DISABLE_REFLECTION_COMPENSATION=1");
+            } else {
+                Collections.addAll(o, "--system-env", "CA_DISPLAY_EDR_HEADROOM=1.0");
+            }
         }
         String rbDisable = supportsRenderBoxGpu(a) ? "RB_DISABLE_GPU=0" : "RB_DISABLE_GPU=1";
         Collections.addAll(o, "--system-env", rbDisable,
@@ -922,7 +943,9 @@ final class Gpu {
 
     private static List<String> options(Context c, File home, String socket, Device device, Attempt a, boolean enableCamera) {
         List<String> o = serviceOptions(home, socket, false, enableCamera);
-        addRenderingEnvironment(o, device, a);
+        boolean phoneHdr = device == Device.PHONE && supportsHdr(c);
+        addRenderingEnvironment(o, device, a, phoneHdr);
+        if (phoneHdr) o.add("--hdr-display");
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
         // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.
