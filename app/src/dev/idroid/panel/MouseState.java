@@ -54,7 +54,7 @@ final class MouseState {
         private int keys, buttons;
         // A typing keyboard can advertise a mouse collection just for macros.
         // A mouse with media keys is non-alphabetic, even if named "Keyboard".
-        private final boolean keyboard;
+        private boolean deferred;
         private boolean published, positioned;
         /** A pen standing in for a mouse (pen): its events stay its own, so it takes no capture. */
         private boolean pen;
@@ -73,8 +73,8 @@ final class MouseState {
                boolean vertical, boolean horizontal) {
             this.vertical = vertical;
             this.horizontal = horizontal;
-            keyboard = keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC;
-            published = !keyboard;
+            deferred = keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC;
+            published = !deferred;
             this.id = id;
             this.vendor = vendor;
             this.product = product;
@@ -93,8 +93,18 @@ final class MouseState {
             return d;
         }
 
+        // Android may split one pen into separate Pen, Mouse and Keyboard devices.
+        // A matching model is only a hint: keep the mouse slot and let a real
+        // report publish it, just as for a keyboard's dormant mouse collection.
+        void deferForStylus(int penVendor, int penProduct) {
+            if (vendor != 0 && product != 0 && vendor == penVendor && product == penProduct) {
+                deferred = true;
+                published = false;
+            }
+        }
+
         private boolean same(Device d) {
-            return id == d.id && pen == d.pen && keyboard == d.keyboard && vendor == d.vendor && product == d.product
+            return id == d.id && pen == d.pen && deferred == d.deferred && vendor == d.vendor && product == d.product
                     && descriptor.equals(d.descriptor) && name.equals(d.name);
         }
     }

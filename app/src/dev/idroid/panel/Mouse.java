@@ -16,18 +16,24 @@ final class Mouse {
         int[] ids = InputDevice.getDeviceIds();
         Arrays.sort(ids);
         List<MouseState.Device> result = new ArrayList<>();
+        List<InputDevice> pens = new ArrayList<>();
         for (int id : ids) {
             InputDevice d = InputDevice.getDevice(id);
-            if (d == null || !MouseState.isMouseDevice(d.isVirtual(),
-                    Build.VERSION.SDK_INT < 27 || d.isEnabled(),
-                    Build.VERSION.SDK_INT < 29 || d.isExternal(),
-                    d.getSources())) continue;
+            if (d == null) continue;
+            boolean enabled = Build.VERSION.SDK_INT < 27 || d.isEnabled();
+            boolean external = Build.VERSION.SDK_INT < 29 || d.isExternal();
+            if (enabled && external && !d.isVirtual() && d.supportsSource(InputDevice.SOURCE_STYLUS))
+                pens.add(d);
+            if (!MouseState.isMouseDevice(d.isVirtual(), enabled, external, d.getSources())) continue;
             int source = d.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE)
                     ? InputDevice.SOURCE_MOUSE_RELATIVE : InputDevice.SOURCE_MOUSE;
             result.add(new MouseState.Device(id, d.getVendorId(), d.getProductId(), d.getDescriptor(), d.getName(),
                     d.getKeyboardType(), d.getMotionRange(MotionEvent.AXIS_VSCROLL, source) != null,
                     d.getMotionRange(MotionEvent.AXIS_HSCROLL, source) != null));
         }
+        for (InputDevice pen : pens)
+            for (MouseState.Device mouse : result)
+                mouse.deferForStylus(pen.getVendorId(), pen.getProductId());
         return result;
     }
 

@@ -128,6 +128,36 @@ public final class MouseStateTest implements MouseState.Output {
                 InputDevice.KEYBOARD_TYPE_ALPHABETIC, false, false);
     }
 
+    private static MouseState.Device splitMouse() {
+        MouseState.Device d = device(11);
+        d.deferForStylus(123, 456);
+        return d;
+    }
+
+    private void splitPen() {
+        List<String> args = new ArrayList<>();
+        MouseState.bootArguments(args, Collections.singletonList(splitMouse()));
+        check(args.isEmpty() && !mouse.shouldCapture(), "pen's mouse collection captured at boot");
+        mouse.devicesChanged(Collections.singletonList(device(11)));
+        expect("0 attach 11");
+        mouse.devicesChanged(Collections.singletonList(splitMouse()));
+        expect("0 detach");
+        check(!mouse.shouldCapture(), "late digitizer must release idle capture");
+        MouseState.Device real = device(12);
+        real.deferForStylus(123, 999);
+        mouse.devicesChanged(Arrays.asList(splitMouse(), real));
+        expect("0 attach 12");
+        check(mouse.shouldCapture(), "separate mouse still captures");
+        mouse.devicesChanged(Collections.singletonList(splitMouse()));
+        expect("0 detach");
+        check(!mouse.shouldCapture(), "pen kept capture after mouse removal");
+        mouse.sample(1, mouse.slot(11), MotionEvent.ACTION_MOVE, 0, 0, true, 2, 3, 0, 0, 0, 0);
+        expect("0 attach 11", "0 buttons 0 at 1 move 2.0,3.0");
+        mouse.devicesChanged(Collections.singletonList(splitMouse()));
+        expect();
+        check(mouse.shouldCapture(), "real motion activates and survives inventory refresh");
+    }
+
     private void composite() {
         List<String> args = new ArrayList<>();
         MouseState.bootArguments(args, Collections.singletonList(keyboard(12)));
@@ -308,6 +338,7 @@ public final class MouseStateTest implements MouseState.Output {
         check(!boot.shouldCapture(), "a pen as a mouse takes no capture: its events are the view's");
         boot.devicesChanged(Collections.emptyList());
         new MouseStateTest(device(10), pen(50)).penSlot();
+        new MouseStateTest(splitMouse()).splitPen();
         new MouseStateTest(keyboard(12)).composite();
         new MouseStateTest(device(10), device(11)).hotplug();
         new MouseStateTest(device(10)).desktopDirections();
