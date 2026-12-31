@@ -46,6 +46,7 @@ static inline bool mac_input_recv_all(int fd, uint8_t *buf, size_t len, int64_t 
     }
     if (r <= 0) return false;
     got += (size_t)r;
+    if (got < len && !mac_input_set_remaining_timeout(fd, SO_RCVTIMEO, deadline_us)) return false;
   }
   return true;
 }

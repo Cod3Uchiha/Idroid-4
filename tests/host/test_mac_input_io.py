@@ -74,6 +74,14 @@ static void *fragmented_sender(void *arg) {
   return NULL;
 }
 
+static void *trickle_then_stall_sender(void *arg) {
+  struct SenderArgs *s = (struct SenderArgs *)arg;
+  usleep(140000);
+  ssize_t w = send(s->fd, s->buf, s->len, 0);
+  assert(w == (ssize_t)s->len);
+  return NULL;
+}
+
 int main(void) {
   install_alarm_handler();
 
@@ -131,6 +139,22 @@ int main(void) {
   close(sv[1]);
   assert(!mac_input_recv_all(sv[0], b, sizeof(b), mac_input_deadline_us(500)));
   close(sv[0]);
+
+  // 5. Successful short reads recompute remaining timeout instead of extending the deadline.
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  const uint8_t one_byte[] = {0x42};
+  struct SenderArgs trickle = {sv[1], one_byte, sizeof(one_byte)};
+  t0 = mac_input_monotonic_us();
+  assert(pthread_create(&th, NULL, trickle_then_stall_sender, &trickle) == 0);
+  errno = 0;
+  ok = mac_input_recv_all(sv[0], b, sizeof(b), mac_input_deadline_us(260));
+  elapsed_ms = (mac_input_monotonic_us() - t0) / 1000;
+  assert(pthread_join(th, NULL) == 0);
+  assert(!ok);
+  assert(b[0] == 0x42);
+  assert(elapsed_ms >= 220 && elapsed_ms < 350);
+  close(sv[0]);
+  close(sv[1]);
 
   puts("mac_input_io: ok");
   return 0;
