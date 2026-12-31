@@ -127,11 +127,28 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
 
 void set_range(uint64_t p, uint64_t n, bool v) { set_range_bits(p, n, v); }
 
+// Linux 4.14 predates MAP_FIXED_NOREPLACE (4.17). Older kernels may ignore the
+// unknown flag and treat the address as a hint, so always verify the returned address.
+// A successful mapping at the requested address is itself the reservation; if the hint
+// is unavailable, unmap the unrelated result and fail without replacing existing memory.
+void* map_fixed_noreplace(void* address, size_t length, int prot, int flags) {
+  void* r = mmap(address, length, prot, flags | MAP_FIXED_NOREPLACE, -1, 0);
+  if (r == address) return r;
+  if (r != MAP_FAILED) munmap(r, length);
+
+  r = mmap(address, length, prot, flags, -1, 0);
+  if (r == address) return r;
+  const int saved = errno;
+  if (r != MAP_FAILED) munmap(r, length);
+  errno = saved ? saved : EADDRNOTAVAIL;
+  return MAP_FAILED;
+}
+
 }  // namespace
 
 void reserve_all() {
-  void* r = mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+  void* r = map_fixed_noreplace(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
   if (r != reinterpret_cast<void*>(kGuestLo))
     fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
           (unsigned long long)kGuestHi, strerror(errno));
