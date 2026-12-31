@@ -256,6 +256,7 @@ public class MainActivity extends Activity {
     private final ReturnKey returnKey = new ReturnKey();
     private final java.lang.ref.WeakReference<MainActivity> self = new java.lang.ref.WeakReference<>(this);
     private static java.lang.ref.WeakReference<MainActivity> visible;
+    /** Names this process in a saved bundle: a bundle outlives the process that wrote it. */
 
     /** The panel that is on screen or was last; null without one. */
     static MainActivity shown() {
@@ -464,7 +465,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        pinAttemptedThisVisit = savedInstanceState != null && savedInstanceState.getBoolean("pin_attempted");
+        // A restored flag belongs to this visit only if this process wrote it, or if the visit
+        // ended with the user's unpin: a process killed behind the lock screen comes back to a
+        // panel Android no longer pins, and pinning it again would undo what the user did.
+        pinAttemptedThisVisit = restorePinAttempted(savedInstanceState != null,
+                savedInstanceState != null && savedInstanceState.getBoolean("pin_attempted"));
+        unpinnedThisVisit = savedInstanceState != null && savedInstanceState.getBoolean("pin_unpinned");
         if (WatchActivity.companion && (!WatchActivity.available(this) || Setup.needed(this))) {
             finish();
             return;
@@ -1078,6 +1084,8 @@ public class MainActivity extends Activity {
     static final String RIGHT_EDGE_HOME = "right-edge-home";
     static final String PIN_SCREEN = "pin-screen";
     private boolean pinAttemptedThisVisit;
+    /** The user took the pin off this visit: a restored visit must not pin again on its own. */
+    private boolean unpinnedThisVisit;
 
     /**
      * Single shared policy for right-edge gesture handling and exclusion: a right-edge swipe is
@@ -1091,6 +1099,16 @@ public class MainActivity extends Activity {
                 && !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, true);
     }
 
+    /**
+     * Whether a restored activity keeps this visit's pin attempt. The attempt belongs to the visit,
+     * and only {@link #onUserLeaveHint()} ends a visit, so a bundle written in the same visit keeps
+     * it whichever process restores it: a process killed behind the keyguard comes back to a panel
+     * Android no longer pins, and pinning it again would undo what the user did.
+     */
+    static boolean restorePinAttempted(boolean saved, boolean attempted) {
+        return saved && attempted;
+    }
+
     private boolean wantsScreenPin() {
         return Device.current(this) == Device.PHONE
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIN_SCREEN, false);
@@ -1101,12 +1119,16 @@ public class MainActivity extends Activity {
     private void maybePinScreen() {
         if (!resumed || !hasWindowFocus() || pinAttemptedThisVisit || isFinishing()
                 || isInPictureInPictureMode() || !wantsScreenPin()) return;
-        pinAttemptedThisVisit = true;
-        if (isScreenPinned()) return;
+        if (isScreenPinned()) {  // already pinned: nothing to ask, nothing to retry
+            pinAttemptedThisVisit = true;
+            return;
+        }
         // Android throws IllegalArgumentException where another task is in front, and Samsung's
-        // also where this one may not be pinned (#4565, #4624).
+        // also where this one may not be pinned (#4565, #4624). That attempt is not the visit's
+        // one attempt: it is only spent once Android took the request.
         try {
             startLockTask();
+            pinAttemptedThisVisit = true;
         } catch (IllegalArgumentException | IllegalStateException | SecurityException e) {
             android.util.Log.w("iDroid", "auto startLockTask unavailable", e);
         }
@@ -1132,10 +1154,14 @@ public class MainActivity extends Activity {
     void toggleScreenPin() {
         if (isScreenPinned()) {
             unpinIfPinned();
+            unpinnedThisVisit = true;
             return;
         }
         try {
             startLockTask();
+            // Android took it: a cancelled confirmation and the focus coming back must not ask again.
+            pinAttemptedThisVisit = true;
+            unpinnedThisVisit = false;
         } catch (IllegalArgumentException | IllegalStateException | SecurityException e) {
             android.util.Log.w("iDroid", "startLockTask unavailable", e);
             android.widget.Toast.makeText(this, R.string.nav_pin_unavailable,
@@ -1452,6 +1478,7 @@ public class MainActivity extends Activity {
         // Unpinning can pause the panel for device credentials and return straight
         // here. Only rearm automatic pinning when the user actually leaves.
         pinAttemptedThisVisit = false;
+        unpinnedThisVisit = false;
         if (Build.VERSION.SDK_INT >= 31 || panel == null || watch || isFinishing()
                 || isInPictureInPictureMode() || !hasPip(this) || !wantsPip()) return;
         try { enterPictureInPictureMode(pipParams()); }
@@ -1665,6 +1692,7 @@ public class MainActivity extends Activity {
     protected void onSaveInstanceState(android.os.Bundle out) {
         super.onSaveInstanceState(out);
         out.putBoolean("pin_attempted", pinAttemptedThisVisit);
+        out.putBoolean("pin_unpinned", unpinnedThisVisit);
         out.putBoolean("pending_quick_actions", pendingQuickActions || recreatePendingQuickActions);
         if (openedSize != null) out.putParcelable("desktop_opened_size", openedSize);
         out.putInt("desktop_opened_display", openedDisplay);
