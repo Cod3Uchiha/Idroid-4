@@ -59,22 +59,22 @@ class MacRotationStrategyTest(unittest.TestCase):
         self.assertGreaterEqual(kernel.count("BootedSettings.clearActiveRotationSnapshot(c);"), 3)
 
     def test_compose_hides_strategy_choices_until_compatibility_is_enabled(self):
-        page = source("DisplayActivity.kt")
+        page = source("DisplayPage.kt")
         self.assertIn("if (compatibilityEnabled) {", page)
-        self.assertIn("getString(R.string.settings_mac_rotation_strategy)", page)
+        self.assertIn("text(R.string.settings_mac_rotation_strategy)", page)
         self.assertIn("add(ChoiceItem(", page)
 
     def test_apple_tv_scheme_requires_impact_confirmation_in_both_entry_paths(self):
-        page = source("DisplayActivity.kt")
-        self.assertGreaterEqual(page.count("confirmAppleTvImpact(overlay)"), 2)
-        self.assertIn("MacDesktopPrefs.RotationStrategy.saved(c) == MacDesktopPrefs.RotationStrategy.APPLE_TV", page)
+        page = source("DisplayPage.kt")
+        self.assertGreaterEqual(page.count("confirmAppleTvImpact {"), 2)
+        self.assertIn("MacDesktopPrefs.RotationStrategy.saved(a) == MacDesktopPrefs.RotationStrategy.APPLE_TV", page)
         self.assertIn("settings_mac_rotation_apple_tv_impact_message", page)
-        self.assertIn("AlertButton(getString(android.R.string.cancel))", page)
+        self.assertIn("setNegativeButton(android.R.string.cancel, null)", page)
 
     def test_new_guest_geometry_ignores_legacy_portrait_preference(self):
         device = source("Device.java")
         self.assertIn("MacDesktop.rotationUsesLocalPortrait(strategy.name()", device)
-        page = source("DisplayActivity.kt")
+        page = source("DisplayPage.kt")
         self.assertIn("val portrait = MacDesktop.rotationUsesLocalPortrait(", page)
         self.assertIn("MacDesktop.resolveLocalGeometry(it, w, h, dpi, portrait)", page)
 
@@ -108,14 +108,14 @@ class MacRotationStrategyTest(unittest.TestCase):
         self.assertIn("static Display pickMacSessionDisplay(Context c)", external)
 
     def test_compose_page_allows_target_selection_and_warns_for_external_mode(self):
-        page = source("DisplayActivity.kt")
+        page = source("DisplayPage.kt")
         external = source("ExternalDisplay.java")
-        self.assertIn("ExternalDisplay.presentationDisplays(c)", page)
+        self.assertIn("ExternalDisplay.presentationDisplays(a)", page)
         self.assertIn("val targetConnectionTokens = targetDisplays.map", page)
-        self.assertIn("MacDesktopPrefs.setTargetDisplay(c, display.displayId, token)", page)
-        self.assertIn("MacDesktopPrefs.setTargetDisplay(c, -1, null)", page)
+        self.assertIn("MacDesktopPrefs.setTargetDisplay(a, display.displayId, token)", page)
+        self.assertIn("MacDesktopPrefs.setTargetDisplay(a, -1, null)", page)
         self.assertIn("MacDesktop.showRotationExternalWarning(compatibilityEnabled, externalDisplayMode)", page)
-        self.assertIn("getString(R.string.settings_mac_rotation_external_warning)", page)
+        self.assertIn("text(R.string.settings_mac_rotation_external_warning)", page)
         self.assertIn("enabled = !orientationManaged", page)
         self.assertIn("enabled = elsewhere == null && !targetControlsResolution", page)
         self.assertIn("static List<Display> presentationDisplays(Context c)", external)
@@ -138,7 +138,7 @@ class MacRotationStrategyTest(unittest.TestCase):
         self.assertIn('booted.getString(key(c, "activeRotationTargetConnectionToken")', source("BootedSettings.java"))
 
     def test_target_clear_and_restart_policy_ignore_inactive_preferences(self):
-        page = source("DisplayActivity.kt")
+        page = source("DisplayPage.kt")
         policy = source("MacDesktop.java")
         booted = source("BootedSettings.java")
         self.assertIn("MacDesktop.selectedDisplayChoiceIndex(", page)
