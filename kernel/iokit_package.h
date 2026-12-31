@@ -31,6 +31,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -62,6 +63,41 @@ struct Answer {
   uint32_t scalars, bytes;
 };
 
+inline int64_t monotonic_us() {
+  timespec now{};
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
+  return static_cast<int64_t>(now.tv_sec) * 1'000'000LL + now.tv_nsec / 1'000LL;
+}
+
+inline int64_t effective_deadline_us(int fd, int opt, int64_t now, int64_t fallback_deadline) {
+  int64_t deadline = fallback_deadline;
+  timeval orig{};
+  socklen_t len = sizeof orig;
+  if (getsockopt(fd, SOL_SOCKET, opt, &orig, &len) == 0 && len == sizeof orig &&
+      orig.tv_sec >= 0 && orig.tv_usec >= 0 && (orig.tv_sec > 0 || orig.tv_usec > 0)) {
+    const int64_t budget_us = deadline - now;
+    const int64_t sec = static_cast<int64_t>(orig.tv_sec);
+    const int64_t usec = static_cast<int64_t>(orig.tv_usec);
+    if (sec <= budget_us / 1'000'000LL && usec < budget_us - sec * 1'000'000LL)
+      deadline = now + sec * 1'000'000LL + usec;
+  }
+  return deadline;
+}
+
+inline bool set_remaining_timeout(int fd, int opt, int64_t deadline) {
+  const int64_t now = monotonic_us();
+  if (now < 0 || now >= deadline) {
+    errno = EAGAIN;
+    return false;
+  }
+  const int64_t left = deadline - now;
+  const timeval tv{
+      static_cast<time_t>(left / 1'000'000LL),
+      static_cast<suseconds_t>(left % 1'000'000LL),
+  };
+  return setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof tv) == 0;
+}
+
 inline bool send_all(int fd, const void* data, size_t n) {
   const char* p = static_cast<const char*>(data);
   while (n) {
@@ -74,6 +110,27 @@ inline bool send_all(int fd, const void* data, size_t n) {
     if (w < 0) return false;
     p += w;
     n -= static_cast<size_t>(w);
+  }
+  return true;
+}
+
+inline bool send_all(int fd, const void* data, size_t n, int64_t deadline) {
+  const char* p = static_cast<const char*>(data);
+  if (n && !set_remaining_timeout(fd, SO_SNDTIMEO, deadline)) return false;
+  while (n) {
+    ssize_t w = ::send(fd, p, n, MSG_NOSIGNAL);
+    if (w < 0 && errno == EINTR) {
+      if (!set_remaining_timeout(fd, SO_SNDTIMEO, deadline)) return false;
+      continue;
+    }
+    if (w == 0) {
+      errno = 0;
+      return false;
+    }
+    if (w < 0) return false;
+    p += w;
+    n -= static_cast<size_t>(w);
+    if (n && !set_remaining_timeout(fd, SO_SNDTIMEO, deadline)) return false;
   }
   return true;
 }
@@ -94,11 +151,33 @@ inline bool recv_all(int fd, void* data, size_t n) {
   return true;
 }
 
+inline bool recv_all(int fd, void* data, size_t n, int64_t deadline) {
+  char* p = static_cast<char*>(data);
+  if (n && !set_remaining_timeout(fd, SO_RCVTIMEO, deadline)) return false;
+  while (n) {
+    ssize_t r = ::recv(fd, p, n, 0);
+    if (r < 0 && errno == EINTR) {
+      if (!set_remaining_timeout(fd, SO_RCVTIMEO, deadline)) return false;
+      continue;
+    }
+    if (r == 0) {
+      errno = 0;
+      return false;
+    }
+    if (r < 0) return false;
+    p += r;
+    n -= static_cast<size_t>(r);
+    if (n && !set_remaining_timeout(fd, SO_RCVTIMEO, deadline)) return false;
+  }
+  return true;
+}
+
 // One request and its answer. A daemon that is gone, slow or wrong gives a result, never a
 // wait without end; the connection is of no use after any result but the daemon's own.
 inline int32_t exchange(int fd, uint32_t kind, uint32_t pid, uint32_t code, const std::vector<uint64_t>& scalars,
                         const std::string& bytes, uint32_t scalars_wanted, uint32_t bytes_wanted,
-                        std::vector<uint64_t>* out_scalars, std::vector<uint8_t>* out_bytes, bool* broken) {
+                        std::vector<uint64_t>* out_scalars, std::vector<uint8_t>* out_bytes, bool* broken,
+                        int64_t timeout_ms = kTimeoutSeconds * 1000LL) {
   *broken = true;
   if (scalars.size() > kMaxScalars || bytes.size() > kMaxBytes) {
     *broken = false;
@@ -106,17 +185,24 @@ inline int32_t exchange(int fd, uint32_t kind, uint32_t pid, uint32_t code, cons
   }
   if (scalars_wanted > kMaxScalars) scalars_wanted = kMaxScalars;
   if (bytes_wanted > kMaxBytes) bytes_wanted = kMaxBytes;
+  const int64_t now = monotonic_us();
+  if (now < 0 || timeout_ms <= 0) return kTimeout;
+  const int64_t exchange_deadline = now + timeout_ms * 1'000LL;
+  const int64_t send_deadline = effective_deadline_us(fd, SO_SNDTIMEO, now, exchange_deadline);
+  const int64_t recv_deadline = effective_deadline_us(fd, SO_RCVTIMEO, now, exchange_deadline);
   const Header h = {kMagic, kind, pid, code, static_cast<uint32_t>(scalars.size()),
                     static_cast<uint32_t>(bytes.size()), scalars_wanted, bytes_wanted};
-  if (!send_all(fd, &h, sizeof h) || !send_all(fd, scalars.data(), 8 * scalars.size()) ||
-      !send_all(fd, bytes.data(), bytes.size()))
+  if (!send_all(fd, &h, sizeof h, send_deadline) ||
+      !send_all(fd, scalars.data(), 8 * scalars.size(), send_deadline) ||
+      !send_all(fd, bytes.data(), bytes.size(), send_deadline))
     return errno == EAGAIN || errno == EWOULDBLOCK ? kTimeout : kNotAttached;
   Answer a;
-  if (!recv_all(fd, &a, sizeof a)) return errno == EAGAIN || errno == EWOULDBLOCK ? kTimeout : kNotAttached;
+  if (!recv_all(fd, &a, sizeof a, recv_deadline)) return errno == EAGAIN || errno == EWOULDBLOCK ? kTimeout : kNotAttached;
   if (a.magic != kMagic || a.scalars > scalars_wanted || a.bytes > bytes_wanted) return kIPCError;
   out_scalars->assign(a.scalars, 0);
   out_bytes->assign(a.bytes, 0);
-  if (!recv_all(fd, out_scalars->data(), 8 * size_t{a.scalars}) || !recv_all(fd, out_bytes->data(), a.bytes))
+  if (!recv_all(fd, out_scalars->data(), 8 * size_t{a.scalars}, recv_deadline) ||
+      !recv_all(fd, out_bytes->data(), a.bytes, recv_deadline))
     return errno == EAGAIN || errno == EWOULDBLOCK ? kTimeout : kNotAttached;
   *broken = false;
   return a.result;

@@ -4,10 +4,12 @@
 // from a small tree answers the registry MIG routines as XNU's IOUserClient does.
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -2134,6 +2136,91 @@ static void test_package_exchange_eof() {
   } else {
     expect("package timeout socketpair", -1, 0);
   }
+}
+
+static volatile sig_atomic_t g_pkg_alarms;
+static void on_pkg_alarm(int) { g_pkg_alarms = g_pkg_alarms + 1; }
+
+static void test_package_exchange_deadline() {
+  using namespace iokit_package;
+  std::vector<uint64_t> oscal;
+  std::vector<uint8_t> obytes;
+  struct sigaction prev{}, sa{};
+  sa.sa_handler = on_pkg_alarm;
+  if (sigaction(SIGALRM, &sa, &prev) != 0) {
+    expect("package deadline sigaction", -1, 0);
+    return;
+  }
+
+  auto set_alarm = [](int ms) {
+    itimerval it{};
+    it.it_value.tv_usec = ms * 1000;
+    it.it_interval.tv_usec = ms * 1000;
+    setitimer(ITIMER_REAL, &it, nullptr);
+  };
+
+  // 1. Fragmented answer header + payload survives repeated EINTR.
+  int sv[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+    const Answer hdr = {kMagic, 0, 0, 4};
+    const uint8_t payload[4] = {'o', 'k', '!', '!'};
+    uint8_t wire[sizeof hdr + sizeof payload];
+    memcpy(wire, &hdr, sizeof hdr);
+    memcpy(wire + sizeof hdr, payload, sizeof payload);
+    std::thread sender([&] {
+      for (size_t i = 0; i < sizeof wire; i += 2) {
+        usleep(15000);
+        ssize_t w = send(sv[1], wire + i, 2, 0);
+        (void)w;
+      }
+    });
+    g_pkg_alarms = 0;
+    set_alarm(10);
+    bool broken = false;
+    const int32_t ret = exchange(sv[0], kMethod, 1, 1, {}, "", 0, 4, &oscal, &obytes, &broken, 1500);
+    set_alarm(0);
+    sender.join();
+    expect("package fragmented exchange survives EINTR",
+           ret == 0 && !broken && obytes.size() == 4 && memcmp(obytes.data(), payload, 4) == 0 && g_pkg_alarms > 0 ? 1 : 0, 1);
+    close(sv[0]);
+    close(sv[1]);
+  }
+
+  // 2. Repeated EINTR on silent peer still returns kTimeout within the shared budget.
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+    g_pkg_alarms = 0;
+    const int64_t t0 = monotonic_us();
+    set_alarm(10);
+    bool broken = false;
+    const int32_t ret = exchange(sv[0], kMethod, 1, 1, {}, "", 0, 0, &oscal, &obytes, &broken, 200);
+    set_alarm(0);
+    const int64_t elapsed_ms = (monotonic_us() - t0) / 1000;
+    expect("package EINTR silence honors deadline",
+           ret == kTimeout && broken && g_pkg_alarms > 0 && elapsed_ms >= 150 && elapsed_ms < 800 ? 1 : 0, 1);
+    close(sv[0]);
+    close(sv[1]);
+  }
+
+  // 3. Partial answer read followed by silence recomputes remaining timeout.
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+    std::thread trickle([&] {
+      usleep(140000);
+      uint8_t byte = 'I';
+      ssize_t w = send(sv[1], &byte, 1, 0);
+      (void)w;
+    });
+    const int64_t t0 = monotonic_us();
+    bool broken = false;
+    const int32_t ret = exchange(sv[0], kMethod, 1, 1, {}, "", 0, 0, &oscal, &obytes, &broken, 260);
+    const int64_t elapsed_ms = (monotonic_us() - t0) / 1000;
+    trickle.join();
+    expect("package trickle read honors deadline",
+           ret == kTimeout && broken && elapsed_ms >= 220 && elapsed_ms < 350 ? 1 : 0, 1);
+    close(sv[0]);
+    close(sv[1]);
+  }
+
+  sigaction(SIGALRM, &prev, nullptr);
 }
 
 static void test_package_service(const char* root) {
@@ -5838,6 +5925,7 @@ auto test_compass_motion = []() {
 
   test_scaler_host_fallbacks();
   test_package_exchange_eof();
+  test_package_exchange_deadline();
   test_package_service(root);
 
   {
