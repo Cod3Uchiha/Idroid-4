@@ -44,7 +44,7 @@ final class QuickButton extends FrameLayout {
     private MotionEvent barTouch;
     private boolean swipe;
     private float height, downX, downY;
-    private int startX, startY, x, y, cutLeft, cutRight;
+    private int startX, startY, x, y, edgeLeft, edgeRight;
 
     QuickButton(Context context, SharedPreferences prefs, Runnable show, PanelView panel) {
         super(context);
@@ -84,7 +84,7 @@ final class QuickButton extends FrameLayout {
 
         /** From its place as a button to where only {@link #reach} of it is left in the window. */
         int away() {
-            return right ? QuickButton.this.getWidth() - cutRight - reach - getLeft() : cutLeft + reach - getRight();
+            return right ? QuickButton.this.getWidth() - edgeRight - reach - getLeft() : edgeLeft + reach - getRight();
         }
 
         @Override protected void onDraw(Canvas canvas) {
@@ -134,14 +134,17 @@ final class QuickButton extends FrameLayout {
         int l = insets.getStableInsetLeft(), t = insets.getStableInsetTop();
         int r = insets.getStableInsetRight(), b = insets.getStableInsetBottom();
         DisplayCutout cut = Build.VERSION.SDK_INT >= 28 ? insets.getDisplayCutout() : null;
-        cutLeft = cut == null ? 0 : cut.getSafeInsetLeft();
-        cutRight = cut == null ? 0 : cut.getSafeInsetRight();
+        // The bar's edges: Android's own bars count only where they are shown.
+        edgeLeft = insets.getSystemWindowInsetLeft();
+        edgeRight = insets.getSystemWindowInsetRight();
         if (cut != null) {
-            l = Math.max(l, cutLeft);
+            edgeLeft = Math.max(edgeLeft, cut.getSafeInsetLeft());
+            edgeRight = Math.max(edgeRight, cut.getSafeInsetRight());
             t = Math.max(t, cut.getSafeInsetTop());
-            r = Math.max(r, cutRight);
             b = Math.max(b, cut.getSafeInsetBottom());
         }
+        l = Math.max(l, edgeLeft);
+        r = Math.max(r, edgeRight);
         if (Build.VERSION.SDK_INT >= 29) {
             l = Math.max(l, insets.getSystemGestureInsets().left);
             r = Math.max(r, insets.getSystemGestureInsets().right);
