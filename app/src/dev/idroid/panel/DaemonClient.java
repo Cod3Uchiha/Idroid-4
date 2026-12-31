@@ -458,7 +458,13 @@ final class DaemonClient {
             throw new RpcException(response.status, code, message);
         }
         Map<String, Object> result = asMap(envelope.get("result"));
-        return result == null ? Collections.<String, Object>emptyMap() : result;
+        if (result == null) {
+            // Every reply here is {"result": {...}}. Without one the call did not answer, and the
+            // callers' defaults (deleted, reboot_scheduled, installed) would report work that
+            // never happened.
+            throw new IOException("Reply from idroid-daemon has no result object");
+        }
+        return result;
     }
 
     // ---- Offline bootstrap record & legacy detection ----
