@@ -8,9 +8,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.util.Log
+import java.io.Closeable
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 // What the settings do to a whole system: each asks first, and starts nothing twice.
@@ -133,18 +136,69 @@ private fun repair(app: Context, device: Device): Pair<Int, Int> {
             .redirectError(File(home, "fwprep-perms.log")).start()
         var result = 0 to 0
         var error: String? = null
-        process.inputStream.bufferedReader().forEachLine { line ->
-            val words = line.trim().split(' ')
-            when (words[0]) {
-                "repaired" -> result =
-                    (words.getOrNull(1)?.toIntOrNull() ?: 0) to (words.getOrNull(3)?.toIntOrNull() ?: 0)  // "repaired N skipped M"
-                "error" -> error = line.substringAfter(' ')
+        var completed = false
+        try {
+            process.inputStream.bufferedReader().useLines { lines ->
+                for (line in lines) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedIOException("repair-perms interrupted")
+                    }
+                    val words = line.trim().split(' ')
+                    when (words[0]) {
+                        "repaired" -> result =
+                            (words.getOrNull(1)?.toIntOrNull() ?: 0) to (words.getOrNull(3)?.toIntOrNull() ?: 0)  // "repaired N skipped M"
+                        "error" -> error = line.substringAfter(' ')
+                    }
+                }
+            }
+            val exit = try {
+                process.waitFor()
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw e
+            }
+            completed = true
+            if (exit != 0) throw IOException(error ?: "fwprep exited with $exit")
+        } finally {
+            closeQuietly(process.outputStream)
+            closeQuietly(process.inputStream)
+            closeQuietly(process.errorStream)
+            if (!completed) {
+                reapRepairProcess(process)
             }
         }
-        val exit = process.waitFor()
-        if (exit != 0) throw IOException(error ?: "fwprep exited with $exit")
         result
     } }
+}
+
+private fun closeQuietly(stream: Closeable?) {
+    if (stream == null) return
+    try {
+        stream.close()
+    } catch (_: IOException) {
+        // Closing helper pipes during cleanup must not mask the original result or failure.
+    }
+}
+
+private fun reapRepairProcess(process: Process, reapSeconds: Long = 5L) {
+    process.destroyForcibly()
+    var interrupted = false
+    try {
+        if (!process.waitFor(reapSeconds, TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            process.waitFor(reapSeconds, TimeUnit.SECONDS)
+        }
+    } catch (_: InterruptedException) {
+        interrupted = true
+        process.destroyForcibly()
+        try {
+            process.waitFor(reapSeconds, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            // Best-effort reap before restoring the interrupt flag.
+        }
+    } finally {
+        if (interrupted) Thread.currentThread().interrupt()
+    }
 }
 
 /** Deletes one of the systems, with its apps and data, to free its storage. */
