@@ -34,4 +34,6 @@
     <string name="companion_pip_failed">La imagen en imagen no está disponible. Comprueba el permiso de Android para iDroid.</string>
     <string name="companion_alarms">Sincronizar nuevas alarmas del Apple Watch</string>
     <string name="companion_alarms_detail">Las nuevas alarmas de una sola vez siguen sincronizadas mientras ambos estén conectados. Tras un reinicio, abre primero la lista de alarmas en cada uno. Detener una alarma en su primer minuto puede detener ambas.</string>
+    <string name="nav_home_cores">Impulso táctil de la pantalla de inicio (experimental)</string>
+    <string name="nav_home_cores_detail">Desde el próximo arranque de iOS, se favorecen brevemente los núcleos de CPU más rápidos para la pantalla de inicio al tocar la pantalla. También se aplica a los toques en las apps y puede consumir más energía.</string>
 </resources>
