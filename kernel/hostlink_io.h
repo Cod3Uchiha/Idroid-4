@@ -54,6 +54,10 @@ inline bool write_all_deadline(int fd, const void* p, size_t n, int64_t timeout_
 #endif
   const uint8_t* b = static_cast<const uint8_t*>(p);
   while (n > 0) {
+    if (remaining_ms(deadline_us) <= 0) {
+      errno = EAGAIN;
+      return false;
+    }
     const ssize_t w = send(fd, b, n, send_flags);
     if (w > 0) {
       b += w;

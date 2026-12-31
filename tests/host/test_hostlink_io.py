@@ -154,7 +154,7 @@ static void test_slow_drain_deadline(bool nonblock_fd) {
   std::atomic<size_t> payload_bytes{0};
 
   std::thread reader([&] {
-    uint8_t chunk[2048];
+    uint8_t chunk[4096];
     for (int i = 0; i < 8 && !done.load(std::memory_order_acquire); ++i) {
       usleep(45'000);
       if (done.load(std::memory_order_acquire)) break;
@@ -177,10 +177,10 @@ static void test_slow_drain_deadline(bool nonblock_fd) {
 
   assert(!ok.load(std::memory_order_acquire));
   assert(drained.load(std::memory_order_acquire) >= 4096);
-  // Confirm partial sends continued past the prefilled junk when buffer space opened.
+  // Confirm partial sends wrote new payload bytes once the peer drained the prefill.
+  assert(payload_bytes.load(std::memory_order_acquire) > 0);
   assert(elapsed.load(std::memory_order_acquire) >= 130);
   assert(elapsed.load(std::memory_order_acquire) < 300);
-  (void)payload_bytes;
 
   close(fds[0]);
   close(fds[1]);
