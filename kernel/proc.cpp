@@ -2314,9 +2314,10 @@ static void learn_warm_pages() {
   if (fd < 0) return;
   {
     shm::Hold h(g->warm_lock);
-    cache_warm::learn(g->warm, ranges, n, [fd](uint64_t at, size_t count, uint64_t* out) {
+    const uint64_t host_page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    cache_warm::learn(g->warm, ranges, n, host_page, [=](uint64_t at, size_t count, uint64_t* out) {
       const size_t len = count * sizeof *out;
-      return pread(fd, out, len, static_cast<off_t>(at / cache_warm::kHostPage * sizeof *out)) ==
+      return pread(fd, out, len, static_cast<off_t>(at / host_page * sizeof *out)) ==
              static_cast<ssize_t>(len);
     });
   }
@@ -2365,7 +2366,7 @@ void leave(int32_t pid) {
     // A thread that waits for this very process is in the host's waitid, not at the parent's word.
     // One about to enter it misses this and has the status when the host is done.
     if (p.waiter_tid) syscall(SYS_tgkill, g->procs[p.parent_slot].host_pid, p.waiter_tid, kTerminateSignal);
-    ran_program = p.execs > 0;
+    ran_program = p.spawn_state.load(std::memory_order_relaxed) == 1;  // spawned, or a fork that called exec
   }
   if (ran_program) learn_warm_pages();
 }
@@ -3752,8 +3753,8 @@ void* reap_children(void*) {
     bool children = poll_children(&exiting);
     // on_exit may run just before waitid can see the status. Retry briefly
     // then back off to the normal one-second check for silent host deaths.
-    shm::wait(word, seq, !children ? -1 : exiting ? retry : kIdleNs);
-    if (fast && !exiting && word->load(std::memory_order_relaxed) == seq) {  // a quiet second
+    shm::wait(word, seq, children && exiting ? retry : children || fast ? kIdleNs : -1);
+    if (fast && !(children && exiting) && word->load(std::memory_order_relaxed) == seq) {  // a quiet second
       start_boost::g_clamp(static_cast<uint32_t>(clamp));
       fast = false;
     }

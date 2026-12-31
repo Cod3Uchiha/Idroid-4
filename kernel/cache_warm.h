@@ -9,7 +9,7 @@
 // parent's observer thread (proc.cpp) does so for one byte a page, on another core.
 //
 // Which pages: those the first programs of a boot all had when they ended (the list is in shared
-// memory). It holds one page for each run of 16 the host maps at a fault.
+// memory). It holds one page for each run the host maps at a fault.
 //
 // Measured on a Snapdragon 888: 100 launches of /usr/bin/true from sh, 748 ms without and 688 ms
 // with.
@@ -30,8 +30,7 @@ namespace idroid::cache_warm {
 constexpr int kMaxPages = 1024;     // what one process_vm_readv takes
 constexpr int kMinPages = 32;       // fewer in common are not worth a thread's time
 constexpr uint32_t kPrograms = 4;   // that a page has to be in
-constexpr uint64_t kHostPage = 4096;
-constexpr uint64_t kRun = 16;       // host pages mapped around a fault (fault_around_bytes)
+constexpr uint64_t kRunBytes = 64 * 1024;  // what the host maps around a fault (fault_around_bytes)
 
 // In shared memory. Written under the owner's lock, until `programs` is kPrograms; read after.
 struct Pages {
@@ -40,7 +39,8 @@ struct Pages {
   iovec at[kMaxPages];  // a byte of each, as process_vm_readv takes them: no process builds its own
 };
 
-// read(first, n, out): the /proc/self/pagemap entries of n host pages from address `first`.
+// read(first, n, out): the /proc/self/pagemap entries of n host pages (of host_page bytes) from
+// address `first`.
 template <class Read>
 bool present(Read& read, uint64_t at) {
   uint64_t entry = 0;
@@ -49,23 +49,26 @@ bool present(Read& read, uint64_t at) {
 
 // The ending program's pages: the first's are the list, later ones strike out what they lack.
 template <class Read>
-void learn(Pages& p, const vm::Range* ranges, int nranges, Read read) {
+void learn(Pages& p, const vm::Range* ranges, int nranges, uint64_t host_page, Read read) {
   const uint32_t seen = p.programs.load(std::memory_order_relaxed);
   if (seen >= kPrograms) return;
   if (seen == 0) {
     static uint64_t entries[4096];  // (under the owner's lock)
-    constexpr uint64_t kStep = std::size(entries) * kHostPage;
+    const uint64_t step = std::size(entries) * host_page;
     p.count = 0;
     for (int i = 0; i < nranges; ++i) {
-      for (uint64_t at = ranges[i].lo; at < ranges[i].hi; at += kStep) {
-        const size_t n = static_cast<size_t>(std::min(kStep, ranges[i].hi - at) / kHostPage);
+      for (uint64_t at = ranges[i].lo; at < ranges[i].hi; at += step) {
+        const size_t n = static_cast<size_t>(std::min(step, ranges[i].hi - at) / host_page);
         if (!read(at, n, entries)) return;
-        for (size_t k = 0; k < n; ++k) {
-          if (!(entries[k] >> 63)) continue;
+        for (size_t k = 0; k < n;) {
+          if (!(entries[k] >> 63)) {
+            ++k;
+            continue;
+          }
           if (p.count == kMaxPages) return;  // a large program: the next one may do
-          const uint64_t page = at + k * kHostPage;
+          const uint64_t page = at + k * host_page;
           p.at[p.count++] = {reinterpret_cast<void*>(page), 1};
-          k += kRun - 1 - (page / kHostPage) % kRun;
+          k = static_cast<size_t>(((page | (kRunBytes - 1)) + 1 - at) / host_page);  // the next run
         }
       }
     }
