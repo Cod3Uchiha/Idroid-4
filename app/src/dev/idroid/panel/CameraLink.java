@@ -1437,8 +1437,15 @@ final class CameraLink implements Closeable {
                         handler.removeCallbacks(previewFlashTimeout);
                         client.retryingPreviewFlash = false;
                     }
-                    if (action == CameraFlash.PreviewShotTracker.ACTION_DROP) {
+                    if (action == CameraFlash.PreviewShotTracker.ACTION_DROP
+                            || action == CameraFlash.PreviewShotTracker.ACTION_DROP_FLASH) {
                         next.close();
+                        // A flashed frame dropped under backpressure is a shutter already taken.
+                        // Queue it again at the front, as releaseCamera does for an unmatched one,
+                        // or the photo the person pressed for is lost.
+                        int requeue = action == CameraFlash.PreviewShotTracker.ACTION_DROP_FLASH
+                                ? client.previewShots.takeDroppedFlashMode() : 0;
+                        if (requeue != 0) client.pendingStillShots.addFirst(requeue);
                         if (!ordered) return;
                         continue;
                     }

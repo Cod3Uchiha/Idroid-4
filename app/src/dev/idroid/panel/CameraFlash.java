@@ -113,6 +113,8 @@ final class CameraFlash {
         static final int ACTION_STORE_PREVIEW = 2;
         static final int ACTION_STORE_STILL = 3;
         static final int ACTION_DROP = 4;
+        /** The dropped frame was the flashed still: takeDroppedFlashMode has its mode to re-queue. */
+        static final int ACTION_DROP_FLASH = 5;
 
         private long flashTimestamp;
         private int awaitingFlashMode;
@@ -122,6 +124,7 @@ final class CameraFlash {
         private boolean pendingIsPlainStill;
         private int pendingFlashMode;
         private int readerGen;
+        private int droppedFlashMode;  // the mode of the last flashed frame dropped under backpressure
 
         int readerGeneration() {
             return readerGen;
@@ -192,9 +195,11 @@ final class CameraFlash {
                     } else if (pendingFlashMode != 0) {
                         restoredFlashMode = pendingFlashMode;
                     }
-                } else if (awaitingFlash()) {
-                    restoredFlashMode = awaitingFlashMode;
                 }
+                // Both can be pending at once: a plain still stored for the sender and a flashed
+                // capture still in flight. Each is restored; the else-if this replaces dropped the
+                // flashed one whenever a plain reservation was also waiting.
+                if (awaitingFlash() && restoredFlashMode == 0) restoredFlashMode = awaitingFlashMode;
             }
             cancelFlashShot();
             pendingReservedStill = false;
@@ -210,6 +215,14 @@ final class CameraFlash {
             if (isFlashShot) cancelFlashShot();
             if (sending) {
                 if (pendingReservedStill) {
+                    // A flashed frame is the one that cannot be skipped: its capture has already
+                    // been taken and there is no second frame with that timestamp to wait for.
+                    // Hand its mode back, as onReaderClosed does, so the caller can queue the
+                    // shutter again instead of losing the photo.
+                    if (isFlashShot) {
+                        droppedFlashMode = matchedFlashMode;
+                        return ACTION_DROP_FLASH;
+                    }
                     return ACTION_DROP;
                 }
                 if (isFlashShot) {
@@ -233,6 +246,16 @@ final class CameraFlash {
                 return ACTION_SEND_STILL;
             }
             return ACTION_SEND_PREVIEW;
+        }
+
+        /**
+         * The flash mode of the frame the last {@link #onFrameAcquired} returned
+         * {@link #ACTION_DROP_FLASH} for, or 0. Camera handler only, like every call here.
+         */
+        int takeDroppedFlashMode() {
+            int mode = droppedFlashMode;
+            droppedFlashMode = 0;
+            return mode;
         }
     }
 
