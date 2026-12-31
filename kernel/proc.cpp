@@ -13,6 +13,7 @@
 #include "hostlink.h"
 #include "identity.h"
 #include "launch_boost.h"
+#include "start_boost.h"
 #include "panel_clients.h"
 #include "iokit.h"
 #include "iosurface.h"
@@ -63,6 +64,7 @@
 #include "signals.h"
 #include "start_order.h"
 #include "swap_warm.h"
+#include "sysv_msg.h"
 #include "sysv_sem.h"
 #include "sysv_shm.h"
 #include "threads.h"
@@ -95,6 +97,7 @@ std::atomic<uint32_t> g_reaper{kIdle};
 bool g_frame_thread_sent = false;
 
 pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
+  start_boost::begin(start_boost::kForkNs);
   loader::stop_cache_prefetch();
   mig::before_fork();
   battery::before_fork();
@@ -176,6 +179,7 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   mig::after_fork(child == 0);
+  if (child > 0) start_boost::begin(start_boost::kForkNs, start_boost::kFast);  // the fastest is the child's
   errno = saved_errno;
   return child;
 }
@@ -440,6 +444,7 @@ void release_slot(Proc& p) {
 // Shared resources belong to the guest PID, not the reusable host PID
 // or task slot. A reaper repeats this cleanup if a process died in it.
 void release_process_state(int32_t pid) {
+  sysv_msg::release(pid);
   sysv_sem::release(pid);
   sysv_shm::release(pid);
   iokit::release_process(pid);
@@ -718,13 +723,16 @@ int guest_env(const char* gpath, const char** out) {
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib";
     }
   }
-  // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
-  if (identity::phone() && std::string_view(gpath).ends_with("/Camera.app/Camera")) {
+  // The shared ISP handles zoom. Only Camera's conversion and Magnifier's
+  // live buffer dimensions need app-specific adjustments.
+  const auto executable = std::string_view(gpath);
+  const bool stock_camera = executable.ends_with("/Camera.app/Camera");
+  if (identity::phone() && (stock_camera || executable.ends_with("/Magnifier.app/Magnifier"))) {
     for (int i = 0; i < n; ++i)
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char identifier[64], host[path::kMax];
     if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
-        std::string_view(identifier) == "com.apple.camera" &&
+        std::string_view(identifier) == (stock_camera ? "com.apple.camera" : "com.apple.Magnifier") &&
         path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
   }
@@ -1395,7 +1403,7 @@ static int validate_exec_image(const char* path_in, const char* base = nullptr) 
     r.error = validate_exec_image_impl(r.path, r.base);
     return 0;
   };
-  constexpr size_t kStack = 128 * 1024;
+  constexpr size_t kStack = 256 * 1024;  // a "#!/.vol/FSID/OBJID" can walk folders to find the object
   void* stack = mmap(nullptr, kStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (stack == MAP_FAILED) return d::err(errno);
   int pid = clone(run, static_cast<char*>(stack) + kStack, CLONE_VM | CLONE_VFORK, &request);
@@ -1599,6 +1607,7 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   char resolved[path::kMax];
   record_exec_image(path_buf, resolved, sizeof resolved, argc, argv, own_responsibility);
   launch_boost::end();
+  start_boost::begin(start_boost::kExecNs);
   g_frame_thread_sent = false;
   start_order::end();
   exec_affinity(resolved);
@@ -1947,6 +1956,7 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   // hdiutil's output supplies the shell arguments. Neither the spawn deadline nor
   // the suspended interval should include extracting or ejecting an image.
   if (hdiutil) {
+    start_boost::end();  // the host program it runs would inherit the clamp for good
     char** reply = diskimage::run_exec(request);
     for (int i = 0; i < argc; ++i) free(argv[i]);
     free(argv);
