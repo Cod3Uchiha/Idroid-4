@@ -3430,14 +3430,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * own pointer is not moved and the wheel not passed on: an absolute pointer is placed as
      * iOS's interface is turned, which an app may turn inside the window, and the panel does
      * not know that way yet. Hovering, the wheel and the buttons' own events are taken here so
-     * that they do not reach iOS another way.
+     * that they do not reach iOS another way. A press during the splash or on a dark panel is
+     * taken as a finger's is (handlePowerTouch): it cuts the splash short or wakes the panel.
      */
     private boolean desktopPointer(MotionEvent e) {
         if (link == null) return true;
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE
-                || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
-            sendContacts(e);
+                || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (!handlePowerTouch(e)) sendContacts(e);  // the splash and a dark panel, as for a finger
+        }
         return true;
     }
 
