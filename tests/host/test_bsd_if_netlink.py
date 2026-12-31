@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -39,19 +40,27 @@ int g_sendto_calls = 0;
 int g_recv_calls = 0;
 int g_sendto_delay_us = 0;
 int g_recv_delay_us = 0;
+bool g_delay_only_eintr = false;
 bool g_send_forever_eintr = false;
 bool g_recv_forever_eintr = false;
+int64_t g_first_snd_us = -1;
 int64_t g_last_snd_us = -1;
-int64_t g_last_rcv_us = -1;
-bool g_snd_nonincreasing = true;
-bool g_rcv_nonincreasing = true;
+int64_t g_first_rcv_us = -1;
+int64_t g_last_to_us = -1;
+int64_t g_first_snd_enter_us = -1;
+int64_t g_last_snd_ok_us = -1;
+bool g_all_to_nonincreasing = true;
 uint32_t g_reply_gw = 0;
 int g_pair[2] = {-1, -1};
 
-int64_t mono_ms() {
+int64_t mono_us() {
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1'000'000LL;
+  return static_cast<int64_t>(ts.tv_sec) * 1'000'000LL + ts.tv_nsec / 1'000LL;
+}
+
+int64_t mono_ms() {
+  return mono_us() / 1'000LL;
 }
 }  // namespace
 
@@ -81,12 +90,15 @@ extern "C" int __wrap_setsockopt(int fd, int level, int opt, const void* val, so
   if (fd == g_pair[0] && level == SOL_SOCKET && val && len == sizeof(timeval)) {
     const auto* tv = static_cast<const timeval*>(val);
     const int64_t us = static_cast<int64_t>(tv->tv_sec) * 1'000'000LL + tv->tv_usec;
-    if (opt == SO_SNDTIMEO) {
-      if (g_last_snd_us >= 0 && us > g_last_snd_us) g_snd_nonincreasing = false;
-      g_last_snd_us = us;
-    } else if (opt == SO_RCVTIMEO) {
-      if (g_last_rcv_us >= 0 && us > g_last_rcv_us) g_rcv_nonincreasing = false;
-      g_last_rcv_us = us;
+    if (opt == SO_SNDTIMEO || opt == SO_RCVTIMEO) {
+      if (g_last_to_us >= 0 && us > g_last_to_us) g_all_to_nonincreasing = false;
+      g_last_to_us = us;
+      if (opt == SO_SNDTIMEO) {
+        if (g_first_snd_us < 0) g_first_snd_us = us;
+        g_last_snd_us = us;
+      } else {
+        if (g_first_rcv_us < 0) g_first_rcv_us = us;
+      }
     }
   }
   return __real_setsockopt(fd, level, opt, val, len);
@@ -96,13 +108,16 @@ extern "C" ssize_t __real_sendto(int, const void*, size_t, int, const struct soc
 extern "C" ssize_t __wrap_sendto(int fd, const void* buf, size_t len, int flags,
                                  const struct sockaddr* addr, socklen_t addrlen) {
   if (fd != g_pair[0]) return __real_sendto(fd, buf, len, flags, addr, addrlen);
+  if (g_first_snd_enter_us < 0) g_first_snd_enter_us = mono_us();
   ++g_sendto_calls;
-  if (g_sendto_delay_us > 0) usleep(g_sendto_delay_us);
-  if (g_send_forever_eintr || g_sendto_eintr > 0) {
+  const bool fail_eintr = g_send_forever_eintr || g_sendto_eintr > 0;
+  if (g_sendto_delay_us > 0 && (!g_delay_only_eintr || fail_eintr)) usleep(g_sendto_delay_us);
+  if (fail_eintr) {
     if (g_sendto_eintr > 0) --g_sendto_eintr;
     errno = EINTR;
     return -1;
   }
+  g_last_snd_ok_us = mono_us();
   return static_cast<ssize_t>(len);
 }
 
@@ -110,8 +125,9 @@ extern "C" ssize_t __real_recv(int, void*, size_t, int);
 extern "C" ssize_t __wrap_recv(int fd, void* buf, size_t len, int flags) {
   if (fd != g_pair[0]) return __real_recv(fd, buf, len, flags);
   ++g_recv_calls;
-  if (g_recv_delay_us > 0) usleep(g_recv_delay_us);
-  if (g_recv_forever_eintr || g_recv_eintr > 0) {
+  const bool fail_eintr = g_recv_forever_eintr || g_recv_eintr > 0;
+  if (g_recv_delay_us > 0 && (!g_delay_only_eintr || fail_eintr)) usleep(g_recv_delay_us);
+  if (fail_eintr) {
     if (g_recv_eintr > 0) --g_recv_eintr;
     errno = EINTR;
     return -1;
@@ -197,12 +213,16 @@ static void reset_state() {
   g_recv_calls = 0;
   g_sendto_delay_us = 0;
   g_recv_delay_us = 0;
+  g_delay_only_eintr = false;
   g_send_forever_eintr = false;
   g_recv_forever_eintr = false;
+  g_first_snd_us = -1;
   g_last_snd_us = -1;
-  g_last_rcv_us = -1;
-  g_snd_nonincreasing = true;
-  g_rcv_nonincreasing = true;
+  g_first_rcv_us = -1;
+  g_last_to_us = -1;
+  g_first_snd_enter_us = -1;
+  g_last_snd_ok_us = -1;
+  g_all_to_nonincreasing = true;
 }
 
 int main() {
@@ -220,20 +240,26 @@ int main() {
 
   uint8_t bytes[512] = {};
 
-  // 1. Retries EINTR on both sendto() and recv() and returns the gateway route.
+  // 1. Retries EINTR on both sendto() and recv() while sharing one non-increasing deadline.
   reset_state();
   g_sendto_eintr = 2;
   g_recv_eintr = 2;
   g_sendto_delay_us = 2000;
   g_recv_delay_us = 2000;
   uint64_t n = dump_route(bytes, sizeof bytes);
+  int64_t snd_spent_us = g_last_snd_ok_us - g_first_snd_enter_us;
   if (n != 140 || bytes[92 + 16 + 1] != 2 /* AF_INET */ ||
       memcmp(bytes + 92 + 16 + 4, &g_reply_gw, 4) != 0 ||
       g_sendto_calls != 3 || g_recv_calls != 3 ||
-      !g_snd_nonincreasing || !g_rcv_nonincreasing) {
-    fprintf(stderr, "retry case failed: n=%llu fam=%u snd=%d rcv=%d snd_ok=%d rcv_ok=%d\n",
+      !g_all_to_nonincreasing || g_first_snd_us < 0 || g_first_rcv_us < 0 ||
+      g_first_rcv_us > g_last_snd_us ||
+      g_first_rcv_us > g_first_snd_us - snd_spent_us + 2000) {
+    fprintf(stderr,
+            "retry case failed: n=%llu fam=%u snd=%d rcv=%d mono=%d snd0=%lld sndL=%lld rcv0=%lld spent=%lld\n",
             static_cast<unsigned long long>(n), bytes[92 + 16 + 1],
-            g_sendto_calls, g_recv_calls, g_snd_nonincreasing, g_rcv_nonincreasing);
+            g_sendto_calls, g_recv_calls, g_all_to_nonincreasing,
+            static_cast<long long>(g_first_snd_us), static_cast<long long>(g_last_snd_us),
+            static_cast<long long>(g_first_rcv_us), static_cast<long long>(snd_spent_us));
     reset_state();
     return 1;
   }
@@ -246,10 +272,10 @@ int main() {
   n = dump_route(bytes, sizeof bytes);
   int64_t elapsed = mono_ms() - t0;
   if (n != 144 || bytes[92 + 16 + 1] != 18 /* AF_LINK */ ||
-      g_recv_calls < 2 || g_recv_calls > 10 || elapsed >= 200) {
-    fprintf(stderr, "recv budget failed: n=%llu fam=%u calls=%d elapsed=%lld\n",
+      !g_all_to_nonincreasing || g_recv_calls < 2 || g_recv_calls > 10 || elapsed >= 95) {
+    fprintf(stderr, "recv budget failed: n=%llu fam=%u mono=%d calls=%d elapsed=%lld\n",
             static_cast<unsigned long long>(n), bytes[92 + 16 + 1],
-            g_recv_calls, static_cast<long long>(elapsed));
+            g_all_to_nonincreasing, g_recv_calls, static_cast<long long>(elapsed));
     reset_state();
     return 2;
   }
@@ -262,12 +288,41 @@ int main() {
   n = dump_route(bytes, sizeof bytes);
   elapsed = mono_ms() - t0;
   if (n != 144 || bytes[92 + 16 + 1] != 18 /* AF_LINK */ ||
-      g_sendto_calls < 2 || g_sendto_calls > 10 || g_recv_calls != 0 || elapsed >= 200) {
-    fprintf(stderr, "send budget failed: n=%llu fam=%u snd=%d rcv=%d elapsed=%lld\n",
+      !g_all_to_nonincreasing || g_sendto_calls < 2 || g_sendto_calls > 10 ||
+      g_recv_calls != 0 || elapsed >= 95) {
+    fprintf(stderr, "send budget failed: n=%llu fam=%u mono=%d snd=%d rcv=%d elapsed=%lld\n",
             static_cast<unsigned long long>(n), bytes[92 + 16 + 1],
-            g_sendto_calls, g_recv_calls, static_cast<long long>(elapsed));
+            g_all_to_nonincreasing, g_sendto_calls, g_recv_calls, static_cast<long long>(elapsed));
     reset_state();
     return 3;
+  }
+
+  // 4. Time spent retrying sendto() reduces the budget left for recv() under one 50 ms deadline.
+  reset_state();
+  g_sendto_eintr = 2;
+  g_sendto_delay_us = 12000;
+  g_delay_only_eintr = true;
+  g_recv_forever_eintr = true;
+  g_recv_delay_us = 12000;
+  t0 = mono_ms();
+  n = dump_route(bytes, sizeof bytes);
+  elapsed = mono_ms() - t0;
+  snd_spent_us = g_last_snd_ok_us - g_first_snd_enter_us;
+  if (n != 144 || bytes[92 + 16 + 1] != 18 /* AF_LINK */ ||
+      !g_all_to_nonincreasing || g_sendto_calls != 3 ||
+      (g_recv_calls > 0 && (g_first_rcv_us < 0 || g_first_rcv_us > g_last_snd_us ||
+                            g_first_rcv_us > g_first_snd_us - snd_spent_us + 2000 ||
+                            g_first_rcv_us > 30000)) ||
+      elapsed >= 95) {
+    fprintf(stderr,
+            "shared budget failed: n=%llu fam=%u mono=%d snd=%d rcv=%d snd0=%lld sndL=%lld rcv0=%lld spent=%lld elapsed=%lld\n",
+            static_cast<unsigned long long>(n), bytes[92 + 16 + 1],
+            g_all_to_nonincreasing, g_sendto_calls, g_recv_calls,
+            static_cast<long long>(g_first_snd_us), static_cast<long long>(g_last_snd_us),
+            static_cast<long long>(g_first_rcv_us), static_cast<long long>(snd_spent_us),
+            static_cast<long long>(elapsed));
+    reset_state();
+    return 4;
   }
 
   reset_state();
@@ -279,8 +334,8 @@ int main() {
 
 class BsdIfNetlinkTest(unittest.TestCase):
     def test_netlink_eintr_and_deadline(self):
-        if not sys.platform.startswith("linux"):
-            self.skipTest("requires Linux rtnetlink headers and --wrap linker support")
+        if not sys.platform.startswith("linux") or platform.machine().lower() not in ("aarch64", "arm64"):
+            self.skipTest("requires Linux arm64 rtnetlink headers, trap.h, and --wrap linker support")
         cxx = shutil.which("c++") or shutil.which("g++")
         if not cxx:
             self.skipTest("C++ compiler unavailable")
