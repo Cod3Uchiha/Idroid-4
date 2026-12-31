@@ -40,15 +40,16 @@ public final class LogTailTest {
         //    read returns bytes or throws IOException; a buffer sized from a second length() call
         //    throws NegativeArraySizeException instead, which the caller does not catch.
         File churn = temp(new byte[8192]);
-        final boolean[] stop = {false};
+        final java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+        final Throwable[] writerFailure = {null};
         Thread writer = new Thread(() -> {
             try (RandomAccessFile f = new RandomAccessFile(churn, "rw")) {
-                while (!stop[0]) {
+                while (!stop.get()) {
                     f.setLength(8192);
                     f.setLength(0);
                 }
-            } catch (IOException e) {
-                throw new AssertionError("the truncating writer failed: " + e, e);
+            } catch (Throwable e) {
+                writerFailure[0] = e;  // handed to the main thread, which fails on it after the join
             }
         });
         writer.setDaemon(true);
@@ -60,17 +61,21 @@ public final class LogTailTest {
                     if (LogTail.read(churn, 4096).length > 4096)
                         throw new AssertionError("more than the tail came back");
                     reads++;
+                } catch (java.io.EOFException e) {
+                    eofs++;  // truncated between the size and the copy: the caller logs and returns null
                 } catch (IOException e) {
-                    eofs++;  // truncated between the size and the read: the caller logs and returns null
+                    throw new AssertionError("an unrelated IOException came out of the churn: " + e, e);
                 } catch (RuntimeException e) {
                     throw new AssertionError("a truncating log threw " + e, e);
                 }
             }
         } finally {
-            stop[0] = true;
+            stop.set(true);
             writer.join(5000);
             Files.delete(churn.toPath());
         }
+        if (writerFailure[0] != null)
+            throw new AssertionError("the truncating writer failed: " + writerFailure[0], writerFailure[0]);
         if (reads + eofs != 20_000) throw new AssertionError("lost a read");
         if (eofs == 0) System.out.println("note: no truncation landed inside a read this run");
 
