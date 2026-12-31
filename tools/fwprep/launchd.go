@@ -366,7 +366,7 @@ func pruneLaunchdCache(root string) error {
 	}
 
 	pruneLaunchdDoc(doc)
-	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok { ownJobs(root, lds) }
+	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok { lds[installerJobKey] = installerJob() }
 
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
