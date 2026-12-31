@@ -89,8 +89,12 @@ static int gSpeaker = -1;          // /dev/idroid-audio
 static int gMic = -1, gDemand = -1;  // mutated only by Initialize/volume_reader when !gMicPublished && gMicReaders == 0
 static atomic_bool gMicPublished = false;  // true while DigitalMic is exposed to CoreAudio
 static atomic_int gMicReaders = 0;         // in-flight StartIO/DoIOOperation readers of gMic and gDemand
-static int gHaptic = -1;           // /dev/idroid-haptic, replaced under gLock
+static atomic_int gHaptic = -1;    // /dev/idroid-haptic: published, read by the IO thread unlocked
 static atomic_bool gHapticGone = true;  // nobody is at its other end: the IO thread leaves it alone
+// Descriptors the IO thread may still be inside a write on. Only the volume reader closes them,
+// on a later tick than the one that retired them, so no descriptor number is reused under a write.
+static int gHapticRetired[4];
+static int gHapticRetiredCount;
 #endif
 static int gVolumeDev = -1;        // /dev/idroid-volume: guest volume, one record a change
 #if IDROID_AUDIO_MAC
@@ -391,13 +395,28 @@ static void system_volume_set(float v) {
 // The app that plays the haptics comes and goes with the screen: the device is opened as iOS
 // starts the actuator, and tried again while it runs, which can be for as long as a game does.
 static void haptic_open(void) {  // holds gLock
-  if (gHaptic >= 0) close(gHaptic);
-  gHaptic = open("/dev/idroid-haptic", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-  atomic_store(&gHapticGone, gHaptic < 0);
+  // Open before publishing: the IO thread keeps whatever descriptor it loaded, so the old one
+  // must stay open until a later tick retires it.
+  int fd = open("/dev/idroid-haptic", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+  int old = atomic_exchange(&gHaptic, fd);
+  if (old >= 0) {
+    if (gHapticRetiredCount < (int)(sizeof gHapticRetired / sizeof gHapticRetired[0]))
+      gHapticRetired[gHapticRetiredCount++] = old;
+    else
+      close(old);
+  }
+  atomic_store(&gHapticGone, fd < 0);
+}
+
+// Closes what an earlier tick retired: half a second on, no write on it can still be running.
+static void haptic_retire(void) {  // holds gLock
+  for (int i = 0; i < gHapticRetiredCount; ++i) close(gHapticRetired[i]);
+  gHapticRetiredCount = 0;
 }
 
 static void haptic_retry(void) {
   pthread_mutex_lock(&gLock);
+  haptic_retire();
   if (gIOClients[kActuator] && atomic_load(&gHapticGone)) haptic_open();
   pthread_mutex_unlock(&gLock);
 }
@@ -1151,8 +1170,11 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
 #if !IDROID_AUDIO_MAC
   if (stream == kObjActuatorStream) {
     // A cycle the app has no room for is lost; where there is no app, volume_reader looks for it.
-    if (!atomic_load(&gHapticGone) &&
-        write(gHaptic, mainBuffer, (size_t)frames * kActuatorFormat.mBytesPerFrame) < 0 && errno != EAGAIN)
+    // One load of the descriptor for both the check and the write: another thread may publish a
+    // new one at any time, and the one loaded here is not closed until a later tick.
+    int fd = atomic_load(&gHaptic);
+    if (fd >= 0 &&
+        write(fd, mainBuffer, (size_t)frames * kActuatorFormat.mBytesPerFrame) < 0 && errno != EAGAIN)
       atomic_store(&gHapticGone, true);
     return kAudioHardwareNoError;
   }
