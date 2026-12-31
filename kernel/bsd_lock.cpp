@@ -17,8 +17,10 @@
 
 #include "darwin.h"
 #include "log.h"
+#include "open_guard.h"
 #include "proc.h"
 #include "pthread_cancel.h"
+#include "signals.h"
 #include "threads.h"
 
 namespace idroid::trap {
@@ -90,6 +92,11 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
   lf.l_pid = 0;
   int lcmd = cmd == 7 ? F_GETLK64 : cmd == 8 ? F_SETLK64 : cmd == 9 ? F_SETLKW64
            : cmd == 90 ? F_OFD_SETLK : cmd == 91 ? F_OFD_SETLKW : F_OFD_GETLK;
+  if ((cmd == 8 || cmd == 9 || cmd == 10) && lf.l_type != F_UNLCK) {
+    Hold guard(g_open_lock);
+    g_record_locked = true;
+  }
+  if ((cmd == 90 || cmd == 91 || cmd == 93) && lf.l_type != F_UNLCK) note_description_lock(fd);
   if (cmd == 10 || cmd == 93) {
     // struct flocktimeout: the flock, then a timespec. Linux has no timed lock wait:
     // cap each sleep at 5 ms and count actual elapsed time since the first conflict.
@@ -100,6 +107,7 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
     const auto timeout_ns = static_cast<__int128>(to.sec) * 1000000000 + to.nsec;
     int64_t start_ns = -1;
     lcmd = cmd == 10 ? F_SETLK64 : F_OFD_SETLK;
+    ThreadHost* th = current_thread();
     for (;;) {
       if (fcntl(fd, lcmd, &lf) == 0) return Sys::ok();
       if (errno != EAGAIN && errno != EACCES) {
@@ -114,6 +122,9 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
       const int64_t ns = now.tv_sec * 1000000000LL + now.tv_nsec;
       if (start_ns < 0) start_ns = ns;
       const auto left = timeout_ns - (ns - start_ns);
+      // A signal that is already pending is not a timeout: the guest was interrupted, and the
+      // wait never ran out, so nothing is logged as one.
+      if (thread_ending() || (th && guest_signal_has_pending(th))) return Sys::fail(d::EINTR_);
       if (left <= 0) {
         // A timeout is the guest's ETIMEDOUT, and the line says so: the guest's own assertion
         // carries no value to read.
@@ -132,7 +143,8 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
       }
       if (nr < 0) {
         if (errno != EINTR) return Sys::fail(d::err(errno));
-        if (pthread_cancel::should_cancel_active(pthread_cancel::t_active_cancel_flags))
+        if (pthread_cancel::should_cancel_active(pthread_cancel::t_active_cancel_flags) ||
+            thread_ending() || (th && guest_signal_has_pending(th)))
           return Sys::fail(d::EINTR_);
       }
     }
