@@ -313,15 +313,17 @@ final class BluetoothCarPlay extends BroadcastReceiver {
             return !closed && handoffTarget != null && handoffTarget.joining();
         }
 
-        private boolean isHandoffSpentLocked() {
+        private boolean isHandoffSpentLocked(boolean routeUp, int session) {
             return handoffTarget != null && handoffTarget.requested() && !joining()
-                    && (handoffTarget.requestSpent()
-                        || (CarPlay.route() == null && CarPlay.requestSession() == 0));
+                    && (handoffTarget.requestSpent() || (!routeUp && session == 0));
         }
 
         boolean isHandoffSpent() {
+            // CarPlay.route() asks ConnectivityManager; answer it before the lock.
+            boolean routeUp = CarPlay.route() != null;
+            int session = CarPlay.requestSession();
             synchronized (stateLock) {
-                return !closed && isHandoffSpentLocked();
+                return !closed && isHandoffSpentLocked(routeUp, session);
             }
         }
 
@@ -477,8 +479,10 @@ final class BluetoothCarPlay extends BroadcastReceiver {
             BluetoothDevice remote = nextSocket.getRemoteDevice();
             if (remote == null || !remote.equals(peer) || !validMetadata(remote, nextKeySize)) return false;
             BluetoothSocket old = null;
+            boolean routeUp = CarPlay.route() != null;
+            int session = CarPlay.requestSession();
             synchronized (stateLock) {
-                if (closed || isHandoffSpentLocked()) return false;
+                if (closed || isHandoffSpentLocked(routeUp, session)) return false;
                 if (reader != null || pendingSocket != null) {
                     // Stage the replacement for the output worker so any final bytes from
                     // the retiring reader (such as CarPlayStartSession) drain into its
@@ -522,57 +526,108 @@ final class BluetoothCarPlay extends BroadcastReceiver {
         // A connected socket accepted by listenUsingRfcommWithServiceRecord
         // is secure. -1 rejects a lost link or invalid metadata, 0 means the
         // public API did not supply the size, never an invented value.
+        //
+        // stateLock is the lock the reader takes for every chunk it forwards, so it
+        // never spans a Bluetooth or ConnectivityManager call here: the fields are
+        // snapshotted, the stack is asked about the snapshot, and the answer is used
+        // only if the snapshot still holds. A moved snapshot is retried, and the third
+        // attempt answers unverified, so -1 still means a lost link and never a race.
         int keySize() {
+            for (int attempt = 0; ; attempt++) {
+                Integer size = keySizeSnapshot(attempt < 2);
+                if (size != null) return size;
+            }
+        }
+
+        /** The key size for one snapshot, or null when the snapshot moved and must be retried. */
+        private Integer keySizeSnapshot(boolean verify) {
+            long now = SystemClock.elapsedRealtime();
+            BluetoothSocket staged, active;
+            int stagedSize, activeSize;
+            long window, openByNow;
+            boolean haveReader;
             synchronized (stateLock) {
                 if (closed) return -1;
-                long now = SystemClock.elapsedRealtime();
-                boolean usePending;
-                if (reattachUntil > 0) {
-                    if (peer == null || peer.getBondState() != BluetoothDevice.BOND_BONDED) return -1;
-                    if (Build.VERSION.SDK_INT >= 37 && peer.getBondStatus(BluetoothDevice.TRANSPORT_BREDR) == null)
-                        return -1;
-                    boolean spent = isHandoffSpentLocked();
-                    if (joining() || (!spent
-                            && (CarPlay.route() != null || CarPlay.requestSession() != 0))) {
-                        reattachUntil = now + REATTACH_WINDOW_MS;
+                staged = pendingSocket;
+                active = socket;
+                stagedSize = pendingObservedSize;
+                activeSize = observedSize;
+                window = reattachUntil;
+                openByNow = openBy;
+                haveReader = reader != null;
+            }
+            BluetoothDevice device = peer;
+            if (window > 0) {
+                if (device == null || device.getBondState() != BluetoothDevice.BOND_BONDED) return -1;
+                if (Build.VERSION.SDK_INT >= 37 && device.getBondStatus(BluetoothDevice.TRANSPORT_BREDR) == null)
+                    return -1;
+                boolean routeUp = CarPlay.route() != null;
+                int session = CarPlay.requestSession();
+                synchronized (stateLock) {
+                    if (closed) return -1;
+                    if (verify && reattachUntil != window) return null;
+                    boolean spent = isHandoffSpentLocked(routeUp, session);
+                    if (joining() || (!spent && (routeUp || session != 0))) {
+                        reattachUntil = SystemClock.elapsedRealtime() + REATTACH_WINDOW_MS;
                     } else if (spent && socket == null && pendingSocket == null) {
                         return -1;
-                    } else if (now >= reattachUntil) {
+                    } else if (SystemClock.elapsedRealtime() >= reattachUntil) {
                         return -1;
                     }
                     // No live RFCOMM channel is attached during the reattach wait; live
                     // encryption is re-verified in tryReattach(), keySize(), and open() once
                     // a replacement socket arrives.
-                    return observedSize >= 7 && observedSize <= 16 ? observedSize : 0;
-                } else {
-                    usePending = pendingSocket != null && bonded(pendingSocket);
-                    BluetoothSocket active = usePending ? pendingSocket : socket;
-                    if (active == null || (reader == null && active == socket && now >= openBy)
-                            || (!usePending && !bonded(active)))
-                        return -1;
+                    return activeSize >= 7 && activeSize <= 16 ? activeSize : 0;
                 }
-                int size = usePending ? pendingObservedSize : observedSize;
-                if (Build.VERSION.SDK_INT >= 37) {
-                    EncryptionStatus status = peer.getEncryptionStatus(BluetoothDevice.TRANSPORT_BREDR);
-                    if (status == null || status.getAlgorithm() == BluetoothDevice.ENCRYPTION_ALGORITHM_NONE
-                            || status.getAlgorithm() == BluetoothDevice.ENCRYPTION_ALGORITHM_UNKNOWN)
-                        return -1;
-                    size = status.getKeySize();
-                }
-                if (size == 0 && Build.VERSION.SDK_INT < 37) return 0;
-                return size >= 7 && size <= 16 ? size : -1;
             }
+            boolean usePending = staged != null && bonded(staged);
+            BluetoothSocket checked = usePending ? staged : active;
+            if (checked == null || (!haveReader && checked == active && now >= openByNow)
+                    || (!usePending && !bonded(checked)))
+                return -1;
+            int size = usePending ? stagedSize : activeSize;
+            if (Build.VERSION.SDK_INT >= 37) {
+                EncryptionStatus status = device == null ? null
+                        : device.getEncryptionStatus(BluetoothDevice.TRANSPORT_BREDR);
+                if (status == null || status.getAlgorithm() == BluetoothDevice.ENCRYPTION_ALGORITHM_NONE
+                        || status.getAlgorithm() == BluetoothDevice.ENCRYPTION_ALGORITHM_UNKNOWN)
+                    return -1;
+                size = status.getKeySize();
+            }
+            if (verify) {
+                synchronized (stateLock) {
+                    if (closed) return -1;
+                    if (pendingSocket != staged || socket != active) return null;
+                }
+            }
+            if (size == 0 && Build.VERSION.SDK_INT < 37) return 0;
+            return size >= 7 && size <= 16 ? size : -1;
         }
 
         @Override public BluetoothRfcomm.Accessory open(BluetoothRfcomm.GuestPort toGuest) throws IOException {
+            // The bond and key-size checks talk to the Bluetooth stack, so they run
+            // before stateLock; attach() re-checks that the socket is still attached.
+            int size = keySize();
+            BluetoothSocket candidate;
+            synchronized (stateLock) {
+                if (closed || reader != null || socket == null || pendingSocket != null || reattachNeeded)
+                    throw new IOException("Accessory unavailable");
+                candidate = socket;
+            }
+            if (size < 0 || !bonded(candidate)) throw new IOException("Accessory unavailable");
+            return attach(candidate, toGuest);
+        }
+
+        private BluetoothRfcomm.Accessory attach(BluetoothSocket expected, BluetoothRfcomm.GuestPort toGuest)
+                throws IOException {
             final BluetoothSocket openedSocket;
             final OutputStream openedOutput;
             final int sessionIndex;
             synchronized (stateLock) {
-                if (closed || reader != null || socket == null || pendingSocket != null
-                        || reattachNeeded || keySize() < 0 || !bonded(socket))
+                if (closed || reader != null || socket != expected || pendingSocket != null
+                        || reattachNeeded)
                     throw new IOException("Accessory unavailable");
-                openedSocket = socket;
+                openedSocket = expected;
                 openedOutput = openedSocket.getOutputStream();
                 reattachUntil = 0;
                 sessionIndex = ++openCount;
@@ -652,6 +707,8 @@ final class BluetoothCarPlay extends BroadcastReceiver {
             if (activeReader != null) activeReader.pump();
             BluetoothSocket superseded = null;
             BluetoothSocket droppedPending = null;
+            boolean routeUp = CarPlay.route() != null;
+            int session = CarPlay.requestSession();
             synchronized (stateLock) {
                 if (closed || pendingSocket == null) return;
                 if (reader != null) {
@@ -663,7 +720,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                 } else {
                     superseded = socket;
                 }
-                if (isHandoffSpentLocked()) {
+                if (isHandoffSpentLocked(routeUp, session)) {
                     socket = null;
                     droppedPending = pendingSocket;
                     pendingSocket = null;
