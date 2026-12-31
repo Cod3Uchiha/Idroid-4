@@ -777,6 +777,12 @@ int main() {
   check_procargs();
   check_name_and_format();
   test_grade_cputype();
+  {
+    const idroid::trap::CameraClock clk = idroid::trap::read_camera_clock();
+    static_assert(sizeof(clk) == 16);
+    check(clk.monotonic_ns > 0, "camera_clock monotonic_ns > 0");
+    check(clk.guest_host_ns > 0, "camera_clock guest_host_ns > 0");
+  }
   if (failures) return 1;
   printf("all sysctltest checks passed\n");
   return 0;
