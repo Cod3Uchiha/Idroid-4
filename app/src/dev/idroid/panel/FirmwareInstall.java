@@ -59,14 +59,25 @@ final class FirmwareInstall {
     private final Uri local;
     private volatile Process process;
     private volatile boolean stopped;
+    private final Device device;  // whose root this installs, pinned by the caller
 
     FirmwareInstall(Context c) {
-        this(c, null);
+        this(c, (Uri) null);
     }
 
     FirmwareInstall(Context c, Uri local) {
+        this(c, local, Device.current(c));
+    }
+
+    /** For a caller that pinned the device already: the install is that device's. */
+    FirmwareInstall(Context c, Device device) {
+        this(c, null, device);
+    }
+
+    FirmwareInstall(Context c, Uri local, Device device) {
         context = c.getApplicationContext();
         this.local = local;
+        this.device = device;
     }
 
     static File staging(Context c) {
@@ -107,7 +118,7 @@ final class FirmwareInstall {
 
     /** Runs the install to its end; returns whether the root is in place. */
     boolean run() {
-        final Device device = Device.current(context);
+        final Device device = this.device;
         final long[] WEIGHTS = weights = device.installWeights;
         status.step = -1;
         status.done = 0;
@@ -115,7 +126,7 @@ final class FirmwareInstall {
         status.error = null;
         status.phase = Phase.RUNNING;
         File home = Kernel.home(context), root = new File(home, "root"), staging = staging(context);
-        File firmware = FirmwareDownload.dir(context);
+        File firmware = FirmwareDownload.dir(context, device);
         String libs = context.getApplicationInfo().nativeLibraryDir;
         String lastError = null;
         File socketPath = local == null ? null : new File(home, "ipsw-" + UUID.randomUUID().toString().substring(0, 12) + ".sock");
