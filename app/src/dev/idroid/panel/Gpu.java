@@ -420,7 +420,10 @@ final class Gpu {
                 if (timedOut || !missingCapabilities(log, from)) allRefused = false;
             }
             Log.w(TAG, "GPU check failed (see " + log + ")");
-        } catch (IOException | InterruptedException e) {
+        } catch (IOException | InterruptedException | RuntimeException e) {
+            // A SecurityException from starting the host is a refusal like any other, and the
+            // caller shows FAILED with the log and a Retry; an uncaught throw on the setup
+            // thread would end the process instead.
             Log.w(TAG, "the GPU's host did not start", e);
             return Probe.FAILED;
         }
