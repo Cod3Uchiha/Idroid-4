@@ -379,13 +379,10 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return name ? KERN_SUCCESS : KERN_FAILURE;
     }
     case M_task_name_for_pid: {
-      // Returns a restricted task_name port (disallows TASK_DYLD_INFO and control ops). A
-      // task_name port still names the task, so it takes the same gate as M_task_for_pid.
+      // Returns a restricted task_name port (disallows TASK_DYLD_INFO and control ops).
       int32_t pid = static_cast<int32_t>(a[1]);
       int t = proc::task_of_pid(pid);
-      uint32_t name = 0;
-      if (t >= 0 && (t == ipc::current_task() || proc::ucred().euid == 0))
-        name = ipc::task_name_port_name(t, pid);
+      uint32_t name = t >= 0 ? ipc::task_name_port_name(t, pid) : 0;
       // As XNU, a failed write is ignored.
       put<uint32_t>(a[2], name);
       return name ? KERN_SUCCESS : KERN_FAILURE;
