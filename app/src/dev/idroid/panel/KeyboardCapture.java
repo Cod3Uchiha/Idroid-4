@@ -66,6 +66,9 @@ final class KeyboardCapture {
     // the bridge or turns the opt-in on again.
     private static final String PREF_ROOT_OK = "capture-root-ok";
     private static final String PREF_ROOT_REFUSED = "capture-root-refused";
+    /** A helper that ended without being asked to is started again, this slowly and this often. */
+    private static final long RETRY_AFTER_HELPER_EXIT_MS = 5000;
+    private static final int MAX_RETRIES = 3;
     private static final CopyOnWriteArraySet<KeyboardCapture> live = new CopyOnWriteArraySet<>();
     private static final CopyOnWriteArraySet<Runnable> statusListeners = new CopyOnWriteArraySet<>();
 
@@ -85,6 +88,7 @@ final class KeyboardCapture {
     // reads every keyboard as one, HELPER; the accessibility service names each.
     private static final int HELPER = Integer.MIN_VALUE;
     private final MacKeyMap.HeldKeys pressed = new MacKeyMap.HeldKeys();
+    private int retries;  // main thread: helpers restarted after one ended on its own
 
     private final HostPrivilege.Listener privilege = tier -> main.post(this::reconcile);
 
@@ -313,11 +317,21 @@ final class KeyboardCapture {
             if (helper != h) return;
             helper = null;
             endSession();  // what it pressed must not stay down in the guest
+            // It went without being asked to: su was killed, the helper crashed, Shizuku
+            // restarted. Capture stays dead for the rest of the visit otherwise - nothing else
+            // reconciles until the window loses and regains focus - and every key the person
+            // presses in the meantime goes to Android instead of macOS. Ask again, slowly, and
+            // only so many times: a helper that cannot run must not become a spawn loop.
+            if (!stopped && wanted && !launching && retries < MAX_RETRIES) {
+                retries++;
+                main.postDelayed(this::reconcile, RETRY_AFTER_HELPER_EXIT_MS);
+            }
         });
     }
 
     private void deliver(Helper h, int n, int code, boolean down) {
         if (helper != h || !wanted || n != active) return;
+        retries = 0;  // it reads keys: the helper works, and a later death may be retried again
         if (!down && !pressed.pressedBy(HELPER, code)) return;
         press(HELPER, code, down);
     }
