@@ -34,9 +34,10 @@ from Apple's servers onto the device. Website: [idroid.run](https://idroid.run/)
 
 ## Requirements
 
-- An arm64 Android device with LSE atomics, Linux 5.13 or later (5.10 where the processor
-  has no pointer authentication: 5.13 is for turning its keys off), 8 GB of memory and
-  50 GB of free storage. RCpc, JSCVT and pointer authentication (Armv8.3) are not required:
+- An arm64 Android device with LSE atomics, Linux 4.14 or later where the processor has
+  no pointer authentication (Linux 5.13 is needed where it does, to turn its keys off),
+  8 GB of memory and 50 GB of free storage. The guest address-space reservation has a
+  verified fallback for kernels predating `MAP_FIXED_NOREPLACE` (4.17). RCpc, JSCVT and pointer authentication (Armv8.3) are not required:
   the shared cache's authenticated branches and loads are rewritten to plain ones when it
   is prepared (and LDAPR to LDAR where the processor has no RCpc), and where the processor
   lacks them, ikernel does what is left of them in software when they trap
