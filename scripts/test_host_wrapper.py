@@ -106,6 +106,7 @@ EXPECTED_HOST_ORDER = [
     "avcseektest",
     "avctest",
     "bsdlocktest",
+    "bsdflocklogtest",
     "bsdmisctest",
     "carplaytouchtest",
     "videosurfacetest",
