@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 )
 
 // The members install reads, the device tree first; the images are read in place, so
@@ -90,4 +91,44 @@ func (a *localIPSW) tree() ([]byte, error) {
 		return nil, fmt.Errorf("device tree size mismatch")
 	}
 	return b, nil
+}
+
+// inspectIPSW reads only the ZIP central directory. It does not download, extract or
+// decrypt the firmware, and deliberately has no expected-size assumptions.
+func inspectIPSW(args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: fwprep inspect-ipsw FILE.ipsw")
+	}
+	f, err := os.Open(args[0])
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	z, err := zip.NewReader(f, info.Size())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("IPSW_SIZE\t%d\n", info.Size())
+	count := 0
+	for _, entry := range z.File {
+		name := entry.Name
+		base := name
+		if i := strings.LastIndexByte(base, '/'); i >= 0 {
+			base = base[i+1:]
+		}
+		if strings.HasPrefix(base, "DeviceTree.") ||
+			(strings.HasPrefix(base, "094-") && (strings.Contains(base, ".dmg") || strings.Contains(base, ".dmg.aea"))) {
+			fmt.Printf("%s\tmethod=%d\tcompressed=%d\tuncompressed=%d\tcrc32=%08x\n",
+				name, entry.Method, entry.CompressedSize64, entry.UncompressedSize64, entry.CRC32)
+			count++
+		}
+	}
+	if count == 0 {
+		return fmt.Errorf("no candidate DeviceTree or 094-*.dmg members found")
+	}
+	return nil
 }

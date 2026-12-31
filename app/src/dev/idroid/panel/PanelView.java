@@ -39,9 +39,8 @@ import java.nio.ByteBuffer;
  * keeps moving) the Home Screen is there.
  */
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
-    /** The panel's shape until the first frame says otherwise (iPhone14,7). */
+    /** The phone's display shape is authoritative; the guest image is scaled to this panel. */
     private volatile int requestedHz;
-    private static final float DEFAULT_ASPECT = 1170f / 2532f;
     private static final int MAX_FINGERS = 5;
     private static final long SPLASH_AFTER_MS = 300, SPLASH_FADE_MS = 500;
     /** How wide the robot is, of the panel. */
@@ -133,16 +132,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    /** The panel's rectangle: as large as fits, in the middle. */
+    /**
+     * The panel always occupies the host's full display rectangle. In particular, do not
+     * inherit the guest iPhone's aspect ratio: the Galaxy S10 keeps its own native screen
+     * proportions, while the guest framebuffer and GPU layer are scaled into that rectangle.
+     * Touch coordinates use the same rectangle, so input remains aligned with the picture.
+     */
     private void layoutScreen(int width, int height) {
-        float aspect = DEFAULT_ASPECT;
+        if (width <= 0 || height <= 0) return;
         synchronized (lock) {
-            if (frame != null) aspect = (float) frame.getWidth() / frame.getHeight();
-        }
-        float w = Math.min(width, height * aspect), h = w / aspect;
-        float left = (width - w) / 2, top = (height - h) / 2;
-        synchronized (lock) {
-            screen.set(left, top, left + w, top + h);
+            screen.set(0f, 0f, width, height);
         }
         placeLayer();
     }
