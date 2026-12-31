@@ -1002,8 +1002,8 @@ struct AttrLookup {
 
 // ATTR_CMN_USERACCESS, by the guest's owner and mode in st (a link's own, for a link asked
 // about) and the effective credential, less what the sandbox refuses and, for W, the volume:
-// mount_flags are of the mount this getattrlist answers for. Makes no file system call and
-// takes no lock except during an image attach: getattrlistbulk asks once an entry.
+// mount_flags are of the mount this getattrlist answers for. Only paths under /Volumes
+// can need a live volume lookup: getattrlistbulk asks once an entry.
 uint32_t user_access(const char* host_path, const char* guest_path, const struct stat& st,
                      uint32_t mount_flags) {
   if (sandbox::host_path_denied(host_path, false)) return 0;
@@ -1018,13 +1018,16 @@ uint32_t user_access(const char* host_path, const char* guest_path, const struct
     constexpr size_t kLen = sizeof kCryptex - 1;
     const bool cryptex = !d::g_macos_ssv && !strncmp(guest_path, kCryptex, kLen) &&
                          (!guest_path[kLen] || guest_path[kLen] == '/');
-    bool read_only = ((mount_flags & 0x1 /*MNT_RDONLY*/) || cryptex ||
-                      d::is_macos_sealed_host_path(host_path)) &&
+    // iOS installers can write under /usr/local even though it reports the root mount.
+    const bool ios_local = !d::g_macos_ssv && (mount_flags & 0x4000 /*MNT_ROOTFS*/) &&
+                           !strncmp(guest_path, "/usr/local", 10) &&
+                           (!guest_path[10] || guest_path[10] == '/');
+    const bool mount_read_only = (mount_flags & 0x1 /*MNT_RDONLY*/) && !ios_local;
+    bool read_only = (mount_read_only || cryptex || d::is_macos_sealed_host_path(host_path)) &&
                      (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode));
-    // An image being attached or ejected is read-only but not in the mount table.
+    // The mount snapshot can miss an image whose reservation is being published.
     read_only = read_only || diskimage::in_hidden_folder(guest_path) ||
-                (g_volumes && g_volumes->pending.load(std::memory_order_acquire) > 0 &&
-                 d::is_read_only_host_path(host_path));
+                (!strncmp(guest_path, "/Volumes/", 9) && on_attached_volume(host_path));
     if (read_only || sandbox::host_path_denied(host_path, true)) granted &= ~W_OK;
   }
   return static_cast<uint32_t>(granted);

@@ -64,8 +64,8 @@ static void one(const char* key, const char* path) {
   else compare(key, path, 0, useraccess);
 }
 
-// Root's and on the read-only System volume, on a Mac and on iOS alike. W is recorded as it
-// is: access() of ikernel does not yet refuse it there.
+// Root's and on the read-only System volume on both platforms. Record W separately
+// and compare read and execute with access().
 static void system_file(const char* path) {
   unsigned useraccess;
   int e = ask(path, -1, 0, &useraccess);
