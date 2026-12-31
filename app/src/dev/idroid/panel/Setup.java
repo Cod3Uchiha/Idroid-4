@@ -339,6 +339,7 @@ final class Setup {
         prefs(c).edit().putBoolean(BATTERY_PROMPT_DISMISSED, true).apply();
     }
 
+    private static final long PROPERTY_GRACE_MS = 100L;
     private static final long PROPERTY_WAIT_MS = 1000L;
 
     private static String property(String name) {
@@ -363,8 +364,10 @@ final class Setup {
             closeQuietly(p.getInputStream());
             closeQuietly(p.getErrorStream());
             if (failed) p.destroyForcibly();
+            else p.destroy();
             try {
-                if (!p.waitFor(waitMs, TimeUnit.MILLISECONDS)) {
+                long graceMs = Math.min(waitMs, PROPERTY_GRACE_MS);
+                if (!p.waitFor(graceMs, TimeUnit.MILLISECONDS)) {
                     p.destroyForcibly();
                     p.waitFor(waitMs, TimeUnit.MILLISECONDS);
                 }

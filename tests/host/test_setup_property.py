@@ -259,6 +259,8 @@ public class SetupPropertyTest {
         volatile boolean alive = true;
         volatile boolean ignoreDestroy;
         volatile boolean throwInterruptOnFirstWait;
+        volatile long firstWaitTimeoutMs = -1;
+        volatile boolean forceAliveAfterForcible;
         private int exitCode;
 
         FakeProcess(byte[] stdout, boolean failRead) {
@@ -300,12 +302,16 @@ public class SetupPropertyTest {
             return exitCode;
         }
         @Override public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException {
-            waitForCount.incrementAndGet();
+            int n = waitForCount.incrementAndGet();
+            if (n == 1) firstWaitTimeoutMs = unit.toMillis(timeout);
             if (throwInterruptOnFirstWait) {
                 throwInterruptOnFirstWait = false;
                 throw new InterruptedException("interrupted");
             }
-            if (ignoreDestroy) return false;
+            if (alive) {
+                if (ignoreDestroy && destroyForciblyCount.get() == 0) return false;
+                if (forceAliveAfterForcible) return false;
+            }
             alive = false;
             return true;
         }
@@ -319,7 +325,7 @@ public class SetupPropertyTest {
         }
         @Override public Process destroyForcibly() {
             destroyForciblyCount.incrementAndGet();
-            alive = false;
+            if (!forceAliveAfterForcible) alive = false;
             return this;
         }
         @Override public boolean isAlive() { return alive; }
@@ -337,8 +343,21 @@ public class SetupPropertyTest {
         p2.ignoreDestroy = true;
         check(Setup.readProperty(p2, 200) == null, "IOException returns null");
         check(p2.inClosed.get() && p2.outClosed.get() && p2.errClosed.get(), "all streams closed on error");
-        check(p2.destroyForciblyCount.get() >= 1 && p2.waitForCount.get() >= 1 && !p2.isAlive(),
-                "stuck helper destroyed forcibly and reaped");
+        check(p2.destroyForciblyCount.get() == 1 && p2.destroyCount.get() == 0
+                && p2.waitForCount.get() == 1 && !p2.isAlive(),
+                "read failure destroyed forcibly and reaped");
+
+        // 2b. Lingering helper ignoring destroy() times out on the short grace wait,
+        // escalates to destroyForcibly(), and is reaped by the second waitFor().
+        FakeProcess pTimeout = new FakeProcess("ok\\n".getBytes(StandardCharsets.UTF_8), false);
+        pTimeout.ignoreDestroy = true;
+        check("ok".equals(Setup.readProperty(pTimeout, 1000)), "value preserved on linger");
+        check(pTimeout.inClosed.get() && pTimeout.outClosed.get() && pTimeout.errClosed.get(),
+                "all streams closed on timeout");
+        check(pTimeout.destroyCount.get() == 1 && pTimeout.firstWaitTimeoutMs <= 100L,
+                "lingering helper gets destroy() and short grace wait");
+        check(pTimeout.destroyForciblyCount.get() == 1 && pTimeout.waitForCount.get() == 2 && !pTimeout.isAlive(),
+                "lingering helper escalated to destroyForcibly and reaped on second wait");
 
         // 3. Interrupt during waitFor destroys forcibly, retries reap, and restores interrupt flag.
         FakeProcess p3 = new FakeProcess("1\\n".getBytes(StandardCharsets.UTF_8), false);
