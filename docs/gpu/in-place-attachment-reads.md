@@ -75,17 +75,24 @@ that reads none needs no primitive ordering of its own; flagging it can serializ
 mesh unnecessarily. The flag gating is already in the pinned `metal2vulkan` source.
 
 In a mixed pass, a later flagged pipeline must still read the writes of earlier pipelines
-without the flag. `RenderCommandEncoder::in_place_unflagged` records an own-inputs draw
-whose pipeline reads no input attachment since the last ordering barrier. The next
-in-place read pays a `BY_REGION` `COLOR_ATTACHMENT_WRITE → INPUT_ATTACHMENT_READ` barrier
-even with `raster_order`. The barrier clears that state; a rendering restart resets it
+without the flag. On drivers with `RasterOrderWrites`, `RenderCommandEncoder::unordered`
+tracks the colour attachments written by such draws since the last ordering barrier.
+The next in-place read of any of those attachments pays a `BY_REGION`
+`COLOR_ATTACHMENT_WRITE → INPUT_ATTACHMENT_READ` barrier even with `raster_order`.
+The barrier clears that state. A rendering restart resets it
 and restores `in_place_first_pending` so its load-to-first-read barrier is preserved.
 Consecutive reads whose preceding draws all have the flag need no additional barrier.
 A pass that reads no attachment, such as Mercury's wallpaper mesh, gains no barrier.
 
+This applies to Qualcomm's proprietary driver and to Turnip at `0x06863063`.
+On an Adreno 830 with that Turnip version, the macOS window controls lost their
+coloured fills on hover ([#5494](https://github.com/tiann/iDroid/issues/5494)).
+With only the reader flagged, `raster_order_repro` missed all 46,080 blended texels.
+The barrier brought that count to zero and restored the fills in Finder and Terminal.
+
 On ARM's proprietary Mali driver (`Core::raster_order_all`) every pipeline made against an
 ordered subpass takes the colour-blend flag, whether or not it reads an input attachment.
-No draw is then left unflagged, so `in_place_unflagged` records no barrier. The first read of
+No draw is then left unflagged, so this extra barrier is unnecessary. The first read of
 each rendering instance keeps its load-to-read barrier (`in_place_first_pending`). On Mali each
 `BY_REGION` barrier after a non-reading draw drained the tile's fragment work before a Core
 Animation material or blur layer, while the flag on non-reading pipelines measured no cost
@@ -240,8 +247,8 @@ and already stay on GMEM on Adreno 840 (verified 0 errors in standalone testing)
   and pipelines whose fragment functions read an input attachment, ordering overlapping
   fragments as required for Metal semantics. Pipelines that read none omit the flag.
 - **In-pass barriers**: `in_place_first_pending` preserves the load-to-first-read barrier
-  per rendering instance. With raster order, `in_place_unflagged` also requires one before
-  the first read after draws without the flag; reading-only stretches add none.
+  per rendering instance. With raster order, `RasterOrderWrites` also requires one before
+  the first read of a colour written by an unflagged draw. Reading-only stretches add none.
   On Mali (`raster_order_all`) every ordered pipeline is flagged, so only the first-read
   barrier is recorded.
 
