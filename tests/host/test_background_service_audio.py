@@ -338,14 +338,21 @@ package dev.idroid.panel;
 import android.content.Context;
 import java.io.File;
 import java.io.IOException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 final class PanelLink {
     static final int USAGE_PLAY = 1;
     static final int USAGE_PAUSE = 2;
     static final int USAGE_NEXT = 3;
     static final int USAGE_PREVIOUS = 4;
-    static int sentUsage;
+    static final AtomicInteger sentUsage = new AtomicInteger();
+    static volatile CountDownLatch tapLatch;
     static File socketPath(Context c) { return new File("panel.sock"); }
-    static void tap(File f, int usage) throws IOException { sentUsage = usage; }
+    static void tap(File f, int usage) throws IOException {
+        sentUsage.set(usage);
+        CountDownLatch latch = tapLatch;
+        if (latch != null) latch.countDown();
+    }
 }
 """,
     "dev/idroid/panel/WatchActivity.java": """
@@ -390,22 +397,39 @@ public class BackgroundServiceAudioHarness {
 
         // 3. Queued callbacks from the detached first link must not affect the active second link.
         int delayedBefore = main.postDelayedCount;
-        PanelLink.sentUsage = 0;
+        PanelLink.sentUsage.set(0);
+        java.util.concurrent.CountDownLatch staleLatch = new java.util.concurrent.CountDownLatch(1);
+        PanelLink.tapLatch = staleLatch;
         firstListener.onPlaying();
         firstListener.onFocusLost();
         main.drain();
+        if (staleLatch.await(150, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            throw new AssertionError("stale first.onFocusLost() sent media key for second link");
+        }
         if (main.postDelayedCount != delayedBefore) {
             throw new AssertionError("stale first.onPlaying() mutated controls for second link");
         }
-        if (PanelLink.sentUsage != 0) {
+        if (PanelLink.sentUsage.get() != 0) {
             throw new AssertionError("stale first.onFocusLost() sent media key for second link");
         }
 
-        // 4. Re-handing the same link does not stop it.
+        // 4. Genuine focus loss on the active second link still pauses guest playback.
+        java.util.concurrent.CountDownLatch activeLatch = new java.util.concurrent.CountDownLatch(1);
+        PanelLink.tapLatch = activeLatch;
+        second.listener.onFocusLost();
+        main.drain();
+        if (!activeLatch.await(2, java.util.concurrent.TimeUnit.SECONDS)) {
+            throw new AssertionError("active second.onFocusLost() did not send media key");
+        }
+        if (PanelLink.sentUsage.get() != PanelLink.USAGE_PAUSE) {
+            throw new AssertionError("expected USAGE_PAUSE, got " + PanelLink.sentUsage.get());
+        }
+
+        // 5. Re-handing the same link does not stop it.
         if (!BackgroundService.keepAudio(second)) throw new AssertionError("expected keepAudio(second) true");
         if (second.stopCalls != 0) throw new AssertionError("same link must not be stopped");
 
-        // 5. onDestroy detaches listener before stopping held link.
+        // 6. onDestroy detaches listener before stopping held link.
         service.onDestroy();
         if (second.listener != null) throw new AssertionError("expected second listener cleared in onDestroy");
         if (second.stopCalls != 1) throw new AssertionError("expected second.stop() called once in onDestroy");
