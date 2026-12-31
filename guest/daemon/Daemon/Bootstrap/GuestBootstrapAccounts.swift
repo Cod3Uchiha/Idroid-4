@@ -12,8 +12,8 @@ struct GuestBootstrapAccounts {
         case current
         /// A database was never made.
         case incomplete
-        /// A database is older than master.passwd, and may have the passwords
-        /// from before a change.
+        /// A database is older than master.passwd, or passwd disagrees with
+        /// master.passwd on account fields, so the databases may be stale.
         case outdated
     }
 
@@ -74,11 +74,15 @@ struct GuestBootstrapAccounts {
     /// Catches drift written while the guest clock lagged behind existing
     /// databases without linking Berkeley DB.
     private func entriesMatch() -> Bool {
-        guard let masterText = try? String(contentsOfFile: etc + "master.passwd", encoding: .utf8) else {
+        guard let masterData = try? Data(contentsOf: URL(fileURLWithPath: etc + "master.passwd")),
+              let masterText = String(bytes: masterData, encoding: .isoLatin1)
+        else {
             return false
         }
         let masterEntries = Self.parseMaster(masterText)
-        guard let passwdText = try? String(contentsOfFile: etc + "passwd", encoding: .utf8) else {
+        guard let passwdData = try? Data(contentsOf: URL(fileURLWithPath: etc + "passwd")),
+              let passwdText = String(bytes: passwdData, encoding: .isoLatin1)
+        else {
             return masterEntries.isEmpty
         }
         return masterEntries == Self.parsePasswd(passwdText)

@@ -177,6 +177,18 @@ enum LogicTests {
             try write("spwd.db", at: 850)
         }
         expectEqual(try accounts.state(), .current, "synced passwd and databases settle to current (signed -2 == 4294967294)")
+
+        // Non-UTF-8 bytes in a comment must not mark synced databases outdated or hold SSH back.
+        var nonUTF8Master = Data([0x23, 0x20, 0xFF, 0xFE, 0x0A])
+        nonUTF8Master.append(Data(masterZsh.utf8))
+        let masterURL = etc.appendingPathComponent("master.passwd")
+        try nonUTF8Master.write(to: masterURL)
+        try files.setAttributes([.modificationDate: Date(timeIntervalSince1970: 900)], ofItemAtPath: masterURL.path)
+        try writeText("passwd", passwdZsh, at: 900)
+        try write("pwd.db", at: 900)
+        try write("spwd.db", at: 900)
+        expectEqual(try accounts.state(), .current, "non-UTF-8 comment stays current")
+        expectEqual(accounts.startable(jobs), jobs, "SSH stays startable with non-UTF-8 comment")
     }
 
     /// The completed-bootstrap record and its conversion from earlier JSON.
