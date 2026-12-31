@@ -69,15 +69,39 @@ public final class FileWritesTest {
         unknown.made(null);
         check(!unknown.writing(null) && !unknown.placeholder(null), "no identity, no state");
 
-        // A deleted file's mark goes with it, and only when the delete succeeded.
+        // A deleted file's mark goes with it, and only when the delete succeeded. The identity is
+        // read again after the unlink: a path that no longer resolves is the file that went.
         FileWrites deleted = new FileWrites();
         deleted.made("8:46");
-        check(deleted.deleted("8:46", () -> true), "the file is reported gone");
+        String[] at = {"8:46"};
+        check(deleted.deleted(() -> at[0], () -> {
+            at[0] = null;
+            return true;
+        }), "the file is reported gone");
         check(!deleted.placeholder("8:46"), "a deleted file leaves no mark");
+
         FileWrites kept = new FileWrites();
         kept.made("8:47");
-        check(!kept.deleted("8:47", () -> false), "a failed delete is reported");
+        check(!kept.deleted(() -> "8:47", () -> false), "a failed delete is reported");
         check(kept.placeholder("8:47"), "a failed delete keeps the mark");
+
+        // The path now names another entry: the one we identified is the one that went, so its
+        // mark goes and the new entry's own mark is untouched.
+        FileWrites replaced = new FileWrites();
+        replaced.made("8:50");
+        String[] now = {"8:50"};
+        check(replaced.deleted(() -> now[0], () -> {
+            now[0] = "8:51";
+            return true;
+        }), "the delete is reported");
+        check(!replaced.placeholder("8:50"), "the identified entry went, so its mark goes");
+
+        // The same entry still stands after the delete: the unlink took something else, and the
+        // mark of a document that is still there is not ours to drop.
+        FileWrites stillThere = new FileWrites();
+        stillThere.made("8:52");
+        check(stillThere.deleted(() -> "8:52", () -> true), "the delete is reported");
+        check(stillThere.placeholder("8:52"), "an entry that still stands keeps its mark");
 
         // Only a regular file's own identity is forgotten: a link's target keeps its mark, and a
         // folder never has one.
@@ -92,7 +116,7 @@ public final class FileWritesTest {
         race.made("8:48");
         final CountDownLatch inside = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
-        Thread deleter = new Thread(() -> race.deleted("8:48", () -> {
+        Thread deleter = new Thread(() -> race.deleted(() -> "8:48", () -> {
             inside.countDown();
             try {
                 release.await();

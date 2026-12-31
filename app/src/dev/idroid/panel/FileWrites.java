@@ -6,6 +6,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /**
  * The files an Android app has open for writing through the Files provider, by identity (device
@@ -78,13 +79,21 @@ final class FileWrites {
     }
 
     /**
-     * Deletes a file and forgets its mark in one critical section. The unlink frees the inode,
-     * and one that a concurrent createDocument takes for a new document must keep the mark it
-     * registers, so the two cannot be apart. Returns whether the file is gone.
+     * Deletes a file and forgets its mark in one critical section. The identity is read inside
+     * the section, immediately before the unlink, so a path that changed since the caller looked
+     * at it cannot make us forget the mark of a file that is still there. The unlink frees the
+     * inode, and a concurrent createDocument takes it for a new document that registers its own
+     * mark, so the two cannot be apart. Returns whether the file is gone.
      */
-    synchronized boolean deleted(String key, BooleanSupplier unlink) {
+    synchronized boolean deleted(Supplier<String> identity, BooleanSupplier unlink) {
+        String key = identity.get();
         boolean gone = unlink.getAsBoolean();
-        if (gone && key != null) placeholders.remove(key);
+        if (gone && key != null) {
+            // What the unlink removed has to be the entry we identified: if the same entry still
+            // stands at the path, the delete took something else and the mark is not ours to drop.
+            String left = identity.get();
+            if (!key.equals(left)) placeholders.remove(key);
+        }
         return gone;
     }
 }

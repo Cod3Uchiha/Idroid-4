@@ -447,9 +447,7 @@ public final class IosFiles extends DocumentsProvider {
      * none, so a folder is deleted outside the section.
      */
     private static boolean forget(File f) {
-        String key = ownIdentity(f);
-        if (key == null) return delete(f);
-        return WRITES.deleted(key, () -> delete(f));
+        return WRITES.deleted(() -> ownIdentity(f), () -> delete(f));
     }
 
     /** f's own dev:ino, or null where f is not a regular file of this device (a link, a folder). */
