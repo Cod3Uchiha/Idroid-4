@@ -5,6 +5,7 @@
 // step is done, on the device and on a computer alike:
 //
 //	fwprep install -firmware DIR -root DIR -ikernel PATH   all of it (what the app runs)
+//	fwprep inspect-ipsw FILE.ipsw                          inspect archive metadata only
 //	fwprep cache [-from SRC | -patch-only] [-ldar] DIR      the shared cache (cache.go)
 //	fwprep registry DEVICETREE OUT.bin                       the IOKit registry (registry.go)
 //	fwprep data -root DIR -ikernel PATH [-lockscreen]        the Data volume's restore leftovers
@@ -32,6 +33,8 @@ func main() {
 	switch os.Args[1] {
 	case "install":
 		err = install(os.Args[2:])
+	case "inspect-ipsw":
+		err = inspectIPSW(os.Args[2:])
 	case "ls":
 		err = ls(os.Args[2:])
 	case "extract":
@@ -58,6 +61,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH
+       fwprep inspect-ipsw FILE.ipsw
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT
