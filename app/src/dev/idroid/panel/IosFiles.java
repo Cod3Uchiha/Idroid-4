@@ -442,12 +442,48 @@ public final class IosFiles extends DocumentsProvider {
     }
 
     /**
-     * Deletes f, and the mark createDocument left for it, in one critical section. The identity
-     * is the entry's own (lstat): removing a link leaves its target's mark, and a folder has
-     * none, so a folder is deleted outside the section.
+     * Deletes f, and the mark createDocument left for it. The mark is dropped only once the entry
+     * that carried it is the one the unlink removed, which the open descriptor establishes. A
+     * folder or a link has no mark of its own, and is deleted without the writer monitor held.
      */
     private static boolean forget(File f) {
-        return WRITES.deleted(() -> ownIdentity(f), () -> delete(f));
+        String key = ownIdentity(f);
+        if (key == null) return delete(f);  // a folder or a link: no mark, and nothing to hold
+        // An open descriptor is what can say which entry the unlink removed: the inode it names
+        // loses one link only when that very entry goes. A path that changed underneath us leaves
+        // this descriptor's link count alone, so a mark whose file is still there is not dropped.
+        java.io.FileDescriptor fd = null;
+        long links = -1;
+        try {
+            fd = android.system.Os.open(f.getPath(),
+                    android.system.OsConstants.O_RDONLY | android.system.OsConstants.O_CLOEXEC, 0);
+            android.system.StructStat st = android.system.Os.fstat(fd);
+            if (key.equals(st.st_dev + ":" + st.st_ino)) links = st.st_nlink;
+            else {
+                android.system.Os.close(fd);
+                fd = null;  // the path already named something else: nothing can be confirmed
+            }
+        } catch (android.system.ErrnoException e) {
+            fd = null;
+        }
+        final java.io.FileDescriptor held = fd;
+        final long before = links;
+        boolean gone = WRITES.deleted(key, () -> {
+            if (!delete(f)) return false;
+            if (held == null) return false;  // the unlink went through, but not on the marked entry
+            try {
+                return android.system.Os.fstat(held).st_nlink < before;
+            } catch (android.system.ErrnoException e) {
+                return false;
+            }
+        });
+        if (held != null) {
+            try {
+                android.system.Os.close(held);
+            } catch (android.system.ErrnoException ignored) {
+            }
+        }
+        return gone;
     }
 
     /** f's own dev:ino, or null where f is not a regular file of this device (a link, a folder). */
