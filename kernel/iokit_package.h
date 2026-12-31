@@ -69,22 +69,36 @@ inline int64_t monotonic_us() {
   return static_cast<int64_t>(now.tv_sec) * 1'000'000LL + now.tv_nsec / 1'000LL;
 }
 
-inline int64_t effective_deadline_us(int fd, int opt, int64_t now, int64_t fallback_deadline) {
-  int64_t deadline = fallback_deadline;
+struct TimeoutGuard {
+  int fd;
+  int opt;
   timeval orig{};
-  socklen_t len = sizeof orig;
-  if (getsockopt(fd, SOL_SOCKET, opt, &orig, &len) == 0 && len == sizeof orig &&
-      orig.tv_sec >= 0 && orig.tv_usec >= 0 && (orig.tv_sec > 0 || orig.tv_usec > 0)) {
-    const int64_t budget_us = deadline - now;
+  bool valid = false;
+  bool dirty = false;
+
+  TimeoutGuard(int fd_, int opt_) : fd(fd_), opt(opt_) {
+    socklen_t len = sizeof orig;
+    if (getsockopt(fd, SOL_SOCKET, opt, &orig, &len) == 0 && len == sizeof orig) valid = true;
+  }
+  ~TimeoutGuard() {
+    if (!dirty || !valid) return;
+    const int saved = errno;
+    setsockopt(fd, SOL_SOCKET, opt, &orig, sizeof orig);
+    errno = saved;
+  }
+  int64_t deadline(int64_t now, int64_t fallback_deadline) const {
+    if (!valid || orig.tv_sec < 0 || orig.tv_usec < 0 || (orig.tv_sec == 0 && orig.tv_usec == 0))
+      return fallback_deadline;
+    const int64_t budget_us = fallback_deadline - now;
     const int64_t sec = static_cast<int64_t>(orig.tv_sec);
     const int64_t usec = static_cast<int64_t>(orig.tv_usec);
     if (sec <= budget_us / 1'000'000LL && usec < budget_us - sec * 1'000'000LL)
-      deadline = now + sec * 1'000'000LL + usec;
+      return now + sec * 1'000'000LL + usec;
+    return fallback_deadline;
   }
-  return deadline;
-}
+};
 
-inline bool set_remaining_timeout(int fd, int opt, int64_t deadline) {
+inline bool set_remaining_timeout(int fd, int opt, int64_t deadline, bool* dirty = nullptr) {
   const int64_t now = monotonic_us();
   if (now < 0 || now >= deadline) {
     errno = EAGAIN;
@@ -95,7 +109,9 @@ inline bool set_remaining_timeout(int fd, int opt, int64_t deadline) {
       static_cast<time_t>(left / 1'000'000LL),
       static_cast<suseconds_t>(left % 1'000'000LL),
   };
-  return setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof tv) == 0;
+  if (setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof tv) != 0) return false;
+  if (dirty) *dirty = true;
+  return true;
 }
 
 inline bool send_all(int fd, const void* data, size_t n) {
@@ -114,13 +130,13 @@ inline bool send_all(int fd, const void* data, size_t n) {
   return true;
 }
 
-inline bool send_all(int fd, const void* data, size_t n, int64_t deadline) {
+inline bool send_all(int fd, const void* data, size_t n, int64_t deadline, bool* timeout_dirty = nullptr) {
   const char* p = static_cast<const char*>(data);
-  if (n && !set_remaining_timeout(fd, SO_SNDTIMEO, deadline)) return false;
+  if (n && !set_remaining_timeout(fd, SO_SNDTIMEO, deadline, timeout_dirty)) return false;
   while (n) {
     ssize_t w = ::send(fd, p, n, MSG_NOSIGNAL);
     if (w < 0 && errno == EINTR) {
-      if (!set_remaining_timeout(fd, SO_SNDTIMEO, deadline)) return false;
+      if (!set_remaining_timeout(fd, SO_SNDTIMEO, deadline, timeout_dirty)) return false;
       continue;
     }
     if (w == 0) {
@@ -130,7 +146,7 @@ inline bool send_all(int fd, const void* data, size_t n, int64_t deadline) {
     if (w < 0) return false;
     p += w;
     n -= static_cast<size_t>(w);
-    if (n && !set_remaining_timeout(fd, SO_SNDTIMEO, deadline)) return false;
+    if (n && !set_remaining_timeout(fd, SO_SNDTIMEO, deadline, timeout_dirty)) return false;
   }
   return true;
 }
@@ -151,13 +167,13 @@ inline bool recv_all(int fd, void* data, size_t n) {
   return true;
 }
 
-inline bool recv_all(int fd, void* data, size_t n, int64_t deadline) {
+inline bool recv_all(int fd, void* data, size_t n, int64_t deadline, bool* timeout_dirty = nullptr) {
   char* p = static_cast<char*>(data);
-  if (n && !set_remaining_timeout(fd, SO_RCVTIMEO, deadline)) return false;
+  if (n && !set_remaining_timeout(fd, SO_RCVTIMEO, deadline, timeout_dirty)) return false;
   while (n) {
     ssize_t r = ::recv(fd, p, n, 0);
     if (r < 0 && errno == EINTR) {
-      if (!set_remaining_timeout(fd, SO_RCVTIMEO, deadline)) return false;
+      if (!set_remaining_timeout(fd, SO_RCVTIMEO, deadline, timeout_dirty)) return false;
       continue;
     }
     if (r == 0) {
@@ -167,7 +183,7 @@ inline bool recv_all(int fd, void* data, size_t n, int64_t deadline) {
     if (r < 0) return false;
     p += r;
     n -= static_cast<size_t>(r);
-    if (n && !set_remaining_timeout(fd, SO_RCVTIMEO, deadline)) return false;
+    if (n && !set_remaining_timeout(fd, SO_RCVTIMEO, deadline, timeout_dirty)) return false;
   }
   return true;
 }
@@ -188,21 +204,24 @@ inline int32_t exchange(int fd, uint32_t kind, uint32_t pid, uint32_t code, cons
   const int64_t now = monotonic_us();
   if (now < 0 || timeout_ms <= 0) return kTimeout;
   const int64_t exchange_deadline = now + timeout_ms * 1'000LL;
-  const int64_t send_deadline = effective_deadline_us(fd, SO_SNDTIMEO, now, exchange_deadline);
-  const int64_t recv_deadline = effective_deadline_us(fd, SO_RCVTIMEO, now, exchange_deadline);
+  TimeoutGuard snd_guard(fd, SO_SNDTIMEO);
+  TimeoutGuard rcv_guard(fd, SO_RCVTIMEO);
+  const int64_t send_deadline = snd_guard.deadline(now, exchange_deadline);
+  const int64_t recv_deadline = rcv_guard.deadline(now, exchange_deadline);
   const Header h = {kMagic, kind, pid, code, static_cast<uint32_t>(scalars.size()),
                     static_cast<uint32_t>(bytes.size()), scalars_wanted, bytes_wanted};
-  if (!send_all(fd, &h, sizeof h, send_deadline) ||
-      !send_all(fd, scalars.data(), 8 * scalars.size(), send_deadline) ||
-      !send_all(fd, bytes.data(), bytes.size(), send_deadline))
+  if (!send_all(fd, &h, sizeof h, send_deadline, &snd_guard.dirty) ||
+      !send_all(fd, scalars.data(), 8 * scalars.size(), send_deadline, &snd_guard.dirty) ||
+      !send_all(fd, bytes.data(), bytes.size(), send_deadline, &snd_guard.dirty))
     return errno == EAGAIN || errno == EWOULDBLOCK ? kTimeout : kNotAttached;
   Answer a;
-  if (!recv_all(fd, &a, sizeof a, recv_deadline)) return errno == EAGAIN || errno == EWOULDBLOCK ? kTimeout : kNotAttached;
+  if (!recv_all(fd, &a, sizeof a, recv_deadline, &rcv_guard.dirty))
+    return errno == EAGAIN || errno == EWOULDBLOCK ? kTimeout : kNotAttached;
   if (a.magic != kMagic || a.scalars > scalars_wanted || a.bytes > bytes_wanted) return kIPCError;
   out_scalars->assign(a.scalars, 0);
   out_bytes->assign(a.bytes, 0);
-  if (!recv_all(fd, out_scalars->data(), 8 * size_t{a.scalars}, recv_deadline) ||
-      !recv_all(fd, out_bytes->data(), a.bytes, recv_deadline))
+  if (!recv_all(fd, out_scalars->data(), 8 * size_t{a.scalars}, recv_deadline, &rcv_guard.dirty) ||
+      !recv_all(fd, out_bytes->data(), a.bytes, recv_deadline, &rcv_guard.dirty))
     return errno == EAGAIN || errno == EWOULDBLOCK ? kTimeout : kNotAttached;
   *broken = false;
   return a.result;
