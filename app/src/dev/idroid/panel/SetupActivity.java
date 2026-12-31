@@ -191,7 +191,7 @@ public final class SetupActivity extends Activity {
         String release = Setup.kernelRelease();
         String shortRelease = release.split("-")[0];
         item(R.string.device_kernel, kernel ? getString(R.string.device_kernel_ok, shortRelease)
-                : getString(R.string.device_kernel_bad, shortRelease, "5." + Setup.kernelMinor(cpu.pauth)),
+                : getString(R.string.device_kernel_bad, shortRelease, Setup.kernelMinimum(cpu.pauth)),
                 kernel ? GREEN : RED);
 
         long mem = Setup.totalMemory(this);
