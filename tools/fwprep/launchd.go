@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v5\n"
+const launchdPruneVersion = "p1-2-v6\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -231,7 +231,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.photoanalysisd",
 
 	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.chronod",
 	"com.apple.searchd",
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
@@ -267,24 +266,14 @@ var launchdReenabledLabels = []string{
 	"com.apple.nanoregistrylaunchd",
 	"com.apple.dasd",
 	"com.apple.assistantd",
+	"com.apple.chronod",
 }
 
 // Non-default system wallpaper and StandBy (Ambient) Poster extensions removed from
 // launchd.plist's AppExtensions table so PosterBoard does not spawn a burst of unused
 // poster processes during boot. MercuryPosterExtension (active default wallpaper) and
 // LegacyPoster/LoadingPoster/NullPoster fallbacks are preserved.
-var launchdDisabledAppExtensions = []string{
-	"/System/Library/ExtensionKit/Extensions/AmbientPhotoFramePosterProvider.appex",
-	"/System/Library/ExtensionKit/Extensions/AvatarPosterExtension.appex",
-	"/System/Library/ExtensionKit/Extensions/ClockPosterExtension.appex",
-	"/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex",
-	"/System/Library/ExtensionKit/Extensions/DynamicBackgroundPosterExtension.appex",
-	"/System/Library/ExtensionKit/Extensions/GradientBackgroundPosterExtension.appex",
-	"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex",
-	"/System/Library/Frameworks/ContactsUI.framework/PlugIns/MonogramPosterExtension.appex",
-	"/System/Library/PrivateFrameworks/AmbientUI.framework/PlugIns/InfographPoster.appex",
-	"/System/Library/PrivateFrameworks/ClockPoster.framework/PlugIns/ClockPosterExtension.appex",
-}
+var launchdDisabledAppExtensions = []string{}
 
 // Core system daemons whose launchd.plist definitions stay completely untouched (eager
 // RunAtLoad/KeepAlive/LaunchEvents preserved). Includes hardware-adjacent daemons whose
@@ -377,6 +366,7 @@ func pruneLaunchdCache(root string) error {
 	}
 
 	pruneLaunchdDoc(doc)
+	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok { ownJobs(root, lds) }
 
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
@@ -487,5 +477,7 @@ func jobCmd(args []string) error {
 	if *root == "" || fl.NArg() != 0 {
 		usage()
 	}
+	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")); err != nil { return err }
+	if err := pruneLaunchdCache(*root); err != nil { return err }
 	return ensureOwnJobs(*root)
 }
