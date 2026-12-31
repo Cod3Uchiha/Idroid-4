@@ -729,7 +729,7 @@ final class DaemonClient {
     }
 
     private static void readChunkedBodyRaw(InputStream in, ByteArrayOutputStream raw) throws IOException {
-        int totalBody = 0;
+        int totalBody = 0, trailers = 0;
         while (true) {
             String sizeLine = readCrLfLine(in, raw);
             int chunkSize = parseChunkSize(sizeLine);
@@ -737,10 +737,15 @@ final class DaemonClient {
                 throw new IOException("Invalid or oversized HTTP chunk: " + chunkSize);
             }
             if (chunkSize == 0) {
-                // Consume optional trailers until the blank terminating line.
+                // Consume optional trailers until the blank terminating line, bounded like the
+                // body: a peer that never sends one must not grow the response without limit.
                 while (true) {
                     String trailer = readCrLfLine(in, raw);
                     if (trailer.isEmpty()) return;
+                    trailers += trailer.length();
+                    if (trailers > MAX_BODY_BYTES) {
+                        throw new IOException("HTTP trailers exceeded limit");
+                    }
                 }
             }
             byte[] buf = new byte[Math.min(chunkSize, 8192)];
@@ -1075,8 +1080,11 @@ final class DaemonClient {
     // ---- Minimal RFC 8259 JSON encoder & parser (zero Android/third-party dependency) ----
 
     static final class Json {
+        /** Deepest object or array nesting accepted: every reply the daemon sends is three levels. */
+        private static final int MAX_DEPTH = 64;
         private final String src;
         private int pos;
+        private int depth;
 
         private Json(String src) {
             this.src = src;
@@ -1160,8 +1168,16 @@ final class DaemonClient {
             if (pos >= src.length()) throw new IOException("Unexpected end of JSON");
             char ch = src.charAt(pos);
             switch (ch) {
-                case '{': return readObject();
-                case '[': return readArray();
+                case '{':
+                case '[':
+                    if (++depth > MAX_DEPTH) {
+                        throw new IOException("JSON nested more than " + MAX_DEPTH + " levels deep");
+                    }
+                    try {
+                        return ch == '{' ? readObject() : readArray();
+                    } finally {
+                        --depth;
+                    }
                 case '"': return readString();
                 case 't': return readLiteral("true", Boolean.TRUE);
                 case 'f': return readLiteral("false", Boolean.FALSE);
