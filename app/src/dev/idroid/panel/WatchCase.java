@@ -768,6 +768,16 @@ final class WatchCase extends View {
                 releasePending = false;
             }
         }
+        // A finger still on the side button when this view goes would leave the guest
+        // holding the power key down: release it here, as the crown is released above.
+        if (buttonDown) {
+            buttonDown = false;
+            key(PanelLink.USAGE_POWER, false);
+        }
+        if (velocity != null) {
+            velocity.recycle();
+            velocity = null;
+        }
         if (straighten != null) straighten.cancel();
         super.onDetachedFromWindow();
     }
