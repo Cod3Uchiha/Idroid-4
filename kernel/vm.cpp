@@ -220,16 +220,27 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
   }
 }
 
+// Linux 4.14 predates MAP_FIXED_NOREPLACE (4.17). Older kernels may ignore the
+// unknown flag and treat the address as a hint, so always verify the returned address.
+// If that hint is unavailable, retry without the flag and still reject any other address.
+void* map_fixed_noreplace(void* address, size_t length, int prot, int flags) {
+  void* r = mmap(address, length, prot, flags | MAP_FIXED_NOREPLACE, -1, 0);
+  if (r == address) return r;
+  if (r != MAP_FAILED) munmap(r, length);
+
+  r = mmap(address, length, prot, flags, -1, 0);
+  if (r == address) return r;
+  const int saved = errno;
+  if (r != MAP_FAILED) munmap(r, length);
+  errno = saved ? saved : EADDRNOTAVAIL;
+  return MAP_FAILED;
+}
+
 bool reserve_exact(uint64_t lo, uint64_t hi) {
   void* at = reinterpret_cast<void*>(lo);
-  void* r = mmap(at, hi - lo, PROT_NONE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+  void* r = map_fixed_noreplace(at, hi - lo, PROT_NONE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
   if (r == at) return true;
-  // A host that did not recognize MAP_FIXED_NOREPLACE may have taken a hint.
-  if (r != MAP_FAILED) {
-    munmap(r, hi - lo);
-    errno = EEXIST;
-  }
   return false;
 }
 

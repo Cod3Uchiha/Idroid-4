@@ -128,6 +128,11 @@ final class FirmwareInstall {
                     "-device", device.model))
                     .directory(home)
                     .redirectError(new File(home, "fwprep.log"));
+            // The phone firmware is pinned to the iOS 18.6.2 experiment.
+            if (device == Device.PHONE) {
+                b.command().add("-version");
+                b.command().add(device.version);
+            }
             // fwprep would delete the images before the root is in place: an app ended there would
             // have neither, and download them again. They go below, once it is.
             b.command().add("-keep");
