@@ -17,19 +17,19 @@ import java.nio.file.Files;
  * phone.
  */
 enum Device {
-    PHONE("iPhone14,7", "iPhone 14", "iPhone", "iOS", "27.2.1", "24B156", null,
-            "https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/"
-                    + "iPhone14,7_27.2.1_24B156_Restore.ipsw",
-            11435790353L,
+    // iOS 18.6.2 (22G100), iPhone14,7. The only phone firmware offered by this build.
+    PHONE("iPhone14,7", "iPhone 14", "iPhone", "iOS", "18.6.2", "22G100", null,
+            "https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-20981/FB2735B0-A2A2-43AB-8483-331E776BF71F/iPhone14%2C7_18.6.2_22G100_Restore.ipsw",
+            9178153651L,
             new String[] {
                     "Firmware/all_flash/DeviceTree.d27ap.im4p",
-                    "141-08824-252.dmg",
-                    "141-09773-235.dmg.aea",
-                    "141-10327-223.dmg.aea"
+                    "043-18958-102.dmg",
+                    "043-19195-102.dmg.aea",
+                    "043-19442-102.dmg.aea"
             },
-            // The App cryptex (141-08824-252.dmg) inflates to 16777216 bytes.
-            new long[] {51588L, 8965061L, 2415919104L, 8388608000L},
-            new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
+            // iOS 18.6.2: AppOS, SystemOS and Root Filesystem members from the IPSW manifest.
+            new long[] {50862L, 16777216L, 1677721600L, 6979321856L},
+            new long[] {6_979_321_856L, 1_677_721_600L, 1_500_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
     /** Vision Pro (N301AP). The single guest display is a 2x landscape viewport. */
     VISION("RealityDevice14,1", "Apple Vision Pro", "Apple Vision Pro", "visionOS", "27.2.1", "24N124", "vision",
