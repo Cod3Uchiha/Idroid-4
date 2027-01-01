@@ -61,7 +61,7 @@ permissions:
 env:
   NDK_VERSION: 30.0.16248370
   XCODE_VERSION: "27.2"
-  IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
+  IPSW_URL: https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-20981/FB2735B0-A2A2-43AB-8483-331E776BF71F/iPhone14%2C7_18.6.2_22G100_Restore.ipsw
 
 jobs:
   plan:
@@ -631,7 +631,7 @@ jobs:
           key: ${{ needs.guest-kept.outputs.key }}
       - name: Room for the firmware
         run: |
-          # The IPSW (11.4 GB) and the root made of it (22 GB) are there together.
+          # The iOS 18.6.2 IPSW (9.2 GB) and its prepared root are there together.
           df -h /
           mkdir -p "$IDROID_LOCAL_DIR"
           [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
@@ -655,7 +655,7 @@ jobs:
           set -o pipefail
           time build/host/fwprep install -local-ipsw -firmware "$IDROID_LOCAL_DIR/firmware" \
             -root "$IDROID_LOCAL_DIR/root" -ikernel "$PWD/build/android/ikernel" \
-            < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tail -60
+            -device iPhone14,7 -version 18.6.2 < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tail -60
           rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
           df -h "$IDROID_LOCAL_DIR"
       - name: Guest tests
