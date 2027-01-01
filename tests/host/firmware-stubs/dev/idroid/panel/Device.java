@@ -5,6 +5,7 @@ enum Device {
     PHONE, PAD;
     static Device current = PHONE;
     final String model = "iPhone14,7";
+    final String version = "18.6.2";
     final String[] members = {"Firmware/all_flash/tree.im4p", "app.dmg", "os.dmg.aea", "system.dmg.aea"};
     final long[] installWeights = {1, 1, 1, 1, 1};
 
